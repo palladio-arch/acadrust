@@ -4033,18 +4033,25 @@ impl DwgDocumentBuilder {
         {
             document.header.dim_text_style_name = style.name.clone();
         }
-        for (handle, slot) in [
-            (document.header.dim_linetype_handle, 0usize),
-            (document.header.dim_linetype1_handle, 1),
-            (document.header.dim_linetype2_handle, 2),
+        for (handle, name) in [
+            (
+                document.header.dim_linetype_handle,
+                &mut document.header.dim_linetype_name,
+            ),
+            (
+                document.header.dim_linetype1_handle,
+                &mut document.header.dim_linetype1_name,
+            ),
+            (
+                document.header.dim_linetype2_handle,
+                &mut document.header.dim_linetype2_name,
+            ),
         ] {
-            if let Some(lt) = document.line_types.iter().find(|l| l.handle == handle) {
-                let name = lt.name.clone();
-                match slot {
-                    0 => document.header.dim_linetype_name = name,
-                    1 => document.header.dim_linetype1_name = name,
-                    _ => document.header.dim_linetype2_name = name,
-                }
+            // Only R2007 and later store these handles in the DWG header.
+            if document.version >= crate::types::DxfVersion::AC1021 && handle.is_null() {
+                name.clear();
+            } else if let Some(lt) = document.line_types.iter().find(|l| l.handle == handle) {
+                name.clone_from(&lt.name);
             }
         }
 
