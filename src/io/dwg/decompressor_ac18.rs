@@ -28,14 +28,44 @@ use super::size_limits::MAX_DATA_PAGE_SIZE;
 /// # Returns
 /// Decompressed data, truncated to `decompressed_size`.
 pub fn decompress_ac18(source: &[u8], decompressed_size: usize) -> Vec<u8> {
+    decompress_ac18_impl::<false>(source, decompressed_size, 0).0
+}
+
+/// Decode with the usual recovery semantics, and report the output prefix
+/// backed by valid instructions and bytes within the page.
+pub(crate) fn decompress_ac18_supplied(
+    source: &[u8],
+    decompressed_size: usize,
+    supplied_input: usize,
+) -> (Vec<u8>, usize) {
+    decompress_ac18_impl::<true>(source, decompressed_size, supplied_input)
+}
+
+fn decompress_ac18_impl<const TRACK: bool>(
+    source: &[u8],
+    decompressed_size: usize,
+    supplied_input: usize,
+) -> (Vec<u8>, usize) {
     // `decompressed_size` comes from the file. Reserve at most one data page up front;
     // the output still grows up to `decompressed_size` as data arrives.
     let mut output = Vec::with_capacity(decompressed_size.min(MAX_DATA_PAGE_SIZE));
     let mut si = 0; // source index
 
     if source.is_empty() || decompressed_size == 0 {
-        return output;
+        return (output, 0);
     }
+
+    let mut supplied_output = usize::MAX;
+    let mut literals = |si: &mut usize, output: &mut Vec<u8>, count: usize| {
+        let input_start = *si;
+        let output_start = output.len();
+        copy_literals(source, si, output, count, decompressed_size);
+        if TRACK && *si > supplied_input {
+            supplied_output = supplied_output.min(
+                output_start + supplied_input.saturating_sub(input_start),
+            );
+        }
+    };
 
     // ── Initial literal run ──
     // The compressor always starts with a literal prefix (>= 4 bytes).
@@ -54,7 +84,9 @@ pub fn decompress_ac18(source: &[u8], decompressed_size: usize) -> Vec<u8> {
         0
     };
 
-    copy_literals(source, &mut si, &mut output, lit_count, decompressed_size);
+    literals(&mut si, &mut output, lit_count);
+    // The first invalid or unsupplied match also ends the backed prefix.
+    let mut supplied_matches = usize::MAX;
 
     // ── Main decompression loop ──
     loop {
@@ -65,7 +97,7 @@ pub fn decompress_ac18(source: &[u8], decompressed_size: usize) -> Vec<u8> {
         let opcode = source[si];
         si += 1;
 
-        if opcode >= 0x40 {
+        let (offset, length, trailing) = if opcode >= 0x40 {
             // ── Short match ──
             // Offset ≤ 0x400, length 3–14
             let length = ((opcode >> 4) as usize) - 1;
@@ -77,8 +109,7 @@ pub fn decompress_ac18(source: &[u8], decompressed_size: usize) -> Vec<u8> {
             let offset = (((opcode as usize) & 0x0C) >> 2 | (b1 << 2)) + 1;
             let trailing = (opcode & 0x03) as usize;
 
-            copy_match(&mut output, offset, length, decompressed_size);
-            copy_literals(source, &mut si, &mut output, trailing, decompressed_size);
+            (offset, length, trailing)
         } else if opcode >= 0x21 {
             // ── Medium match, short length (0x21–0x3F) ──
             let length = (opcode & 0x1F) as usize + 2;
@@ -92,8 +123,7 @@ pub fn decompress_ac18(source: &[u8], decompressed_size: usize) -> Vec<u8> {
             let offset = ((b1 >> 2) | (b2 << 6)) + 1;
             let trailing = b1 & 0x03;
 
-            copy_match(&mut output, offset, length, decompressed_size);
-            copy_literals(source, &mut si, &mut output, trailing, decompressed_size);
+            (offset, length, trailing)
         } else if opcode == 0x20 {
             // ── Medium match, extended length ──
             let length = read_ext_length(source, &mut si) + 0x21;
@@ -107,8 +137,7 @@ pub fn decompress_ac18(source: &[u8], decompressed_size: usize) -> Vec<u8> {
             let offset = ((b1 >> 2) | (b2 << 6)) + 1;
             let trailing = b1 & 0x03;
 
-            copy_match(&mut output, offset, length, decompressed_size);
-            copy_literals(source, &mut si, &mut output, trailing, decompressed_size);
+            (offset, length, trailing)
         } else if opcode == 0x11 {
             // ── END marker ──
             break;
@@ -131,8 +160,7 @@ pub fn decompress_ac18(source: &[u8], decompressed_size: usize) -> Vec<u8> {
             let offset = ((b1 >> 2) | (b2 << 6) | ((opcode as usize & 0x08) << 11)) + 0x4000;
             let trailing = b1 & 0x03;
 
-            copy_match(&mut output, offset, length, decompressed_size);
-            copy_literals(source, &mut si, &mut output, trailing, decompressed_size);
+            (offset, length, trailing)
         } else {
             // ── Literal run (0x00–0x0F, after match with trailing=0) ──
             let count = if opcode == 0x00 {
@@ -140,12 +168,20 @@ pub fn decompress_ac18(source: &[u8], decompressed_size: usize) -> Vec<u8> {
             } else {
                 opcode as usize + 3
             };
-            copy_literals(source, &mut si, &mut output, count, decompressed_size);
+            literals(&mut si, &mut output, count);
+            continue;
+        };
+
+        if TRACK && (si > supplied_input || offset == 0 || offset > output.len()) {
+            supplied_matches = supplied_matches.min(output.len());
         }
+        copy_match(&mut output, offset, length, decompressed_size);
+        literals(&mut si, &mut output, trailing);
     }
 
     output.truncate(decompressed_size);
-    output
+    let supplied = output.len().min(supplied_output).min(supplied_matches);
+    (output, supplied)
 }
 
 /// Read an extended length value from the compressed stream.

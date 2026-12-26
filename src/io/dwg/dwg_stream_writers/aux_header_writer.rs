@@ -6,7 +6,7 @@
 //! Based on the reference `DwgAuxHeaderWriter`.
 
 use super::header_writer::split_days;
-use crate::document::HeaderVariables;
+use crate::document::{DwgAuxHeaderValues, HeaderVariables};
 use crate::io::dwg::dwg_stream_writers::DwgBitWriter;
 use crate::io::dwg::dwg_version::DwgVersion;
 use crate::types::DxfVersion;
@@ -58,13 +58,19 @@ pub fn dwg_maintenance_version(version: DxfVersion) -> i16 {
 /// # Returns
 /// Raw section bytes.
 pub fn write_aux_header(version: DxfVersion, header: &HeaderVariables) -> Vec<u8> {
-    write_aux_header_with_release(version, header, dwg_maintenance_version(version))
+    write_aux_header_with_release(
+        version,
+        header,
+        dwg_maintenance_version(version),
+        &DwgAuxHeaderValues::default(),
+    )
 }
 
 pub(crate) fn write_aux_header_with_release(
     version: DxfVersion,
     header: &HeaderVariables,
     maintenance_ver: i16,
+    values: &DwgAuxHeaderValues,
 ) -> Vec<u8> {
     let dwg_version = DwgVersion::from_dxf_version(version).unwrap_or(DwgVersion::AC15);
     let mut writer = DwgBitWriter::new(dwg_version, version);
@@ -93,15 +99,14 @@ pub(crate) fn write_aux_header_with_release(
     // RS (RL in R2018+): Maintenance release version
     write_maint(&mut writer);
 
-    // RL: Number of saves (starts at 1)
-    writer.write_raw_long(1);
+    // RL: First stored save count
+    writer.write_raw_long(values.first_save_count);
     // RL: -1
     writer.write_raw_long(-1);
 
-    // RS: Number of saves part 1 (= Number of saves - saves part 2)
-    writer.write_raw_short(1);
-    // RS: Number of saves part 2 (= Number of saves − 0x7fff if > 0x7fff, else 0)
-    writer.write_raw_short(0);
+    // RS: Save count parts, stored independently
+    writer.write_raw_short(values.save_count_part1);
+    writer.write_raw_short(values.save_count_part2);
 
     // RL: 0
     writer.write_raw_long(0);
@@ -149,21 +154,21 @@ pub(crate) fn write_aux_header_with_release(
     };
     writer.write_raw_long(handseed);
 
-    // RL: Educational plot stamp (default 0)
-    writer.write_raw_long(0);
+    // RL: Educational plot stamp
+    writer.write_raw_long(values.educational_mark);
 
     // RS: 0
     writer.write_raw_short(0);
-    // RS: Number of saves part 1 - part 2
-    writer.write_raw_short(1);
+    // RS: Later stored save value
+    writer.write_raw_short(values.later_save_count);
 
     // RL: 0 (×3)
     writer.write_raw_long(0);
     writer.write_raw_long(0);
     writer.write_raw_long(0);
 
-    // RL: Number of saves
-    writer.write_raw_long(1);
+    // RL: Last stored save count
+    writer.write_raw_long(values.last_save_count);
 
     // RL: 0 (×4)
     writer.write_raw_long(0);

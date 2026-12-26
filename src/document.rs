@@ -1373,6 +1373,31 @@ pub(crate) struct SourceHatchLinks {
     pub missing: HashSet<Handle>,
 }
 
+/// The six independent values retained from the DWG AuxHeader section.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct DwgAuxHeaderValues {
+    pub first_save_count: i32,
+    pub save_count_part1: i16,
+    pub save_count_part2: i16,
+    pub later_save_count: i16,
+    pub last_save_count: i32,
+    pub educational_mark: i32,
+}
+
+impl Default for DwgAuxHeaderValues {
+    fn default() -> Self {
+        Self {
+            first_save_count: 1,
+            save_count_part1: 1,
+            save_count_part2: 0,
+            later_save_count: 1,
+            last_save_count: 1,
+            educational_mark: 0,
+        }
+    }
+}
+
 /// A CAD document containing all drawing data
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1549,6 +1574,10 @@ pub struct CadDocument {
     /// corruption; the writer drops them on an incompatible cross-version save.
     /// `None` when not loaded from DWG (new/DXF).
     pub dwg_source_version: Option<DxfVersion>,
+
+    /// DWG save counts and educational mark, retained across DWG versions.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) dwg_aux_header: DwgAuxHeaderValues,
 
     /// Source associations with an empty source list or missing reverse links.
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -1807,6 +1836,7 @@ impl CadDocument {
             reactors_by_handle: SeededMap::default(),
             block_entity_handles: SeededMap::default(),
             dwg_source_version: None,
+            dwg_aux_header: DwgAuxHeaderValues::default(),
             source_hatch_links: SeededMap::default(),
             preview: None,
             source_preview: None,

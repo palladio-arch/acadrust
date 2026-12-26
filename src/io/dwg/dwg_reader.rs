@@ -33,10 +33,11 @@ use std::path::Path;
 
 use byteorder::{LittleEndian, ReadBytesExt};
 
+use crate::document::DwgAuxHeaderValues;
 use crate::error::DxfError;
 use crate::io::dwg::checksum::{adler32_checksum, apply_magic_sequence, apply_mask};
-use crate::io::dwg::decompressor_ac18::decompress_ac18;
-use crate::io::dwg::decompressor_ac21::decompress_ac21;
+use crate::io::dwg::decompressor_ac18::{decompress_ac18, decompress_ac18_supplied};
+use crate::io::dwg::decompressor_ac21::{decompress_ac21, decompress_ac21_supplied};
 use crate::io::dwg::dwg21_metadata::Dwg21CompressedMetadata;
 use crate::io::dwg::dwg_version::DwgVersion;
 use crate::io::dwg::parallel::{map_ordered, worker_count};
@@ -62,6 +63,615 @@ fn report_read_error(
     let mut diagnostic = ReadDiagnostic::new(code, stage, message);
     diagnostic.section = section.map(str::to_owned);
     push_read_diagnostic(diagnostics, diagnostic);
+}
+
+// AC1032 widens each of the three maintenance release fields by two bytes.
+fn aux_header_release_extra(version: crate::types::DxfVersion) -> usize {
+    if version >= crate::types::DxfVersion::AC1032 {
+        2
+    } else {
+        0
+    }
+}
+
+const AUX_HEADER_SHORT_PREFIX: usize = 107;
+const AUX_HEADER_LONG_PREFIX: usize = AUX_HEADER_SHORT_PREFIX + 6;
+
+/// Decode the save fields as a unit; do not keep just the readable prefix.
+fn parse_aux_header(data: &[u8], version: crate::types::DxfVersion) -> Option<DwgAuxHeaderValues> {
+    let extra = aux_header_release_extra(version);
+    if !data.starts_with(&[0xff, 0x77, 0x01]) || data.len() < AUX_HEADER_SHORT_PREFIX + 3 * extra {
+        return None;
+    }
+
+    let long = |at| i32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+    let short = |at| i16::from_le_bytes(data[at..at + 2].try_into().unwrap());
+    Some(DwgAuxHeaderValues {
+        first_save_count: long(7 + extra),
+        save_count_part1: short(15 + extra),
+        save_count_part2: short(17 + extra),
+        educational_mark: long(83 + 3 * extra),
+        later_save_count: short(89 + 3 * extra),
+        last_save_count: long(103 + 3 * extra),
+    })
+}
+
+#[cfg(test)]
+mod aux_header_tests {
+    use super::{decode_ac21_page, parse_aux_header, Ac21EncodedPage, DwgAuxHeaderValues};
+    use crate::io::dwg::compressor_ac21::compress_ac21;
+    use crate::io::dwg::reed_solomon::{reed_solomon_encode, RS_DATA_PRIM_POLY};
+    use crate::document::HeaderVariables;
+    use crate::io::dwg::dwg_stream_writers::aux_header_writer::write_aux_header;
+    use crate::types::DxfVersion;
+
+    #[test]
+    fn aux_header_parser_requires_the_whole_last_count_in_each_layout() {
+        for (version, required) in [(DxfVersion::AC1015, 107), (DxfVersion::AC1032, 113)] {
+            let full = write_aux_header(version, &HeaderVariables::default());
+            for length in 0..=full.len() {
+                let expected = (length >= required).then(DwgAuxHeaderValues::default);
+                assert_eq!(
+                    parse_aux_header(&full[..length], version),
+                    expected,
+                    "{version:?} with {length} bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn aux_header_ac21_decode_reports_supplied_bytes_before_padding() {
+        let full = write_aux_header(DxfVersion::AC1021, &HeaderVariables::default());
+        for length in [106, 107] {
+            let compressed = compress_ac21(&full[..length]);
+            assert!(compressed.len() < length);
+            let mut encoded = [0_u8; 255];
+            reed_solomon_encode(&compressed, &mut encoded, 1, 251, RS_DATA_PRIM_POLY);
+            let (output, supplied) = decode_ac21_page(
+                Ac21EncodedPage::OnDisk(&encoded),
+                compressed.len(),
+                1,
+                251,
+                compressed.len() as u64,
+                full.len() as u64,
+                None,
+            )
+            .unwrap();
+            assert_eq!(supplied, length);
+            assert_eq!(output[..supplied], full[..length]);
+            assert_eq!(
+                parse_aux_header(&output[..supplied], DxfVersion::AC1021),
+                (length == 107).then(DwgAuxHeaderValues::default)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod aux_header_supply_sweep {
+    use super::*;
+    use crate::document::{CadDocument, HeaderVariables};
+    use crate::io::dwg::compression::DwgLZ77AC18Compressor;
+    use crate::io::dwg::decompressor_ac21::decompress_copy_n_reordered;
+    use crate::io::dwg::dwg_stream_writers::aux_header_writer::write_aux_header_with_release;
+    use crate::io::dwg::reed_solomon::{
+        reed_solomon_encode, reed_solomon_encode_compact, RS_DATA_PRIM_POLY,
+    };
+    use crate::types::DxfVersion;
+    use crate::DwgWriter;
+
+    const NAME: &str = "AcDb:AuxHeader";
+    const NEW: [i32; 6] = [1, 1, 0, 1, 1, 0];
+    const SOUND: [i32; 6] = [70_027, 3_122, 514, 2_619, 0x0a0b_0c0d, 0x0102_0304];
+    const PAGE: i32 = 1;
+    const PREFIX: usize = 32;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Storage {
+        Linear,
+        Ac18Stored,
+        Ac18Packed,
+        Ac21Stored,
+        Ac21Packed,
+    }
+
+    impl Storage {
+        fn checks_data(self) -> bool {
+            matches!(self, Self::Ac18Stored | Self::Ac18Packed)
+        }
+
+        fn page_base(self) -> usize {
+            match self {
+                Self::Ac21Stored | Self::Ac21Packed => AC21_FILE_HEADER_SIZE as usize,
+                _ => 0,
+            }
+        }
+
+        fn page(self, data: &[u8], at: usize) -> (Vec<u8>, usize) {
+            match self {
+                Self::Linear => (data.to_vec(), data.len()),
+                Self::Ac21Stored => (reed_solomon_encode_compact(data, 251), data.len()),
+                Self::Ac18Stored | Self::Ac18Packed => {
+                    let payload = if self == Self::Ac18Packed {
+                        DwgLZ77AC18Compressor::new().compress(data, 0, data.len())
+                    } else {
+                        data.to_vec()
+                    };
+                    let mut header = [0_u8; 32];
+                    header[..4].copy_from_slice(&0x4163_043b_u32.to_le_bytes());
+                    header[4..8].copy_from_slice(&1_i32.to_le_bytes());
+                    header[8..12].copy_from_slice(&(payload.len() as i32).to_le_bytes());
+                    header[12..16].copy_from_slice(&(data.len() as i32).to_le_bytes());
+                    let checksum = adler32_checksum(0, &payload);
+                    header[28..32].copy_from_slice(&checksum.to_le_bytes());
+                    let head = adler32_checksum(checksum, &header);
+                    header[24..28].copy_from_slice(&head.to_le_bytes());
+                    apply_mask(&mut header, at as u64);
+                    let stored = payload.len();
+                    (header.into_iter().chain(payload).collect(), stored)
+                }
+                Self::Ac21Packed => {
+                    // A single literal run in one RS lane. This makes the
+                    // source byte of every literal independently enumerable.
+                    let mut payload = vec![0x0f, (data.len() - 23) as u8];
+                    let mut encoded_order = [0_u8; 32];
+                    for chunk in data.chunks(32) {
+                        let order = literal_order(chunk.len());
+                        for (&byte, &source) in chunk.iter().zip(&order) {
+                            encoded_order[source as usize] = byte;
+                        }
+                        payload.extend_from_slice(&encoded_order[..chunk.len()]);
+                    }
+                    let stored = payload.len();
+                    let mut encoded = vec![0; 255];
+                    reed_solomon_encode(&payload, &mut encoded, 1, 251, RS_DATA_PRIM_POLY);
+                    (encoded, stored)
+                }
+            }
+        }
+    }
+
+    fn literal_order(len: usize) -> [u8; 32] {
+        let indices = std::array::from_fn::<_, 32, _>(|index| index as u8);
+        if len == 32 {
+            std::array::from_fn(|index| (24 - index / 8 * 8 + index % 8) as u8)
+        } else {
+            let mut order = [0; 32];
+            decompress_copy_n_reordered(&indices, 0, &mut order, 0, len);
+            order
+        }
+    }
+
+    fn own_values(storage: Storage, version: DxfVersion, page: &[u8], stored: usize) -> Option<[i32; 6]> {
+        let tail = if version == DxfVersion::AC1032 { 6 } else { 0 };
+        let required = 107 + tail;
+        let mut data;
+        let bytes = if storage == Storage::Ac21Packed {
+            let packed = page.get(..stored)?;
+            let opcode = *packed.first()?;
+            let (start, len) = match opcode {
+                0x20..=0x2f => return None,
+                15 => (2, usize::from(*packed.get(1)?) + 23),
+                _ => (1, usize::from(opcode) + 8),
+            };
+            let literal = packed.get(start..start + len)?;
+            data = literal
+                .chunks(32)
+                .flat_map(|chunk| {
+                    literal_order(chunk.len())
+                        .into_iter()
+                        .take(chunk.len())
+                        .map(|index| chunk[index as usize])
+                })
+                .collect::<Vec<_>>();
+            if data.len() < required {
+                // A shorter literal can leave a complete long match in the
+                // originally literal bytes. Certify that match independently:
+                // both operands must exist and the entire reference is to
+                // data already supplied by the literal or copied from it.
+                let operands: [u8; 3] = packed.get(start + len..start + len + 3)?.try_into().ok()?;
+                let [op @ 0..=15, low, high] = operands else {
+                    return None;
+                };
+                let distance = 1 + usize::from(low) + (usize::from(high & 0x78) << 5);
+                let count = 19 + usize::from(op) + usize::from((high >> 3) & 0x10);
+                if distance > data.len() || data.len() + count < required {
+                    return None;
+                }
+                for _ in 0..count {
+                    data.push(data[data.len() - distance]);
+                }
+            }
+            data.as_slice()
+        } else {
+            page.get(..stored)?
+        };
+        if bytes.len() < required || !bytes.starts_with(&[0xff, 0x77, 1]) {
+            return None;
+        }
+        let long = |at| i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let short = |at| i32::from(i16::from_le_bytes(bytes[at..at + 2].try_into().unwrap()));
+        let head = tail / 3;
+        Some([long(7 + head), short(15 + head), short(17 + head), short(89 + tail),
+            long(103 + tail), long(83 + tail)])
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Word {
+        Number, Start, Stored, Unpacked, Whole, Logical, Section, Checksum, Crc,
+    }
+
+    impl Word {
+        fn bits(self, storage: Storage) -> u32 {
+            match storage {
+                Storage::Linear | Storage::Ac18Stored | Storage::Ac18Packed => 32,
+                Storage::Ac21Stored | Storage::Ac21Packed => 64,
+            }
+        }
+
+        fn base(self, page: &DwgPageCrcInfo, whole: usize, section: u64) -> u64 {
+            match self {
+                Self::Number => page.page_number as u64,
+                Self::Start => PREFIX as u64,
+                Self::Stored => page.compressed_size,
+                Self::Unpacked => page.decompressed_size,
+                Self::Whole => whole as u64,
+                Self::Logical => page.offset,
+                Self::Section => section,
+                Self::Checksum => page.checksum,
+                Self::Crc => page.crc,
+            }
+        }
+    }
+
+    struct Trial {
+        version: DxfVersion,
+        storage: Storage,
+        info: DwgFileHeaderInfo,
+        bytes: Vec<u8>,
+        at: usize,
+        page: DwgPageCrcInfo,
+        whole: usize,
+        section_len: usize,
+    }
+
+    impl Trial {
+        fn new(version: DxfVersion, storage: Storage, data: &[u8]) -> Self {
+            let seed = DwgWriter::write_to_vec(&CadDocument::with_version(version)).unwrap();
+            let mut info = DwgReader::from_stream(Cursor::new(seed)).read_file_header().unwrap();
+            let at = storage.page_base() + PREFIX;
+            let (page, stored) = storage.page(data, at);
+            let whole = page.len();
+            let mut bytes = vec![0; at];
+            bytes.extend(page);
+            info.section_descriptors.clear();
+            info.section_locators.clear();
+            info.page_records.clear();
+            let page = DwgPageCrcInfo {
+                page_number: PAGE as i64,
+                offset: 0,
+                size: whole as i64,
+                decompressed_size: data.len() as u64,
+                compressed_size: stored as u64,
+                checksum: 0,
+                crc: 0,
+            };
+            if storage == Storage::Linear {
+                info.section_locators.insert(NAME.to_owned(), (PREFIX as i64, data.len() as i64));
+            } else {
+                info.page_records.insert(PAGE, (PREFIX as i64, whole as i64));
+                info.section_descriptors.push(DwgSectionInfo {
+                    name: NAME.to_owned(),
+                    compressed_size: data.len() as u64,
+                    decompressed_size: data.len() as u64,
+                    encrypted: 0,
+                    hash_code: 0,
+                    encoding: match storage {
+                        Storage::Ac18Stored | Storage::Ac21Stored => 1,
+                        Storage::Ac18Packed => 2,
+                        Storage::Ac21Packed => 4,
+                        Storage::Linear => unreachable!(),
+                    },
+                    page_count: 1,
+                    pages: vec![page.clone()],
+                });
+            }
+            Self { version, storage, info, bytes, at, page, whole, section_len: data.len() }
+        }
+
+        fn word(&mut self, field: Word, value: u64) {
+            if self.storage == Storage::Linear {
+                let locator = self.info.section_locators.get_mut(NAME).unwrap();
+                match field {
+                    Word::Start => locator.0 = i64::from(value as i32),
+                    Word::Stored => locator.1 = i64::from(value as i32),
+                    _ => unreachable!(),
+                }
+                return;
+            }
+            let section = &mut self.info.section_descriptors[0];
+            let page = &mut section.pages[0];
+            match field {
+                Word::Number => page.page_number = value as i64,
+                // Physical locations are derived from preceding page records.
+                Word::Start => self.info.page_records.get_mut(&PAGE).unwrap().0 = value as i64,
+                Word::Stored => page.compressed_size = value,
+                Word::Unpacked => page.decompressed_size = value,
+                Word::Whole => self.info.page_records.get_mut(&PAGE).unwrap().1 = value as i64,
+                Word::Logical => page.offset = value,
+                Word::Section => section.compressed_size = value,
+                Word::Checksum => page.checksum = value,
+                Word::Crc => page.crc = value,
+            }
+        }
+
+        fn read(&self, failsafe: bool) -> [i32; 6] {
+            let mut options = DwgReadOptions::default();
+            options.failsafe = failsafe;
+            let mut reader = DwgReader::from_stream_with_options(Cursor::new(&self.bytes), options);
+            let values = reader.read_aux_header(&self.info, self.version).unwrap_or_default();
+            [
+                values.first_save_count, i32::from(values.save_count_part1),
+                i32::from(values.save_count_part2), i32::from(values.later_save_count),
+                values.last_save_count, values.educational_mark,
+            ]
+        }
+    }
+
+    #[derive(Default)]
+    struct Tally {
+        reads: usize,
+        own_changed: usize,
+        failures: usize,
+        examples: Vec<String>,
+    }
+
+    impl Tally {
+        fn check(
+            &mut self, trial: &Trial, damage: impl std::fmt::Debug,
+            permitted: Option<[i32; 6]>, require: Option<[i32; 6]>,
+        ) {
+            for failsafe in [false, true] {
+                let got = trial.read(failsafe);
+                self.reads += 1;
+                let allowed = got.iter().enumerate().all(|(field, &value)| {
+                    value == NEW[field] || value == SOUND[field]
+                        || permitted.is_some_and(|page| value == page[field])
+                });
+                if !allowed || require.is_some_and(|exact| got != exact) {
+                    self.failures += 1;
+                    if self.examples.len() < 8 {
+                        self.examples.push(format!(
+                            "{:?} {:?} failsafe={failsafe} {damage:?}: got {got:?}; damaged bytes {permitted:?}; exact {require:?}",
+                            trial.version, trial.storage
+                        ));
+                    }
+                } else if got != NEW && got != SOUND && permitted.is_some() {
+                    self.own_changed += 1;
+                }
+            }
+        }
+    }
+
+    fn damage_bits(trial: &mut Trial, tally: &mut Tally) {
+        for byte in 0..trial.whole {
+            for bit in 0..8 {
+                trial.bytes[trial.at + byte] ^= 1 << bit;
+                let checked = trial.storage.checks_data();
+                let own = if checked {
+                    None
+                } else {
+                    own_values(trial.storage, trial.version, &trial.bytes[trial.at..], trial.page.compressed_size as usize)
+                };
+                let required = if checked {
+                    Some(NEW)
+                } else if trial.storage != Storage::Ac21Packed || byte >= 2 {
+                    // The literal layout is unchanged. Without a checked
+                    // checksum, the actual stored byte (or unchanged parity)
+                    // is authoritative; an invalid section marker defaults.
+                    Some(own.unwrap_or(NEW))
+                } else {
+                    // A changed opcode can define a different instruction
+                    // sequence. Require the prefix of any complete literal
+                    // the test can establish; otherwise allow sound or
+                    // default, not a value invented by the decoder.
+                    own
+                };
+                tally.check(trial, ("page byte", byte, "bit", bit), own, required);
+                trial.bytes[trial.at + byte] ^= 1 << bit;
+            }
+        }
+    }
+
+    fn record_outcome(trial: &Trial, word: Word, value: u64) -> Option<[i32; 6]> {
+        let required = if trial.version == DxfVersion::AC1032 { 113 } else { 107 };
+        match word {
+            Word::Stored | Word::Unpacked
+                if trial.version == DxfVersion::AC1021 && value > MAX_DATA_PAGE_SIZE as u64 =>
+            {
+                Some(NEW)
+            }
+            Word::Section if value > MAX_SECTION_SIZE as u64 => Some(NEW),
+            Word::Number => Some(if value as i32 == PAGE { SOUND } else { NEW }),
+            Word::Start => Some(if value == PREFIX as u64 { SOUND } else { NEW }),
+            Word::Stored if trial.storage == Storage::Linear => {
+                Some(if i64::from(value as i32) >= required { SOUND } else { NEW })
+            }
+            Word::Stored if trial.storage == Storage::Ac21Stored => {
+                Some(if value >= required as u64 { SOUND } else { NEW })
+            }
+            Word::Stored if value < trial.page.compressed_size => Some(NEW),
+            Word::Unpacked | Word::Section if value < required as u64 => Some(NEW),
+            Word::Logical => Some(if value == 0 { SOUND } else { NEW }),
+            Word::Checksum | Word::Crc => {
+                // AC1021 does not check the page's checksum or CRC.
+                Some(SOUND)
+            }
+            Word::Whole => {
+                let limit = (value as i64).max(0) as usize;
+                let enough = match trial.storage {
+                    Storage::Ac18Stored => limit >= 32 + required as usize,
+                    Storage::Ac18Packed => {
+                        // This is a true prefix of a known-good compressed
+                        // stream, not a changed instruction or match offset.
+                        let payload = &trial.bytes[trial.at + 32..];
+                        decompress_ac18(&payload[..payload.len().min(limit.saturating_sub(32))],
+                            trial.section_len).len() >= required as usize
+                    }
+                    Storage::Ac21Stored => limit >= required as usize,
+                    Storage::Ac21Packed => limit >= trial.page.compressed_size as usize,
+                    Storage::Linear => unreachable!(),
+                };
+                Some(if enough { SOUND } else { NEW })
+            }
+            // An inflated packed or section size can cross a reader limit;
+            // it cannot change any source byte in the required prefix.
+            _ => None,
+        }
+    }
+
+    fn damage_records(trial: &mut Trial, tally: &mut Tally) {
+        let fields: &[Word] = match trial.storage {
+            Storage::Linear => &[Word::Start, Word::Stored],
+            Storage::Ac18Stored | Storage::Ac18Packed => &[Word::Number, Word::Whole, Word::Section],
+            Storage::Ac21Stored | Storage::Ac21Packed => &[
+                Word::Number, Word::Stored, Word::Unpacked, Word::Whole, Word::Logical,
+                Word::Section, Word::Checksum, Word::Crc,
+            ],
+        };
+        for &word in fields {
+            let base = word.base(&trial.page, trial.whole, trial.section_len as u64);
+            let bits = (0..word.bits(trial.storage)).map(|bit| base ^ (1_u64 << bit));
+            for value in bits.chain([base.saturating_sub(1), base + 1, 0, 1 << 24]) {
+                trial.word(word, value);
+                tally.check(trial, (word, value), None, record_outcome(trial, word, value));
+            }
+            trial.word(word, base);
+        }
+        if trial.storage == Storage::Linear {
+            return;
+        }
+        for value in [PREFIX - 1, PREFIX + 1, 0, 1 << 24] {
+            trial.word(Word::Start, value as u64);
+            let own = if trial.storage == Storage::Ac21Packed {
+                // This is a derived physical address, not bytes covered by a
+                // checked checksum. A shifted address can still name a valid
+                // stream (for example, the old length byte is a new opcode).
+                trial.bytes.get(trial.storage.page_base() + value..).and_then(|page| {
+                    own_values(trial.storage, trial.version, page, trial.page.compressed_size as usize)
+                })
+            } else {
+                None
+            };
+            let required = own.or_else(|| record_outcome(trial, Word::Start, value as u64));
+            tally.check(trial, (Word::Start, value), own, required);
+        }
+        trial.word(Word::Start, PREFIX as u64);
+
+        // AC18 stores these words in the masked data-page header.
+        if trial.storage.checks_data() {
+            for (name, offset, width, base) in [
+                ("stored", 8, 4, trial.page.compressed_size),
+                ("unpacked", 12, 4, trial.page.decompressed_size),
+                ("logical start", 16, 8, 0),
+            ] {
+                for value in [base.wrapping_sub(1), base + 1, 0, 1 << 24] {
+                    if value == base {
+                        continue;
+                    }
+                    for i in 0..width {
+                        trial.bytes[trial.at + offset + i] ^= ((base ^ value) >> (i * 8)) as u8;
+                    }
+                    tally.check(trial, (name, value), None, Some(NEW));
+                    for i in 0..width {
+                        trial.bytes[trial.at + offset + i] ^= ((base ^ value) >> (i * 8)) as u8;
+                    }
+                }
+            }
+        }
+    }
+
+    fn overlaps(trial: &mut Trial, tally: &mut Tally, raw: &[u8]) {
+        if trial.storage == Storage::Linear {
+            return; // A linear section has a single locator, not a page list.
+        }
+        let mut different = raw.to_vec();
+        let mark = if trial.version == DxfVersion::AC1032 { 89 } else { 83 };
+        different[mark..mark + 4].copy_from_slice(&0x7654_3210_i32.to_le_bytes());
+        // Place the damaged page at the same logical offset as the sound page.
+        let at = trial.bytes.len();
+        let (mut damaged, stored) = trial.storage.page(&different, at);
+        let bounded_size = if trial.storage.checks_data() {
+            damaged[24] ^= 1;
+            damaged.len()
+        } else {
+            // No checked data checksum exists here. End the damaged page
+            // inside its last count instead.
+            106
+        };
+        trial.info.page_records.insert(2, ((at - trial.storage.page_base()) as i64, bounded_size as i64));
+        trial.bytes.extend(damaged);
+        let mut second = trial.page.clone();
+        second.page_number = 2;
+        second.compressed_size = stored as u64;
+        {
+            let section = &mut trial.info.section_descriptors[0];
+            section.pages.push(second);
+            section.page_count = 2;
+        }
+        tally.check(trial, "damaged over sound", None, trial.storage.checks_data().then_some(NEW));
+        trial.info.section_descriptors[0].pages.swap(0, 1);
+        tally.check(trial, "sound over damaged", None, trial.storage.checks_data().then_some(SOUND));
+    }
+
+    #[test]
+    fn aux_header_page_damage_only_keeps_values_the_file_supplied() {
+        let values = DwgAuxHeaderValues {
+            first_save_count: SOUND[0],
+            save_count_part1: SOUND[1] as i16,
+            save_count_part2: SOUND[2] as i16,
+            later_save_count: SOUND[3] as i16,
+            last_save_count: SOUND[4],
+            educational_mark: SOUND[5],
+        };
+        let mut failures = Vec::new();
+        for version in [
+            DxfVersion::AC1015, DxfVersion::AC1018, DxfVersion::AC1021,
+            DxfVersion::AC1024, DxfVersion::AC1027, DxfVersion::AC1032,
+        ] {
+            let raw = write_aux_header_with_release(version, &HeaderVariables::default(), 0, &values);
+            let storages: &[Storage] = match version {
+                DxfVersion::AC1015 => &[Storage::Linear],
+                DxfVersion::AC1021 => &[Storage::Ac21Stored, Storage::Ac21Packed],
+                _ => &[Storage::Ac18Stored, Storage::Ac18Packed],
+            };
+            for &storage in storages {
+                let mut trial = Trial::new(version, storage, &raw);
+                let mut tally = Tally::default();
+                tally.check(&trial, "sound", None, Some(SOUND));
+                damage_bits(&mut trial, &mut tally);
+                damage_records(&mut trial, &mut tally);
+                if storage == Storage::Ac21Stored {
+                    // Framing bytes follow the stored data even though the
+                    // unpacked-size field still says the section is whole.
+                    let sound_page = trial.bytes[trial.at..].to_vec();
+                    let short = reed_solomon_encode_compact(&raw[..106], 251);
+                    trial.word(Word::Stored, 106);
+                    trial.bytes[trial.at..].fill(0xa5);
+                    trial.bytes[trial.at..trial.at + short.len()].copy_from_slice(&short);
+                    tally.check(&trial, "stored=106 with framing after data", None, Some(NEW));
+                    trial.bytes[trial.at..].copy_from_slice(&sound_page);
+                    trial.word(Word::Stored, raw.len() as u64);
+                }
+                overlaps(&mut trial, &mut tally, &raw);
+                println!("{version:?} {storage:?}: {} reads, {} failures, {} reads kept changed values directly supplied without a checked checksum",
+                    tally.reads, tally.failures, tally.own_changed);
+                failures.extend(tally.examples);
+            }
+        }
+        assert!(failures.is_empty(), "AuxHeader provenance failures:\n{}", failures.join("\n"));
+    }
 }
 
 /// The description and MEASUREMENT of a Template section.
@@ -157,41 +767,99 @@ fn ac21_page_layout(
     Ok((total_size, factor, factor * 255))
 }
 
+enum Ac21EncodedPage<'a> {
+    Padded(&'a [u8]),
+    OnDisk(&'a [u8]),
+}
+
+// Mark the portion of a requested prefix actually supplied by a page.
+fn mark_supplied(coverage: &mut [bool], offset: usize, len: usize) {
+    if offset < coverage.len() {
+        let end = offset + len.min(coverage.len() - offset);
+        coverage[offset..end].fill(true);
+    }
+}
+
+fn read_supplied_page<R: Read>(stream: &mut R, bytes: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < bytes.len() {
+        match stream.read(&mut bytes[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
 fn decode_ac21_page(
-    encoded: &[u8],
+    encoded: Ac21EncodedPage<'_>,
     total_size: usize,
     factor: usize,
     block_size: usize,
     compressed_size: u64,
     uncompressed_size: u64,
     decryption_key: Option<&[u8]>,
-) -> Result<Vec<u8>, DxfError> {
+) -> Result<(Vec<u8>, usize), DxfError> {
     let mut compressed_data = try_zeroed_vec(total_size, "AC21 compressed page data")?;
-    reed_solomon_decode(encoded, &mut compressed_data, factor, block_size);
+    let supplied = match encoded {
+        Ac21EncodedPage::Padded(bytes) => {
+            reed_solomon_decode(bytes, &mut compressed_data, factor, block_size);
+            None
+        }
+        Ac21EncodedPage::OnDisk(bytes) => {
+            // Deinterleave only data bytes that exist, stopping at the first
+            // hole in the compressed stream. Reed-Solomon parity is not data.
+            let limit = (compressed_size as usize).min(compressed_data.len());
+            let mut filled = 0;
+            for (lane, chunk) in compressed_data[..limit].chunks_mut(block_size).enumerate() {
+                let mut count = 0;
+                for (dst, src) in chunk.iter_mut().zip(bytes.iter().skip(lane).step_by(factor)) {
+                    *dst = *src;
+                    count += 1;
+                }
+                filled += count;
+                if count < chunk.len() {
+                    break;
+                }
+            }
+            Some(filled)
+        }
+    };
     if let Some(key) = decryption_key {
         let mut rc4 = crate::io::dwg::security::Rc4::new(key);
         let decrypt_len = (compressed_size as usize).min(compressed_data.len());
         rc4.apply(&mut compressed_data[..decrypt_len]);
     }
+    let output_size = uncompressed_size as usize;
     if compressed_size == uncompressed_size {
-        compressed_data.truncate(uncompressed_size as usize);
-        return Ok(compressed_data);
+        compressed_data.truncate(output_size);
+        let len = supplied.unwrap_or(compressed_data.len());
+        return Ok((compressed_data, len));
+    }
+
+    // Leave room for the last literal group to be reordered at its full
+    // width before truncating to the declared size.
+    let mut decompressed_data =
+        try_zeroed_vec(output_size + 64, "AC21 decompressed page data")?;
+    if let Some(supplied) = supplied {
+        let len = decompress_ac21_supplied(&compressed_data[..supplied], &mut decompressed_data);
+        decompressed_data.truncate(output_size);
+        return Ok((decompressed_data, len.min(output_size)));
     }
 
     let mut padded_source = try_zeroed_vec(compressed_data.len() + 64, "AC21 padded page data")?;
     padded_source[..compressed_data.len()].copy_from_slice(&compressed_data);
-    let mut decompressed_data = try_zeroed_vec(
-        uncompressed_size as usize + 64,
-        "AC21 decompressed page data",
-    )?;
     decompress_ac21(
         &padded_source,
         0,
         compressed_size as u32,
         &mut decompressed_data,
     );
-    decompressed_data.truncate(uncompressed_size as usize);
-    Ok(decompressed_data)
+    decompressed_data.truncate(output_size);
+    let len = decompressed_data.len();
+    Ok((decompressed_data, len))
 }
 
 /// Results from reading a DWG file header.
@@ -1941,6 +2609,11 @@ impl<R: Read + Seek> DwgReader<R> {
                 parse_summary_info(&buf, utf16, encoding);
         }
 
+        // AuxHeader is optional. Recovery padding cannot supply save metadata.
+        if let Some(values) = self.read_aux_header(&info, dxf_version) {
+            document.dwg_aux_header = values;
+        }
+
         // R2000/R14 down-saved gradient hatches store their gradient in the
         // ACAD round-trip mechanism, not the object stream (the DWG gradient
         // block is R2004+): the two colours in EED (GradientColor1ACI /
@@ -3019,7 +3692,7 @@ impl<R: Read + Seek> DwgReader<R> {
         }
 
         decode_ac21_page(
-            &encoded_buffer,
+            Ac21EncodedPage::Padded(&encoded_buffer),
             total_size,
             factor,
             block_size,
@@ -3027,6 +3700,7 @@ impl<R: Read + Seek> DwgReader<R> {
             uncompressed_size,
             None,
         )
+        .map(|(data, _)| data)
     }
 
     /// Get the merged decompressed buffer for a named section (AC21).
@@ -3049,6 +3723,35 @@ impl<R: Read + Seek> DwgReader<R> {
         &mut self,
         section_name: &str,
         info: &DwgFileHeaderInfo,
+    ) -> Result<Vec<u8>, DxfError> {
+        self.get_section_buffer_tracking(section_name, info, &mut [])
+    }
+
+    fn read_aux_header(
+        &mut self,
+        info: &DwgFileHeaderInfo,
+        version: crate::types::DxfVersion,
+    ) -> Option<DwgAuxHeaderValues> {
+        if version < crate::types::DxfVersion::AC1015 {
+            return None;
+        }
+        let mut supplied = [false; AUX_HEADER_LONG_PREFIX];
+        let required = AUX_HEADER_SHORT_PREFIX + 3 * aux_header_release_extra(version);
+        let supplied = &mut supplied[..required];
+        let buf = self.get_section_buffer_tracking("AcDb:AuxHeader", info, supplied).ok()?;
+        if !supplied.iter().all(|&present| present) {
+            return None;
+        }
+        parse_aux_header(&buf, version)
+    }
+
+    /// Assemble the usual section buffer and optionally mark which bytes of
+    /// its prefix came from the file, rather than padding or skipped pages.
+    fn get_section_buffer_tracking(
+        &mut self,
+        section_name: &str,
+        info: &DwgFileHeaderInfo,
+        supplied: &mut [bool],
     ) -> Result<Vec<u8>, DxfError> {
         let failsafe = self.options.failsafe;
         let max_section = self.options.section_size_limit();
@@ -3076,7 +3779,7 @@ impl<R: Read + Seek> DwgReader<R> {
                 // what the file holds past the offset can be read.
                 let file_len = self.stream.seek(SeekFrom::End(0))?;
                 let available = file_len.saturating_sub(offset as u64);
-                if !failsafe && requested_size as u64 > available {
+                if !failsafe && supplied.is_empty() && requested_size as u64 > available {
                     return Err(DxfError::Parse(format!(
                         "Section '{}' size {} runs past the end of the file",
                         section_name, requested_size
@@ -3133,8 +3836,11 @@ impl<R: Read + Seek> DwgReader<R> {
                             ),
                         );
                     }
-                } else {
+                } else if supplied.is_empty() {
                     self.stream.read_exact(&mut buf)?;
+                } else {
+                    let filled = read_supplied_page(&mut self.stream, &mut buf)?;
+                    buf.truncate(filled);
                 }
                 if perf {
                     diagnostic!(
@@ -3144,6 +3850,7 @@ impl<R: Read + Seek> DwgReader<R> {
                         buf.len(),
                     );
                 }
+                mark_supplied(supplied, 0, buf.len());
                 return Ok(buf);
             }
             return Err(DxfError::Parse(format!(
@@ -3154,7 +3861,7 @@ impl<R: Read + Seek> DwgReader<R> {
 
         // ── AC18 path: page-based with LZ77 AC18 compression ──
         if info.is_ac18_format {
-            let result = self.get_section_buffer_ac18(section_name, info);
+            let result = self.get_section_buffer_ac18(section_name, info, supplied);
             if perf {
                 diagnostic!(
                     "[perf] dwg-section name={} format=ac18 time={:.1}ms bytes={}",
@@ -3234,6 +3941,7 @@ impl<R: Read + Seek> DwgReader<R> {
         // but those are decoded separately in read_page_map_ac21 / read_section_map_ac21.
         let encoding = section.encoding;
         let block_size: usize = 251;
+        let track_supplied = !supplied.is_empty();
 
         enum PagePayload {
             Ready(Vec<u8>),
@@ -3248,6 +3956,7 @@ impl<R: Read + Seek> DwgReader<R> {
         }
         struct PreparedPage {
             number: i64,
+            offset: u64,
             fill_size: usize,
             payload: PagePayload,
         }
@@ -3263,7 +3972,7 @@ impl<R: Read + Seek> DwgReader<R> {
             for page in page_batch {
                 let fill_size = page.decompressed_size as usize;
                 let payload = match info.page_records.get(&(page.page_number as i32)) {
-                    Some(&(page_offset, _)) if encoding == 1 => {
+                    Some(&(page_offset, page_size)) if encoding == 1 => {
                         let read = (|| -> Result<Vec<u8>, DxfError> {
                             self.stream.seek(SeekFrom::Start(
                                 AC21_FILE_HEADER_SIZE + page_offset as u64,
@@ -3272,7 +3981,18 @@ impl<R: Read + Seek> DwgReader<R> {
                                 fill_size,
                                 format_args!("AC21 page {}", page.page_number),
                             )?;
-                            self.stream.read_exact(&mut bytes)?;
+                            if track_supplied {
+                                // The stored payload ends before its parity
+                                // and padding, even if the output claims more.
+                                let limit = fill_size
+                                    .min(page.compressed_size as usize)
+                                    .min(page_size.max(0) as usize);
+                                let read =
+                                    read_supplied_page(&mut self.stream, &mut bytes[..limit])?;
+                                bytes.truncate(read);
+                            } else {
+                                self.stream.read_exact(&mut bytes)?;
+                            }
                             if section.encrypted != 0 {
                                 if let Some(key) = &self.decryption_key {
                                     let mut rc4 = crate::io::dwg::security::Rc4::new(key);
@@ -3292,7 +4012,7 @@ impl<R: Read + Seek> DwgReader<R> {
                             Err(error) => return Err(error),
                         }
                     }
-                    Some(&(page_offset, _)) => {
+                    Some(&(page_offset, page_size)) => {
                         match ac21_page_layout(page.compressed_size, 1, block_size) {
                             Ok((total_size, factor, read_length)) => {
                                 let read = (|| -> Result<Vec<u8>, DxfError> {
@@ -3303,8 +4023,15 @@ impl<R: Read + Seek> DwgReader<R> {
                                         read_length,
                                         format_args!("AC21 page {}", page.page_number),
                                     )?;
-                                    let read = self.stream.read(&mut bytes)?;
-                                    bytes[read..].fill(0);
+                                    if track_supplied {
+                                        let limit = read_length.min(page_size.max(0) as usize);
+                                        let read =
+                                            read_supplied_page(&mut self.stream, &mut bytes[..limit])?;
+                                        bytes.truncate(read);
+                                    } else {
+                                        let read = self.stream.read(&mut bytes)?;
+                                        bytes[read..].fill(0);
+                                    }
                                     Ok(bytes)
                                 })();
                                 match read {
@@ -3338,6 +4065,7 @@ impl<R: Read + Seek> DwgReader<R> {
                 };
                 prepared.push(PreparedPage {
                     number: page.page_number,
+                    offset: page.offset,
                     fill_size,
                     payload,
                 });
@@ -3350,7 +4078,10 @@ impl<R: Read + Seek> DwgReader<R> {
             };
             let decoded = map_ordered(prepared, |page| {
                 let data = match page.payload {
-                    PagePayload::Ready(bytes) => Ok(bytes),
+                    PagePayload::Ready(bytes) => {
+                        let len = bytes.len();
+                        Ok((bytes, len))
+                    }
                     PagePayload::Encoded {
                         bytes,
                         total_size,
@@ -3358,7 +4089,11 @@ impl<R: Read + Seek> DwgReader<R> {
                         compressed_size,
                         uncompressed_size,
                     } => decode_ac21_page(
-                        &bytes,
+                        if track_supplied {
+                            Ac21EncodedPage::OnDisk(&bytes)
+                        } else {
+                            Ac21EncodedPage::Padded(&bytes)
+                        },
                         total_size,
                         factor,
                         block_size,
@@ -3369,12 +4104,25 @@ impl<R: Read + Seek> DwgReader<R> {
                     .map_err(|error| error.to_string()),
                     PagePayload::Failed(error) => Err(error),
                 };
-                (page.number, page.fill_size, data)
+                (page.number, page.offset, page.fill_size, data)
             });
 
-            for (page_number, fill_size, page_result) in decoded {
+            for (page_number, offset, fill_size, page_result) in decoded {
                 match page_result {
-                    Ok(page_data) => result.extend_from_slice(&page_data),
+                    Ok((page_data, present)) => {
+                        let start = result.len();
+                        if track_supplied && offset == start as u64 {
+                            mark_supplied(
+                                supplied,
+                                start,
+                                present.min(total_size.saturating_sub(start)),
+                            );
+                        }
+                        result.extend_from_slice(&page_data);
+                        if track_supplied && page_data.len() < fill_size {
+                            result.resize(start + fill_size, 0);
+                        }
+                    }
                     Err(error) => {
                         skipped_pages += 1;
                         self.notifications.notify(
@@ -3425,6 +4173,7 @@ impl<R: Read + Seek> DwgReader<R> {
         &mut self,
         section_name: &str,
         info: &DwgFileHeaderInfo,
+        supplied: &mut [bool],
     ) -> Result<Vec<u8>, DxfError> {
         let failsafe = self.options.failsafe;
         let max_section = self.options.section_size_limit();
@@ -3508,8 +4257,8 @@ impl<R: Read + Seek> DwgReader<R> {
             let mut prepared = Vec::with_capacity(page_batch.len());
             for page in page_batch {
                 let page_number = page.page_number as i32;
-                let page_result = (|| -> Result<(usize, Vec<u8>, [u32; 4]), DxfError> {
-                    let &(page_file_offset, _page_total_size) =
+                let page_result = (|| {
+                    let &(page_file_offset, page_total_size) =
                         info.page_records.get(&page_number).ok_or_else(|| {
                             DxfError::Parse(format!(
                                 "AC18 page {} not found in page records for section '{}'",
@@ -3580,11 +4329,12 @@ impl<R: Read + Seek> DwgReader<R> {
                         }
                     }
 
-                    Ok((data_offset as usize, compressed, checksums))
+                    let supplied_input = (page_total_size - 32).max(0) as usize;
+                    Ok((data_offset as usize, compressed, checksums, supplied_input))
                 })();
 
                 match page_result {
-                    Ok((offset, data, checksums)) => {
+                    Ok((offset, data, checksums, supplied_input)) => {
                         // An encrypted page's checksums are not checked: what
                         // they cover is not settled for that layout.
                         if section.encrypted == 0 {
@@ -3596,7 +4346,11 @@ impl<R: Read + Seek> DwgReader<R> {
                             self.check_page_checksum(&name, at, checksums[0], checksums[1]);
                             self.check_page_checksum(&name, at, checksums[2], checksums[3]);
                         }
-                        prepared.push((offset, data));
+                        let backed = offset < supplied.len()
+                            && (section.encrypted != 0
+                                || (checksums[0] == checksums[1] && checksums[2] == checksums[3]));
+                        let supplied_input = backed.then_some(supplied_input.min(data.len()));
+                        prepared.push((offset, data, supplied_input));
                     }
                     Err(error) if failsafe => {
                         skipped_pages += 1;
@@ -3625,20 +4379,29 @@ impl<R: Read + Seek> DwgReader<R> {
                 }
             }
 
-            let decoded = map_ordered(prepared, |(dst_start, compressed)| {
-                let decompressed = if is_compressed {
-                    decompress_ac18(&compressed, max_page_size)
-                } else {
-                    compressed
+            let decoded = map_ordered(prepared, |(dst_start, compressed, supplied_input)| {
+                let (decompressed, backed) = match (is_compressed, supplied_input) {
+                    (true, Some(limit)) => decompress_ac18_supplied(&compressed, max_page_size, limit),
+                    (true, None) => (decompress_ac18(&compressed, max_page_size), 0),
+                    (false, limit) => (compressed, limit.unwrap_or(0)),
                 };
-                (dst_start, decompressed)
+                (dst_start, decompressed, backed)
             });
 
-            for (dst_start, decompressed) in decoded {
+            for (dst_start, decompressed, backed) in decoded {
                 if dst_start < total_size {
                     let copy_len = decompressed.len().min(total_size - dst_start);
                     result[dst_start..dst_start + copy_len]
                         .copy_from_slice(&decompressed[..copy_len]);
+                    if dst_start < supplied.len() {
+                        // A later overlapping page replaces both the bytes
+                        // and their provenance.
+                        let copied = copy_len.min(supplied.len() - dst_start);
+                        let coverage = &mut supplied[dst_start..dst_start + copied];
+                        let (real, invented) = coverage.split_at_mut(backed.min(copied));
+                        real.fill(true);
+                        invented.fill(false);
+                    }
                 }
             }
         }

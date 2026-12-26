@@ -440,3 +440,446 @@ fn aux_header_constants_and_metadata_match_the_written_file() {
         assert_eq!(long(&aux.bytes, at + 16), seed, "{version:?} HANDSEED");
     }
 }
+
+fn change_aux_locator(change: impl FnOnce(&mut [u8])) -> Vec<u8> {
+    use acadrust::io::dwg::crc::{crc16, CRC16_SEED};
+
+    let mut source = legacy_with_aux_values(DISTINCT_COUNTS, EDUCATIONAL_MARK);
+    let locator_end = 0x19 + 9 * long(&source, 0x15) as usize;
+    let aux_locator = source[0x19..locator_end]
+        .chunks_exact_mut(9)
+        .find(|record| record[0] == 5)
+        .expect("AC1015 AuxHeader locator");
+    change(aux_locator);
+    let crc = crc16(CRC16_SEED, &source[..locator_end]);
+    source[locator_end..locator_end + 2].copy_from_slice(&crc.to_le_bytes());
+    source
+}
+
+fn assert_unavailable_aux_writes_defaults(source: &[u8]) {
+    let original = read_drawing(LEGACY);
+    let doc = read_drawing(source);
+    assert!(original.entities().next().is_some());
+    assert!(doc.entities().eq(original.entities()), "drawing entities remain readable");
+    let written = AuxHeader::read(&write_drawing(&doc));
+    assert_eq!(written.counts(), FRESH_COUNTS);
+    assert_eq!(written.mark(), 0);
+}
+
+#[test]
+fn unavailable_aux_header_defaults_when_cut_short() {
+    // End just before the mark, or one byte before the end of the last count.
+    for size in [83_i32, 106] {
+        let source = change_aux_locator(|record| record[5..9].copy_from_slice(&size.to_le_bytes()));
+        let mut reader = DwgReader::from_stream(Cursor::new(&source));
+        let info = reader.read_file_header().expect("read DWG file header");
+        let partial = reader
+            .get_section_buffer(AUX_HEADER, &info)
+            .expect("extract shortened AuxHeader");
+        assert_eq!(partial.len(), size as usize);
+        assert_eq!(long(&partial, 7), DISTINCT_COUNTS.0);
+        assert_unavailable_aux_writes_defaults(&source);
+    }
+}
+
+#[test]
+fn unavailable_aux_header_defaults_when_the_locator_is_unreadable() {
+    let outside_file = i32::try_from(LEGACY.len() + 1).unwrap();
+    let source =
+        change_aux_locator(|record| record[1..5].copy_from_slice(&outside_file.to_le_bytes()));
+    let mut reader = DwgReader::from_stream(Cursor::new(&source));
+    let info = reader.read_file_header().expect("read DWG file header");
+    assert!(reader.get_section_buffer(AUX_HEADER, &info).is_err());
+    assert_unavailable_aux_writes_defaults(&source);
+}
+
+fn paged_aux_without_tail(version: DxfVersion, supplied: usize) -> Vec<u8> {
+    use acadrust::io::dwg::checksum::{adler32_checksum, apply_mask};
+    use acadrust::io::dwg::compression::DwgLZ77AC18Compressor;
+    use acadrust::io::dwg::decompressor_ac18::decompress_ac18;
+
+    let mut doc = read_drawing(&legacy_with_aux_values(DISTINCT_COUNTS, EDUCATIONAL_MARK));
+    doc.version = version;
+    let mut source = write_drawing(&doc);
+    let mut reader = DwgReader::from_stream(Cursor::new(&source));
+    let info = reader.read_file_header().expect("read paged file header");
+    let section = DwgReader::<Cursor<&Vec<u8>>>::find_section(&info, AUX_HEADER)
+        .expect("paged AuxHeader descriptor");
+    let [page] = section.pages.as_slice() else {
+        panic!("fixture has one AuxHeader page");
+    };
+    let &(offset, _) = &info.page_records[&(page.page_number as i32)];
+    let offset = offset as usize;
+    let aux = reader
+        .get_section_buffer(AUX_HEADER, &info)
+        .expect("extract original AuxHeader");
+    let payload = DwgLZ77AC18Compressor::new().compress(&aux[..supplied], 0, supplied);
+    assert_eq!(
+        decompress_ac18(&payload, aux.len()),
+        aux[..supplied],
+        "compressed page supplies only the specified prefix"
+    );
+
+    // Keep the section's declared length; shorten the data in the page itself.
+    let (prefix, data) = source.split_at_mut(offset + 32);
+    let header = &mut prefix[offset..];
+    apply_mask(header, offset as u64);
+    assert!(payload.len() <= long(header, 8) as usize);
+    header[8..12].copy_from_slice(&(payload.len() as i32).to_le_bytes());
+    let data_checksum = adler32_checksum(0, &payload);
+    header[24..28].fill(0);
+    header[28..32].copy_from_slice(&data_checksum.to_le_bytes());
+    let header_checksum = adler32_checksum(data_checksum, header);
+    header[24..28].copy_from_slice(&header_checksum.to_le_bytes());
+    apply_mask(header, offset as u64);
+    data[..payload.len()].copy_from_slice(&payload);
+    source
+}
+
+fn rewritten_paged_aux_values(missing_required_bytes: usize) -> [(SaveCounts, i32); 2] {
+    [(DxfVersion::AC1024, 107), (DxfVersion::AC1032, 113)].map(|(version, required)| {
+        let source = paged_aux_without_tail(version, required - missing_required_bytes);
+        let written = AuxHeader::read(&write_drawing(&read_drawing(&source)));
+        (written.counts(), written.mark())
+    })
+}
+
+#[test]
+fn paged_aux_header_defaults_when_last_count_is_incomplete() {
+    assert_eq!(
+        rewritten_paged_aux_values(1),
+        [(FRESH_COUNTS, 0); 2],
+        "AC1024 and AC1032 default rather than parse page padding"
+    );
+}
+
+#[test]
+fn paged_aux_header_keeps_all_values_without_a_trailer() {
+    assert_eq!(
+        rewritten_paged_aux_values(0),
+        [(DISTINCT_COUNTS, EDUCATIONAL_MARK); 2],
+        "AC1024 and AC1032 do not need bytes after the last count"
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn aux_header_values_survive_json_and_a_dwg_write() {
+    let source = legacy_with_aux_values(DISTINCT_COUNTS, EDUCATIONAL_MARK);
+    let doc = read_drawing(&source);
+    let json = serde_json::to_string(&doc).expect("serialize drawing");
+    let restored = serde_json::from_str::<CadDocument>(&json).expect("deserialize drawing");
+    let written = AuxHeader::read(&write_drawing(&restored));
+    assert_eq!(
+        (written.counts(), written.mark()),
+        (DISTINCT_COUNTS, EDUCATIONAL_MARK),
+        "JSON must preserve all six values"
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn aux_header_defaults_when_loading_json_without_the_field() {
+    let mut json = serde_json::to_value(CadDocument::with_version(DxfVersion::AC1015))
+        .expect("serialize drawing");
+    json.as_object_mut().unwrap().remove("dwg_aux_header");
+    let restored = serde_json::from_value::<CadDocument>(json).expect("deserialize older drawing");
+    let written = AuxHeader::read(&write_drawing(&restored));
+    assert_eq!((written.counts(), written.mark()), (FRESH_COUNTS, 0));
+}
+
+fn ac18_aux_page(
+    version: DxfVersion,
+    change: impl FnOnce(&mut Vec<u8>, usize, usize, i32, &[u8]),
+) -> Vec<u8> {
+    let mut doc = read_drawing(&legacy_with_aux_values(DISTINCT_COUNTS, EDUCATIONAL_MARK));
+    doc.version = version;
+    let mut source = write_drawing(&doc);
+    let mut reader = DwgReader::from_stream(Cursor::new(&source));
+    let info = reader.read_file_header().unwrap();
+    let section = DwgReader::<Cursor<&Vec<u8>>>::find_section(&info, AUX_HEADER).unwrap();
+    let [page] = section.pages.as_slice() else {
+        panic!("fixture has one AuxHeader page");
+    };
+    let number = page.page_number as i32;
+    let &(offset, size) = &info.page_records[&number];
+    let data = reader.get_section_buffer(AUX_HEADER, &info).unwrap();
+    change(&mut source, offset as usize, size as usize, number, &data);
+    source
+}
+
+fn set_ac18_page_payload(source: &mut [u8], offset: usize, payload: &[u8]) {
+    use acadrust::io::dwg::checksum::{adler32_checksum, apply_mask};
+    let (prefix, data) = source.split_at_mut(offset + 32);
+    let header = &mut prefix[offset..];
+    apply_mask(header, offset as u64);
+    header[8..12].copy_from_slice(&(payload.len() as i32).to_le_bytes());
+    header[24..28].fill(0);
+    let data_checksum = adler32_checksum(0, payload);
+    header[28..32].copy_from_slice(&data_checksum.to_le_bytes());
+    let header_checksum = adler32_checksum(data_checksum, header);
+    header[24..28].copy_from_slice(&header_checksum.to_le_bytes());
+    apply_mask(header, offset as u64);
+    data[..payload.len()].copy_from_slice(payload);
+}
+
+fn ac18_literal(data: &[u8]) -> Vec<u8> {
+    let mut payload = vec![0, (data.len() - 18) as u8];
+    payload.extend_from_slice(data);
+    payload
+}
+
+fn shrink_ac18_page_record(source: &mut Vec<u8>, number: i32, size: usize) {
+    use acadrust::io::dwg::checksum::{adler32_checksum, apply_magic_sequence};
+    use acadrust::io::dwg::crc::crc32;
+    use acadrust::io::dwg::decompressor_ac18::decompress_ac18;
+
+    let mut inner: [u8; 0x6c] = source[0x80..0xec].try_into().unwrap();
+    apply_magic_sequence(&mut inner);
+    let old_address = u64::from_le_bytes(inner[0x54..0x5c].try_into().unwrap()) as usize + 0x100;
+    let header = &source[old_address..old_address + 20];
+    let payload = &source[old_address + 20..][..long(header, 8) as usize];
+    let mut map = if long(header, 12) == 2 {
+        decompress_ac18(payload, long(header, 4) as usize)
+    } else {
+        payload.to_vec()
+    };
+    let at = map.chunks_exact(8).position(|row| long(row, 0) == number).unwrap() * 8;
+    let old_size = long(&map, at + 4);
+    let size = size as i32;
+    assert!(old_size > size);
+    map[at + 4..at + 8].copy_from_slice(&size.to_le_bytes());
+    // Preserve the physical offsets of all following pages.
+    map.splice(at + 8..at + 8, (-1_i32).to_le_bytes().into_iter()
+        .chain((old_size - size).to_le_bytes()));
+
+    let mut new_header = [0_u8; 20];
+    new_header[..4].copy_from_slice(&header[..4]);
+    new_header[4..8].copy_from_slice(&(map.len() as i32).to_le_bytes());
+    new_header[8..12].copy_from_slice(&(map.len() as i32).to_le_bytes());
+    new_header[12..16].copy_from_slice(&1_i32.to_le_bytes());
+    let checksum = adler32_checksum(adler32_checksum(0, &new_header), &map);
+    new_header[16..20].copy_from_slice(&checksum.to_le_bytes());
+    inner[0x54..0x5c].copy_from_slice(&(source.len() as u64 - 0x100).to_le_bytes());
+    inner[0x68..].fill(0);
+    let crc = crc32(&inner);
+    inner[0x68..].copy_from_slice(&crc.to_le_bytes());
+    apply_magic_sequence(&mut inner);
+    source[0x80..0xec].copy_from_slice(&inner);
+    source.extend_from_slice(&new_header);
+    source.extend_from_slice(&map);
+}
+
+fn rewritten_aux_values(source: &[u8], failsafe: bool) -> (SaveCounts, i32) {
+    let mut options = acadrust::DwgReadOptions::default();
+    options.failsafe = failsafe;
+    let mut reader = DwgReader::from_stream_with_options(Cursor::new(source), options);
+    let doc = reader.read().expect("read drawing with auxiliary page");
+    assert!(doc.entities().next().is_some(), "drawing entities remain readable");
+    let written = AuxHeader::read(&write_drawing(&doc));
+    (written.counts(), written.mark())
+}
+
+fn check_ac18_aux_page_fault(
+    change: impl Fn(&mut Vec<u8>, usize, usize, i32, &[u8], usize),
+) {
+    let mut results = Vec::new();
+    for (version, required) in [(DxfVersion::AC1024, 107), (DxfVersion::AC1032, 113)] {
+        let sound = ac18_aux_page(version, |_, _, _, _, _| {});
+        let damaged = ac18_aux_page(version, |source, offset, size, number, aux| {
+            change(source, offset, size, number, aux, required);
+        });
+        for failsafe in [false, true] {
+            assert_eq!(rewritten_aux_values(&sound, failsafe), (DISTINCT_COUNTS, EDUCATIONAL_MARK));
+            results.push((version, failsafe, rewritten_aux_values(&damaged, failsafe)));
+        }
+    }
+    let expected: Vec<_> = results
+        .iter()
+        .map(|&(version, failsafe, _)| (version, failsafe, (FRESH_COUNTS, 0)))
+        .collect();
+    assert_eq!(results, expected, "damaged auxiliary pages must supply no invented values");
+}
+
+#[test]
+fn ac18_aux_header_rejects_an_out_of_history_back_reference() {
+    check_ac18_aux_page_fault(|source, offset, size, _, aux, required| {
+        let mut payload = ac18_literal(&aux[..required - 33]);
+        // A 33-byte match that points back 16384 bytes, before this page begins.
+        payload.extend_from_slice(&[0x3f, 0xfc, 0xff, 0x11]);
+        assert!(32 + payload.len() <= size);
+        set_ac18_page_payload(source, offset, &payload);
+    });
+}
+
+#[test]
+fn ac18_aux_header_does_not_read_past_its_page_record() {
+    check_ac18_aux_page_fault(|source, offset, size, number, aux, required| {
+        let mut payload = ac18_literal(aux);
+        payload.push(0x11);
+        assert!(32 + payload.len() <= size);
+        set_ac18_page_payload(source, offset, &payload);
+        shrink_ac18_page_record(source, number, 32 + 2 + required - 1);
+    });
+}
+
+#[test]
+fn ac18_aux_header_rejects_a_bad_page_checksum() {
+    check_ac18_aux_page_fault(|source, offset, _, _, _, _| {
+        // Toggle one bit of the stored header checksum (the mask is XOR).
+        source[offset + 24] ^= 1;
+    });
+}
+
+fn ac21_literal(data: &[u8]) -> Vec<u8> {
+    use acadrust::io::dwg::decompressor_ac21::decompress_copy_n_reordered;
+
+    let mut payload = vec![0x0f, (data.len() - 23) as u8];
+    let mut chunks = data.chunks_exact(32);
+    for chunk in &mut chunks {
+        for lane in chunk.chunks_exact(8).rev() {
+            payload.extend_from_slice(lane);
+        }
+    }
+    let tail = chunks.remainder();
+    let mut order = [0_u8; 32];
+    let indices = std::array::from_fn::<u8, 32, _>(|index| index as u8);
+    decompress_copy_n_reordered(&indices, 0, &mut order, 0, tail.len());
+    let start = payload.len();
+    payload.resize(start + tail.len(), 0);
+    for (&index, &byte) in order.iter().zip(tail) {
+        payload[start + index as usize] = byte;
+    }
+    payload
+}
+
+fn ac21_aux_literal_page(declared: usize, supplied: usize) -> Vec<u8> {
+    ac21_aux_page(declared, supplied, false)
+}
+
+fn ac21_aux_page(declared: usize, supplied: usize, stored: bool) -> Vec<u8> {
+    use acadrust::io::dwg::compressor_ac21::compress_ac21;
+    use acadrust::io::dwg::crc::{
+        dwg_ac21_header_crc64, dwg_ac21_mirrored_crc64, dwg_ac21_normal_crc64,
+    };
+    use acadrust::io::dwg::decompressor_ac21::decompress_ac21;
+    use acadrust::io::dwg::reed_solomon::{
+        reed_solomon_decode, reed_solomon_encode, reed_solomon_encode_compact, RS_DATA_PRIM_POLY,
+        RS_SYSTEM_PRIM_POLY,
+    };
+
+    let mut doc = read_drawing(&legacy_with_aux_values(DISTINCT_COUNTS, EDUCATIONAL_MARK));
+    doc.version = DxfVersion::AC1021;
+    let mut source = write_drawing(&doc);
+    let mut reader = DwgReader::from_stream(Cursor::new(&source));
+    let info = reader.read_file_header().unwrap();
+    let aux = reader.get_section_buffer(AUX_HEADER, &info).unwrap();
+    let section = DwgReader::<Cursor<&Vec<u8>>>::find_section(&info, AUX_HEADER).unwrap();
+    let [page] = section.pages.as_slice() else {
+        panic!("fixture has one AuxHeader page");
+    };
+    assert_eq!(section.encoding, 4);
+    let &(offset, size) = &info.page_records[&(page.page_number as i32)];
+    let start = 0x480 + offset as usize;
+    assert!(size >= 255);
+    let stored_bytes = if stored {
+        let payload = reed_solomon_encode_compact(&aux[..supplied], 251);
+        source[start..start + 255].fill(0xa5);
+        source[start..start + payload.len()].copy_from_slice(&payload);
+        supplied
+    } else {
+        let payload = ac21_literal(&aux[..supplied]);
+        reed_solomon_encode(&payload, &mut source[start..start + 255], 1, 251, RS_DATA_PRIM_POLY);
+        payload.len()
+    };
+
+    let mut metadata = info.ac21_metadata.unwrap();
+    let &(map_offset, map_size) = &info.page_records[&(metadata.sections_map_id as i32)];
+    let map_start = 0x480 + map_offset as usize;
+    let old_compressed = metadata.sections_map_size_compressed as usize;
+    let old_factor = (old_compressed.next_multiple_of(8)
+        * metadata.sections_map_correction_factor as usize).div_ceil(239);
+    let mut packed = vec![0_u8; old_factor * 239];
+    reed_solomon_decode(&source[map_start..], &mut packed, old_factor, 239);
+    let mut map = vec![0_u8; metadata.sections_map_size_uncompressed as usize];
+    if old_compressed == map.len() {
+        let map_len = map.len();
+        map.copy_from_slice(&packed[..map_len]);
+    } else {
+        decompress_ac21(&packed, 0, old_compressed as u32, &mut map);
+    }
+    let name: Vec<_> = AUX_HEADER.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    let name_start = map.windows(name.len()).position(|bytes| bytes == name).unwrap();
+    if stored {
+        map[name_start - 16..name_start - 8].copy_from_slice(&1_u64.to_le_bytes());
+    }
+    let page_record = name_start + name.len();
+    map[page_record + 24..page_record + 32].copy_from_slice(&(declared as u64).to_le_bytes());
+    map[page_record + 32..page_record + 40].copy_from_slice(&(stored_bytes as u64).to_le_bytes());
+
+    let packed = compress_ac21(&map);
+    let factor = packed.len().next_multiple_of(8).div_ceil(239);
+    assert!(packed.len() < map.len() && factor * 255 <= map_size as usize);
+    reed_solomon_encode(
+        &packed, &mut source[map_start..map_start + factor * 255], factor, 239, RS_SYSTEM_PRIM_POLY,
+    );
+    metadata.sections_map_size_compressed = packed.len() as u64;
+    metadata.sections_map_correction_factor = 1;
+    let seed = metadata.sections_map_crc_seed;
+    metadata.sections_map_crc_compressed = dwg_ac21_mirrored_crc64(seed, packed.len() as u32, &packed);
+    metadata.sections_map_crc_uncompressed = dwg_ac21_mirrored_crc64(seed, map.len() as u32, &map);
+    metadata.header_crc64 = dwg_ac21_header_crc64(&metadata.to_bytes());
+    let bytes = metadata.to_bytes();
+    let mut file_header = [0_u8; 3 * 239];
+    reed_solomon_decode(&source[0x80..], &mut file_header, 3, 239);
+    let crc = dwg_ac21_normal_crc64(0, bytes.len() as u32, &bytes);
+    file_header[16..24].copy_from_slice(&crc.to_le_bytes());
+    file_header[24..28].copy_from_slice(&(-(bytes.len() as i32)).to_le_bytes());
+    file_header[32..32 + bytes.len()].copy_from_slice(&bytes);
+    reed_solomon_encode(
+        &file_header, &mut source[0x80..0x80 + 3 * 255], 3, 239, RS_SYSTEM_PRIM_POLY,
+    );
+    source
+}
+
+#[test]
+fn ac21_aux_header_keeps_literal_bytes_across_the_declared_end() {
+    let (sound, short_declared, long_declared) = (
+        ac21_aux_literal_page(123, 123),
+        ac21_aux_literal_page(107, 123),
+        ac21_aux_literal_page(122, 123),
+    );
+    let results = [false, true].map(|failsafe| {
+        [&sound, &short_declared, &long_declared].map(|source| rewritten_aux_values(source, failsafe))
+    });
+    assert_eq!(results, [[(DISTINCT_COUNTS, EDUCATIONAL_MARK); 3]; 2]);
+}
+
+#[test]
+fn ac21_aux_header_defaults_for_a_short_page_in_a_whole_drawing() {
+    let with_all_fields = ac21_aux_literal_page(123, 107);
+    let short = ac21_aux_literal_page(123, 106);
+    for failsafe in [false, true] {
+        assert_eq!(rewritten_aux_values(&with_all_fields, failsafe), (DISTINCT_COUNTS, EDUCATIONAL_MARK));
+        assert_eq!(rewritten_aux_values(&short, failsafe), (FRESH_COUNTS, 0));
+    }
+}
+
+#[test]
+fn ac21_stored_aux_header_does_not_count_parity_as_section_data() {
+    for stored_bytes in [123, 107, 106, 104, 103] {
+        let source = ac21_aux_page(123, stored_bytes, true);
+        let expected = if stored_bytes >= 107 {
+            (DISTINCT_COUNTS, EDUCATIONAL_MARK)
+        } else {
+            (FRESH_COUNTS, 0)
+        };
+        for failsafe in [false, true] {
+            assert_eq!(
+                rewritten_aux_values(&source, failsafe),
+                expected,
+                "AC1021 stored={stored_bytes} declared=123 failsafe={failsafe}"
+            );
+        }
+    }
+}

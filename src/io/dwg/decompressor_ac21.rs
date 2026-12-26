@@ -21,6 +21,20 @@
 /// * `length` - Number of compressed bytes to process
 /// * `buffer` - Output buffer (must be pre-allocated to decompressed size)
 pub fn decompress_ac21(source: &[u8], initial_offset: u32, length: u32, buffer: &mut [u8]) {
+    decompress_ac21_impl::<false>(source, initial_offset, length, buffer);
+}
+
+/// Decode only the output supported by complete instructions in the supplied input.
+pub(crate) fn decompress_ac21_supplied(source: &[u8], buffer: &mut [u8]) -> usize {
+    decompress_ac21_impl::<true>(source, 0, source.len() as u32, buffer)
+}
+
+fn decompress_ac21_impl<const CHECK_INPUT: bool>(
+    source: &[u8],
+    initial_offset: u32,
+    length: u32,
+    buffer: &mut [u8],
+) -> usize {
     // AC1021 literal copies have a minimum length of 8 and process in chunks of
     // up to 32 bytes.  When the decompressed output is smaller than 32 bytes the
     // internal copy routines (copy_n_reordered / copy_literal) may write past the
@@ -29,17 +43,24 @@ pub fn decompress_ac21(source: &[u8], initial_offset: u32, length: u32, buffer: 
     const MIN_SAFE: usize = 32;
     if buffer.len() < MIN_SAFE {
         let mut padded = vec![0u8; MIN_SAFE];
-        decompress_ac21_inner(source, initial_offset, length, &mut padded);
+        let written =
+            decompress_ac21_inner::<CHECK_INPUT>(source, initial_offset, length, &mut padded);
         buffer.copy_from_slice(&padded[..buffer.len()]);
+        written.min(buffer.len())
     } else {
-        decompress_ac21_inner(source, initial_offset, length, buffer);
+        decompress_ac21_inner::<CHECK_INPUT>(source, initial_offset, length, buffer)
     }
 }
 
 /// Inner decompression loop — caller guarantees `buffer.len() >= 32`.
-fn decompress_ac21_inner(source: &[u8], initial_offset: u32, length: u32, buffer: &mut [u8]) {
+fn decompress_ac21_inner<const CHECK_INPUT: bool>(
+    source: &[u8],
+    initial_offset: u32,
+    length: u32,
+    buffer: &mut [u8],
+) -> usize {
     if source.is_empty() || (initial_offset as usize) >= source.len() || length == 0 || buffer.is_empty() {
-        return;
+        return 0;
     }
     let mut source_offset: u32 = 0;
     let mut match_length: u32 = 0;
@@ -55,13 +76,13 @@ fn decompress_ac21_inner(source: &[u8], initial_offset: u32, length: u32, buffer
     source_index += 1;
 
     if source_index >= end_index {
-        return;
+        return 0;
     }
 
     // Handle initial opcode with upper nibble == 0x20
     if (op_code & 0xF0) == 0x20 {
         if source_index + 3 > end_index {
-            return;
+            return 0;
         }
         source_index += 3;
         match_length = source[source_index as usize - 1] as u32;
@@ -72,6 +93,10 @@ fn decompress_ac21_inner(source: &[u8], initial_offset: u32, length: u32, buffer
         // Copy literal bytes
         if match_length == 0 {
             read_literal_length(source, &mut source_index, &mut op_code, &mut match_length);
+        }
+
+        if CHECK_INPUT && match_length > end_index.saturating_sub(source_index) {
+            break;
         }
 
         copy_literal(
@@ -87,7 +112,7 @@ fn decompress_ac21_inner(source: &[u8], initial_offset: u32, length: u32, buffer
         }
 
         // Process compressed chunks
-        dest_index = copy_decompressed_chunks(
+        dest_index = copy_decompressed_chunks::<CHECK_INPUT>(
             source,
             end_index,
             buffer,
@@ -98,6 +123,7 @@ fn decompress_ac21_inner(source: &[u8], initial_offset: u32, length: u32, buffer
             &mut source_offset,
         );
     }
+    (dest_index as usize).min(buffer.len())
 }
 
 /// Copy literal bytes from source to destination using AC1021 byte reordering.
@@ -142,7 +168,7 @@ fn copy_literal(src: &[u8], src_index: &mut u32, dst: &mut [u8], dst_index: &mut
 }
 
 /// Process compressed back-reference chunks.
-fn copy_decompressed_chunks(
+fn copy_decompressed_chunks<const CHECK_INPUT: bool>(
     src: &[u8],
     end_index: u32,
     dst: &mut [u8],
@@ -155,9 +181,13 @@ fn copy_decompressed_chunks(
     *match_length = 0;
     *op_code = next_byte(src, source_index).unwrap_or(0);
 
-    read_instructions(src, source_index, op_code, match_length, source_offset);
-
     loop {
+        if !read_instructions::<CHECK_INPUT>(src, source_index, op_code, match_length, source_offset)
+            || (CHECK_INPUT && (*source_offset == 0 || *source_offset > dest_index))
+        {
+            *source_index = end_index;
+            break;
+        }
         // Copy from already-decompressed data (back-reference)
         copy_back_reference(dst, dest_index, *match_length, *source_offset);
         dest_index = dest_index.saturating_add(*match_length);
@@ -177,8 +207,6 @@ fn copy_decompressed_chunks(
         if (*op_code >> 4) == 15 {
             *op_code &= 15;
         }
-
-        read_instructions(src, source_index, op_code, match_length, source_offset);
     }
 
     dest_index
@@ -194,13 +222,24 @@ fn next_byte(buffer: &[u8], source_index: &mut u32) -> Option<u32> {
 }
 
 /// Decode instruction opcodes to determine match length and back-reference offset.
-fn read_instructions(
+fn read_instructions<const CHECK_INPUT: bool>(
     buffer: &[u8],
     source_index: &mut u32,
     op_code: &mut u32,
     length: &mut u32,
     source_offset: &mut u32,
-) {
+) -> bool {
+    if CHECK_INPUT {
+        let operand_bytes = match *op_code >> 4 {
+            0 | 1 => 2,
+            2 if *op_code & 8 == 0 => 3,
+            2 => 4,
+            _ => 1,
+        };
+        if operand_bytes > buffer.len().saturating_sub(*source_index as usize) {
+            return false;
+        }
+    }
     match *op_code >> 4 {
         0 => {
             *length = (*op_code & 0x0F) + 0x13;
@@ -240,6 +279,7 @@ fn read_instructions(
             *source_offset = ((*op_code & 0xF8) << 1) + *source_offset + 1;
         }
     }
+    true
 }
 
 /// Read the literal run length from the opcode stream.
