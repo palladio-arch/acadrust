@@ -5,6 +5,7 @@
 //!
 //! Based on the reference `DwgAuxHeaderWriter`.
 
+use super::header_writer::split_days;
 use crate::document::HeaderVariables;
 use crate::io::dwg::dwg_stream_writers::DwgBitWriter;
 use crate::io::dwg::dwg_version::DwgVersion;
@@ -133,11 +134,11 @@ pub(crate) fn write_aux_header_with_release(
     }
 
     // TD: TDCREATE (Julian date as 8 bytes: day + milliseconds)
-    let (create_day, create_ms) = julian_from_f64(header.universal_create_or_local());
+    let (create_day, create_ms) = split_days(header.universal_create_or_local());
     writer.write_8bit_julian_date(create_day, create_ms);
 
     // TD: TDUPDATE (Julian date as 8 bytes)
-    let (update_day, update_ms) = julian_from_f64(header.universal_update_or_local());
+    let (update_day, update_ms) = split_days(header.universal_update_or_local());
     writer.write_8bit_julian_date(update_day, update_ms);
 
     // RL: HANDSEED (if < 0x7FFFFFFF, else -1)
@@ -173,16 +174,9 @@ pub(crate) fn write_aux_header_with_release(
     writer.into_bytes()
 }
 
-/// Convert a Julian date f64 (day.fraction) into (day, milliseconds) pair.
-fn julian_from_f64(julian: f64) -> (i32, i32) {
-    let day = julian as i32;
-    let fraction = julian - day as f64;
-    let ms = (fraction * 86_400_000.0) as i32;
-    (day, ms)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::split_days as julian_from_f64;
     use super::*;
 
     #[test]

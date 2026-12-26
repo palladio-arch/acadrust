@@ -311,21 +311,19 @@ fn r2013_plus(v: DxfVersion) -> bool {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-//  Julian date helpers
+//  Date and time span conversion
 // ════════════════════════════════════════════════════════════════════════════
 
-fn julian_to_day_ms(julian: f64) -> (i32, i32) {
-    let day = julian as i32;
-    let fraction = julian - day as f64;
-    let ms = (fraction * 86_400_000.0) as i32;
-    (day, ms)
-}
-
-fn timespan_to_day_ms(days_fraction: f64) -> (i32, i32) {
-    let days = days_fraction as i32;
-    let fraction = days_fraction - days as f64;
-    let ms = (fraction * 86_400_000.0) as i32;
-    (days, ms)
+/// Split days into the DWG pair, rounding the fractional day to milliseconds.
+pub(super) fn split_days(days: f64) -> (i32, i32) {
+    const MS_PER_DAY: i32 = 86_400_000;
+    let whole = days.trunc();
+    let ms = ((days - whole) * f64::from(MS_PER_DAY)).round() as i32;
+    if ms.abs() == MS_PER_DAY {
+        ((whole + f64::from(ms.signum())) as i32, 0)
+    } else {
+        (whole as i32, ms)
+    }
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -497,9 +495,9 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
 
     // ── Date/time (Common) ──
     // DWG stores universal time.
-    let (cd, cms) = julian_to_day_ms(h.universal_create_or_local());
+    let (cd, cms) = split_days(h.universal_create_or_local());
     w.write_datetime(cd, cms);
-    let (ud, ums) = julian_to_day_ms(h.universal_update_or_local());
+    let (ud, ums) = split_days(h.universal_update_or_local());
     w.write_datetime(ud, ums);
 
     if r2004_plus(v) {
@@ -508,9 +506,9 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
         w.write_bit_long(0); // unknown
     }
 
-    let (ted, tems) = timespan_to_day_ms(h.total_editing_time);
+    let (ted, tems) = split_days(h.total_editing_time);
     w.write_timespan(ted, tems);
-    let (ued, uems) = timespan_to_day_ms(h.user_elapsed_time);
+    let (ued, uems) = split_days(h.user_elapsed_time);
     w.write_timespan(ued, uems);
 
     // ── Current entity color ──
@@ -963,6 +961,8 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
 
 #[cfg(test)]
 mod tests {
+    use super::split_days as julian_to_day_ms;
+    use super::split_days as timespan_to_day_ms;
     use super::*;
 
     #[test]
