@@ -203,6 +203,7 @@ impl<'a> SemanticInventoryV1<'a> {
             block_entity_handles: _,
             dwg_source_version,
             preview,
+            source_preview: _,
             raw_acds_data: _,
             r12_header_raw: _,
             r12_table_usage: _,

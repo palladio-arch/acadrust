@@ -1270,8 +1270,8 @@ pub enum PreviewFormat {
 ///
 /// DWG files carry a small raster preview of the drawing, shown by file
 /// browsers and the Open dialog. `data` holds the raw stored image bytes in
-/// `format`. `None` on [`CadDocument::preview`] means the file has no preview;
-/// the writer then emits an empty preview section (the previous behaviour).
+/// `format`. A DWG can also have preview entries that are not pictures, such
+/// as a header entry, even when [`CadDocument::preview`] is `None`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Preview {
@@ -1549,10 +1549,14 @@ pub struct CadDocument {
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) source_hatch_links: SeededMap<Handle, SourceHatchLinks>,
 
-    /// Embedded preview/thumbnail image. Populated by the DWG reader from the
-    /// file's preview section; the DWG writer embeds it when `Some` and emits an
-    /// empty preview when `None`. Not part of DXF.
+    /// The first picture in the DWG preview. On rewrite the source entries
+    /// are preserved while this value is unchanged. Setting a different
+    /// picture replaces the source entries; clearing a picture removes them.
+    /// Not part of DXF.
     pub preview: Option<Preview>,
+    /// Original DWG preview list, shared across document snapshots.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) source_preview: Option<Arc<crate::io::dwg::preview::SourcePreview>>,
 
     /// Original decompressed `AcDb:AcDsPrototype_1b` section. Same-version
     /// saves can reuse it when every attached SAB body is still unchanged.
@@ -1799,6 +1803,7 @@ impl CadDocument {
             dwg_source_version: None,
             source_hatch_links: SeededMap::default(),
             preview: None,
+            source_preview: None,
             raw_acds_data: None,
             r12_header_raw: None,
             r12_table_usage: HashMap::new(),

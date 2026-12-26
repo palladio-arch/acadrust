@@ -5,7 +5,7 @@ use std::io::Cursor;
 use std::ops::Range;
 
 use acadrust::document::{Preview, PreviewFormat};
-use acadrust::io::dwg::crc::{crc16, CRC16_SEED};
+use acadrust::io::dwg::crc::{crc16, crc32, CRC16_SEED};
 use acadrust::io::dwg::file_headers::section_definition::{end_sentinels, start_sentinels};
 use acadrust::{types::DxfVersion, CadDocument, DwgReader, DwgWriter};
 
@@ -212,5 +212,158 @@ fn fresh_document_writes_the_empty_preview_container() {
         &written[bounds.start + SIZE_OFFSET..bounds.end],
         &[1, 0, 0, 0, 0],
         "an empty preview has a one-byte body containing a zero entry count",
+    );
+}
+
+fn read_two_picture_source() -> CadDocument {
+    let png = preview_entries(HEADER_AND_PNG)[1];
+    let source = ac1015_with_preview(&[(HEADER, &[0x5a; 80]), png, (BMP, &DIB)]);
+    let doc = DwgReader::from_stream(Cursor::new(&source))
+        .read()
+        .expect("read source with two pictures");
+    let first = doc.preview.as_ref().expect("first picture");
+    assert_eq!(
+        (first.format, first.data.as_slice()),
+        (PreviewFormat::Png, png.1),
+    );
+    doc
+}
+
+#[test]
+fn replacing_the_preview_drops_all_source_entries() {
+    let mut doc = read_two_picture_source();
+    // Change the first palette byte, keeping the PNG format and length.
+    let mut replacement = doc.preview.take().unwrap();
+    assert_eq!(&replacement.data[37..41], b"PLTE");
+    replacement.data[41] ^= 1;
+    let crc = crc32(&replacement.data[37..809]);
+    replacement.data[809..813].copy_from_slice(&crc.to_be_bytes());
+    doc.preview = Some(replacement);
+
+    let written = DwgWriter::write_to_vec(&doc).expect("write replacement preview");
+    let data = doc.preview.as_ref().unwrap().data.as_slice();
+    assert_eq!(preview_entries(&written), [(PNG, data)]);
+}
+
+#[test]
+fn clearing_the_preview_drops_all_source_entries() {
+    let mut doc = read_two_picture_source();
+    doc.preview = None;
+
+    let written = DwgWriter::write_to_vec(&doc).expect("write cleared preview");
+    assert!(preview_entries(&written).is_empty());
+}
+
+#[test]
+fn falls_back_to_the_first_picture_when_overlapping_entries_exceed_the_part() {
+    let png = preview_entries(HEADER_AND_PNG)[1];
+    let mut source = ac1015_with_preview(&[(HEADER, &[0x5a; 80]), png, (PNG, &[])]);
+    let bounds = preview_bounds(&source);
+    assert!(2 * png.1.len() > bounds.end + 16 - bounds.start);
+    let png_descriptor = bounds.start + COUNT_OFFSET + 1 + DESCRIPTOR_LEN;
+    let alias_descriptor = png_descriptor + DESCRIPTOR_LEN;
+    source.copy_within(png_descriptor + 1..alias_descriptor, alias_descriptor + 1);
+
+    assert_roundtrip(&source, &[png]);
+}
+
+#[test]
+fn falls_back_to_the_first_picture_when_an_entry_points_outside_the_part() {
+    let png = preview_entries(HEADER_AND_PNG)[1];
+    let mut source = ac1015_with_preview(&[(HEADER, &[0x5a; 80]), png, (BMP, &[])]);
+    let base = preview_bounds(&source).start;
+    let outside = (base - 4) as u32; // The gap before the preview is outside the part.
+    let bmp_descriptor = base + COUNT_OFFSET + 1 + 2 * DESCRIPTOR_LEN;
+    source[bmp_descriptor + 1..bmp_descriptor + 5].copy_from_slice(&outside.to_le_bytes());
+    source[bmp_descriptor + 5..bmp_descriptor + 9].copy_from_slice(&4u32.to_le_bytes());
+
+    assert_roundtrip(&source, &[png]);
+}
+
+fn preview_with_one_shared_byte(extra_payload: usize) -> Vec<u8> {
+    let png = preview_entries(HEADER_AND_PNG)[1];
+    let mut source = ac1015_with_preview(&[png, (0x7f, &[])]);
+    let bounds = preview_bounds(&source);
+    let old_body_len = bounds.end - bounds.start - COUNT_OFFSET;
+    source.truncate(bounds.end);
+    source.resize(bounds.end + extra_payload, 0x42);
+    source.extend_from_slice(&end_sentinels::PREVIEW);
+    let size = (old_body_len + extra_payload) as u32;
+    source[bounds.start + SIZE_OFFSET..bounds.start + COUNT_OFFSET]
+        .copy_from_slice(&size.to_le_bytes());
+
+    let alias_descriptor = bounds.start + COUNT_OFFSET + 1 + DESCRIPTOR_LEN;
+    let start = (bounds.end - 1) as u32;
+    let len = (1 + extra_payload) as u32;
+    source[alias_descriptor + 1..alias_descriptor + 5].copy_from_slice(&start.to_le_bytes());
+    source[alias_descriptor + 5..alias_descriptor + 9].copy_from_slice(&len.to_le_bytes());
+    source
+}
+
+#[test]
+fn shared_preview_bytes_survive_two_saves_or_fall_back_at_the_body_limit() {
+    let source = preview_with_one_shared_byte(3);
+    let original = preview_entries(&source);
+    let doc = DwgReader::from_stream(Cursor::new(&source))
+        .read()
+        .expect("read preview with shared bytes");
+    let first_write = DwgWriter::write_to_vec(&doc).expect("write preview with shared bytes");
+    assert_eq!(preview_entries(&first_write), original);
+    assert_roundtrip(&first_write, &original);
+
+    const BODY_LIMIT: usize = 64 * 1024 * 1024;
+    let png = preview_entries(HEADER_AND_PNG)[1];
+    let unpadded_body_len = 1 + 2 * DESCRIPTOR_LEN + png.1.len();
+    let source = preview_with_one_shared_byte(BODY_LIMIT - 1 - unpadded_body_len);
+    let bounds = preview_bounds(&source);
+    assert_eq!(bounds.end - bounds.start - COUNT_OFFSET, BODY_LIMIT - 1);
+    let doc = DwgReader::from_stream(Cursor::new(&source))
+        .read()
+        .expect("read preview just below the body limit");
+
+    let written = DwgWriter::write_to_vec(&doc).expect("write legacy fallback preview");
+    let base = le_u32(&written, PREVIEW_SEEKER);
+    let actual = preview_entries(&written);
+    let kinds: Vec<_> = actual.iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(
+        kinds,
+        [PNG],
+        "a duplicate of the shared byte would reach the reader's body limit; wrote {} bytes",
+        le_u32(&written, base + SIZE_OFFSET),
+    );
+    assert_eq!(actual, [png]);
+    assert_roundtrip(&written, &[png]);
+}
+
+#[test]
+fn keeps_noncanonical_preview_entries_when_writing_ac1021_and_ac1032() {
+    let png = preview_entries(HEADER_AND_PNG)[1];
+    let entries = [(HEADER, &[0x5a; 80][..]), png, (BMP, &DIB[..])];
+    let mut doc = read_two_picture_source();
+    for (version, signature) in [
+        (DxfVersion::AC1021, b"AC1021"),
+        (DxfVersion::AC1032, b"AC1032"),
+    ] {
+        doc.version = version;
+        let written = DwgWriter::write_to_vec(&doc).expect("write drawing in destination version");
+        assert_eq!(&written[..6], signature);
+        assert_eq!(preview_entries(&written), entries, "{version:?}");
+        assert_roundtrip(&written, &entries);
+    }
+}
+
+#[test]
+fn replacement_bmp_gets_a_new_zero_header_not_the_source_header() {
+    let mut doc = read_two_picture_source();
+    let mut dib = DIB;
+    dib[40..43].copy_from_slice(&[255, 65, 42]);
+    doc.preview = Some(Preview {
+        format: PreviewFormat::Bmp,
+        data: dib.to_vec(),
+    });
+    let written = DwgWriter::write_to_vec(&doc).expect("write replacement BMP preview");
+    assert_eq!(
+        preview_entries(&written),
+        [(HEADER, &[0; 80][..]), (BMP, dib.as_slice())],
     );
 }

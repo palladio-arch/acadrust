@@ -21,7 +21,10 @@
 //! container will be placed (`base`) before it can emit the descriptors.
 //! Verified against a real AC1024 file (preview at 0x1C0, header+BMP images).
 
-use crate::document::{Preview, PreviewFormat};
+use std::ops::Range;
+use std::sync::Arc;
+
+use crate::document::{CadDocument, Preview, PreviewFormat};
 use crate::io::dwg::file_headers::section_definition::{end_sentinels, start_sentinels};
 
 /// Image descriptor codes.
@@ -30,9 +33,119 @@ const CODE_BMP: u8 = 2;
 const CODE_WMF: u8 = 3;
 const CODE_PNG: u8 = 6;
 
-/// Fixed 80-byte reserved "header data" (code 1) ACAD writes ahead of a BMP
-/// image. Observed to be all zeros in real files.
+/// Size of the reserved header entry used when authoring a BMP preview.
 const HEADER_LEN: usize = 80;
+const COUNT_OFFSET: usize = 20;
+const DESCRIPTORS_START: usize = COUNT_OFFSET + 1;
+const DESCRIPTOR_LEN: usize = 9;
+/// Exclusive limit on the on-disk body, from the count through the last byte of data.
+pub(crate) const BODY_LIMIT: usize = 64 * 1024 * 1024;
+
+fn payload_start(count: usize) -> usize {
+    DESCRIPTORS_START + count * DESCRIPTOR_LEN
+}
+
+fn picture_format(kind: u8) -> Option<PreviewFormat> {
+    match kind {
+        CODE_BMP => Some(PreviewFormat::Bmp),
+        CODE_WMF => Some(PreviewFormat::Wmf),
+        CODE_PNG => Some(PreviewFormat::Png),
+        _ => None,
+    }
+}
+
+type PrimaryPicture = (PreviewFormat, Range<usize>);
+
+/// The validated source container also holds the original bytes for the
+/// value comparison with the public, independently editable picture.
+#[derive(Debug)]
+pub(crate) struct SourcePreview {
+    bytes: Vec<u8>,
+    base: u64,
+    primary: Option<PrimaryPicture>,
+}
+
+impl SourcePreview {
+    fn primary(&self) -> Option<(PreviewFormat, &[u8])> {
+        let (format, range) = self.primary.as_ref()?;
+        Some((*format, &self.bytes[range.clone()]))
+    }
+
+    fn entries(&self) -> impl ExactSizeIterator<Item = (u8, &[u8])> + Clone + '_ {
+        let table_end = payload_start(usize::from(self.bytes[COUNT_OFFSET]));
+        self.bytes[DESCRIPTORS_START..table_end]
+            .chunks_exact(DESCRIPTOR_LEN)
+            .map(move |descriptor| {
+                let range = data_range(descriptor, self.base).expect("validated preview entry");
+                (descriptor[0], &self.bytes[range])
+            })
+    }
+}
+
+impl PartialEq for SourcePreview {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries().eq(other.entries())
+    }
+}
+
+fn data_range(descriptor: &[u8], base: u64) -> Option<Range<usize>> {
+    let start = u32::from_le_bytes(descriptor[1..5].try_into().ok()?);
+    let start = usize::try_from(u64::from(start).checked_sub(base)?).ok()?;
+    let len = u32::from_le_bytes(descriptor[5..9].try_into().ok()?) as usize;
+    Some(start..start.checked_add(len)?)
+}
+
+/// A present result means the whole nonempty list can be retained. The inner
+/// option identifies the first picture, if any of its entries are pictures.
+fn validated_primary(bytes: &[u8], base: u64) -> Option<Option<PrimaryPicture>> {
+    let data_end = bytes.len().checked_sub(end_sentinels::PREVIEW.len())?;
+    if overall_size(bytes)? != data_end.checked_sub(COUNT_OFFSET)?
+        || bytes[data_end..] != end_sentinels::PREVIEW
+    {
+        return None;
+    }
+    let count = usize::from(*bytes.get(COUNT_OFFSET)?);
+    if count == 0 {
+        return None;
+    }
+    let data_start = payload_start(count);
+    let table = bytes.get(..data_end)?.get(DESCRIPTORS_START..data_start)?;
+    // The writer lays out the entries separately. Their combined bytes must
+    // fit both the source budget and a body the reader will accept on the next save.
+    let body_prefix_len = data_start - COUNT_OFFSET;
+    let mut remaining = bytes.len().min(BODY_LIMIT - 1 - body_prefix_len);
+    let mut primary = None;
+    for descriptor in table.chunks_exact(DESCRIPTOR_LEN) {
+        let range = data_range(descriptor, base)?;
+        if range.start < data_start || range.end > data_end {
+            return None;
+        }
+        // Count each descriptor's payload even when it aliases another entry.
+        remaining = remaining.checked_sub(range.len())?;
+        if primary.is_none() && !range.is_empty() {
+            primary = picture_format(descriptor[0]).map(|format| (format, range));
+        }
+    }
+    Some(primary)
+}
+
+pub(crate) fn read_preview(document: &mut CadDocument, bytes: Vec<u8>, base: u64) {
+    if let Some(primary) = validated_primary(&bytes, base) {
+        let source = SourcePreview {
+            bytes,
+            base,
+            primary,
+        };
+        document.preview = source.primary().map(|(format, data)| Preview {
+            format,
+            data: data.to_vec(),
+        });
+        document.source_preview = Some(Arc::new(source));
+    } else {
+        // A malformed list still exposes the legacy best-effort picture.
+        document.preview = parse_preview(&bytes, base);
+    }
+}
 
 /// Total byte length of a preview container given its `overall size` field.
 ///
@@ -79,11 +192,8 @@ pub fn parse_preview(bytes: &[u8], base: u64) -> Option<Preview> {
             bytes[off + 8],
         ]) as usize;
         off += 9;
-        let format = match code {
-            CODE_BMP => PreviewFormat::Bmp,
-            CODE_WMF => PreviewFormat::Wmf,
-            CODE_PNG => PreviewFormat::Png,
-            _ => continue, // header (1) or unknown — skip
+        let Some(format) = picture_format(code) else {
+            continue; // header or unrecognized entry
         };
         // `start` is absolute; translate to a slice offset within `bytes`.
         let rel = start.checked_sub(base)? as usize;
@@ -99,12 +209,20 @@ pub fn parse_preview(bytes: &[u8], base: u64) -> Option<Preview> {
     None
 }
 
-/// Build a preview container to be placed at file offset `base`.
+pub(crate) fn build_document_preview(document: &CadDocument, base: u64) -> Vec<u8> {
+    let picture = document.preview.as_ref();
+    if let Some(source) = &document.source_preview {
+        if source.primary() == picture.map(|p| (p.format, p.data.as_slice())) {
+            return build_entries(source.entries(), base);
+        }
+    }
+    build_preview(picture, base)
+}
+
+/// Build a preview container for a caller's picture at file offset `base`.
 ///
-/// With `None` (or empty data) returns the minimal empty preview — the
-/// long-standing default that ACAD accepts as "no thumbnail". A BMP image is
-/// preceded by the 80-byte reserved header (code 1) exactly as ACAD writes
-/// it; PNG/WMF use a single image descriptor.
+/// With `None` (or empty data), returns the minimal empty preview. A BMP is
+/// preceded by an 80-byte reserved header; PNG/WMF use a single descriptor.
 pub fn build_preview(preview: Option<&Preview>, base: u64) -> Vec<u8> {
     let p = match preview {
         Some(p) if !p.data.is_empty() => p,
@@ -116,35 +234,36 @@ pub fn build_preview(preview: Option<&Preview>, base: u64) -> Vec<u8> {
         PreviewFormat::Wmf => (CODE_WMF, false),
         PreviewFormat::Png => (CODE_PNG, false),
     };
-    let count = if with_header { 2usize } else { 1usize };
-    let descriptors_len = 9 * count;
-    // Container offset where image data begins (right after the descriptors).
-    let data_rel = 16 + 4 + 1 + descriptors_len;
-    let header_bytes = if with_header { HEADER_LEN } else { 0 };
-    // overall size = count byte + descriptors + all image data.
-    let overall = 1 + descriptors_len + header_bytes + p.data.len();
+    let picture = (code, p.data.as_slice());
+    if with_header {
+        let header = (CODE_HEADER, &[0u8; HEADER_LEN][..]);
+        build_entries([header, picture].into_iter(), base)
+    } else {
+        build_entries([picture].into_iter(), base)
+    }
+}
+
+fn build_entries<'a>(
+    entries: impl ExactSizeIterator<Item = (u8, &'a [u8])> + Clone,
+    base: u64,
+) -> Vec<u8> {
+    let count = entries.len();
+    let data_start = payload_start(count);
+    let payload_len: usize = entries.clone().map(|(_, data)| data.len()).sum();
+    let overall = data_start - COUNT_OFFSET + payload_len;
 
     let mut out = Vec::with_capacity(container_len(overall));
     out.extend_from_slice(&start_sentinels::PREVIEW);
     out.extend_from_slice(&(overall as u32).to_le_bytes());
     out.push(count as u8);
-
-    if with_header {
-        let hstart = base + data_rel as u64;
-        push_descriptor(&mut out, CODE_HEADER, hstart, HEADER_LEN as u32);
-        push_descriptor(
-            &mut out,
-            code,
-            hstart + HEADER_LEN as u64,
-            p.data.len() as u32,
-        );
-        out.extend_from_slice(&[0u8; HEADER_LEN]);
-        out.extend_from_slice(&p.data);
-    } else {
-        push_descriptor(&mut out, code, base + data_rel as u64, p.data.len() as u32);
-        out.extend_from_slice(&p.data);
+    let mut start = base + data_start as u64;
+    for (code, data) in entries.clone() {
+        push_descriptor(&mut out, code, start, data.len() as u32);
+        start += data.len() as u64;
     }
-
+    for (_, data) in entries {
+        out.extend_from_slice(data);
+    }
     out.extend_from_slice(&end_sentinels::PREVIEW);
     out
 }
@@ -157,12 +276,7 @@ fn push_descriptor(out: &mut Vec<u8>, code: u8, start: u64, size: u32) {
 
 /// The minimal valid preview: sentinels wrapping `overall size = 1`, `count = 0`.
 pub fn empty_preview() -> Vec<u8> {
-    let mut out = Vec::with_capacity(37);
-    out.extend_from_slice(&start_sentinels::PREVIEW);
-    out.extend_from_slice(&1u32.to_le_bytes());
-    out.push(0);
-    out.extend_from_slice(&end_sentinels::PREVIEW);
-    out
+    build_entries(std::iter::empty(), 0)
 }
 
 #[cfg(test)]

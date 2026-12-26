@@ -2337,8 +2337,7 @@ fn write_ac15<W: Write + Seek>(
     // Preview is the last section, so its file offset is known now; the
     // container's image `start` fields are absolute file offsets relative to it.
     let preview_base = fhw.pending_section_offset() as u64;
-    let preview_data =
-        crate::io::dwg::preview::build_preview(document.preview.as_ref(), preview_base);
+    let preview_data = crate::io::dwg::preview::build_document_preview(document, preview_base);
     fhw.add_section(section_names::PREVIEW, preview_data);
 
     // ── Write final file ──
@@ -2447,8 +2446,7 @@ fn write_ac18<W: Write + Seek>(
     // `page + 0x20`, which is where the container lands.
     let cur = output.seek(std::io::SeekFrom::Current(0))?;
     let preview_base = (cur + cur % 0x20) + 0x20;
-    let preview_data =
-        crate::io::dwg::preview::build_preview(document.preview.as_ref(), preview_base);
+    let preview_data = crate::io::dwg::preview::build_document_preview(document, preview_base);
     // Keep the whole preview in one contiguous page (a split would scatter the
     // container across page headers): a decompressed size ≥ its length, rounded
     // up to a 0x20 multiple so the uncompressed page needs no compression pad.
@@ -2629,8 +2627,7 @@ fn write_ac21_impl<W: Write + Seek>(
     // stays in one page, so its image offsets address the data at this position.
     // Compute them before encoding, since the page CRC covers the final bytes.
     let preview_base = output.seek(std::io::SeekFrom::Current(0))?;
-    let preview_data =
-        crate::io::dwg::preview::build_preview(document.preview.as_ref(), preview_base);
+    let preview_data = crate::io::dwg::preview::build_document_preview(document, preview_base);
     fhw.add_section(output, section_names::PREVIEW, &preview_data)?;
 
     // AppInfo

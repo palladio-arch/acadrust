@@ -40,6 +40,7 @@ use crate::io::dwg::decompressor_ac21::decompress_ac21;
 use crate::io::dwg::dwg21_metadata::Dwg21CompressedMetadata;
 use crate::io::dwg::dwg_version::DwgVersion;
 use crate::io::dwg::parallel::{map_ordered, worker_count};
+use crate::io::dwg::preview;
 use crate::io::dwg::reed_solomon::reed_solomon_decode;
 use crate::io::dwg::shard_plan::ShardState;
 use crate::io::dwg::size_limits::{
@@ -1895,24 +1896,23 @@ impl<R: Read + Seek> DwgReader<R> {
 
         // 7. Preview / thumbnail image. Stored uncompressed at the raw file
         //    offset in the header's preview seeker (all versions), wrapped in a
-        //    sentinel-bracketed container. Best-effort: a malformed or absent
-        //    preview simply leaves `document.preview` as `None`.
+        //    sentinel-bracketed container. A read failure leaves the preview
+        //    unset; a malformed list may still expose its first picture.
         if info.preview_address > 0 {
             let base = info.preview_address as u64;
             if self.stream.seek(SeekFrom::Start(base)).is_ok() {
                 let mut head = [0u8; 20];
                 if self.stream.read_exact(&mut head).is_ok() {
-                    if let Some(overall) = crate::io::dwg::preview::overall_size(&head) {
+                    if let Some(overall) = preview::overall_size(&head) {
                         // Guard against a garbage size before allocating.
-                        if overall > 0 && overall < 64 * 1024 * 1024 {
-                            let total = crate::io::dwg::preview::container_len(overall);
+                        if overall > 0 && overall < preview::BODY_LIMIT {
+                            let total = preview::container_len(overall);
                             // Best-effort: an allocation failure leaves the preview empty.
                             if let Ok(mut buf) = try_zeroed_vec(total, "DWG preview") {
                                 if self.stream.seek(SeekFrom::Start(base)).is_ok()
                                     && self.stream.read_exact(&mut buf).is_ok()
                                 {
-                                    document.preview =
-                                        crate::io::dwg::preview::parse_preview(&buf, base);
+                                    preview::read_preview(&mut document, buf, base);
                                 }
                             }
                         }
