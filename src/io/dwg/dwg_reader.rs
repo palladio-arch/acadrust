@@ -853,7 +853,7 @@ fn parse_summary_info(
     buf: &[u8],
     utf16: bool,
     encoding: crate::io::dxf::code_page::LegacyEncoding,
-) -> crate::document::SummaryInfo {
+) -> (crate::document::SummaryInfo, [u8; 24]) {
     let mut cur: &[u8] = buf;
     let mut si = crate::document::SummaryInfo {
         title: read_t16(&mut cur, utf16, encoding),
@@ -867,9 +867,12 @@ fn parse_summary_info(
         custom_properties: Vec::new(),
     };
     // TDINDWG, TDCREATE, TDUPDATE — each a TIMERLL (2×u32 = 8 bytes).
-    if cur.len() >= 24 {
-        cur = &cur[24..];
-    }
+    let times = if let Some((times, rest)) = cur.split_first_chunk::<24>() {
+        cur = rest;
+        *times
+    } else {
+        [0; 24]
+    };
     if cur.len() >= 2 {
         let n = u16::from_le_bytes([cur[0], cur[1]]) as usize;
         cur = &cur[2..];
@@ -882,7 +885,7 @@ fn parse_summary_info(
             si.custom_properties.push((tag, val));
         }
     }
-    si
+    (si, times)
 }
 
 pub struct DwgReader<R: Read + Seek> {
@@ -1933,7 +1936,8 @@ impl<R: Read + Seek> DwgReader<R> {
                 .map(|v| v.r2007_plus())
                 .unwrap_or(true);
             let encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(info.code_page);
-            document.summary_info = parse_summary_info(&buf, utf16, encoding);
+            (document.summary_info, document.dwg_summary_times) =
+                parse_summary_info(&buf, utf16, encoding);
         }
 
         // R2000/R14 down-saved gradient hatches store their gradient in the

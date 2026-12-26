@@ -98,6 +98,7 @@ pub(super) fn census(d: &CadDocument) -> Result<u64> {
         block_representations: _,
         fields: _,
         summary_info: _,
+        dwg_summary_times: _,
         source_path: _,
         dgn_ls_definitions: _,
         dgn_ls_components: _,

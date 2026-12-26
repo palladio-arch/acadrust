@@ -1497,6 +1497,11 @@ pub struct CadDocument {
     /// SummaryInfo section. Backs the Document-category dynamic-text fields.
     pub summary_info: SummaryInfo,
 
+    /// DWG summary editing time, creation date, and last-save date in on-disk
+    /// order. These lossless bytes are independent of the header's times.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) dwg_summary_times: [u8; 24],
+
     /// Filesystem path the document was read from, when known (set by the DWG /
     /// DXF file readers). Backs the `Filename` / `FilePath` dynamic-text fields.
     /// `None` for documents built in memory or read from a bare stream.
@@ -1782,6 +1787,7 @@ impl CadDocument {
             block_representations: HashMap::new(),
             fields: HashMap::new(),
             summary_info: SummaryInfo::default(),
+            dwg_summary_times: [0; 24],
             source_path: None,
             dgn_ls_definitions: HashMap::new(),
             dgn_ls_components: HashMap::new(),

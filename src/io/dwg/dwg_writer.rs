@@ -2424,8 +2424,12 @@ fn write_ac18<W: Write + Seek>(
     )?;
 
     // ── Section: SummaryInfo ──
-    let summary_data =
-        build_summary_info(version, &document.summary_info, summary_encoding(document));
+    let summary_data = build_summary_info(
+        version,
+        &document.summary_info,
+        &document.dwg_summary_times,
+        summary_encoding(document),
+    );
     fhw.add_section(
         output,
         section_names::SUMMARY_INFO,
@@ -2612,8 +2616,12 @@ fn write_ac21_impl<W: Write + Seek>(
     // from ac21_section_info, so no page_size or compressed flag needed.
 
     // SummaryInfo
-    let summary_data =
-        build_summary_info(version, &document.summary_info, summary_encoding(document));
+    let summary_data = build_summary_info(
+        version,
+        &document.summary_info,
+        &document.dwg_summary_times,
+        summary_encoding(document),
+    );
     fhw.add_section(output, section_names::SUMMARY_INFO, &summary_data)?;
 
     // Preview
@@ -2804,6 +2812,7 @@ fn summary_encoding(document: &CadDocument) -> crate::io::dxf::code_page::Legacy
 fn build_summary_info(
     version: DxfVersion,
     info: &SummaryInfo,
+    times: &[u8; 24],
     encoding: crate::io::dxf::code_page::LegacyEncoding,
 ) -> Vec<u8> {
     let mut data = Vec::with_capacity(128);
@@ -2842,17 +2851,7 @@ fn build_summary_info(
         push_text(&mut data, text);
     }
 
-    // Total editing time: 2 × Int32 (zeros)
-    data.extend_from_slice(&0i32.to_le_bytes());
-    data.extend_from_slice(&0i32.to_le_bytes());
-
-    // Created date: 8 bytes (zeros)
-    data.extend_from_slice(&0i32.to_le_bytes());
-    data.extend_from_slice(&0i32.to_le_bytes());
-
-    // Modified date: 8 bytes (zeros)
-    data.extend_from_slice(&0i32.to_le_bytes());
-    data.extend_from_slice(&0i32.to_le_bytes());
+    data.extend_from_slice(times);
 
     // Custom properties: Int16 count, then name/value string pairs
     let properties: Vec<&(String, String)> = info
@@ -3942,6 +3941,7 @@ mod tests {
         let d = build_summary_info(
             DxfVersion::AC1018,
             &SummaryInfo::default(),
+            &[0; 24],
             encoding_rs::WINDOWS_1252.into(),
         );
         // 8 × 3 bytes (u16(1) + ANSI null) + 8 + 16 + 2 + 8 = 58
@@ -3957,6 +3957,7 @@ mod tests {
         let d = build_summary_info(
             DxfVersion::AC1021,
             &SummaryInfo::default(),
+            &[0; 24],
             encoding_rs::WINDOWS_1252.into(),
         );
         // 8 × 4 bytes (u16(1) + UTF-16LE null) + 8 + 16 + 2 + 8 = 66
@@ -3980,7 +3981,7 @@ mod tests {
             ..SummaryInfo::default()
         };
         // R2004: drawing code page, one byte per character
-        let d = build_summary_info(DxfVersion::AC1018, &info, encoding_rs::WINDOWS_1252.into());
+        let d = build_summary_info(DxfVersion::AC1018, &info, &[0; 24], encoding_rs::WINDOWS_1252.into());
         assert_eq!(u16::from_le_bytes([d[0], d[1]]), 10);
         assert_eq!(&d[2..12], b"Kanal S\xfcd\0");
         // Seven empty strings, 24 bytes of timers, then one property (the empty pair is skipped)
@@ -3989,7 +3990,7 @@ mod tests {
         assert_eq!(&d[count_at + 2..count_at + 9], b"\x05\0Plan\0");
         assert_eq!(d.len(), count_at + 2 + 7 + 6 + 8);
         // R2007+: UTF-16LE, count in code units
-        let d = build_summary_info(DxfVersion::AC1021, &info, encoding_rs::WINDOWS_1252.into());
+        let d = build_summary_info(DxfVersion::AC1021, &info, &[0; 24], encoding_rs::WINDOWS_1252.into());
         assert_eq!(u16::from_le_bytes([d[0], d[1]]), 10);
         assert_eq!(u16::from_le_bytes([d[16], d[17]]), 0xfc);
     }
