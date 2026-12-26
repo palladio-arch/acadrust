@@ -1,0 +1,3808 @@
+//! A DWG drawing that is read as it is stored, and written in the format it
+//! came in, holds the objects its source holds: none is added, none is taken
+//! out, and none gets another handle or another kind. A drawing that cannot
+//! be read so is refused.
+//!
+//! Two files are held against each other by their own object indexes, handle
+//! by handle, with the kind that the record at each place states. The
+//! library's document is not the measure: its reader could rebuild both files
+//! alike and find them equal.
+//!
+//! What a test asks of the words of a refusal:
+//!
+//! 1. A number is compared as a number. A handle counts in hexadecimal, with
+//!    the prefix `0x` or without it, in any width. The number of a part counts
+//!    in decimal, or in hexadecimal with the prefix, in any width; bare
+//!    hexadecimal digits do not, since they could be a place in a list.
+//! 2. A word for a side or for a cause is one of a list. The lists stand
+//!    below, and a refusal may use any word of a list. A test that finds none
+//!    names the list.
+//! 3. A count belongs to what it counts. How many parts bear one name stands
+//!    directly before or behind that name, and how many parts are not named
+//!    stands beside a word of `MORE`. A number elsewhere in the sentence, of a
+//!    page or of bytes, is no count.
+//! 4. No sentence is pinned: neither the order of the words nor any wording
+//!    beyond these.
+
+use std::{collections::BTreeMap, io::Cursor};
+
+use acadrust::classes::DxfClass;
+use acadrust::entities::{
+    AttributeDefinition, AttributeEntity, Circle, Insert, MText, MTextFlag, PolyfaceFace, PolyfaceMesh, PolyfaceVertex,
+    PolygonMeshEntity, PolygonMeshVertex, Polyline2D, Polyline3D, UnknownEntity, Vertex2D, Vertex3DPolyline,
+};
+use acadrust::io::dwg::dwg_reference_type::DwgReferenceType;
+use acadrust::io::dwg::dwg_stream_readers::{
+    classes_reader::read_classes_with_encoding,
+    header_reader::read_header_with_encoding,
+    object_reader::{
+        common::fixed_type_name,
+        entities::{read_attribute_entity, read_hatch, read_insert, read_viewport},
+        objects::{read_dictionary, read_layout, read_xrecord},
+        tables::{read_block_header, read_text_style},
+        DwgObjectReader,
+    },
+    merged_reader::DwgMergedReader,
+};
+use acadrust::io::dwg::dwg_stream_writers::DwgMergedWriter;
+use acadrust::io::dwg::DwgVersion;
+use acadrust::io::dxf::code_page::encoding_from_dwg_code_page;
+use acadrust::objects::{Dictionary, ObjectType, Scale, XRecord, XRecordEntry};
+use acadrust::tables::{AppId, BlockRecord, DimStyle, Layer, LineType, TextStyle, Ucs, View};
+use acadrust::types::{Color, Transparency};
+use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+use acadrust::{
+    CadDocument, DwgReadOptions, DwgReader, DwgWriter, DxfError, DxfVersion, EntityType,
+    Handle, Vector2, Vector3,
+};
+
+/// The record that begins a block. Its own name counts as well: "block" and
+/// a word of `MARKER` behind it, in a sentence that has no word for the end,
+/// and not where the block's handle follows, which makes it the block itself.
+const BEGIN: &[&str] = &["begin", "start", "opening", "first"];
+const MARKER: &[&str] = &["record", "marker", "entity"];
+/// The record that ends a block.
+const END: &[&str] = &["end", "closing", "last"];
+/// Something is not there. That a record "could not be decoded" is another
+/// cause.
+const ABSENT: &[&str] = &[
+    "no ", "none", "null", "missing", "absent", "without", "lacks", "lacking", "not there", "not in ", "not found",
+    "not listed", "not present", "not hold", "not have", "not contain", "not exist", "nowhere",
+];
+/// Something is there twice.
+const SECOND: &[&str] =
+    &["two", "second", "twice", "already", "another", "more than one", "duplicate", "both", "same", "share"];
+/// A record's owner.
+const PARENT: &[&str] = &["parent", "owner"];
+/// A vertex that its owner does not take.
+const KIND: &[&str] = &["parent", "owner", "kind", "type"];
+/// Parts that a refusal counts and does not name.
+const MORE: &[&str] = &["more", "other", "others", "further", "additional", "remaining"];
+/// What a count counts. Brackets, quotation marks, a colon and a
+/// multiplication sign (`x`, `×` or `*`) may stand between it and a name too.
+const ENTRIES: &[&str] = &["part", "parts", "entry", "entries"];
+/// The counts that a word may give, from one on; "twice" is two as well.
+const COUNTS: [&str; 4] = ["one", "two", "three", "four"];
+
+const COLUMNS_2004: &[u8] = include_bytes!("fixtures/annotative-mtext-columns/annotative-columns-2004.dwg");
+const COLUMNS_2007: &[u8] = include_bytes!("fixtures/annotative-mtext-columns/annotative-columns-2007.dwg");
+const COLUMNS_SINGLE: &[u8] = include_bytes!("fixtures/annotative-mtext-columns/annotative-columns-single-2007.dwg");
+const BLOCK_2007: &[u8] = include_bytes!("fixtures/issue1583/annotative-block-2007.dwg");
+const BLOCK_2013: &[u8] = include_bytes!("fixtures/issue1583/annotative-block-2013.dwg");
+const MIXED: &[u8] = include_bytes!("fixtures/issue1583/annotative-mixed-2007.dwg");
+const SINGLE: &[u8] = include_bytes!("fixtures/issue1583/annotative-single-2007.dwg");
+const ANNOTATIVE: &[u8] = include_bytes!("fixtures/issue1583/annotative_2007.dwg");
+const R12: &[u8] = include_bytes!("fixtures/legacy_escapes/ac1009_escapes.dwg");
+
+#[derive(Copy, Clone)]
+enum ReadMode {
+    Ordinary,
+    Recovery,
+    Recover,
+    /// Hands every entity to a visitor that keeps it as it is.
+    Visitor,
+    /// In shards, of which one is large enough for the whole drawing.
+    OneShard,
+}
+
+/// Every test that reads a drawing as it is stored reads through here.
+fn read_as_stored(source: &[u8], mode: ReadMode) -> Result<CadDocument, DxfError> {
+    let options = match mode {
+        ReadMode::Recovery => DwgReadOptions::failsafe(),
+        _ => DwgReadOptions::default(),
+    };
+    // There is no way yet to ask for the stored form: this reads as the library reads today.
+    let mut reader = DwgReader::from_stream_with_options(Cursor::new(source), options);
+    match mode {
+        ReadMode::Ordinary | ReadMode::Recovery => reader.read(),
+        ReadMode::Recover => reader.recover().map(|outcome| outcome.document),
+        ReadMode::Visitor => reader.read_visiting(|_, entity| Some(entity)),
+        ReadMode::OneShard => {
+            let mut documents = Vec::new();
+            reader.read_sharded(usize::MAX, |shard| {
+                documents.push(shard.document);
+                Ok(())
+            })?;
+            assert_eq!(documents.len(), 1, "one shard holds the whole drawing");
+            Ok(documents.remove(0))
+        }
+    }
+}
+
+/// The library's ordinary read, which these tests leave as it is.
+fn read_ordinary(source: &[u8]) -> CadDocument {
+    DwgReader::from_stream(Cursor::new(source)).read().expect("ordinary read")
+}
+
+fn write(doc: &CadDocument) -> Vec<u8> {
+    DwgWriter::write_to_vec(doc).expect("write drawing")
+}
+
+fn rewrite_stored(source: &[u8]) -> Vec<u8> {
+    write(&read_as_stored(source, ReadMode::Ordinary).expect("read drawing"))
+}
+
+fn rewrite_ordinary(source: &[u8]) -> Vec<u8> {
+    write(&read_ordinary(source))
+}
+
+const HANDLES: &str = "AcDb:Handles";
+const OBJECTS: &str = "AcDb:AcDbObjects";
+const CLASSES: &str = "AcDb:Classes";
+
+fn modular_char(bytes: &mut &[u8], signed: bool) -> Option<i128> {
+    let mut value = 0_i128;
+    for shift in (0..70).step_by(7) {
+        let (&byte, tail) = bytes.split_first()?;
+        *bytes = tail;
+        let last = byte & 0x80 == 0;
+        value |= i128::from(byte & if last && signed { 0x3f } else { 0x7f }) << shift;
+        if last {
+            return Some(if signed && byte & 0x40 != 0 { -value } else { value });
+        }
+    }
+    None
+}
+
+// Keep physical pairs, even when two pairs claim the same handle. Check the
+// chunk framing before interpreting any of its object offsets.
+fn index_pairs(mut bytes: &[u8]) -> Option<Vec<(u64, i64)>> {
+    let mut pairs = Vec::new();
+    loop {
+        let length = usize::from(u16::from_be_bytes(bytes.get(..2)?.try_into().ok()?));
+        if length == 0 && bytes.iter().all(|&b| b == 0) {
+            return (!pairs.is_empty()).then_some(pairs);
+        }
+        if length == 2 {
+            return (!pairs.is_empty() && bytes.get(4..)?.iter().all(|&b| b == 0)).then_some(pairs);
+        }
+        if !(3..=2048).contains(&length) {
+            return None;
+        }
+        let mut chunk = bytes.get(2..length)?;
+        bytes = bytes.get(length + 2..)?;
+        let (mut handle, mut offset) = (0_u64, 0_i64);
+        while !chunk.is_empty() {
+            handle = handle.checked_add(u64::try_from(modular_char(&mut chunk, false)?).ok()?)?;
+            offset = offset.checked_add(i64::try_from(modular_char(&mut chunk, true)?).ok()?)?;
+            pairs.push((handle, offset));
+        }
+    }
+}
+
+struct RawDrawing {
+    version: DxfVersion,
+    base: i64,
+    pairs: Vec<(u64, i64)>,
+    classes: BTreeMap<i16, (String, String)>,
+    objects: DwgObjectReader,
+}
+
+type Inventory = BTreeMap<u64, String>;
+
+impl RawDrawing {
+    fn read(file: &[u8]) -> Self {
+        let mut reader = DwgReader::from_stream(Cursor::new(file));
+        let info = reader.read_file_header().expect("DWG file header");
+        let version = DxfVersion::parse(&info.version_string).unwrap();
+        let mut section = |name| reader.get_section_buffer(name, &info).unwrap_or_else(|err| {
+            panic!("{} {name}: {err}", info.version_string)
+        });
+        let pairs = index_pairs(&section(HANDLES)).expect("complete physical handle index");
+        let encoding = encoding_from_dwg_code_page(info.code_page);
+        let classes = read_classes_with_encoding(&section(CLASSES), version, info.acad_maintenance_version, encoding)
+            .expect("DWG classes").iter().map(|c| (c.class_number, (c.dxf_name.clone(), c.cpp_class_name.clone()))).collect();
+        // Every decoder below is addressed by a physical pair, not by a map.
+        let objects = DwgObjectReader::with_encoding(section(OBJECTS), version, Default::default(), encoding).unwrap();
+        Self { version, base: info.objects_base_offset, pairs, classes, objects }
+    }
+
+    fn dwg_version(&self) -> DwgVersion {
+        DwgVersion::from_dxf_version(self.version).unwrap()
+    }
+
+    fn record(&self, handle: u64) -> (i16, DwgMergedReader) {
+        let &(_, position) = self.pairs.iter().find(|&&(h, _)| h == handle)
+            .unwrap_or_else(|| panic!("handle {handle:X} is not in the physical index"));
+        self.objects.read_record_at(usize::try_from(position - self.base).unwrap())
+            .unwrap_or_else(|error| panic!("record {handle:X}: {error}"))
+    }
+
+    fn dictionary(&self, handle: u64) -> BTreeMap<String, u64> {
+        let (code, mut reader) = self.record(handle);
+        assert_eq!(fixed_type_name(code), Some("DICTIONARY"), "{handle:X}");
+        self.objects.read_common_non_entity_data(&mut reader, code);
+        read_dictionary(&mut reader, self.dwg_version()).entries.into_iter()
+            .map(|entry| (entry.name, entry.handle)).collect()
+    }
+
+    fn xrecord(&self, handle: u64) -> Vec<XRecordEntry> {
+        let (code, mut reader) = self.record(handle);
+        assert_eq!(fixed_type_name(code), Some("XRECORD"), "{handle:X}");
+        self.objects.read_common_non_entity_data(&mut reader, code);
+        let record = read_xrecord(&mut reader);
+        assert!(record.entries_complete, "{handle:X}: XRecord data is incomplete");
+        record.entries
+    }
+
+    fn named_records(&self, kind: &str, name: &str) -> Inventory {
+        self.inventory().into_iter().filter(|(h, stored_kind)| {
+            if stored_kind != kind {
+                return false;
+            }
+            let (code, mut reader) = self.record(*h);
+            self.objects.read_common_non_entity_data(&mut reader, code);
+            reader.read_variable_text().eq_ignore_ascii_case(name)
+        }).collect()
+    }
+
+    fn inventory(&self) -> Inventory {
+        let mut inventory = Inventory::new();
+        for &(handle, offset) in &self.pairs {
+            let code = self.objects.type_code_at(usize::try_from(offset - self.base).unwrap())
+                .unwrap_or_else(|err| panic!("indexed record {handle:X}: {err}"));
+            let kind = if let Some((dxf, cpp)) = self.classes.get(&code) {
+                // Older files state some kinds by a class that have a type
+                // number of their own as well: that is one kind.
+                if (0..500).any(|code| fixed_type_name(code) == Some(dxf)) {
+                    dxf.clone()
+                } else {
+                    format!("{dxf}/{cpp}")
+                }
+            } else {
+                fixed_type_name(code).or_else(|| undefined_type_name(code))
+                    .map_or_else(|| format!("type {code:#x}"), str::to_owned)
+            };
+            assert!(inventory.insert(handle, kind).is_none(), "duplicate physical index pair for {handle:X}");
+        }
+        inventory
+    }
+}
+
+/// Two numbers that the format does not define. The library reads records
+/// that bear them as these two kinds and writes them under the number of the
+/// class, so they are named as the class is: the kind is the same in both
+/// files, and only the number that states it is not. Every other number
+/// without a name stays a number, so that a record of another kind shows.
+fn undefined_type_name(code: i16) -> Option<&'static str> {
+    match code {
+        0x78 => Some("ACDBDICTIONARYWDFLT/AcDbDictionaryWithDefault"),
+        0x7b => Some("MLEADERSTYLE/AcDbMLeaderStyle"),
+        _ => None,
+    }
+}
+
+fn header_root(source: &[u8]) -> u64 {
+    let mut reader = DwgReader::from_stream(Cursor::new(source));
+    let info = reader.read_file_header().unwrap();
+    let header = reader.get_section_buffer("AcDb:Header", &info).unwrap();
+    read_header_with_encoding(&header, DxfVersion::parse(&info.version_string).unwrap(),
+        info.acad_maintenance_version, encoding_from_dwg_code_page(info.code_page))
+        .unwrap().named_objects_dict_handle.value()
+}
+
+fn difference(source: &Inventory, written: &Inventory) -> String {
+    let only = |a: &Inventory, b: &Inventory| -> Vec<String> {
+        a.iter().filter(|(h, _)| !b.contains_key(h)).map(|(h, k)| format!("{h:X} {k}")).collect()
+    };
+    let changed: Vec<_> = source.iter().filter_map(|(h, a)| {
+        let b = written.get(h)?;
+        (a != b).then(|| format!("{h:X} {a} -> {b}"))
+    }).collect();
+    format!("only in source: {:?}; only in written file: {:?}; another kind: {changed:?}", only(source, written), only(written, source))
+}
+
+/// An ordinary read and write changes the index of `source`.
+fn assert_ordinary_rewrite_differs(source: &[u8]) {
+    let original = RawDrawing::read(source).inventory();
+    let ordinary = RawDrawing::read(&rewrite_ordinary(source)).inventory();
+    assert_ne!(original, ordinary, "the source does not set the fault off");
+}
+
+/// The files that every writer makes of one document. AC1021 has a second
+/// way of writing, without compression, which prepares a document by itself.
+fn write_each_way(document: &CadDocument) -> Vec<(&'static str, Vec<u8>)> {
+    let mut files = vec![("save", write(document))];
+    if document.version == DxfVersion::AC1021 {
+        let mut plain = Cursor::new(Vec::new());
+        DwgWriter::write_to_writer_no_lz77(&mut plain, document).expect("write without compression");
+        files.push(("save without compression", plain.into_inner()));
+    }
+    files
+}
+
+/// `source` read as it is stored and saved: a first save, a save of that file
+/// read again, a second save of the one document, and the other writer's.
+fn saves_of(source: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+    let document = read_as_stored(source, ReadMode::Ordinary).expect("read source");
+    let first = write(&document);
+    let reread = rewrite_stored(&first);
+    let mut saves = vec![("first save", first), ("read and save again", reread)];
+    let mut second = write_each_way(&document);
+    second[0].0 = "second save of same document";
+    saves.append(&mut second);
+    saves
+}
+
+/// The index of `source` comes back from each of its saves.
+fn check_index_is_kept(source: &[u8]) {
+    let raw = RawDrawing::read(source);
+    let original = raw.inventory();
+    let mut failures = Vec::new();
+    for (save, bytes) in saves_of(source) {
+        let back = RawDrawing::read(&bytes);
+        assert_eq!(back.version, raw.version, "{save}: format");
+        let written = back.inventory();
+        if original != written {
+            failures.push(format!("{save}: {}", difference(&original, &written)));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+macro_rules! annotative_roundtrip {
+    ($name:ident, $source:ident) => {
+        #[test]
+        fn $name() {
+            assert_ordinary_rewrite_differs($source);
+            check_index_is_kept($source);
+        }
+    };
+}
+
+annotative_roundtrip!(columns_2004_keep_stored_objects, COLUMNS_2004);
+annotative_roundtrip!(columns_2007_keep_stored_objects, COLUMNS_2007);
+annotative_roundtrip!(single_scale_columns_keep_stored_objects, COLUMNS_SINGLE);
+annotative_roundtrip!(block_2007_keeps_stored_objects, BLOCK_2007);
+annotative_roundtrip!(block_2013_keeps_stored_objects, BLOCK_2013);
+annotative_roundtrip!(mixed_2007_keeps_stored_objects, MIXED);
+annotative_roundtrip!(single_2007_keeps_stored_objects, SINGLE);
+annotative_roundtrip!(annotative_2007_keeps_stored_objects, ANNOTATIVE);
+
+#[test]
+fn no_standard_dimension_style_is_added() {
+    let source = include_bytes!("fixtures/issue234/poly_self_intersection.dwg");
+    let dimension_styles = |bytes: &[u8]| {
+        RawDrawing::read(bytes).inventory().into_iter().filter(|(_, k)| k == "DIMSTYLE").collect::<Inventory>()
+    };
+    let original = dimension_styles(source);
+    assert_eq!(original.keys().copied().collect::<Vec<_>>(), [0x2f, 0x30]);
+    assert!(dimension_styles(&rewrite_ordinary(source)).contains_key(&0xa9));
+    let back = dimension_styles(&rewrite_stored(source));
+    assert!(back == original, "{}", difference(&original, &back));
+    check_index_is_kept(source);
+}
+
+/// The error that a read as stored ends with. One made of a panic of a
+/// decoder does not count.
+fn refusal(source: &[u8], mode: ReadMode, cause: &str) -> Result<String, String> {
+    let error = match read_as_stored(source, mode) {
+        Ok(_) => return Err(format!("{cause}: the read returned a document")),
+        Err(error) => error.to_string(),
+    };
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("dwg reader failed:") || lower.contains("panicked") {
+        return Err(format!("{cause}: {error}"));
+    }
+    Ok(error)
+}
+
+/// `error` holds one of `said`: words, or a handle in hexadecimal.
+fn says(error: &str, said: &[&str]) -> bool {
+    let lower = error.to_ascii_lowercase();
+    let words: Vec<_> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|word| word.strip_prefix("0x").unwrap_or(word))
+        .collect();
+    let holds = |text: &&str| {
+        let text = text.to_ascii_lowercase();
+        if u64::from_str_radix(&text, 16).is_ok() {
+            words.iter().any(|word| word.trim_start_matches('0') == text)
+        } else {
+            lower.contains(&text)
+        }
+    };
+    said.iter().any(holds)
+}
+
+/// The read ends with an error that holds one of `said`.
+fn assert_refused(source: &[u8], mode: ReadMode, cause: &str, said: &[&str]) {
+    let error = refusal(source, mode, cause).unwrap_or_else(|wrong| panic!("{wrong}"));
+    assert!(says(&error, said), "{cause}: the error names none of {said:?}: {error}");
+}
+
+#[test]
+fn a_read_in_the_recovery_mode_is_refused() {
+    assert_refused(BLOCK_2007, ReadMode::Recovery, "recovery mode", &["failsafe", "recover"]);
+}
+
+#[test]
+fn recover_is_refused() {
+    assert_refused(BLOCK_2007, ReadMode::Recover, "recover()", &["failsafe", "recover"]);
+}
+
+#[test]
+fn a_drawing_of_ac1009_is_not_offered() {
+    assert_eq!(&R12[..6], b"AC1009");
+    assert!(read_ordinary(R12).entities().next().is_some(), "the drawing is sound");
+    assert_refused(R12, ReadMode::Ordinary, "AC1009 is not offered", &["AC1009"]);
+}
+
+/// The scales an entity has a record for.
+fn scale_records(doc: &CadDocument, entity: &EntityType) -> usize {
+    let dictionary = |handle: Handle| match doc.objects.get(&handle) {
+        Some(ObjectType::Dictionary(dictionary)) => Some(dictionary),
+        _ => None,
+    };
+    entity
+        .common()
+        .xdictionary_handle
+        .and_then(dictionary)
+        .and_then(|entries| entries.get("AcDbContextDataManager"))
+        .and_then(dictionary)
+        .and_then(|entries| entries.get("ACDB_ANNOTATIONSCALES"))
+        .and_then(dictionary)
+        .map_or(0, |scales| {
+            scales.entries.iter()
+                .filter(|(_, leaf)| matches!(doc.objects.get(leaf), Some(ObjectType::ObjectContextData(_))))
+                .count()
+        })
+}
+
+#[test]
+fn an_ordinary_read_rebuilds_one_object_with_a_record_for_each_scale() {
+    for (source, handle, kind, scales) in [
+        (COLUMNS_2004, 0x33, "MTEXT", 2),
+        (COLUMNS_2007, 0x33, "MTEXT", 2),
+        (COLUMNS_SINGLE, 0x33, "MTEXT", 1),
+        (BLOCK_2007, 0x2e4, "INSERT", 3),
+        (BLOCK_2013, 0x2e4, "INSERT", 3),
+        (MIXED, 0x454, "HATCH", 3),
+        (SINGLE, 0x2d9, "TEXT", 1),
+        (ANNOTATIVE, 0x2d9, "MTEXT", 2),
+    ] {
+        let ordinary = read_ordinary(source);
+        let entity = ordinary.get_entity(Handle::new(handle)).expect("rebuilt object");
+        assert_eq!(entity.as_entity().entity_type(), kind, "{handle:X}");
+        assert_eq!(scale_records(&ordinary, entity), scales, "{kind} {handle:X}: records for single scales");
+        assert!(!ordinary.recomposed_layer_handles().is_empty(), "{kind} {handle:X}: no scale layer was taken in");
+    }
+}
+
+/// A read that hands out shards or single entities rebuilds nothing either.
+#[test]
+fn shards_and_visitors_get_the_stored_copies() {
+    let copies = [0x3c6, 0x3d1, 0x3db].map(Handle::new);
+    let ordinary = read_ordinary(BLOCK_2007);
+    assert!(copies.iter().all(|copy| ordinary.get_entity(*copy).is_none()));
+    for (way, mode) in [("visitor", ReadMode::Visitor), ("one shard", ReadMode::OneShard)] {
+        let document = read_as_stored(BLOCK_2007, mode).expect("read AC1021 drawing");
+        let missing: Vec<_> = copies.iter().filter(|copy| {
+            !matches!(document.get_entity(**copy), Some(EntityType::Insert(_)))
+        }).collect();
+        assert!(missing.is_empty(), "{way}: only in source: INSERT {missing:X?}");
+    }
+}
+
+#[test]
+fn a_drawing_with_nothing_to_rebuild_is_written_the_same_both_ways() {
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    doc.add_entity(EntityType::Circle(Circle::new())).unwrap();
+    let source = write(&doc);
+    assert_eq!(RawDrawing::read(&source).inventory(), RawDrawing::read(&rewrite_ordinary(&source)).inventory());
+    assert!(rewrite_stored(&source) == rewrite_ordinary(&source), "the two written files differ");
+}
+
+#[test]
+fn a_stored_drawing_can_be_written_in_another_format() {
+    let mut document = read_as_stored(BLOCK_2007, ReadMode::Ordinary).expect("read AC1021 drawing");
+    document.version = DxfVersion::AC1032;
+    assert_eq!(&write(&document)[..6], b"AC1032");
+}
+
+#[test]
+fn a_part_of_zeros_stored_with_no_page_is_read() {
+    let mut reader = DwgReader::from_stream(Cursor::new(COLUMNS_2004));
+    let info = reader.read_file_header().unwrap();
+    let template = info.section_descriptors.iter().find(|s| s.name == "AcDb:Template").unwrap();
+    assert_eq!(template.compressed_size, 4);
+    assert!(template.pages.is_empty());
+    assert_eq!(&rewrite_stored(COLUMNS_2004)[..6], b"AC1018");
+}
+
+#[test]
+fn a_part_marked_as_encrypted_that_the_reader_does_not_need_is_no_refusal() {
+    // A file that the library writes, with that one mark set in its list.
+    let mut source = small_paged_source(DxfVersion::AC1018);
+    let mut map = ac18_map(&source);
+    let entry = ac18_entries(&map).into_iter().find(|(_, entry)| entry.part.name == "AcDb:AppInfo").unwrap().0;
+    assert_eq!(number_at(&map, entry + 28, 4), 0);
+    map[entry + 28] = 1;
+    set_ac18_map(&mut source, &map);
+    let mut reader = DwgReader::from_stream(Cursor::new(&source));
+    let info = reader.read_file_header().unwrap();
+    let app_info = info.section_descriptors.iter().find(|s| s.name == "AcDb:AppInfo").unwrap();
+    assert_ne!(app_info.encrypted, 0);
+    reader.get_section_buffer("AcDb:AppInfo", &info).expect_err("the marked part cannot be taken out");
+    read_as_stored(&source, ReadMode::Ordinary).expect("encrypted AppInfo is not needed to read");
+}
+
+#[test]
+fn a_drawing_whose_format_lacks_a_part_is_read() {
+    for (version, absent) in [(DxfVersion::AC1014, AUX_HEADER), (DxfVersion::AC1015, SUMMARY)] {
+        let source = write(&CadDocument::with_version(version));
+        assert!(section_bytes(&source, absent).is_err(), "{version:?} has no {absent}");
+        read_as_stored(&source, ReadMode::Ordinary)
+            .unwrap_or_else(|error| panic!("{version:?} without {absent}: {error}"));
+    }
+}
+
+fn check_missing_default(
+    kind: &str,
+    name: &str,
+    remove: impl Fn(&mut CadDocument),
+    held: impl Fn(&CadDocument) -> bool,
+) {
+    for version in [DxfVersion::AC1015, DxfVersion::AC1032] {
+        let mut drawing = CadDocument::with_version(version);
+        remove(&mut drawing);
+        let source = write(&drawing);
+        let original = RawDrawing::read(&source).named_records(kind, name);
+        assert!(original.is_empty(), "{version:?} source already contains {kind} {name}: {original:X?}");
+        let ordinary = RawDrawing::read(&rewrite_ordinary(&source)).named_records(kind, name);
+        assert!(!ordinary.is_empty(), "{version:?}: an ordinary rewrite adds {kind} {name}");
+        check_index_is_kept(&source);
+        let document = read_as_stored(&source, ReadMode::Ordinary).unwrap();
+        assert!(!held(&document), "{version:?}: the document holds {kind} {name}, which the file does not");
+    }
+}
+
+macro_rules! missing_default {
+    ($test:ident, $table:ident, $kind:literal, $name:literal) => {
+        #[test]
+        fn $test() {
+            check_missing_default(
+                $kind,
+                $name,
+                |doc| assert!(doc.$table.remove($name).is_some()),
+                |doc| doc.$table.contains($name),
+            );
+        }
+    };
+}
+
+missing_default!(missing_standard_dimstyle_stays_missing, dim_styles, "DIMSTYLE", "Standard");
+missing_default!(missing_standard_text_style_stays_missing, text_styles, "STYLE", "Standard");
+missing_default!(missing_bylayer_stays_missing, line_types, "LTYPE", "ByLayer");
+missing_default!(missing_byblock_stays_missing, line_types, "LTYPE", "ByBlock");
+missing_default!(missing_continuous_stays_missing, line_types, "LTYPE", "Continuous");
+missing_default!(missing_acad_stays_missing, app_ids, "APPID", "ACAD");
+missing_default!(missing_active_viewport_stays_missing, vports, "VPORT", "*Active");
+missing_default!(missing_layer_zero_stays_missing, layers, "LAYER", "0");
+
+#[test]
+fn a_drawing_that_lacks_a_default_record_is_read() {
+    let mut drawing = CadDocument::with_version(DxfVersion::AC1032);
+    drawing.dim_styles.remove("Standard").unwrap();
+    let source = write(&drawing);
+    assert!(RawDrawing::read(&source).named_records("DIMSTYLE", "Standard").is_empty());
+    read_as_stored(&source, ReadMode::Ordinary).expect("a missing Standard dimension style does not make a file unreadable");
+}
+
+/// The handle that the reader gives its own `Standard` belongs to a block
+/// here. Only the reader's record and the file's are at odds, not two records
+/// of the file, so the drawing is read.
+#[test]
+fn a_block_at_the_handle_of_a_default_style_is_read_and_kept() {
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    let handle = doc.dim_styles.remove("Standard").unwrap().handle;
+    let mut block = BlockRecord::new("Taker");
+    block.handle = handle;
+    block.block_entity_handle = doc.allocate_handle();
+    block.block_end_handle = doc.allocate_handle();
+    doc.block_records.add(block).unwrap();
+    let source = write(&doc);
+    assert_eq!(RawDrawing::read(&source).inventory()[&handle.value()], "BLOCK_RECORD");
+    let default = CadDocument::with_version(DxfVersion::AC1032).dim_styles.get("Standard").unwrap().handle;
+    assert_eq!(default, handle, "the reader's own style starts at this handle");
+    assert_ordinary_rewrite_differs(&source);
+    check_index_is_kept(&source);
+}
+
+/// Two spellings of one name: a table takes names without regard to case.
+const ONE_NAME: [[&str; 2]; 2] = [["Shared", "Shared"], ["Shared", "SHARED"]];
+
+/// Two records of one table with one name, each at its own handle.
+macro_rules! same_name {
+    ($test:ident, $table:ident, $record:ty, $kind:literal) => {
+        #[test]
+        fn $test() {
+            for (version, names) in [DxfVersion::AC1015, DxfVersion::AC1032].into_iter()
+                .flat_map(|version| ONE_NAME.map(|names| (version, names)))
+            {
+                let mut doc = CadDocument::with_version(version);
+                let handles = names.map(|name| {
+                    let mut record = <$record>::new(name);
+                    record.handle = doc.allocate_handle();
+                    let handle = record.handle.value();
+                    doc.$table.add_allow_duplicate(record);
+                    handle
+                });
+                let source = write(&doc);
+                let named = |bytes: &[u8]| {
+                    RawDrawing::read(bytes).named_records($kind, "Shared").into_keys().collect::<Vec<_>>()
+                };
+                assert_eq!(named(&source), handles, "{version:?} {names:?}: the source holds both");
+                assert_eq!(named(&rewrite_ordinary(&source)), [handles[1]], "{version:?} {names:?}: the earlier is dropped");
+                check_index_is_kept(&source);
+            }
+        }
+    };
+}
+
+same_name!(two_linetypes_of_one_name_are_kept, line_types, LineType, "LTYPE");
+same_name!(two_dimension_styles_of_one_name_are_kept, dim_styles, DimStyle, "DIMSTYLE");
+same_name!(two_applications_of_one_name_are_kept, app_ids, AppId, "APPID");
+same_name!(two_views_of_one_name_are_kept, views, View, "VIEW");
+same_name!(two_coordinate_systems_of_one_name_are_kept, ucss, Ucs, "UCS");
+
+#[test]
+fn two_text_styles_of_one_name_are_kept_each_with_its_font() {
+    ONE_NAME.into_iter().for_each(check_two_text_styles);
+}
+
+fn check_two_text_styles(names: [&str; 2]) {
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    let handles = [(names[0], "first.shx"), (names[1], "second.shx")].map(|(name, font)| {
+        let mut style = TextStyle::new(name);
+        style.font_file = font.into();
+        style.handle = doc.allocate_handle();
+        let handle = style.handle.value();
+        doc.text_styles.add_allow_duplicate(style);
+        handle
+    });
+    let source = write(&doc);
+    let original = RawDrawing::read(&source);
+    let named = |raw: &RawDrawing| raw.named_records("STYLE", "Shared");
+    assert_eq!(named(&original).keys().copied().collect::<Vec<_>>(), handles);
+    let fonts = |raw: &RawDrawing| {
+        handles.map(|h| {
+            let (code, mut record) = raw.record(h);
+            raw.objects.read_common_non_entity_data(&mut record, code);
+            read_text_style(&mut record, raw.dwg_version()).font_file
+        })
+    };
+    assert_eq!(fonts(&original), ["first.shx", "second.shx"]);
+    let ordinary = RawDrawing::read(&rewrite_ordinary(&source));
+    assert_eq!(named(&ordinary).keys().copied().collect::<Vec<_>>(), [handles[1]]);
+    check_index_is_kept(&source);
+    assert_eq!(fonts(&RawDrawing::read(&rewrite_stored(&source))), ["first.shx", "second.shx"]);
+}
+
+#[test]
+fn a_missing_model_layout_is_not_made() {
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    let model = doc.block_records.iter_mut().find(|record| record.is_model_space()).unwrap();
+    let model_handle = model.handle.value();
+    let layout = std::mem::replace(&mut model.layout, Handle::NULL);
+    doc.objects.remove(&layout).expect("Model layout");
+    let ObjectType::Dictionary(dictionary) = doc.objects.get_mut(&doc.header.acad_layout_dict_handle).unwrap() else {
+        panic!("expected layout dictionary")
+    };
+    dictionary.entries.retain(|(_, h)| *h != layout);
+    let source = write(&doc);
+    let model_layouts = |bytes: &[u8]| {
+        let raw = RawDrawing::read(bytes);
+        raw.inventory().into_iter().filter(|(handle, kind)| {
+            if !kind.split('/').next().unwrap().eq_ignore_ascii_case("LAYOUT") {
+                return false;
+            }
+            let (code, mut reader) = raw.record(*handle);
+            raw.objects.read_common_non_entity_data(&mut reader, code);
+            read_layout(&mut reader, raw.dwg_version()).block_record_handle == model_handle
+        }).collect::<Inventory>()
+    };
+    let original = model_layouts(&source);
+    assert!(original.is_empty(), "source names model space: {original:X?}");
+    assert!(!model_layouts(&rewrite_ordinary(&source)).is_empty());
+    let back = model_layouts(&rewrite_stored(&source));
+    assert!(original == back, "Model layout: {}", difference(&original, &back));
+    check_index_is_kept(&source);
+}
+
+/// A root without `ACAD_LAYOUT` beside a dictionary of layouts, as the
+/// library writes one in the formats before AC1015.
+fn check_acad_layout_root_entry(version: DxfVersion) {
+    let source = &write(&CadDocument::with_version(version));
+    let root = header_root(source);
+    let original = RawDrawing::read(source).dictionary(root);
+    assert!(!original.contains_key("ACAD_LAYOUT"), "source root {root:X}: {original:X?}");
+    let ordinary = RawDrawing::read(&rewrite_ordinary(source)).dictionary(root);
+    assert!(ordinary.contains_key("ACAD_LAYOUT"), "ordinary rewrite root {root:X}: {ordinary:X?}");
+    let written = RawDrawing::read(&rewrite_stored(source)).dictionary(root);
+    assert!(!written.contains_key("ACAD_LAYOUT"), "root {root:X} DICTIONARY: only in written file: ACAD_LAYOUT -> {:X?}", written.get("ACAD_LAYOUT"));
+    assert_eq!(written, original, "root {root:X}");
+    check_index_is_kept(source);
+}
+
+#[test]
+fn a_root_without_layouts_in_ac1012_keeps_its_entries() {
+    check_acad_layout_root_entry(DxfVersion::AC1012);
+}
+
+#[test]
+fn a_root_without_layouts_in_ac1014_keeps_its_entries() {
+    check_acad_layout_root_entry(DxfVersion::AC1014);
+}
+
+/// Two drawings of the oldest formats that are read this way. Their roots
+/// hold `ACAD_LAYOUT`, so the reader has nothing to add to them.
+#[test]
+fn drawings_of_ac1012_and_ac1014_that_lack_nothing_are_kept() {
+    for source in [
+        &include_bytes!("fixtures/proxy_r13_r14/oda_r13.dwg")[..],
+        include_bytes!("fixtures/proxy_r13_r14/oda_r14.dwg"),
+    ] {
+        assert!(RawDrawing::read(source).dictionary(header_root(source)).contains_key("ACAD_LAYOUT"));
+        check_index_is_kept(source);
+    }
+}
+
+#[test]
+fn a_missing_link_from_a_block_to_its_layout_is_not_filled() {
+    for version in [DxfVersion::AC1015, DxfVersion::AC1032] {
+        let mut doc = CadDocument::with_version(version);
+        let model = doc.block_records.iter_mut().find(|record| record.is_model_space()).unwrap();
+        let handle = model.handle.value();
+        let layout = std::mem::replace(&mut model.layout, Handle::NULL).value();
+        let source = write(&doc);
+        let backlink = |bytes: &[u8]| {
+            let raw = RawDrawing::read(bytes);
+            let (code, mut reader) = raw.record(handle);
+            assert_eq!(fixed_type_name(code), Some("BLOCK_RECORD"));
+            raw.objects.read_common_non_entity_data(&mut reader, code);
+            read_block_header(&mut reader, raw.dwg_version()).layout_handle
+        };
+        assert_eq!(backlink(&source), Some(0), "{version:?} source BLOCK_RECORD {handle:X}");
+        assert_eq!(backlink(&rewrite_ordinary(&source)), Some(layout), "{version:?}");
+        for (save, bytes) in saves_of(&source) {
+            assert_eq!(
+                backlink(&bytes), Some(0),
+                "{version:?} {save}, BLOCK_RECORD {handle:X}: only in written file: link to LAYOUT {layout:X}"
+            );
+        }
+        // The layout itself, and all else, is still there.
+        check_index_is_kept(&source);
+    }
+}
+
+#[test]
+fn a_hatch_of_release_14_keeps_its_insert_and_block() {
+    for version in [DxfVersion::AC1018, DxfVersion::AC1032] {
+        check_r14_hatch(version);
+    }
+}
+
+fn check_r14_hatch(version: DxfVersion) {
+    use XDataValue::{Integer16 as S, Integer32 as N, Point3D as P, Real as R};
+    let mut doc = CadDocument::with_version(version);
+    let mut block = BlockRecord::new("*X1");
+    block.handle = doc.allocate_handle();
+    block.block_entity_handle = doc.allocate_handle();
+    block.block_end_handle = doc.allocate_handle();
+    let block_handle = block.handle.value();
+    doc.block_records.add(block).unwrap();
+    let boundary = doc.add_entity(EntityType::Circle(Circle::new())).unwrap();
+    let mut insert = Insert::new("*X1", Vector3::ZERO);
+    let mut definition = ExtendedDataRecord::new("ACAD");
+    definition.values = vec![
+        XDataValue::String("R14_HATCH_DATA".into()), P(Vector3::UNIT_X), P(Vector3::UNIT_Y),
+        P(Vector3::UNIT_Z), R(0.), P(Vector3::UNIT_Z), XDataValue::String("SOLID".into()),
+        S(1), S(1), N(1), N(1), N(1), S(2), R(0.), R(0.), R(1.), R(0.), R(std::f64::consts::TAU),
+        S(1), N(1), XDataValue::Handle(boundary), S(0), S(1), N(0),
+    ];
+    insert.common.extended_data.upsert_record(definition);
+    let reference = doc.add_entity(EntityType::Insert(insert)).unwrap().value();
+    let source = write(&doc);
+    let raw = RawDrawing::read(&source);
+    let original = raw.inventory();
+    assert_eq!(original[&reference], "INSERT");
+    assert_eq!(original[&block_handle], "BLOCK_RECORD");
+    let (code, mut record) = raw.record(reference);
+    let common = raw.objects.read_common_entity_data(&mut record, code);
+    assert!(!common.common.eed_raw.is_empty(), "source reference holds the hatch definition");
+    let ordinary = RawDrawing::read(&rewrite_ordinary(&source)).inventory();
+    assert_eq!(ordinary[&reference], "HATCH", "source hatch definition is recognized");
+    assert!(!ordinary.contains_key(&block_handle));
+    check_index_is_kept(&source);
+}
+
+#[derive(Debug, PartialEq)]
+struct StoredHatch {
+    layer: u64,
+    scale_info: Vec<XRecordEntry>,
+    name: String,
+    angle: f64,
+    scale: f64,
+    lines: Vec<(f64, Vector2, Vector2, Vec<f64>)>,
+}
+
+fn stored_hatch(raw: &RawDrawing, handle: u64) -> Option<StoredHatch> {
+    let (code, mut reader) = raw.record(handle);
+    if fixed_type_name(code) != Some("HATCH") {
+        return None;
+    }
+    let layer = raw.objects.read_common_entity_data(&mut reader, code).layer_handle;
+    let (code, mut layer_reader) = raw.record(layer);
+    let dictionary = raw.objects.read_common_non_entity_data(&mut layer_reader, code).xdictionary_handle?;
+    let info = raw.dictionary(dictionary).get("ASDK_XREC_ANNO_SCALE_INFO").copied()?;
+    let hatch = read_hatch(&mut reader, raw.dwg_version());
+    Some(StoredHatch {
+        layer, scale_info: raw.xrecord(info), name: hatch.pattern_name, angle: hatch.pattern_angle,
+        scale: hatch.pattern_scale, lines: hatch.pattern_lines.into_iter()
+            .map(|line| (line.angle, line.base_point, line.offset, line.dashes)).collect(),
+    })
+}
+
+fn stored_freezes(raw: &RawDrawing, inventory: &Inventory) -> BTreeMap<u64, Vec<u64>> {
+    inventory.iter().filter(|(_, kind)| *kind == "VIEWPORT").map(|(&handle, _)| {
+        let (code, mut reader) = raw.record(handle);
+        raw.objects.read_common_entity_data(&mut reader, code);
+        let viewport = read_viewport(&mut reader, raw.dwg_version(), raw.version);
+        let layers = (0..viewport.frozen_layer_count).map(|_| reader.read_handle()).collect();
+        (handle, layers)
+    }).collect()
+}
+
+#[test]
+fn copies_of_a_hatch_for_model_space_and_for_one_viewport_keep_what_they_hold() {
+    let raw = RawDrawing::read(MIXED);
+    let original = raw.inventory();
+    let handles = [0x423, 0x439];
+    let expected = handles.map(|h| stored_hatch(&raw, h).unwrap());
+    assert_eq!(expected[0].name, "ANSI31");
+    assert_eq!(expected[1].name, "ANSI31");
+    assert_ne!(expected[0].layer, expected[1].layer);
+    assert_ne!(expected[0].lines, expected[1].lines);
+    for (hatch, view) in expected.iter().zip([-2, 1]) {
+        assert_eq!(hatch.scale_info, [
+            XRecordEntry::int16(70, 1),
+            XRecordEntry::handle(340, Handle::new(0x1c7)),
+            XRecordEntry::handle(340, Handle::new(0x2d7)),
+            XRecordEntry::int16(70, view),
+        ]);
+    }
+    let freezes = stored_freezes(&raw, &original);
+    assert!(freezes.values().any(|layers| expected.iter().any(|copy| layers.contains(&copy.layer))));
+    let ordinary = RawDrawing::read(&rewrite_ordinary(MIXED)).inventory();
+    assert!(handles.iter().all(|h| ordinary.get(h).is_none_or(|k| k != "HATCH")));
+
+    let back = RawDrawing::read(&rewrite_stored(MIXED));
+    let written = back.inventory();
+    assert!(original == written, "{}", difference(&original, &written));
+    for (handle, expected) in handles.into_iter().zip(expected) {
+        assert_eq!(stored_hatch(&back, handle), Some(expected), "HATCH {handle:X}: pattern or scale layer");
+    }
+    assert_eq!(stored_freezes(&back, &written), freezes, "VIEWPORT frozen layer handles");
+}
+
+const SCALE_INFO: &str = "ASDK_XREC_ANNO_SCALE_INFO";
+const RECOMPOSE: &str = "ACDB_RECOMPOSE_DATA";
+const DECOMPOSITION: &str = "AcadAnnotativeDecomposition";
+
+/// A block reference with an attribute, stored as one copy for each of two
+/// scales: the marked reference, its unnamed block with the copies, each
+/// copy on a layer of its own with the record of its scale, and the list in
+/// the root dictionary. The second copy's attribute has another text at
+/// another place.
+struct Decomposed {
+    bytes: Vec<u8>,
+    target: u64,
+    wrapper: u64,
+    wrapper_block: u64,
+    list: u64,
+    copies: Vec<DecomposedCopy>,
+}
+
+struct DecomposedCopy {
+    insert: u64,
+    attribute: u64,
+    layer: u64,
+    scale_record: u64,
+    scale_entries: Vec<XRecordEntry>,
+    text: String,
+    point: Vector3,
+}
+
+fn decomposed_block(version: DxfVersion) -> Decomposed {
+    let mut doc = CadDocument::with_version(version);
+    let mut app = AppId::new(DECOMPOSITION);
+    app.handle = doc.allocate_handle();
+    doc.app_ids.add(app).unwrap();
+    let mut add_block = |name| {
+        let mut record = BlockRecord::new(name);
+        record.handle = doc.allocate_handle();
+        record.block_entity_handle = doc.allocate_handle();
+        record.block_end_handle = doc.allocate_handle();
+        let handle = record.handle;
+        doc.block_records.add(record).unwrap();
+        handle
+    };
+    let target = add_block("Tagged");
+    let wrapper_block = add_block("*U1");
+    let base_layer = doc.layers.get("0").unwrap().handle;
+    let mut copies = Vec::new();
+    for (name, units, text, point) in [
+        ("0 @ 2", 2.0, "first copy", Vector3::new(1.0, 2.0, 0.0)),
+        ("0 @ 5", 5.0, "second copy", Vector3::new(9.0, 6.0, 0.0)),
+    ] {
+        let mut scale = Scale::new(name, 1.0, units);
+        scale.handle = doc.allocate_handle();
+        let scale_handle = scale.handle;
+        doc.objects.insert(scale_handle, ObjectType::Scale(scale));
+        let mut layer = Layer::new(name);
+        layer.handle = doc.allocate_handle();
+        let layer_handle = layer.handle;
+        doc.layers.add(layer).unwrap();
+        // Without this mark the reader takes the layer's name for an override of layer 0.
+        let mut mark = ExtendedDataRecord::new(DECOMPOSITION);
+        mark.values.push(XDataValue::Integer16(1));
+        doc.set_object_xdata_record(layer_handle, mark);
+        let scale_record = doc.ensure_xrecord(layer_handle, SCALE_INFO);
+        let scale_entries = vec![
+            XRecordEntry::int16(70, 1),
+            XRecordEntry::handle(340, scale_handle),
+            XRecordEntry::handle(340, base_layer),
+            XRecordEntry::int16(70, -1),
+        ];
+        let record = doc.xrecord_mut(layer_handle, SCALE_INFO).unwrap();
+        record.entries = scale_entries.clone();
+        record.synchronize_object_references();
+
+        let mut copy = Insert::new("Tagged", Vector3::ZERO);
+        copy.common.owner_handle = wrapper_block;
+        copy.common.layer = name.into();
+        let mut attribute = AttributeEntity::simple("TAG", text);
+        attribute.common.handle = doc.allocate_handle();
+        attribute.insertion_point = point;
+        let attr = attribute.common.handle;
+        copy.attributes.push(attribute);
+        let insert = doc.add_entity(EntityType::Insert(copy)).unwrap();
+        copies.push(DecomposedCopy {
+            insert: insert.value(),
+            attribute: attr.value(),
+            layer: layer_handle.value(),
+            scale_record: scale_record.value(),
+            scale_entries,
+            text: text.into(),
+            point,
+        });
+    }
+    let mut wrapper = Insert::new("*U1", Vector3::ZERO);
+    let mut marker = ExtendedDataRecord::new(DECOMPOSITION);
+    marker.values.push(XDataValue::Integer16(1));
+    wrapper.common.extended_data.upsert_record(marker);
+    let wrapper = doc.add_entity(EntityType::Insert(wrapper)).unwrap().value();
+    let mut list = XRecord::named(RECOMPOSE);
+    list.handle = doc.allocate_handle();
+    list.owner = doc.header.named_objects_dict_handle;
+    list.entries = vec![XRecordEntry::int32(90, 1), XRecordEntry::handle(330, Handle::new(wrapper))];
+    list.synchronize_object_references();
+    let list_handle = list.handle;
+    doc.objects.insert(list_handle, ObjectType::XRecord(list));
+    doc.named_objects_dictionary_mut().unwrap().add_entry(RECOMPOSE, list_handle);
+    Decomposed {
+        bytes: write(&doc),
+        target: target.value(),
+        wrapper,
+        wrapper_block: wrapper_block.value(),
+        list: list_handle.value(),
+        copies,
+    }
+}
+
+impl Decomposed {
+    /// The records of `bytes`, not the library's document, hold this object.
+    fn assert_held_by(&self, bytes: &[u8]) {
+        let raw = &RawDrawing::read(bytes);
+        let (wrapper, wrapper_block) = (self.wrapper, self.wrapper_block);
+        let (code, mut frame) = raw.record(wrapper);
+        assert_eq!(fixed_type_name(code), Some("INSERT"), "{wrapper:X}");
+        let common = raw.objects.read_common_entity_data(&mut frame, code);
+        assert!(!common.common.eed_raw.is_empty(), "wrapper {wrapper:X} is marked");
+        assert_eq!(read_insert(&mut frame, raw.dwg_version()).block_handle, wrapper_block);
+        let (code, mut frame) = raw.record(wrapper_block);
+        raw.objects.read_common_non_entity_data(&mut frame, code);
+        let block = read_block_header(&mut frame, raw.dwg_version());
+        if raw.version >= DxfVersion::AC1018 {
+            assert_eq!(block.entity_handles, self.copies.iter().map(|copy| copy.insert).collect::<Vec<_>>());
+        }
+        for copy in &self.copies {
+            let DecomposedCopy { insert, attribute: attr, layer, scale_record, scale_entries: entries, text, point } = copy;
+            let (code, mut frame) = raw.record(*insert);
+            assert_eq!(fixed_type_name(code), Some("INSERT"), "{insert:X}");
+            let common = raw.objects.read_common_entity_data(&mut frame, code);
+            assert_eq!(common.layer_handle, *layer, "INSERT {insert:X}");
+            let copy = read_insert(&mut frame, raw.dwg_version());
+            assert_eq!(copy.block_handle, self.target);
+            assert!(copy.has_attribs);
+            let (code, mut frame) = raw.record(*layer);
+            let dictionary = raw.objects.read_common_non_entity_data(&mut frame, code).xdictionary_handle.unwrap();
+            assert_eq!(raw.dictionary(dictionary)[SCALE_INFO], *scale_record);
+            assert_eq!(&raw.xrecord(*scale_record), entries);
+
+            let (code, mut frame) = raw.record(*attr);
+            assert_eq!(fixed_type_name(code), Some("ATTRIB"), "{attr:X}");
+            let common = raw.objects.read_common_entity_data(&mut frame, code);
+            assert_eq!(common.owner_handle, *insert, "ATTRIB {attr:X}");
+            let attribute = read_attribute_entity(&mut frame, raw.dwg_version(), raw.version);
+            assert_eq!(attribute.tag, "TAG", "ATTRIB {attr:X}");
+            assert_eq!(attribute.text_data.value, *text, "ATTRIB {attr:X}");
+            assert_eq!(attribute.text_data.insertion_point, *point, "ATTRIB {attr:X}");
+        }
+        assert_eq!(raw.dictionary(header_root(bytes))[RECOMPOSE], self.list);
+        let listed = raw.xrecord(self.list).iter().filter(|entry| entry.code == 330)
+            .filter_map(|entry| entry.value.as_handle()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(listed, [Handle::new(wrapper)].into_iter().collect(), "list of what to rebuild");
+    }
+}
+
+/// The formats before and from AC1021 on write a block's records by paths of
+/// their own, and AC1015 names no list of a block's entities.
+#[test]
+fn copies_of_a_block_keep_each_its_own_attribute() {
+    for version in [DxfVersion::AC1015, DxfVersion::AC1018, DxfVersion::AC1021, DxfVersion::AC1027] {
+        let source = decomposed_block(version);
+        source.assert_held_by(&source.bytes);
+        let ordinary = RawDrawing::read(&rewrite_ordinary(&source.bytes)).inventory();
+        assert!(!ordinary.contains_key(&source.wrapper_block), "{version:?}: an ordinary read rebuilds the object");
+        check_index_is_kept(&source.bytes);
+        source.assert_held_by(&rewrite_stored(&source.bytes));
+    }
+}
+
+/// What a caller changes in one copy is written as he set it, and every
+/// other record stays where it was.
+#[test]
+fn a_change_to_one_copy_is_written_beside_the_stored_ones() {
+    let mut source = decomposed_block(DxfVersion::AC1021);
+    let original = RawDrawing::read(&source.bytes).inventory();
+    let mut doc = read_as_stored(&source.bytes, ReadMode::Ordinary).unwrap();
+    let copy = &mut source.copies[1];
+    if let Some(EntityType::Insert(insert)) = doc.get_entity_mut(Handle::new(copy.insert)) {
+        insert.attributes[0].value = "changed by the caller".into();
+        copy.text = "changed by the caller".into();
+    }
+    let written = write(&doc);
+    let after = RawDrawing::read(&written).inventory();
+    assert!(original == after, "{}", difference(&original, &after));
+    assert_eq!(copy.text, "changed by the caller", "the second copy is in the document");
+    source.assert_held_by(&written);
+}
+
+const HEADER: &str = "AcDb:Header";
+const AUX_HEADER: &str = "AcDb:AuxHeader";
+const SUMMARY: &str = "AcDb:SummaryInfo";
+
+fn section_bytes(file: &[u8], name: &str) -> Result<Vec<u8>, DxfError> {
+    let mut reader = DwgReader::from_stream(Cursor::new(file));
+    let info = reader.read_file_header().expect("file header remains readable");
+    reader.get_section_buffer(name, &info)
+}
+
+fn ac18_page(file: &[u8], name: &str) -> (usize, usize, i32, bool) {
+    let mut reader = DwgReader::from_stream(Cursor::new(file));
+    let info = reader.read_file_header().unwrap();
+    assert!(info.is_ac18_format);
+    let section = info.section_descriptors.iter().find(|s| s.name == name).unwrap();
+    assert_eq!(section.encrypted, 0);
+    let [page] = section.pages.as_slice() else { panic!("{name} needs exactly one page") };
+    let number = i32::try_from(page.page_number).unwrap();
+    let (offset, size) = info.page_records[&number];
+    (offset as usize, size as usize, number, section.encoding == 2)
+}
+
+fn set_ac18_payload(file: &mut [u8], offset: usize, payload: &[u8]) {
+    use acadrust::io::dwg::checksum::{adler32_checksum, apply_mask};
+    let (prefix, data) = file.split_at_mut(offset + 32);
+    let header = &mut prefix[offset..];
+    apply_mask(header, offset as u64);
+    header[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    let checksum = adler32_checksum(0, payload);
+    header[24..28].fill(0);
+    header[28..32].copy_from_slice(&checksum.to_le_bytes());
+    let checksum = adler32_checksum(checksum, header);
+    header[24..28].copy_from_slice(&checksum.to_le_bytes());
+    apply_mask(header, offset as u64);
+    data[..payload.len()].copy_from_slice(payload);
+}
+
+fn put_ac18_section_prefix(file: &mut [u8], name: &str, prefix: &[u8]) -> (usize, usize, i32) {
+    use acadrust::io::dwg::compression::DwgLZ77AC18Compressor;
+    let (offset, size, number, compressed) = ac18_page(file, name);
+    let packed;
+    let payload = if compressed && !prefix.is_empty() {
+        packed = DwgLZ77AC18Compressor::new().compress(prefix, 0, prefix.len());
+        &packed
+    } else {
+        prefix
+    };
+    assert!(32 + payload.len() <= size, "{name}: encoded data must fit original page");
+    set_ac18_payload(file, offset, payload);
+    (offset, payload.len(), number)
+}
+
+fn small_paged_source(version: DxfVersion) -> Vec<u8> {
+    let mut doc = CadDocument::with_version(version);
+    // Short enough for one page of this part in every format.
+    doc.summary_info.title = "Title".into();
+    doc.summary_info.comments = "Whole".into();
+    doc.add_entity(EntityType::Circle(Circle::new())).unwrap();
+    write(&doc)
+}
+
+fn assert_unavailable_section_refused(name: &str) {
+    let mut source = small_paged_source(DxfVersion::AC1032);
+    assert!(!section_bytes(&source, name).unwrap().is_empty());
+    let info = DwgReader::from_stream(Cursor::new(&source)).read_file_header().unwrap();
+    let section = info.section_descriptors.iter().find(|s| s.name == name).unwrap();
+    for page in &section.pages {
+        let (offset, _) = info.page_records[&i32::try_from(page.page_number).unwrap()];
+        set_ac18_payload(&mut source, offset as usize, &[]);
+    }
+    assert!(section_bytes(&source, name).is_err(), "source {name} must not extract");
+    for other in [CLASSES, HEADER, HANDLES, OBJECTS].into_iter().filter(|&other| other != name) {
+        assert!(!section_bytes(&source, other).unwrap().is_empty(), "source must still supply {other}");
+    }
+    read_ordinary(&source);
+    assert_refused(&source, ReadMode::Ordinary, "cannot extract required section", &[name]);
+}
+
+#[test]
+fn missing_classes_section_is_refused() { assert_unavailable_section_refused(CLASSES); }
+
+#[test]
+fn missing_header_section_is_refused() { assert_unavailable_section_refused(HEADER); }
+
+#[test]
+fn missing_index_section_is_refused() { assert_unavailable_section_refused(HANDLES); }
+
+#[test]
+fn missing_objects_section_is_refused() { assert_unavailable_section_refused(OBJECTS); }
+
+const HEADER_LIST_AND_INDEX: [&str; 3] = [HEADER, CLASSES, HANDLES];
+
+/// `bytes` in the place of a part that a file has. AC1015 stores a part of
+/// another length anew at the end of the file; the other containers are put
+/// together anew.
+fn set_part(file: &mut Vec<u8>, name: &str, bytes: &[u8]) {
+    let version = DxfVersion::parse(std::str::from_utf8(&file[..6]).unwrap()).unwrap();
+    if version != DxfVersion::AC1015 {
+        *file = repack(file, version, &[], Some((name, bytes)));
+        assert!(section_bytes(file, name).unwrap() == bytes, "{version:?} {name}");
+        return;
+    }
+    if name == OBJECTS {
+        let base = RawDrawing::read(file).base as usize;
+        file[base..base + bytes.len()].copy_from_slice(bytes);
+        return;
+    }
+    let part = HEADER_LIST_AND_INDEX.iter().position(|part| *part == name).unwrap();
+    let start = file.len();
+    file.extend_from_slice(bytes);
+    set_locator(file, part as u8, start, bytes.len());
+}
+
+/// One format of each container: AC1015, AC1021 and the one of AC1018.
+const CONTAINERS: [DxfVersion; 3] = [DxfVersion::AC1015, DxfVersion::AC1021, DxfVersion::AC1032];
+
+/// Every file is refused by the name of the part that is at fault, with or
+/// without the beginning that all names share.
+fn assert_all_refused(damaged: Vec<(String, &str, Vec<u8>)>) {
+    let wrong: Vec<_> = damaged.iter().filter_map(|(cause, name, source)| {
+        match refusal(source, ReadMode::Ordinary, cause) {
+            Ok(error) if says(&error, &[name.trim_start_matches("AcDb:")]) => None,
+            Ok(error) => Some(format!("{cause}: the error does not name {name}: {error}")),
+            Err(wrong) => Some(wrong),
+        }
+    }).collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The part comes out of the file whole, and its bytes do not decode.
+fn undecodable(name: &str, spoil: impl Fn(&mut [u8])) -> Vec<(String, &str, Vec<u8>)> {
+    CONTAINERS.map(|version| {
+        let mut source = small_paged_source(version);
+        let mut bytes = section_bytes(&source, name).unwrap();
+        spoil(&mut bytes);
+        set_part(&mut source, name, &bytes);
+        assert!(section_bytes(&source, name).unwrap() == bytes);
+        (format!("{version:?}, {name} that does not decode"), name, source)
+    }).into()
+}
+
+#[test]
+fn classes_that_do_not_decode_are_refused() {
+    let damaged = undecodable(CLASSES, |classes| classes[0] ^= 1);
+    for (cause, _, source) in &damaged {
+        let version = DxfVersion::parse(std::str::from_utf8(&source[..6]).unwrap()).unwrap();
+        let classes = section_bytes(source, CLASSES).unwrap();
+        assert!(read_classes_with_encoding(&classes, version, 0, encoding_from_dwg_code_page(30)).is_err(), "{cause}");
+    }
+    assert_all_refused(damaged);
+}
+
+#[test]
+fn an_index_that_does_not_decode_is_refused() {
+    let damaged = undecodable(HANDLES, |index| index[2..14].fill(0xff));
+    for (cause, _, source) in &damaged {
+        assert!(index_pairs(&section_bytes(source, HANDLES).unwrap()).is_none(), "{cause}");
+        assert_eq!(read_ordinary(source).entities().count(), 0, "{cause}: the ordinary read finds no record");
+    }
+    assert_all_refused(damaged);
+}
+
+/// Half of the part is at the end of the file, and the head states it whole.
+#[test]
+fn parts_that_run_past_the_end_of_an_ac1015_file_are_refused() {
+    assert_all_refused(HEADER_LIST_AND_INDEX.into_iter().enumerate().map(|(part, name)| {
+        let mut source = small_paged_source(DxfVersion::AC1015);
+        let bytes = section_bytes(&source, name).unwrap();
+        let start = source.len();
+        source.extend_from_slice(&bytes[..bytes.len() / 2]);
+        set_locator(&mut source, part as u8, start, bytes.len());
+        assert_eq!(locator(&source, part as u8), (start, bytes.len()));
+        assert!(section_bytes(&source, name).is_err(), "{name} must not extract");
+        (format!("{name} past the end of the file"), name, source)
+    }).collect());
+}
+
+/// Let the pages of a part of an AC1021 file be `page`.
+fn set_ac21_page(file: &mut [u8], part: &str, page: i32) {
+    let mut map = ac21_map(file);
+    let mut at = 0;
+    loop {
+        let (name, place, end) = ac21_entry(&map, at);
+        if name == part {
+            assert!(end > place.end, "{part} has a page");
+            for entry in map[place.end..end].chunks_exact_mut(56) {
+                entry[16..24].copy_from_slice(&i64::from(page).to_le_bytes());
+            }
+            break;
+        }
+        at = end;
+    }
+    set_ac21_map(file, &map);
+}
+
+fn last_ac21_page(file: &[u8]) -> i32 {
+    let info = DwgReader::from_stream(Cursor::new(file)).read_file_header().unwrap();
+    *info.page_records.keys().max().unwrap()
+}
+
+#[test]
+fn parts_whose_page_an_ac1021_file_does_not_have_are_refused() {
+    assert_all_refused([HEADER, CLASSES, HANDLES, OBJECTS].map(|name| {
+        let mut source = small_paged_source(DxfVersion::AC1021);
+        let page = last_ac21_page(&source) + 1;
+        set_ac21_page(&mut source, name, page);
+        assert!(section_bytes(&source, name).is_err(), "{name} must not extract");
+        (format!("{name} on a page that is not there"), name, source)
+    }).into());
+}
+
+#[test]
+fn parts_that_run_past_the_end_of_an_ac1021_file_are_refused() {
+    assert_all_refused([HEADER, CLASSES, HANDLES, OBJECTS].map(|name| {
+        let mut source = small_paged_source(DxfVersion::AC1021);
+        // Two pages more in the list of pages: a gap, then one behind it.
+        let page = last_ac21_page(&source) + 2;
+        let mut pages = ac21_list(&source, Ac21List::Pages);
+        let used = pages.chunks_exact(16).position(|entry| *entry == [0; 16]).unwrap_or(pages.len() / 16);
+        pages.truncate(16 * used);
+        for (size, number) in [(0x100_0000_i64, page - 1), (0x400, page)] {
+            pages.extend(size.to_le_bytes());
+            pages.extend(i64::from(number).to_le_bytes());
+        }
+        set_ac21_list(&mut source, Ac21List::Pages, &pages);
+        assert!(!section_bytes(&source, name).unwrap().is_empty(), "a longer list of pages changes no part");
+        let info = DwgReader::from_stream(Cursor::new(&source)).read_file_header().unwrap();
+        assert!(info.page_records[&page].0 as usize > source.len(), "the page lies past the end of the file");
+        set_ac21_page(&mut source, name, page);
+        (format!("{name} past the end of the file"), name, source)
+    }).into());
+}
+
+#[test]
+fn index_cut_short_is_refused() {
+    assert_all_refused(CONTAINERS.map(|version| {
+        (format!("{version:?}, index cut short"), HANDLES, index_cut_short(version))
+    }).into());
+}
+
+fn index_cut_short(version: DxfVersion) -> Vec<u8> {
+    let mut source = small_paged_source(version);
+    let mut index = section_bytes(&source, HANDLES).unwrap();
+    let original = index_pairs(&index).unwrap();
+    let chunk_len = usize::from(u16::from_be_bytes(index[..2].try_into().unwrap()));
+    let mut chunk = &index[2..chunk_len];
+    for _ in 0..8 {
+        modular_char(&mut chunk, false).unwrap();
+        modular_char(&mut chunk, true).unwrap();
+    }
+    let cut = chunk_len - chunk.len();
+    // A valid first chunk with eight original pairs, followed by a chunk that
+    // states a length of 2049, one byte more than a chunk may have, and then
+    // zeros. The section itself still extracts.
+    index[..2].copy_from_slice(&(cut as u16).to_be_bytes());
+    let crc = acadrust::io::dwg::crc::crc16(acadrust::io::dwg::crc::CRC16_SEED, &index[..cut]);
+    index[cut..cut + 2].copy_from_slice(&crc.to_be_bytes());
+    index[cut + 2..].fill(0);
+    index[cut + 2..cut + 4].copy_from_slice(&2049_u16.to_be_bytes());
+    set_part(&mut source, HANDLES, &index);
+    let damaged = section_bytes(&source, HANDLES).unwrap();
+    assert_eq!(damaged, index);
+    assert_eq!(index_pairs(&[&damaged[..cut + 2], &[0, 2, 0, 0]].concat()).unwrap(), original[..8]);
+    assert!(index_pairs(&damaged).is_none());
+    source
+}
+
+#[test]
+fn a_header_that_does_not_decode_is_refused_as_before() {
+    let mut source = small_paged_source(DxfVersion::AC1032);
+    let mut header = section_bytes(&source, HEADER).unwrap();
+    header[0] ^= 1;
+    put_ac18_section_prefix(&mut source, HEADER, &header);
+    assert_eq!(section_bytes(&source, HEADER).unwrap(), header);
+    assert!(DwgReader::from_stream(Cursor::new(&source)).read().is_err(), "the ordinary read refuses it");
+    assert_refused(&source, ReadMode::Ordinary, "header with a wrong sentinel", &["Header", "sentinel"]);
+}
+
+fn shrink_ac18_page_record(file: &mut Vec<u8>, page_number: i32, size: usize) {
+    use acadrust::io::dwg::{
+        checksum::{adler32_checksum, apply_magic_sequence},
+        crc::crc32,
+        decompressor_ac18::decompress_ac18,
+    };
+    let word = |bytes: &[u8], at| i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let mut inner: [u8; 0x6c] = file[0x80..0xec].try_into().unwrap();
+    apply_magic_sequence(&mut inner);
+    let old_address = u64::from_le_bytes(inner[0x54..0x5c].try_into().unwrap()) as usize + 0x100;
+    let header = &file[old_address..old_address + 20];
+    let payload = &file[old_address + 20..][..word(header, 8) as usize];
+    let mut map = if word(header, 12) == 2 {
+        decompress_ac18(payload, word(header, 4) as usize)
+    } else {
+        payload.to_vec()
+    };
+    let at = map.chunks_exact(8).position(|row| word(row, 0) == page_number).unwrap() * 8;
+    let old_size = word(&map, at + 4);
+    let size = i32::try_from(size).unwrap();
+    assert!(size < old_size);
+    map[at + 4..at + 8].copy_from_slice(&size.to_le_bytes());
+    // Leave all the following pages at their original physical offsets.
+    map.splice(at + 8..at + 8, (-1_i32).to_le_bytes().into_iter().chain((old_size - size).to_le_bytes()));
+
+    let mut replacement = [0_u8; 20];
+    replacement[..4].copy_from_slice(&header[..4]);
+    replacement[4..8].copy_from_slice(&(map.len() as i32).to_le_bytes());
+    replacement[8..12].copy_from_slice(&(map.len() as i32).to_le_bytes());
+    replacement[12..16].copy_from_slice(&1_i32.to_le_bytes());
+    let checksum = adler32_checksum(adler32_checksum(0, &replacement), &map);
+    replacement[16..20].copy_from_slice(&checksum.to_le_bytes());
+    inner[0x54..0x5c].copy_from_slice(&(file.len() as u64 - 0x100).to_le_bytes());
+    inner[0x68..].fill(0);
+    let crc = crc32(&inner);
+    inner[0x68..].copy_from_slice(&crc.to_le_bytes());
+    apply_magic_sequence(&mut inner);
+    file[0x80..0xec].copy_from_slice(&inner);
+    file.extend_from_slice(&replacement);
+    file.extend_from_slice(&map);
+}
+
+#[test]
+fn aux_header_cut_after_every_value_is_refused_in_ac18() {
+    let mut source = small_paged_source(DxfVersion::AC1032);
+    let aux = section_bytes(&source, AUX_HEADER).unwrap();
+    assert_eq!(aux.len(), 129);
+    // The six values end at byte 113 in this format. The page still
+    // advertises a 129-byte section, but its codec supplies only 113.
+    let (offset, packed, _) = put_ac18_section_prefix(&mut source, AUX_HEADER, &aux[..113]);
+    let (_, _, _, compressed) = ac18_page(&source, AUX_HEADER);
+    assert!(compressed);
+    assert_eq!(acadrust::io::dwg::decompressor_ac18::decompress_ac18(&source[offset + 32..][..packed], 129), aux[..113]);
+    assert_eq!(section_bytes(&source, AUX_HEADER).unwrap().len(), 129);
+    assert_refused(&source, ReadMode::Ordinary, "AuxHeader ends just after its last value", &[AUX_HEADER]);
+}
+
+/// AC1015 stores its parts without pages: here the part's locator states 123
+/// bytes at the end of the file, where only the first 107 of them stand.
+#[test]
+fn aux_header_cut_after_every_value_is_refused_in_ac15() {
+    let mut source = small_paged_source(DxfVersion::AC1015);
+    let aux = section_bytes(&source, AUX_HEADER).unwrap();
+    assert_eq!(aux.len(), 123);
+    let start = source.len();
+    source.extend_from_slice(&aux[..107]);
+    set_locator(&mut source, 5, start, 123);
+    read_ordinary(&source);
+    assert_refused(&source, ReadMode::Ordinary, "AuxHeader runs past the end of the file", &[AUX_HEADER]);
+}
+
+fn bad_ac18_checksum(name: &str) -> Vec<u8> {
+    let mut source = small_paged_source(DxfVersion::AC1032);
+    let before = section_bytes(&source, name).unwrap();
+    let (offset, _, _, _) = ac18_page(&source, name);
+    source[offset + 24] ^= 1;
+    assert_eq!(section_bytes(&source, name).unwrap(), before, "only the checked header checksum changed");
+    source
+}
+
+// No such case for AC1021, whose data pages the reader takes without checking
+// a checksum, nor for AC1015, where no checksum covers these bytes.
+#[test]
+fn aux_header_with_bad_checked_checksum_is_refused() {
+    assert_refused(&bad_ac18_checksum(AUX_HEADER), ReadMode::Ordinary, "bad AuxHeader checksum", &[AUX_HEADER]);
+}
+
+#[test]
+fn summary_with_bad_checked_checksum_is_refused() {
+    assert_refused(&bad_ac18_checksum(SUMMARY), ReadMode::Ordinary, "bad SummaryInfo checksum", &[SUMMARY]);
+}
+
+#[test]
+fn summary_page_claiming_bytes_past_its_page_record_is_refused() {
+    let mut source = small_paged_source(DxfVersion::AC1032);
+    let original = section_bytes(&source, SUMMARY).unwrap();
+    let (offset, packed, number) = put_ac18_section_prefix(&mut source, SUMMARY, &original);
+    let new_size = 32 + packed / 2;
+    shrink_ac18_page_record(&mut source, number, new_size);
+    assert_eq!(ac18_page(&source, SUMMARY).0, offset);
+    assert_eq!(ac18_page(&source, SUMMARY).1, new_size, "record supplies only half the encoded byte count");
+    assert_eq!(section_bytes(&source, SUMMARY).unwrap(), original, "ordinary extraction reads beyond this page's record");
+    assert_refused(&source, ReadMode::Ordinary, "SummaryInfo page extends past its record", &[SUMMARY]);
+}
+
+fn put_short_ac21_page(file: &mut [u8], name: &str, supplied: &[u8]) {
+    use acadrust::io::dwg::reed_solomon::reed_solomon_encode_compact;
+    let mut reader = DwgReader::from_stream(Cursor::new(&*file));
+    let info = reader.read_file_header().unwrap();
+    let section = info.section_descriptors.iter().find(|s| s.name == name).unwrap();
+    let [page] = section.pages.as_slice() else { panic!("{name} needs exactly one page") };
+    let (offset, size) = info.page_records[&(page.page_number as i32)];
+    let (start, size) = (0x480 + offset as usize, size as usize);
+    let stored = reed_solomon_encode_compact(supplied, 251);
+    assert!(supplied.len() <= 251 && stored.len() <= size);
+    file[start..start + size].fill(0xa5);
+    file[start..start + stored.len()].copy_from_slice(&stored);
+
+    let mut map = ac21_map(file);
+    let name: Vec<_> = name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    let offset = map.windows(name.len()).position(|window| window == name).unwrap();
+    // Mark the page as stored, with fewer payload bytes than the unchanged
+    // decompressed byte count. The parity bytes cannot supply the missing tail.
+    map[offset - 16..offset - 8].copy_from_slice(&1_u64.to_le_bytes());
+    let page = offset + name.len();
+    map[page + 32..page + 40].copy_from_slice(&(supplied.len() as u64).to_le_bytes());
+    set_ac21_map(file, &map);
+}
+
+fn short_ac21_section(name: &str, supplied: usize) -> Vec<u8> {
+    let mut file = small_paged_source(DxfVersion::AC1021);
+    let bytes = section_bytes(&file, name).unwrap();
+    assert!(bytes.len() > supplied);
+    put_short_ac21_page(&mut file, name, &bytes[..supplied]);
+    let mut reader = DwgReader::from_stream(Cursor::new(&file));
+    let info = reader.read_file_header().unwrap();
+    let section = info.section_descriptors.iter().find(|s| s.name == name).unwrap();
+    assert_eq!(section.encoding, 1);
+    assert_eq!(section.pages[0].compressed_size, supplied as u64);
+    assert!(section.pages[0].decompressed_size > supplied as u64);
+    let extracted = section_bytes(&file, name).unwrap();
+    assert_eq!(extracted.len(), bytes.len());
+    assert_eq!(extracted[..supplied], bytes[..supplied]);
+    file
+}
+
+#[test]
+fn aux_header_cut_after_every_value_is_refused_in_ac21() {
+    // In AC1021 the six values end at byte 107.
+    let source = short_ac21_section(AUX_HEADER, 107);
+    assert_refused(&source, ReadMode::Ordinary, "AuxHeader ends just after its last value", &[AUX_HEADER]);
+}
+
+#[test]
+fn summary_page_with_invented_tail_is_refused_in_ac21() {
+    let source = short_ac21_section(SUMMARY, 40);
+    assert_refused(&source, ReadMode::Ordinary, "SummaryInfo claims an unsupplied tail", &[SUMMARY]);
+}
+
+fn add_masked_definition(doc: &mut CadDocument, name: &str, text: &str) -> u64 {
+    let mut block = BlockRecord::new(name);
+    block.handle = doc.allocate_handle();
+    block.block_entity_handle = doc.allocate_handle();
+    block.block_end_handle = doc.allocate_handle();
+    let owner = block.handle;
+    doc.block_records.add(block).unwrap();
+
+    let mut def = AttributeDefinition::new(name.into(), "Note".into(), text.into());
+    def.common.owner_handle = owner;
+    def.insertion_point = Vector3::new(2.0, 3.0, 0.0);
+    def.height = 2.5;
+    make_masked(&mut def, text);
+    doc.add_entity(EntityType::AttributeDefinition(def)).unwrap().value()
+}
+
+/// Let a definition hold `text` of two lines, with a mask behind it.
+fn make_masked(def: &mut AttributeDefinition, text: &str) {
+    def.is_multiline = true;
+    def.mtext_flag = MTextFlag::ConstantMultiLine;
+    def.line_count = 2;
+    let mut mtext = MText::with_value(text, def.insertion_point);
+    mtext.height = 2.5;
+    mtext.rectangle_width = 25.0;
+    mtext.background_fill_flags = 3;
+    mtext.background_scale = 1.2;
+    def.embedded_mtext = Some(Box::new(mtext));
+}
+
+fn assert_masked_attribute(raw: &RawDrawing, handle: u64, text: &str) -> Inventory {
+    let (code, mut frame) = raw.record(handle);
+    assert_eq!(fixed_type_name(code), Some("ATTDEF"));
+    let common = raw.objects.read_common_entity_data(&mut frame, code);
+    let dict = common.xdictionary_handle.unwrap_or_else(|| panic!("ATTDEF {handle:X} is not split into its lines"));
+    let links = raw.dictionary(dict);
+    let record = links["ACAD_MLATT"];
+    let entries = raw.xrecord(record);
+    assert!(entries.contains(&XRecordEntry::string(1, text)), "ATTDEF {handle:X} ACAD_MLATT {record:X}: multiline text");
+    assert!(entries.contains(&XRecordEntry::int32(90, 3)), "ATTDEF {handle:X} ACAD_MLATT {record:X}: mask flags");
+    assert!(entries.contains(&XRecordEntry::double(45, 1.2)), "ATTDEF {handle:X} ACAD_MLATT {record:X}: mask scale");
+    let mut handles = vec![handle, dict, record, links["ACAD_XREC_ROUNDTRIP"]];
+    let later: Vec<_> = entries.iter().filter(|e| e.code == 340).filter_map(|e| e.value.as_handle()).collect();
+    assert_eq!(later.len(), 1, "ATTDEF {handle:X} has two lines");
+    for h in later {
+        let (code, mut frame) = raw.record(h.value());
+        assert_eq!(fixed_type_name(code), Some("ATTDEF"));
+        let line = raw.objects.read_common_entity_data(&mut frame, code);
+        handles.extend([h.value(), line.xdictionary_handle.unwrap()]);
+    }
+    raw.inventory().into_iter().filter(|(h, _)| handles.contains(h)).collect()
+}
+
+#[test]
+fn a_new_multiline_definition_is_split_beside_the_stored_ones() {
+    let mut doc = read_as_stored(ANNOTATIVE, ReadMode::Ordinary).expect("read stored multiline attributes");
+    let text = "Added first line\\PAdded second line";
+    let added = add_masked_definition(&mut doc, "ADDED", text);
+    for (_, written) in write_each_way(&doc) {
+        assert_masked_attribute(&RawDrawing::read(&written), added, text);
+    }
+}
+
+#[test]
+fn source_multiline_carriers_keep_handles_when_a_new_masked_attribute_is_added() {
+    let handles = [0x320, 0x48c, 0x48d];
+    let select = |raw: &RawDrawing| {
+        raw.inventory().into_iter().filter(|(handle, _)| handles.contains(handle)).collect::<Inventory>()
+    };
+    let source = RawDrawing::read(ANNOTATIVE);
+    assert_eq!(source.dictionary(0x320)["ACAD_XREC_ROUNDTRIP"], 0x48c);
+    assert_eq!(source.dictionary(0x320)["ACAD_MLATT"], 0x48d);
+    let original = select(&source);
+    let mut ordinary = read_ordinary(ANNOTATIVE);
+    let text = "Added first line\\PAdded second line";
+    add_masked_definition(&mut ordinary, "ADDED", text);
+    assert_ne!(select(&RawDrawing::read(&write(&ordinary))), original);
+
+    let mut doc = read_as_stored(ANNOTATIVE, ReadMode::Ordinary).unwrap();
+    let added = add_masked_definition(&mut doc, "ADDED", text);
+    for (save, written) in write_each_way(&doc) {
+        let written = RawDrawing::read(&written);
+        assert_masked_attribute(&written, added, text);
+        let back = select(&written);
+        assert!(back == original, "{save}, multiline carriers: {}", difference(&original, &back));
+    }
+}
+
+/// A record that the file held is changed before the save. It is prepared for
+/// its format as after an ordinary read, which `prepared` looks at, and every
+/// other record of the file stays: only those of `gone` are taken out, and
+/// only records of the kinds `new` come in.
+fn check_changed_record(
+    source: &[u8],
+    change: impl Fn(&mut CadDocument),
+    prepared: impl Fn(&str, &[u8]),
+    gone: &[u64],
+    new: &[&str],
+) {
+    let mut ordinary = read_ordinary(source);
+    change(&mut ordinary);
+    for (save, written) in write_each_way(&ordinary) {
+        prepared(&format!("ordinary read, {save}"), &written);
+    }
+    let mut untouched = RawDrawing::read(source).inventory();
+    for handle in gone {
+        untouched.remove(handle).expect("a record of the source");
+    }
+    let mut stored = read_as_stored(source, ReadMode::Ordinary).unwrap();
+    change(&mut stored);
+    for (save, written) in write_each_way(&stored) {
+        prepared(&format!("stored read, {save}"), &written);
+        let (kept, added): (Inventory, Inventory) = RawDrawing::read(&written).inventory().into_iter()
+            .partition(|(handle, _)| untouched.contains_key(handle));
+        assert!(kept == untouched, "{save}, beside the changed record: {}", difference(&untouched, &kept));
+        let mut kinds: Vec<_> = added.values().map(|kind| kind.split('/').next().unwrap()).collect();
+        kinds.sort_unstable();
+        assert_eq!(kinds, new, "{save}: records that the source does not hold: {added:X?}");
+    }
+}
+
+#[test]
+fn a_stored_attribute_made_multiline_is_split_beside_an_untouched_one() {
+    let text = "Changed first line\\PChanged second line";
+    let mut doc = CadDocument::with_version(DxfVersion::AC1021);
+    let untouched = add_masked_definition(&mut doc, "UNTOUCHED", "Source first line\\PSource second line");
+    let mut single = AttributeDefinition::new("CHANGED".into(), "Prompt".into(), "One line".into());
+    single.height = 2.5;
+    let handle = doc.add_entity(EntityType::AttributeDefinition(single)).unwrap();
+    let source = write(&doc);
+    let raw = RawDrawing::read(&source);
+    assert_masked_attribute(&raw, untouched, "Source first line\\PSource second line");
+    let (code, mut frame) = raw.record(handle.value());
+    assert_eq!(raw.objects.read_common_entity_data(&mut frame, code).xdictionary_handle.unwrap_or(0), 0);
+    assert_ordinary_rewrite_differs(&source);
+    check_changed_record(
+        &source,
+        |doc| {
+            let Some(EntityType::AttributeDefinition(definition)) = doc.get_entity_mut(handle) else {
+                panic!("the source's attribute definition")
+            };
+            definition.default_value = text.into();
+            make_masked(definition, text);
+        },
+        |way, written| {
+            let own = assert_masked_attribute(&RawDrawing::read(written), handle.value(), text);
+            assert!(own.len() > 4, "{way}: {own:X?}");
+        },
+        &[],
+        &["ATTDEF", "DICTIONARY", "DICTIONARY", "XRECORD", "XRECORD"],
+    );
+}
+
+/// The attribute of a block reference that the file held, made multiline by
+/// the caller, is split into its lines after either way of reading. It is so
+/// already, and stays so: the library looks at references and at definitions
+/// apart, and a reader of the stored form could pass over the ones it read.
+#[test]
+fn a_stored_attribute_of_a_reference_made_multiline_is_split() {
+    let source = structured_source(DxfVersion::AC1021);
+    let text = "Changed first line\\PChanged second line";
+    let stored = read_as_stored(&source, ReadMode::Ordinary).unwrap();
+    for (way, mut doc) in [("ordinary", read_ordinary(&source)), ("stored", stored)] {
+        let Some(EntityType::Insert(insert)) = doc.get_entity_mut(Handle::new(INSERT)) else {
+            panic!("the source's block reference")
+        };
+        let attribute = &mut insert.attributes[0];
+        attribute.value = text.into();
+        attribute.is_multiline = true;
+        attribute.mtext_flag = MTextFlag::MultiLine;
+        let mut mtext = MText::with_value(text, attribute.insertion_point);
+        mtext.height = 2.5;
+        attribute.embedded_mtext = Some(Box::new(mtext));
+        let raw = RawDrawing::read(&write(&doc));
+        let (code, mut frame) = raw.record(ATTRIBUTE);
+        let dictionary = raw.objects.read_common_entity_data(&mut frame, code).xdictionary_handle;
+        let split = dictionary.filter(|handle| *handle != 0)
+            .is_some_and(|handle| raw.dictionary(handle).contains_key("ACAD_MLATT"));
+        assert!(split, "{way} read: ATTRIB {ATTRIBUTE:X} is not split into its lines");
+    }
+}
+
+#[test]
+fn a_multiline_definition_keeps_its_lines_records_and_dictionaries() {
+    let text = "Source first line\\PSource second line";
+    for version in [DxfVersion::AC1018, DxfVersion::AC1021, DxfVersion::AC1027] {
+        let mut doc = CadDocument::with_version(version);
+        let handle = add_masked_definition(&mut doc, "SOURCE", text);
+        let source = write(&doc);
+        assert_masked_attribute(&RawDrawing::read(&source), handle, text);
+        assert_ordinary_rewrite_differs(&source);
+        check_index_is_kept(&source);
+        assert_masked_attribute(&RawDrawing::read(&rewrite_stored(&source)), handle, text);
+    }
+}
+
+/// The lines of a multiline attribute of a block reference, each with a
+/// dictionary of its own that holds data of its own.
+#[test]
+fn lines_of_a_multiline_attribute_keep_their_own_dictionaries() {
+    let mut doc = CadDocument::with_version(DxfVersion::AC1024);
+    let mut block = BlockRecord::new("Tagged");
+    block.handle = doc.allocate_handle();
+    block.block_entity_handle = doc.allocate_handle();
+    block.block_end_handle = doc.allocate_handle();
+    doc.block_records.add(block).unwrap();
+    let lines = [("NOTE", "first"), ("NOTE_002", "second")].map(|(tag, text)| {
+        let mut line = AttributeEntity::simple(tag, text);
+        line.common.handle = doc.allocate_handle();
+        line
+    });
+    let handles = lines.each_ref().map(|line| line.common.handle);
+    let mut insert = Insert::new("Tagged", Vector3::ZERO);
+    insert.attributes.extend(lines);
+    let insert = doc.add_entity(EntityType::Insert(insert)).unwrap();
+    let mut held = Vec::new();
+    for (n, line) in handles.into_iter().enumerate() {
+        let mut dictionary = Dictionary::new();
+        dictionary.handle = doc.allocate_handle();
+        dictionary.owner = line;
+        dictionary.hard_owner = true;
+        let mut data = XRecord::named("LINE_DATA");
+        data.handle = doc.allocate_handle();
+        data.owner = dictionary.handle;
+        data.entries = vec![XRecordEntry::string(1, format!("line {}", n + 1))];
+        dictionary.add_entry("LINE_DATA", data.handle);
+        held.push((line.value(), dictionary.handle.value(), data.handle.value()));
+        doc.objects.insert(data.handle, ObjectType::XRecord(data));
+        if n == 0 {
+            let mut lines = XRecord::named("ACAD_MLATT");
+            lines.handle = doc.allocate_handle();
+            lines.owner = dictionary.handle;
+            lines.entries = vec![
+                XRecordEntry::int16(70, 2),
+                XRecordEntry::int16(70, 0),
+                XRecordEntry::int16(70, 1),
+                XRecordEntry::handle(340, handles[1]),
+                XRecordEntry::double(40, 1.0),
+                XRecordEntry::string(2, "NOTE"),
+                XRecordEntry::string(1, "Embedded Object"),
+                XRecordEntry::point3d(10, 0.0, 0.0, 0.0),
+                XRecordEntry::double(40, 3.0),
+                XRecordEntry::double(41, 0.0),
+                XRecordEntry::double(46, 0.0),
+                XRecordEntry::int16(71, 1),
+                XRecordEntry::int16(72, 5),
+                XRecordEntry::string(1, "first\\Psecond"),
+            ];
+            dictionary.add_entry("ACAD_MLATT", lines.handle);
+            doc.objects.insert(lines.handle, ObjectType::XRecord(lines));
+        }
+        let Some(EntityType::Insert(insert)) = doc.get_entity_mut(insert) else { panic!("no INSERT") };
+        insert.attributes[n].common.xdictionary_handle = Some(dictionary.handle);
+        doc.objects.insert(dictionary.handle, ObjectType::Dictionary(dictionary));
+    }
+    let source = write(&doc);
+    let assert_held = |bytes: &[u8]| {
+        let raw = RawDrawing::read(bytes);
+        for (n, &(line, dictionary, data)) in held.iter().enumerate() {
+            let (code, mut frame) = raw.record(line);
+            assert_eq!(fixed_type_name(code), Some("ATTRIB"), "{line:X}");
+            let common = raw.objects.read_common_entity_data(&mut frame, code);
+            assert_eq!(common.xdictionary_handle, Some(dictionary), "ATTRIB {line:X}");
+            assert_eq!(raw.dictionary(dictionary)["LINE_DATA"], data);
+            assert_eq!(raw.xrecord(data), [XRecordEntry::string(1, format!("line {}", n + 1))]);
+        }
+        assert!(raw.dictionary(held[0].1).contains_key("ACAD_MLATT"));
+    };
+    assert_held(&source);
+    assert_ordinary_rewrite_differs(&source);
+    check_index_is_kept(&source);
+    assert_held(&rewrite_stored(&source));
+}
+
+fn authored_viewport_only(doc: &mut CadDocument, name: &str, id: i16) -> (u64, u64, u64) {
+    use acadrust::entities::Viewport;
+    doc.add_layout(name).unwrap();
+    let (layout, block) = doc.objects.iter().find_map(|(&h, object)| match object {
+        ObjectType::Layout(layout) if layout.name == name => Some((h, layout.block_record)),
+        _ => None,
+    }).unwrap();
+    let previous = doc.block_records.iter().find(|record| record.handle == block).unwrap().entity_handles.clone();
+    assert_eq!(previous.len(), 1, "new layout's overall viewport");
+    doc.remove_entity(previous[0]);
+    let mut viewport = Viewport::new();
+    viewport.id = id;
+    viewport.center = Vector3::new(100.0, 100.0, 0.0);
+    viewport.width = 150.0;
+    viewport.height = 100.0;
+    let authored = doc.add_entity_to_layout(EntityType::Viewport(Box::new(viewport)), name).unwrap();
+    let Some(ObjectType::Layout(layout_obj)) = doc.objects.get_mut(&layout) else { panic!("missing layout") };
+    layout_obj.viewport = Handle::NULL;
+    layout_obj.viewports.clear();
+    layout_obj.min_limits = (0.0, 0.0);
+    layout_obj.max_limits = (420.0, 297.0);
+    let record = doc.block_records.iter().find(|record| record.handle == block).unwrap();
+    assert_eq!(record.entity_handles, [authored], "authored viewport is the only member");
+    assert!(matches!(doc.get_entity(authored), Some(EntityType::Viewport(v)) if v.id == id && v.width == 150.0));
+    (layout.value(), block.value(), authored.value())
+}
+
+fn raw_layout_viewports(raw: &RawDrawing, layout_handle: u64, block_handle: u64) -> (u64, Vec<u64>, Inventory) {
+    let (code, mut frame) = raw.record(layout_handle);
+    raw.objects.read_common_non_entity_data(&mut frame, code);
+    let layout = read_layout(&mut frame, raw.dwg_version());
+    assert_eq!(layout.block_record_handle, block_handle);
+    let (code, mut frame) = raw.record(block_handle);
+    raw.objects.read_common_non_entity_data(&mut frame, code);
+    let block = read_block_header(&mut frame, raw.dwg_version());
+    let viewports = raw.inventory().into_iter().filter(|(h, kind)| {
+        kind == "VIEWPORT" && block.entity_handles.contains(h)
+    }).collect();
+    (layout.viewport_handle, layout.viewport_handles, viewports)
+}
+
+#[test]
+fn a_layout_whose_overall_viewport_is_taken_out_gets_another_beside_an_untouched_layout() {
+    use acadrust::entities::Viewport;
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    authored_viewport_only(&mut doc, "Untouched", 0);
+    let layout = doc.add_layout("Changed").unwrap().value();
+    let mut viewport = Viewport::new();
+    (viewport.id, viewport.width, viewport.height) = (2, 150.0, 100.0);
+    let authored = doc.add_entity_to_layout(EntityType::Viewport(Box::new(viewport)), "Changed").unwrap().value();
+    let block = doc.block_records.iter().find(|record| record.entity_handles.contains(&Handle::new(authored)))
+        .unwrap().handle.value();
+    let source = write(&doc);
+    let raw = RawDrawing::read(&source);
+    let (_, _, held) = raw_layout_viewports(&raw, layout, block);
+    let overall = *held.keys().find(|handle| **handle != authored).expect("the layout's overall viewport");
+    assert_eq!(held.len(), 2);
+    assert_ordinary_rewrite_differs(&source);
+    check_changed_record(
+        &source,
+        |doc| { doc.remove_entity(Handle::new(overall)).expect("the overall viewport"); },
+        |way, written| {
+            let (_, _, viewports) = raw_layout_viewports(&RawDrawing::read(written), layout, block);
+            assert!(viewports.contains_key(&authored) && !viewports.contains_key(&overall), "{way}: {viewports:X?}");
+            assert_eq!(viewports.len(), 2, "{way}: the layout has no overall viewport of its own: {viewports:X?}");
+        },
+        &[overall],
+        &["VIEWPORT"],
+    );
+}
+
+#[test]
+fn a_stored_layout_that_is_changed_gets_its_overall_viewport_beside_an_untouched_one() {
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    let (untouched, untouched_block, only) = authored_viewport_only(&mut doc, "Untouched", 0);
+    let (layout, block, authored) = authored_viewport_only(&mut doc, "Changed", 0);
+    let source = write(&doc);
+    let raw = RawDrawing::read(&source);
+    for (layout, block, own) in [(untouched, untouched_block, only), (layout, block, authored)] {
+        let (_, _, held) = raw_layout_viewports(&raw, layout, block);
+        assert_eq!(held.into_keys().collect::<Vec<_>>(), [own]);
+    }
+    assert_ordinary_rewrite_differs(&source);
+    check_changed_record(
+        &source,
+        |doc| {
+            let Some(ObjectType::Layout(layout)) = doc.objects.get_mut(&Handle::new(layout)) else { panic!("layout") };
+            layout.max_limits = (210.0, 148.0);
+            let Some(EntityType::Viewport(viewport)) = doc.get_entity_mut(Handle::new(authored)) else {
+                panic!("viewport")
+            };
+            viewport.width = 90.0;
+        },
+        |way, written| {
+            let raw = RawDrawing::read(written);
+            let (_, _, viewports) = raw_layout_viewports(&raw, layout, block);
+            assert_eq!(viewport_dimensions(&raw, authored), (90.0, 100.0), "{way}");
+            let others: Vec<_> = viewports.into_keys().filter(|handle| *handle != authored).collect();
+            assert_eq!(others.len(), 1, "{way}: the changed layout gets one overall viewport: {others:X?}");
+            assert_eq!(viewport_dimensions(&raw, others[0]), (210.0, 148.0), "{way}");
+        },
+        &[],
+        &["VIEWPORT"],
+    );
+}
+
+fn viewport_dimensions(raw: &RawDrawing, h: u64) -> (f64, f64) {
+    let (code, mut frame) = raw.record(h);
+    assert_eq!(fixed_type_name(code), Some("VIEWPORT"));
+    raw.objects.read_common_entity_data(&mut frame, code);
+    let viewport = read_viewport(&mut frame, raw.dwg_version(), raw.version);
+    (viewport.width, viewport.height)
+}
+
+#[test]
+fn source_layout_without_overall_viewport_does_not_get_one_but_new_layout_does() {
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    // An unnumbered viewport bypasses the writer's repair. The raw layout
+    // still has a null active viewport and an empty viewport list.
+    let (layout, block, authored) = authored_viewport_only(&mut doc, "Unopened", 0);
+    let source = write(&doc);
+    let raw = RawDrawing::read(&source);
+    let (active, listed, original) = raw_layout_viewports(&raw, layout, block);
+    assert_eq!(active, 0);
+    assert!(listed.is_empty());
+    assert_eq!(original.keys().copied().collect::<Vec<_>>(), [authored]);
+    assert_eq!(viewport_dimensions(&raw, authored), (150.0, 100.0));
+
+    let ordinary = RawDrawing::read(&rewrite_ordinary(&source));
+    let (_, _, ordinary_viewports) = raw_layout_viewports(&ordinary, layout, block);
+    assert_eq!(ordinary_viewports.len(), 2, "ordinary rewrite adds an overall viewport");
+
+    let mut doc = read_as_stored(&source, ReadMode::Ordinary).unwrap();
+    let (new_layout, new_block, new_authored) = authored_viewport_only(&mut doc, "Added", 3);
+    let written = RawDrawing::read(&write(&doc));
+    let (overall, _, new_viewports) = raw_layout_viewports(&written, new_layout, new_block);
+    assert_ne!(overall, new_authored);
+    assert!(new_viewports.contains_key(&overall), "new layout must get its own overall viewport");
+    assert_eq!(viewport_dimensions(&written, overall), (420.0, 297.0));
+    assert_eq!(viewport_dimensions(&written, new_authored), (150.0, 100.0));
+    let (_, _, back) = raw_layout_viewports(&written, layout, block);
+    assert!(back == original, "source layout {layout:X}: {}", difference(&original, &back));
+    check_index_is_kept(&source);
+}
+
+const STYLE_ROUNDTRIP: &str = "ACAD_XREC_ROUNDTRIP";
+const CELL_STYLE_MAP: &str = "ACAD_ROUNDTRIP_2008_TABLESTYLE_CELLSTYLEMAP";
+
+/// A visual style with an older round-trip record, with the property list of
+/// the newer formats, or with both.
+fn add_visual_style(doc: &mut CadDocument, name: &str, record: bool, properties: bool) -> u64 {
+    use acadrust::objects::{VisualStyle, VisualStyleProperty, VisualStylePropertyValue};
+    let mut style = VisualStyle::new();
+    style.handle = doc.allocate_handle();
+    style.owner = doc.header.named_objects_dict_handle;
+    style.description = name.into();
+    if properties {
+        style.properties = vec![VisualStyleProperty { value: VisualStylePropertyValue::Long(1), enabled: 1 }; 58];
+        style.restored_from_roundtrip = record;
+    }
+    let handle = style.handle;
+    doc.objects.insert(handle, ObjectType::VisualStyle(style));
+    if record {
+        let record = doc.ensure_xrecord(handle, STYLE_ROUNDTRIP);
+        let dictionary = doc.extension_dictionary_handle(handle);
+        let Some(ObjectType::VisualStyle(style)) = doc.objects.get_mut(&handle) else {
+            panic!("expected the visual style just added")
+        };
+        style.xdictionary_handle = dictionary;
+        let Some(ObjectType::XRecord(record)) = doc.objects.get_mut(&record) else {
+            panic!("expected the style's round-trip record")
+        };
+        record.entries = vec![XRecordEntry::string(102, "RTVSPropertyOp0"), XRecordEntry::int16(70, 1)];
+    }
+    handle.value()
+}
+
+/// A table style with a map of its cell styles in its dictionary, as an older
+/// format keeps them, with the cell styles in itself, or with both.
+fn add_table_style(doc: &mut CadDocument, name: &str, record: bool, own: bool) -> u64 {
+    use acadrust::objects::{CellStyleMap, DataObject, DataObjectData, NamedTableCellStyle, TableStyle};
+    let mut style = TableStyle::new(name);
+    style.handle = doc.allocate_handle();
+    style.owner_handle = doc.header.named_objects_dict_handle;
+    let handle = style.handle;
+    let cell = NamedTableCellStyle { id: 7, name: "Marked cell".into(), ..Default::default() };
+    if own {
+        style.modern_overrides.push((cell.id, cell.clone()));
+    }
+    doc.objects.insert(handle, ObjectType::TableStyle(Box::new(style)));
+    if record {
+        if !doc.classes.contains("CELLSTYLEMAP") {
+            doc.classes.add_or_update(DxfClass::new("CELLSTYLEMAP", "AcDbCellStyleMap"));
+        }
+        let dictionary = doc.ensure_extension_dictionary(handle);
+        let mut map = DataObject::new(DataObjectData::CellStyleMap(CellStyleMap { cells: vec![cell] }));
+        map.handle = doc.allocate_handle();
+        map.owner = dictionary;
+        map.reactors = vec![dictionary];
+        let map_handle = map.handle;
+        doc.objects.insert(map_handle, ObjectType::DataObject(map));
+        let Some(ObjectType::Dictionary(entries)) = doc.objects.get_mut(&dictionary) else {
+            panic!("expected the style's extension dictionary")
+        };
+        entries.add_entry(CELL_STYLE_MAP, map_handle);
+    }
+    handle.value()
+}
+
+fn style_record(raw: &RawDrawing, owner: u64, key: &str) -> Option<u64> {
+    let (code, mut frame) = raw.record(owner);
+    let dict = raw.objects.read_common_non_entity_data(&mut frame, code).xdictionary_handle?;
+    raw.dictionary(dict).get(key).copied()
+}
+
+type AddStyle = fn(&mut CadDocument, &str, bool, bool) -> u64;
+
+/// The source's style and its older record stay, while a style that a caller
+/// adds after the read is prepared in the same save: its older record is
+/// folded into it from AC1024 on, and made for it before.
+fn check_styles(version: DxfVersion, add: AddStyle, key: &str) {
+    let mut doc = CadDocument::with_version(version);
+    let style = add(&mut doc, "Source", true, false);
+    let source = write(&doc);
+    let raw = RawDrawing::read(&source);
+    let record = style_record(&raw, style, key).expect("the source's style has the older record");
+    let original = raw.inventory();
+    let newer = version >= DxfVersion::AC1024;
+
+    let ordinary = read_ordinary(&source);
+    let stored = read_as_stored(&source, ReadMode::Ordinary).unwrap();
+    let [_, written] = [("ordinary", ordinary), ("stored", stored)].map(|(way, mut doc)| {
+        let added = add(&mut doc, "Added", newer, true);
+        let written = RawDrawing::read(&write(&doc));
+        assert_eq!(
+            style_record(&written, added, key).is_some(), !newer,
+            "{version:?}, {way} read: {key} of the added style {added:X}"
+        );
+        written
+    });
+    let after = written.inventory();
+    let kept: Inventory = after.iter().filter(|(h, _)| original.contains_key(h))
+        .map(|(h, kind)| (*h, kind.clone())).collect();
+    assert!(kept == original, "{version:?} beside an added style: {}", difference(&original, &kept));
+    assert_eq!(style_record(&written, style, key), Some(record), "{version:?}: {key} of style {style:X}");
+    check_index_is_kept(&source);
+}
+
+/// The library restores a visual style only where its format stores the
+/// older form, and there the same format keeps the record.
+#[test]
+fn visual_styles_keep_their_older_record_beside_an_added_style() {
+    check_styles(DxfVersion::AC1021, add_visual_style, STYLE_ROUNDTRIP);
+    check_styles(DxfVersion::AC1032, add_visual_style, STYLE_ROUNDTRIP);
+}
+
+#[test]
+fn table_styles_before_ac1024_keep_their_older_record_beside_an_added_style() {
+    check_styles(DxfVersion::AC1021, add_table_style, CELL_STYLE_MAP);
+}
+
+#[test]
+fn table_styles_from_ac1024_on_keep_their_older_record_beside_an_added_style() {
+    for version in [DxfVersion::AC1024, DxfVersion::AC1032] {
+        let mut doc = CadDocument::with_version(version);
+        let style = add_table_style(&mut doc, "Source", true, false);
+        let source = write(&doc);
+        assert!(style_record(&RawDrawing::read(&source), style, CELL_STYLE_MAP).is_some());
+        let ordinary = RawDrawing::read(&rewrite_ordinary(&source));
+        assert_eq!(style_record(&ordinary, style, CELL_STYLE_MAP), None, "{version:?}: folded and deleted");
+        check_styles(version, add_table_style, CELL_STYLE_MAP);
+    }
+}
+
+#[test]
+fn a_table_style_whose_cell_styles_are_changed_gives_up_its_older_map_beside_an_untouched_one() {
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    let untouched = add_table_style(&mut doc, "Untouched", true, false);
+    let changed = add_table_style(&mut doc, "Changed", true, false);
+    let source = write(&doc);
+    let raw = RawDrawing::read(&source);
+    let map = |style: u64| {
+        let (code, mut frame) = raw.record(style);
+        let common = raw.objects.read_common_non_entity_data(&mut frame, code);
+        raw.dictionary(common.xdictionary_handle.unwrap())[CELL_STYLE_MAP]
+    };
+    let own = map(changed);
+    assert_ne!(own, map(untouched));
+    check_changed_record(
+        &source,
+        |doc| {
+            // The cell styles of another style, under a name of their own.
+            let other = add_table_style(doc, "Other", false, true);
+            let Some(ObjectType::TableStyle(other)) = doc.objects.remove(&Handle::new(other)) else { panic!("style") };
+            let mut styles = other.modern_overrides;
+            assert!(!styles.is_empty());
+            styles[0].1.name = "Changed cell".into();
+            let Some(ObjectType::TableStyle(style)) = doc.objects.get_mut(&Handle::new(changed)) else { panic!("style") };
+            style.modern_overrides = styles;
+        },
+        |way, written| {
+            assert_eq!(style_record(&RawDrawing::read(written), changed, CELL_STYLE_MAP), None, "{way}: the older map");
+            let back = read_ordinary(written);
+            assert!(matches!(back.objects.get(&Handle::new(changed)), Some(ObjectType::TableStyle(style))
+                if style.modern_overrides.iter().any(|(_, cell)| cell.name == "Changed cell")), "{way}: the cell style");
+        },
+        &[own],
+        &[],
+    );
+}
+
+/// A table style that holds its cell styles itself, as AC1024 and later store
+/// them, with the older map still beside it. The library's writer deletes
+/// that map even where the reader restored nothing from it, so the style is
+/// put into the source as the bytes of its record.
+#[test]
+fn a_table_style_with_its_own_cell_styles_keeps_the_older_record_beside_them() {
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    let style = add_table_style(&mut doc, "Source", true, true);
+    let (_, record) = RawDrawing::read(&write(&doc)).record(style);
+    doc.dwg_source_version = Some(doc.version);
+    doc.objects.insert(Handle::new(style), ObjectType::Unknown {
+        type_name: "TABLESTYLE".into(),
+        handle: Handle::new(style),
+        owner: doc.header.named_objects_dict_handle,
+        raw_dxf_codes: None,
+        raw_dwg_data: Some(record.raw_merged_data()),
+        raw_dwg_handle_bits: record.get_handle_bits(),
+        raw_dwg_version: Some(doc.version),
+    });
+    let source = write(&doc);
+    let raw = RawDrawing::read(&source);
+    assert!(raw.inventory()[&style].starts_with("TABLESTYLE"));
+    assert!(style_record(&raw, style, CELL_STYLE_MAP).is_some(), "the older map is in the source");
+    let ordinary = read_ordinary(&source);
+    assert!(
+        matches!(ordinary.objects.get(&Handle::new(style)), Some(ObjectType::TableStyle(style))
+            if style.modern_overrides.iter().any(|(_, cell)| cell.name == "Marked cell")),
+        "the style itself holds the cell style"
+    );
+    assert_eq!(style_record(&RawDrawing::read(&write(&ordinary)), style, CELL_STYLE_MAP), None);
+    check_index_is_kept(&source);
+}
+
+/// The library's own name for the dictionary of a later line of a multiline
+/// attribute, here in a file that is read: its writer drops such entries, so
+/// the dictionary that holds one is put into the source bit by bit.
+#[test]
+fn a_dictionary_of_a_later_line_is_kept_where_the_file_holds_it() {
+    let mut doc = CadDocument::with_version(DxfVersion::AC1024);
+    doc.dwg_source_version = Some(doc.version);
+    let mut data = XRecord::named("LINE_DATA");
+    data.handle = doc.allocate_handle();
+    data.owner = Handle::new(RAW_HANDLE);
+    data.entries = vec![XRecordEntry::string(1, "data of the second line")];
+    let line = data.handle;
+    doc.objects.insert(line, ObjectType::XRecord(data));
+    let record = raw_record(&doc, 42, false, 0, |w| {
+        w.write_bit_long(1);
+        w.write_bit_short(1);
+        w.write_byte(1);
+        w.write_variable_text("ACAD_MLATT_LINE_1");
+        w.write_handle(DwgReferenceType::SoftOwnership, line.value());
+    });
+    let source = record.write_into(doc, "DICTIONARY", false);
+    let raw = RawDrawing::read(&source);
+    assert_eq!(raw.dictionary(record.handle), BTreeMap::from([("ACAD_MLATT_LINE_1".to_owned(), line.value())]));
+    assert_eq!(raw.inventory()[&line.value()], "XRECORD");
+    assert_ordinary_rewrite_differs(&source);
+    check_index_is_kept(&source);
+    let back = RawDrawing::read(&rewrite_stored(&source)).dictionary(record.handle);
+    assert_eq!(back, raw.dictionary(record.handle));
+}
+
+/// In AC1018 the library writes a second record beside a map it restored.
+#[test]
+fn a_table_style_of_ac1018_gets_no_record_its_file_does_not_hold() {
+    let mut doc = CadDocument::with_version(DxfVersion::AC1018);
+    let style = add_table_style(&mut doc, "Source", true, false);
+    let source = write(&doc);
+    let raw = RawDrawing::read(&source);
+    assert!(style_record(&raw, style, CELL_STYLE_MAP).is_some());
+    assert_eq!(style_record(&raw, style, STYLE_ROUNDTRIP), None);
+    assert!(style_record(&RawDrawing::read(&rewrite_ordinary(&source)), style, STYLE_ROUNDTRIP).is_some());
+    check_index_is_kept(&source);
+}
+
+/// A record written bit by bit, so that its body can be one that the library
+/// does not write itself.
+struct RawRecord {
+    version: DxfVersion,
+    code: i16,
+    handle: u64,
+    bytes: Vec<u8>,
+    handle_bits: i64,
+}
+
+const RAW_HANDLE: u64 = 0x61000;
+const RAW_CLASS: i16 = 900;
+
+fn raw_record(
+    doc: &CadDocument,
+    code: i16,
+    entity: bool,
+    reactors: i32,
+    body: impl FnOnce(&mut DwgMergedWriter),
+) -> RawRecord {
+    let version = doc.version;
+    let mut w = DwgMergedWriter::new(DwgVersion::from_dxf_version(version).unwrap(), version);
+    w.write_object_type(code);
+    if (DxfVersion::AC1015..DxfVersion::AC1024).contains(&version) {
+        w.save_position_for_size();
+    }
+    w.main_mut().write_handle_undefined(RAW_HANDLE);
+    w.write_bit_short(0); // no extended data
+    if entity {
+        w.write_bit(false); // no picture
+    }
+    if version < DxfVersion::AC1015 {
+        w.save_position_for_size();
+    }
+    if entity {
+        w.write_2bits(2); // in model space
+    } else {
+        w.write_handle(DwgReferenceType::SoftPointer, doc.header.named_objects_dict_handle.value());
+    }
+    w.write_bit_long(reactors);
+    if version < DxfVersion::AC1018 {
+        w.write_handle(DwgReferenceType::HardOwnership, 0);
+    } else {
+        w.write_bit(true); // no extension dictionary
+    }
+    if version >= DxfVersion::AC1027 {
+        w.write_bit(false); // no data-store data
+    }
+    if entity {
+        if version < DxfVersion::AC1018 {
+            w.write_bit(false); // the previous and the next entity follow: none
+            w.write_handle(DwgReferenceType::SoftPointer, 0);
+            w.write_handle(DwgReferenceType::SoftPointer, 0);
+        }
+        w.write_en_color(&Color::ByLayer, &Transparency::default());
+        w.write_bit_double(1.0);
+        w.write_handle(DwgReferenceType::HardPointer, doc.layers.get("0").unwrap().handle.value());
+        w.write_2bits(0); // linetype by layer
+        if version >= DxfVersion::AC1021 {
+            w.write_2bits(0); // material by layer
+            w.write_byte(0);
+        }
+        w.write_2bits(0); // plot style by layer
+        if version >= DxfVersion::AC1024 {
+            for _ in 0..3 {
+                w.write_bit(false); // no visual style of its own
+            }
+        }
+        w.write_bit_short(0);
+        w.write_byte(29);
+    }
+    body(&mut w);
+    let bytes = w.merge();
+    let handle_bits = if version >= DxfVersion::AC1024 {
+        bytes.len() as i64 * 8 - w.handle_start_bits()
+    } else {
+        0
+    };
+    RawRecord { version, code, handle: RAW_HANDLE, bytes, handle_bits }
+}
+
+fn drawing_with_class(version: DxfVersion, class: &(&str, &str), entity: bool) -> CadDocument {
+    let mut doc = CadDocument::with_version(version);
+    doc.dwg_source_version = Some(version);
+    let mut class = if entity { DxfClass::new_entity(class.0, class.1) } else { DxfClass::new(class.0, class.1) };
+    class.class_number = RAW_CLASS;
+    doc.classes.clear();
+    doc.classes.push_preserving(class);
+    doc
+}
+
+impl RawRecord {
+    fn write_into(&self, mut doc: CadDocument, name: &str, entity: bool) -> Vec<u8> {
+        let handle = Handle::new(self.handle);
+        if entity {
+            let mut unknown = UnknownEntity::new(name);
+            unknown.common.handle = handle;
+            unknown.dwg_type_code = self.code;
+            unknown.raw_dwg_data = Some(self.bytes.clone());
+            unknown.dwg_handle_bits = self.handle_bits;
+            unknown.dwg_source_version = Some(self.version);
+            doc.add_entity(EntityType::Unknown(unknown)).unwrap();
+        } else {
+            doc.objects.insert(handle, ObjectType::Unknown {
+                type_name: name.into(),
+                handle,
+                owner: doc.header.named_objects_dict_handle,
+                raw_dxf_codes: None,
+                raw_dwg_data: Some(self.bytes.clone()),
+                raw_dwg_handle_bits: self.handle_bits,
+                raw_dwg_version: Some(self.version),
+            });
+        }
+        write(&doc)
+    }
+
+    /// The type code and the bytes of the record at this handle, if any.
+    fn stored_in(&self, file: &[u8]) -> Option<(i16, Vec<u8>)> {
+        let raw = RawDrawing::read(file);
+        raw.inventory().contains_key(&self.handle).then(|| {
+            let (code, frame) = raw.record(self.handle);
+            (code, frame.raw_merged_data())
+        })
+    }
+
+    fn is_kept_in(&self, file: &[u8]) -> bool {
+        self.stored_in(file) == Some((self.code, self.bytes.clone()))
+    }
+
+    fn assert_kept(&self, source: &[u8], what: &str) {
+        check_index_is_kept(source);
+        assert!(
+            self.is_kept_in(&rewrite_stored(source)),
+            "{:?} {what} {:X}: another record is written in its place", self.version, self.handle
+        );
+    }
+}
+
+#[test]
+fn records_of_a_type_without_objects_are_kept_with_their_bytes() {
+    for version in [DxfVersion::AC1015, DxfVersion::AC1021, DxfVersion::AC1032] {
+        for code in [54, 55, 58, 59] {
+            let doc = CadDocument::with_version(version);
+            let record = raw_record(&doc, code, false, 0, |w| w.write_bit_long(0x0123_4567));
+            let source = record.write_into(doc, "UNUSED", false);
+            assert!(record.is_kept_in(&source), "{version:?}: the source holds type {code}");
+            assert_eq!(record.stored_in(&rewrite_ordinary(&source)), None, "{version:?}: type {code} is left out");
+            record.assert_kept(&source, "record of an unused type");
+        }
+    }
+}
+
+/// The library takes no VBA project from a format before AC1015.
+#[test]
+fn a_vba_project_the_reader_does_not_take_is_kept_with_its_bytes() {
+    let doc = CadDocument::with_version(DxfVersion::AC1014);
+    let record = raw_record(&doc, 81, false, 0, |w| {
+        w.write_bit_long(5);
+        w.write_bytes(b"macro");
+    });
+    let source = record.write_into(doc, "VBA_PROJECT", false);
+    assert!(record.is_kept_in(&source));
+    assert_eq!(RawDrawing::read(&source).inventory()[&record.handle], "VBA_PROJECT");
+    assert_eq!(record.stored_in(&rewrite_ordinary(&source)), None);
+    record.assert_kept(&source, "VBA_PROJECT");
+}
+
+/// A component of a line style whose stored type names none that is known.
+#[test]
+fn a_line_style_component_of_an_unknown_type_is_kept_with_its_bytes() {
+    let class = ("LSSYMBOLCOMPONENT", "AcDbLSSymbolComponent");
+    for version in [DxfVersion::AC1015, DxfVersion::AC1032] {
+        let doc = drawing_with_class(version, &class, false);
+        let record = raw_record(&doc, RAW_CLASS, false, 0, |w| {
+            w.write_bit_long(1);
+            w.write_bit_long(99);
+            w.write_bit_double(2.5);
+        });
+        let source = record.write_into(doc, class.0, false);
+        assert!(record.is_kept_in(&source), "{version:?}: the source holds it");
+        assert_eq!(record.stored_in(&rewrite_ordinary(&source)), None, "{version:?}: it is left out");
+        record.assert_kept(&source, class.0);
+    }
+}
+
+type Body = fn(&mut DwgMergedWriter);
+
+/// Classes of entities for which the reader puts an empty object in place of
+/// a body it does not decode.
+const EMPTIED: [((&str, &str), Body); 2] = [
+    (("LINEARPARAMETERENTITY", "AcDbBlockLinearParameterEntity"), |w| {
+        w.write_bit_double(12.5);
+        w.write_bit_long(0x0765_4321);
+    }),
+    (("SECTIONLINE", "AcDbSectionSymbol"), |w| {
+        w.write_bit_short(1);
+        w.write_handle(DwgReferenceType::HardPointer, 0);
+        w.write_bit_double(2.5);
+        w.write_handle(DwgReferenceType::SoftPointer, 0);
+        w.write_bit_short(3);
+        w.write_bit_short(1);
+        w.write_bit_long(2);
+        w.write_bit_long(0);
+        w.write_bit_long(-1); // no number of points
+    }),
+];
+
+#[test]
+fn a_block_parameter_and_a_section_symbol_that_do_not_decode_are_kept_with_their_bytes() {
+    for (class, body) in EMPTIED {
+        let doc = drawing_with_class(DxfVersion::AC1015, &class, true);
+        let record = raw_record(&doc, RAW_CLASS, true, 0, body);
+        let source = record.write_into(doc, class.0, true);
+        assert!(record.is_kept_in(&source), "{}: the source holds it", class.0);
+        assert!(!record.is_kept_in(&rewrite_ordinary(&source)), "{}: an empty one is written", class.0);
+        record.assert_kept(&source, class.0);
+    }
+}
+
+/// From AC1018 on the library copies an entity's own bytes until a caller
+/// takes it to change it. The undecoded body is still the file's then.
+#[test]
+fn an_undecoded_body_outlasts_a_caller_who_takes_the_entity() {
+    for (class, body) in EMPTIED {
+        let doc = drawing_with_class(DxfVersion::AC1032, &class, true);
+        let record = raw_record(&doc, RAW_CLASS, true, 0, body);
+        let source = record.write_into(doc, class.0, true);
+        assert!(record.is_kept_in(&source), "{}: the source holds it", class.0);
+        assert!(record.is_kept_in(&rewrite_ordinary(&source)), "{}: untouched, it is copied", class.0);
+        let mut doc = read_as_stored(&source, ReadMode::Ordinary).unwrap();
+        assert!(doc.get_entity_mut(Handle::new(record.handle)).is_some(), "{}", class.0);
+        assert!(
+            record.is_kept_in(&write(&doc)),
+            "{} {:X}: another record is written in its place", class.0, record.handle
+        );
+    }
+}
+
+const AUXILIARY: (&str, &str) = ("LSSTROKEPATTERNCOMPONENT", "AcDbLSStrokePatternComponent");
+
+#[test]
+fn an_object_that_does_not_decode_is_kept_undecoded_in_both_ways_of_reading() {
+    let doc = drawing_with_class(DxfVersion::AC1032, &AUXILIARY, false);
+    let record = raw_record(&doc, RAW_CLASS, false, 0, |_| ());
+    let source = record.write_into(doc, AUXILIARY.0, false);
+    assert!(record.is_kept_in(&source));
+    let stored = read_as_stored(&source, ReadMode::Ordinary).unwrap();
+    for (way, doc) in [("ordinary", read_ordinary(&source)), ("stored", stored)] {
+        let object = doc.objects.get(&Handle::new(record.handle));
+        assert!(matches!(object, Some(ObjectType::Unknown { .. })), "{way}: {object:?}");
+        assert!(record.is_kept_in(&write(&doc)), "{way}");
+    }
+}
+
+#[test]
+fn a_record_whose_common_data_fails_is_refused_as_before() {
+    let doc = drawing_with_class(DxfVersion::AC1032, &AUXILIARY, false);
+    let record = raw_record(&doc, RAW_CLASS, false, i32::MAX, |_| ());
+    let source = record.write_into(doc, AUXILIARY.0, false);
+    assert!(DwgReader::from_stream(Cursor::new(&source)).read().is_err(), "the ordinary read refuses it");
+    assert_refused(&source, ReadMode::Ordinary, "a record that fails", &[&format!("{:X}", record.handle)]);
+}
+
+/// An image that a toolset embeds is stored under a class of its own.
+#[cfg(feature = "raster")]
+#[test]
+fn an_embedded_image_is_held_as_the_kind_the_file_stores() {
+    use acadrust::classes::raster::EMBEDDED_IMAGE;
+    use acadrust::entities::{ImageStoredClass, RasterImage};
+    let class = (EMBEDDED_IMAGE, "AeciDbEmbeddedRasterImage");
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    let mut entry = DxfClass::new_entity(class.0, class.1);
+    entry.class_number = RAW_CLASS;
+    doc.classes.push_preserving(entry);
+    let mut image = RasterImage::new("embedded", Vector3::ZERO, 8.0, 4.0);
+    image.common.handle = Handle::new(RAW_HANDLE);
+    image.stored_class = Some(Box::new(ImageStoredClass {
+        dxf_name: class.0.into(),
+        cpp_class_name: class.1.into(),
+        type_code: RAW_CLASS,
+        reference_forms: [None, None],
+        tail: vec![true, false, true],
+    }));
+    let handle = doc.add_entity(EntityType::RasterImage(image)).unwrap();
+    let source = write(&doc);
+    let kind = format!("{}/{}", class.0, class.1);
+    assert_eq!(RawDrawing::read(&source).inventory()[&handle.value()], kind);
+    assert!(
+        matches!(read_ordinary(&source).get_entity(handle), Some(EntityType::RasterImage(_))),
+        "an ordinary read makes an image of it"
+    );
+    check_index_is_kept(&source);
+    let doc = read_as_stored(&source, ReadMode::Ordinary).unwrap();
+    let held = match doc.get_entity(handle) {
+        Some(EntityType::Extended(entity)) => entity.class_name(),
+        Some(EntityType::Unknown(entity)) => entity.dxf_name.as_str(),
+        Some(other) => other.as_entity().entity_type(),
+        None => "nothing",
+    };
+    assert_eq!(held, class.0, "{handle:X}: the document holds another kind than the file's {kind}");
+}
+
+// The sources below are files whose bytes are changed after the library wrote
+// them. AC1015 stores its parts plainly, at places that a table at the head of
+// the file gives; the later formats store them packed, so there a changed part
+// is put into the file anew.
+
+fn set_locator(file: &mut [u8], part: u8, start: usize, size: usize) {
+    use acadrust::io::dwg::crc::{crc16, CRC16_SEED};
+    let count = u32::from_le_bytes(file[0x15..0x19].try_into().unwrap()) as usize;
+    let end = 0x19 + 9 * count;
+    let locator = file[0x19..end].chunks_exact_mut(9).find(|locator| locator[0] == part).unwrap();
+    locator[1..5].copy_from_slice(&(start as u32).to_le_bytes());
+    locator[5..9].copy_from_slice(&(size as u32).to_le_bytes());
+    let crc = crc16(CRC16_SEED, &file[..end]);
+    file[end..end + 2].copy_from_slice(&crc.to_le_bytes());
+}
+
+fn locator(file: &[u8], part: u8) -> (usize, usize) {
+    let count = u32::from_le_bytes(file[0x15..0x19].try_into().unwrap()) as usize;
+    let found = file[0x19..][..9 * count].chunks_exact(9).find(|locator| locator[0] == part).unwrap();
+    let word = |at: usize| u32::from_le_bytes(found[at..at + 4].try_into().unwrap()) as usize;
+    (word(1), word(5))
+}
+
+/// Give the file another object index.
+fn set_index(file: &mut Vec<u8>, pairs: &[(u64, i64)]) {
+    let index = acadrust::io::dwg::dwg_stream_writers::handle_writer::write_handles(pairs, 0);
+    assert_eq!(index_pairs(&index).unwrap(), pairs);
+    set_part(file, HANDLES, &index);
+}
+
+/// The bytes of a record in the part that holds the objects, from its length
+/// to its checksum.
+fn record_place(raw: &RawDrawing, objects: &[u8], handle: u64) -> std::ops::Range<usize> {
+    let &(_, start) = raw.pairs.iter().find(|(h, _)| *h == handle).expect("record in the index");
+    let start = (start - raw.base) as usize;
+    let size = u16::from_le_bytes([objects[start], objects[start + 1]]);
+    assert!(size < 0x8000, "the record's length is one word");
+    // From AC1024 on the length of the record's references stands behind it.
+    let mut length = 2;
+    if raw.version >= DxfVersion::AC1024 {
+        length += 1 + objects[start + 2..].iter().take_while(|byte| **byte & 0x80 != 0).count();
+    }
+    start..start + length + usize::from(size) + 2
+}
+
+fn record_bytes(file: &[u8], handle: u64) -> Vec<u8> {
+    let objects = section_bytes(file, OBJECTS).unwrap();
+    objects[record_place(&RawDrawing::read(file), &objects, handle)].to_vec()
+}
+
+/// Change a record at its place.
+fn edit_record(file: &mut Vec<u8>, handle: u64, change: impl FnOnce(&mut [u8])) {
+    let mut objects = section_bytes(file, OBJECTS).unwrap();
+    let place = record_place(&RawDrawing::read(file), &objects, handle);
+    change(&mut objects[place]);
+    set_part(file, OBJECTS, &objects);
+}
+
+/// Put a record behind all others and let the index give it for `handle`.
+fn put_record(file: &mut Vec<u8>, handle: u64, record: &[u8]) {
+    let raw = RawDrawing::read(file);
+    let mut pairs = raw.pairs;
+    pairs.retain(|(h, _)| *h != handle);
+    if raw.version == DxfVersion::AC1015 {
+        // The part that holds the objects ends where the index begins, and
+        // the index moves behind the record.
+        pairs.push((handle, file.len() as i64));
+        file.extend_from_slice(record);
+    } else {
+        let mut objects = section_bytes(file, OBJECTS).unwrap();
+        pairs.push((handle, objects.len() as i64));
+        objects.extend_from_slice(record);
+        set_part(file, OBJECTS, &objects);
+    }
+    pairs.sort_unstable();
+    set_index(file, &pairs);
+}
+
+fn close_record(record: &mut [u8]) {
+    use acadrust::io::dwg::crc::{crc16, CRC16_SEED};
+    let (body, crc) = record.split_at_mut(record.len() - 2);
+    crc.copy_from_slice(&crc16(CRC16_SEED, body).to_le_bytes());
+}
+
+fn bits(bytes: &[u8], at: usize, count: usize) -> u64 {
+    (at..at + count).fold(0, |value, bit| value << 1 | u64::from(bytes[bit / 8] >> (7 - bit % 8) & 1))
+}
+
+fn set_bits(bytes: &mut [u8], at: usize, count: usize, value: u64) {
+    for (n, bit) in (at..at + count).enumerate() {
+        let mask = 0x80 >> (bit % 8);
+        if value >> (count - 1 - n) & 1 == 1 { bytes[bit / 8] |= mask } else { bytes[bit / 8] &= !mask }
+    }
+}
+
+/// The bit places at which `bytes` hold a reference to `target`: a code, a
+/// length and the handle. Code 0 marks a record's own handle.
+fn references(bytes: &[u8], codes: std::ops::RangeInclusive<u64>, target: u64) -> Vec<usize> {
+    let length = (64 - target.leading_zeros() as usize).div_ceil(8);
+    (0..=bytes.len() * 8 - 8 - 8 * length).filter(|&at| {
+        codes.contains(&bits(bytes, at, 4))
+            && bits(bytes, at + 4, 4) == length as u64
+            && bits(bytes, at + 8, 8 * length) == target
+    }).collect()
+}
+
+/// Let the one reference to `from` in a record name `to`, in as many bytes.
+fn set_reference(record: &mut [u8], codes: std::ops::RangeInclusive<u64>, from: u64, to: u64) {
+    let length = (64 - from.leading_zeros() as usize).div_ceil(8);
+    assert!(to >> (8 * length) == 0);
+    let places = references(record, codes, from);
+    let [place] = places.as_slice() else { panic!("{} references to {from:X}", places.len()) };
+    set_bits(record, place + 8, 8 * length, to);
+    close_record(record);
+}
+
+const STYLE: u64 = 0x51110;
+const BLOCK: u64 = 0x52110;
+const BLOCK_BEGIN: u64 = 0x52220;
+const BLOCK_END: u64 = 0x52330;
+const POLYLINE: u64 = 0x53110;
+const VERTICES: [u64; 2] = [0x53220, 0x53330];
+const POLYLINE_END: u64 = 0x53440;
+const INSERT: u64 = 0x54110;
+const ATTRIBUTE: u64 = 0x54220;
+const INSERT_END: u64 = 0x54330;
+const CIRCLE: u64 = 0x55110;
+const SECOND_END: u64 = 0x56110;
+const POLYLINE_3D: u64 = 0x57110;
+const VERTICES_3D: [u64; 2] = [0x57220, 0x57330];
+const MESH: u64 = 0x58110;
+const MESH_VERTICES: [u64; 2] = [0x58220, 0x58330];
+const FACES: u64 = 0x59110;
+const FACES_VERTICES: [u64; 2] = [0x59220, 0x59330];
+const FACE: u64 = 0x59440;
+const NOBODY: u64 = 0x5fff1;
+
+/// The formats that the refusals below are looked at in: the plain one, and
+/// two of the packed ones, whose records differ in their form.
+const STRUCTURED: [DxfVersion; 3] = [DxfVersion::AC1015, DxfVersion::AC1018, DxfVersion::AC1032];
+
+/// `check` gives what is wrong in one format.
+fn in_each_format(check: impl Fn(DxfVersion) -> Result<(), String>) {
+    let wrong: Vec<_> = STRUCTURED.into_iter()
+        .filter_map(|version| check(version).err().map(|wrong| format!("{version:?}: {wrong}"))).collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// One of each kind of record that the refusals below need.
+fn structured_source(version: DxfVersion) -> Vec<u8> {
+    let mut doc = CadDocument::with_version(version);
+    let mut style = DimStyle::new("Own");
+    style.handle = Handle::new(STYLE);
+    doc.dim_styles.add(style).unwrap();
+    let mut block = BlockRecord::new("Tagged");
+    block.handle = Handle::new(BLOCK);
+    block.block_entity_handle = Handle::new(BLOCK_BEGIN);
+    block.block_end_handle = Handle::new(BLOCK_END);
+    doc.block_records.add(block).unwrap();
+    let mut polyline = Polyline2D::new();
+    polyline.common.handle = Handle::new(POLYLINE);
+    polyline.seqend_handle = Some(Handle::new(POLYLINE_END));
+    polyline.vertices = VERTICES.map(|handle| {
+        let mut vertex = Vertex2D::new(Vector3::new(handle as f64, 1.0, 0.0));
+        vertex.handle = Handle::new(handle);
+        vertex
+    }).into();
+    doc.add_entity(EntityType::Polyline2D(polyline)).unwrap();
+    let mut insert = Insert::new("Tagged", Vector3::ZERO);
+    insert.common.handle = Handle::new(INSERT);
+    insert.seqend_handle = Some(Handle::new(INSERT_END));
+    let mut attribute = AttributeEntity::simple("TAG", "text");
+    attribute.common.handle = Handle::new(ATTRIBUTE);
+    insert.attributes.push(attribute);
+    doc.add_entity(EntityType::Insert(insert)).unwrap();
+    let mut circle = Circle::new();
+    circle.common.handle = Handle::new(CIRCLE);
+    doc.add_entity(EntityType::Circle(circle)).unwrap();
+    let place = |handle: u64| Vector3::new(handle as f64, 1.0, 0.0);
+    let mut polyline = Polyline3D::new();
+    polyline.common.handle = Handle::new(POLYLINE_3D);
+    polyline.vertices = VERTICES_3D.map(|handle| {
+        let mut vertex = Vertex3DPolyline::new(place(handle));
+        vertex.handle = Handle::new(handle);
+        vertex
+    }).into();
+    doc.add_entity(EntityType::Polyline3D(polyline)).unwrap();
+    let mut mesh = PolygonMeshEntity::new();
+    mesh.common.handle = Handle::new(MESH);
+    (mesh.m_vertex_count, mesh.n_vertex_count) = (1, 2);
+    mesh.vertices = MESH_VERTICES.map(|handle| {
+        let mut vertex = PolygonMeshVertex::new();
+        vertex.common.handle = Handle::new(handle);
+        vertex.location = place(handle);
+        vertex
+    }).into();
+    doc.add_entity(EntityType::PolygonMesh(mesh)).unwrap();
+    let mut faces = PolyfaceMesh::new();
+    faces.common.handle = Handle::new(FACES);
+    for handle in FACES_VERTICES {
+        let mut vertex = PolyfaceVertex::new(place(handle));
+        vertex.common.handle = Handle::new(handle);
+        faces.add_vertex(vertex);
+    }
+    let mut face = PolyfaceFace::triangle(1, 2, 1);
+    face.common.handle = Handle::new(FACE);
+    faces.add_face(face);
+    doc.add_entity(EntityType::PolyfaceMesh(faces)).unwrap();
+    let source = write(&doc);
+    let inventory = RawDrawing::read(&source).inventory();
+    for (handle, kind) in [
+        (STYLE, "DIMSTYLE"), (BLOCK, "BLOCK_RECORD"), (BLOCK_BEGIN, "BLOCK"), (BLOCK_END, "ENDBLK"),
+        (POLYLINE_END, "SEQEND"), (VERTICES[0], "VERTEX"), (INSERT, "INSERT"), (ATTRIBUTE, "ATTRIB"),
+        (INSERT_END, "SEQEND"), (CIRCLE, "CIRCLE"), (VERTICES_3D[0], "VERTEX"), (MESH_VERTICES[0], "VERTEX"),
+        (FACES_VERTICES[0], "VERTEX"), (FACE, "VERTEX"),
+    ] {
+        let held = inventory.get(&handle).map_or("nothing", String::as_str);
+        assert!(held.starts_with(kind), "{handle:X}: {held} instead of {kind}");
+    }
+    assert!(!inventory.contains_key(&NOBODY) && !inventory.contains_key(&SECOND_END));
+    source
+}
+
+fn entity_owner(file: &[u8], handle: u64) -> u64 {
+    let raw = RawDrawing::read(file);
+    let (code, mut frame) = raw.record(handle);
+    raw.objects.read_common_entity_data(&mut frame, code).owner_handle
+}
+
+/// A handle as an error may write it.
+fn hex(handle: u64) -> String {
+    format!("{handle:X}")
+}
+
+/// The file is read without an error as the library reads today. Where it has
+/// to be read as it is stored it is refused, with an error that says one of
+/// each group: the record that is at fault, and what is wrong with it.
+fn only_stored_read_refuses(source: &[u8], cause: &str, groups: &[&[&str]]) -> Result<(), String> {
+    read_ordinary(source);
+    let error = refusal(source, ReadMode::Ordinary, cause)?;
+    match groups.iter().find(|said| !says(&error, said)) {
+        Some(said) => Err(format!("{cause}: the error says none of {said:?}: {error}")),
+        None => Ok(()),
+    }
+}
+
+/// The ways of changing a file that the refusals use are none themselves.
+#[test]
+fn a_sound_file_with_its_index_moved_is_read_and_kept() {
+    for version in STRUCTURED {
+        let mut source = structured_source(version);
+        let pairs = RawDrawing::read(&source).pairs;
+        set_index(&mut source, &pairs);
+        edit_record(&mut source, CIRCLE, |record| {
+            let before = record.to_vec();
+            close_record(record);
+            assert!(record == before, "{version:?}: a record is closed as the library closes it");
+        });
+        assert_eq!(RawDrawing::read(&source).pairs, pairs);
+        check_index_is_kept(&source);
+        // Records copied to other places, as the next tests put them.
+        for handle in [VERTICES[0], FACE] {
+            let record = record_bytes(&source, handle);
+            put_record(&mut source, handle, &record);
+        }
+        check_index_is_kept(&source);
+    }
+}
+
+fn check_wrong_owner(handle: u64, owner: u64, new_owner: u64, cause: &str) {
+    in_each_format(|version| {
+        let mut source = structured_source(version);
+        assert_eq!(entity_owner(&source, handle), owner);
+        edit_record(&mut source, handle, |record| set_reference(record, 2..=5, owner, new_owner));
+        assert_eq!(entity_owner(&source, handle), new_owner, "the record names another owner");
+        let owner = hex(new_owner);
+        let owner = [&[owner.as_str()][..], PARENT].concat();
+        only_stored_read_refuses(&source, cause, &[&[&hex(handle)], &owner])
+    });
+}
+
+macro_rules! wrong_owner {
+    ($test:ident, $handle:expr, $owner:expr, $new:expr) => {
+        #[test]
+        fn $test() { check_wrong_owner($handle, $owner, $new, stringify!($test)); }
+    };
+}
+
+wrong_owner!(a_vertex_without_a_parent_is_refused, VERTICES[0], POLYLINE, NOBODY);
+wrong_owner!(a_vertex_with_a_wrong_parent_is_refused, VERTICES[0], POLYLINE, CIRCLE);
+wrong_owner!(an_attribute_without_a_parent_is_refused, ATTRIBUTE, INSERT, NOBODY);
+wrong_owner!(an_attribute_with_a_wrong_parent_is_refused, ATTRIBUTE, INSERT, POLYLINE);
+wrong_owner!(an_end_record_without_a_parent_is_refused, POLYLINE_END, POLYLINE, NOBODY);
+wrong_owner!(an_end_record_with_a_wrong_parent_is_refused, POLYLINE_END, POLYLINE, CIRCLE);
+
+/// In the place of the first of two vertices of `parent`, the drawing holds a
+/// copy of a vertex of another parent, of a kind that this one has no place
+/// for: the ordinary read leaves it out.
+fn check_vertex_kind(parent: u64, place: u64, others: &[(u64, u64, i16)]) {
+    in_each_format(|version| {
+        for &(other, others_parent, code) in others {
+            let mut source = structured_source(version);
+            assert_eq!([entity_owner(&source, place), entity_owner(&source, other)], [parent, others_parent]);
+            let mut record = record_bytes(&source, other);
+            set_reference(&mut record, 0..=0, other, place);
+            set_reference(&mut record, 2..=5, others_parent, parent);
+            put_record(&mut source, place, &record);
+            assert_eq!(RawDrawing::read(&source).record(place).0, code);
+            assert_eq!(entity_owner(&source, place), parent);
+            let left = match read_ordinary(&source).get_entity(Handle::new(parent)) {
+                Some(EntityType::Polyline2D(polyline)) => polyline.vertices.len(),
+                Some(EntityType::Polyline3D(polyline)) => polyline.vertices.len(),
+                Some(EntityType::PolygonMesh(mesh)) => mesh.vertices.len(),
+                Some(EntityType::PolyfaceMesh(faces)) => faces.vertices.len(),
+                held => panic!("{parent:X}: {held:?}"),
+            };
+            assert_eq!(left, 1, "{version:?}: the ordinary read leaves the vertex of type {code} out");
+            let owner = hex(parent);
+            let kind = [&[owner.as_str()][..], KIND].concat();
+            only_stored_read_refuses(
+                &source, &format!("vertex of type {code} under {parent:X}"), &[&[&hex(place)], &kind],
+            )?;
+        }
+        Ok(())
+    });
+}
+
+const VERTEX_2D: (u64, u64, i16) = (VERTICES[1], POLYLINE, 10);
+const FACE_RECORD: (u64, u64, i16) = (FACE, FACES, 14);
+
+#[test]
+fn a_vertex_of_a_kind_a_polyline_does_not_take_is_refused() {
+    check_vertex_kind(POLYLINE, VERTICES[0], &[(VERTICES_3D[0], POLYLINE_3D, 11)]);
+}
+
+#[test]
+fn a_vertex_of_a_kind_a_3d_polyline_does_not_take_is_refused() {
+    check_vertex_kind(POLYLINE_3D, VERTICES_3D[0], &[VERTEX_2D, FACE_RECORD]);
+}
+
+#[test]
+fn a_vertex_of_a_kind_a_polygon_mesh_does_not_take_is_refused() {
+    check_vertex_kind(MESH, MESH_VERTICES[0], &[VERTEX_2D, FACE_RECORD]);
+}
+
+#[test]
+fn a_vertex_of_a_kind_a_polyface_mesh_does_not_take_is_refused() {
+    check_vertex_kind(FACES, FACES_VERTICES[0], &[VERTEX_2D]);
+}
+
+#[test]
+fn two_end_records_for_one_parent_are_refused() {
+    in_each_format(|version| {
+        let mut source = structured_source(version);
+        let mut second = record_bytes(&source, POLYLINE_END);
+        set_reference(&mut second, 0..=0, POLYLINE_END, SECOND_END);
+        put_record(&mut source, SECOND_END, &second);
+        assert_eq!(RawDrawing::read(&source).inventory()[&SECOND_END], "SEQEND");
+        assert_eq!([POLYLINE_END, SECOND_END].map(|end| entity_owner(&source, end)), [POLYLINE; 2]);
+        let (first, second, parent) = (hex(POLYLINE_END), hex(SECOND_END), hex(POLYLINE));
+        let cause = "two end records for one parent";
+        // Both records, or one of the three and that there are two.
+        only_stored_read_refuses(&source, cause, &[&[&first], &[&second]])
+            .or_else(|_| only_stored_read_refuses(&source, cause, &[&[&first, &second, &parent], SECOND]))
+    });
+}
+
+fn block_markers(file: &[u8]) -> (u64, u64) {
+    let raw = RawDrawing::read(file);
+    let (code, mut frame) = raw.record(BLOCK);
+    raw.objects.read_common_non_entity_data(&mut frame, code);
+    let block = read_block_header(&mut frame, raw.dwg_version());
+    (block.block_entity_handle, block.endblk_handle)
+}
+
+/// A text names the record that begins `BLOCK`, by a word of `BEGIN` or by
+/// the record's own name.
+fn names_begin(text: &str) -> bool {
+    let tokens = tokens(text);
+    let words: Vec<_> = tokens.iter().map(String::as_str).filter(|word| word.starts_with(is_inside)).collect();
+    let of_the_end = |word: &&str| word.starts_with("end") || END.contains(word);
+    let is_block = |word: &&str| u64::from_str_radix(word.trim_start_matches("0x"), 16) == Ok(BLOCK);
+    says(text, BEGIN)
+        || !words.iter().any(of_the_end)
+            && (1..words.len()).any(|at| {
+                words[at - 1] == "block" && MARKER.contains(&words[at]) && !words.get(at + 1).is_some_and(is_block)
+            })
+}
+
+/// `to` is null, or the handle of another record.
+fn check_block_marker(end: bool, to: u64) {
+    in_each_format(|version| {
+        let mut source = structured_source(version);
+        assert_eq!(block_markers(&source), (BLOCK_BEGIN, BLOCK_END));
+        let from = if end { BLOCK_END } else { BLOCK_BEGIN };
+        edit_record(&mut source, BLOCK, |record| set_reference(record, 2..=5, from, to));
+        assert_eq!(block_markers(&source), if end { (BLOCK_BEGIN, to) } else { (to, BLOCK_END) });
+        let cause = format!("block whose {} record is {to:X}", if end { "end" } else { "begin" });
+        let other = hex(to);
+        let other = [other.as_str()];
+        let wrong = if to == 0 { ABSENT } else { &other };
+        if end {
+            return only_stored_read_refuses(&source, &cause, &[&[&hex(BLOCK)], END, wrong]);
+        }
+        only_stored_read_refuses(&source, &cause, &[&[&hex(BLOCK)], wrong])?;
+        let error = refusal(&source, ReadMode::Ordinary, &cause)?;
+        if names_begin(&error) {
+            return Ok(());
+        }
+        Err(format!("{cause}: the error says none of {BEGIN:?}, nor names the block's {MARKER:?}: {error}"))
+    });
+}
+
+#[test]
+fn a_block_whose_begin_record_has_no_handle_is_refused() { check_block_marker(false, 0); }
+
+#[test]
+fn a_block_whose_begin_record_has_the_handle_of_another_is_refused() { check_block_marker(false, CIRCLE); }
+
+#[test]
+fn a_block_whose_end_record_has_no_handle_is_refused() { check_block_marker(true, 0); }
+
+#[test]
+fn a_block_whose_end_record_has_the_handle_of_another_is_refused() { check_block_marker(true, CIRCLE); }
+
+#[test]
+fn a_style_and_a_block_at_one_handle_are_refused() {
+    in_each_format(|version| {
+        let mut source = structured_source(version);
+        edit_record(&mut source, STYLE, |record| set_reference(record, 0..=0, STYLE, BLOCK));
+        let mut pairs = RawDrawing::read(&source).pairs;
+        let at = pairs.iter().position(|(handle, _)| *handle == STYLE).unwrap();
+        let (_, style) = pairs.remove(at);
+        let at = pairs.iter().position(|(handle, _)| *handle == BLOCK).unwrap();
+        pairs.insert(at, (BLOCK, style));
+        set_index(&mut source, &pairs);
+        let raw = RawDrawing::read(&source);
+        let kinds: Vec<_> = raw.pairs.iter().filter(|(handle, _)| *handle == BLOCK)
+            .map(|(_, offset)| fixed_type_name(raw.objects.type_code_at((offset - raw.base) as usize).unwrap()))
+            .collect();
+        assert_eq!(kinds, [Some("DIMSTYLE"), Some("BLOCK_RECORD")], "one handle twice in the file's index");
+        let cause = "a style and a block at one handle";
+        // The index is at fault, or the handle that it gives twice.
+        only_stored_read_refuses(&source, cause, &[&[HANDLES]])
+            .or_else(|_| only_stored_read_refuses(&source, cause, &[&[&hex(BLOCK)], SECOND]))
+    });
+}
+
+fn check_missing_space(name: &str, handle: impl Fn(&CadDocument) -> Handle) {
+    in_each_format(|version| {
+        let mut source = structured_source(version);
+        let space = handle(&read_ordinary(&source)).value();
+        assert_eq!(RawDrawing::read(&source).inventory()[&space], "BLOCK_RECORD");
+        let mut pairs = RawDrawing::read(&source).pairs;
+        pairs.retain(|(handle, _)| *handle != space);
+        set_index(&mut source, &pairs);
+        assert!(!RawDrawing::read(&source).inventory().contains_key(&space));
+        assert_eq!(handle(&read_ordinary(&source)).value(), space, "the file still names the record");
+        only_stored_read_refuses(&source, &format!("{name} space"), &[&[&hex(space)], &["space"], ABSENT])
+    });
+}
+
+#[test]
+fn a_file_without_the_record_of_model_space_is_refused() {
+    check_missing_space("model", |doc| doc.header.model_space_block_handle);
+}
+
+#[test]
+fn a_file_without_the_record_of_paper_space_is_refused() {
+    check_missing_space("paper", |doc| doc.header.paper_space_block_handle);
+}
+
+#[test]
+fn a_root_that_is_no_dictionary_is_refused() {
+    use acadrust::io::dwg::crc::{crc16, CRC16_SEED};
+    in_each_format(|version| {
+        let source = structured_source(version);
+        let root = header_root(&source);
+        let table = read_ordinary(&source).layers.handle().value();
+        let header = section_bytes(&source, HEADER).unwrap();
+        // A mark of 16 bytes, the length and the values, their checksum, a
+        // mark. From AC1032 on the length has a second word.
+        let first = 16;
+        let words = if version == DxfVersion::AC1032 { 8 } else { 4 };
+        let last = first + words + number_at(&header, first, 4) as usize;
+        let checksum = |header: &[u8]| crc16(CRC16_SEED, &header[first..last]).to_le_bytes();
+        assert_eq!(checksum(&header), header[last..last + 2], "{version:?}");
+        let length = (64 - root.leading_zeros() as usize).div_ceil(8);
+        assert!(table >> (8 * length) == 0);
+        let changed = references(&header[first..last], 2..=5, root).into_iter().find_map(|place| {
+            let mut header = header.clone();
+            set_bits(&mut header[first..last], place + 8, 8 * length, table);
+            let crc = checksum(&header);
+            header[last..last + 2].copy_from_slice(&crc);
+            let mut file = source.clone();
+            set_part(&mut file, HEADER, &header);
+            (header_root(&file) == table).then_some(file)
+        }).expect("the header's reference to the root dictionary");
+        let kind = &RawDrawing::read(&changed).inventory()[&table];
+        assert_ne!(kind, "DICTIONARY", "{table:X}");
+        only_stored_read_refuses(&changed, "root that is no dictionary", &[&[&hex(table)], &["dictionary"]])
+    });
+}
+
+// Parts of a file that the library neither writes nor carries. The files
+// below are written by the library, taken apart, and put into their
+// container anew with one part more, or several.
+
+/// A part as the file's own list of its parts states it. In AC1015 a part has
+/// a number in place of a name.
+#[derive(Clone, Debug, PartialEq)]
+struct Part {
+    name: String,
+    length: u64,
+}
+
+impl Part {
+    fn new(name: &str, length: u64) -> Self {
+        Self { name: name.into(), length }
+    }
+
+    /// How often a text names the part. A number is matched as it is, or in
+    /// hexadecimal with its prefix: bare digits could be another number.
+    fn mentions(&self, text: &str) -> usize {
+        let prefixed = self.name.parse::<u64>().map_or(0, |number| {
+            let is_number = |word: &String| {
+                word.strip_prefix("0x").is_some_and(|digits| u64::from_str_radix(digits, 16) == Ok(number))
+            };
+            tokens(text).iter().filter(|word| is_number(word)).count()
+        });
+        count_word(text, &self.name) + prefixed
+    }
+
+    /// A text that names the part says directly before or behind the name
+    /// that `count` parts bear it.
+    fn is_counted_in(&self, text: &str, count: usize) -> bool {
+        let (text, name) = (tokens(text), tokens(&self.name));
+        text.windows(name.len()).enumerate().any(|(at, words)| {
+            words == name && (count_behind(&text, at + name.len(), count) || count_before(&text[..at], count))
+        })
+    }
+}
+
+fn is_inside(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// How often `text` holds `word`, and not only a longer word around it.
+fn count_word(text: &str, word: &str) -> usize {
+    let (text, word) = (text.to_ascii_lowercase(), word.to_ascii_lowercase());
+    text.match_indices(&word).filter(|(at, _)| {
+        let (before, found) = text.split_at(*at);
+        let behind = found.strip_prefix(&word).expect("the word found there");
+        !before.ends_with(is_inside) && !behind.starts_with(is_inside)
+    }).count()
+}
+
+/// The words, numbers and signs of a text, in small letters. Every
+/// multiplication sign is `×`, also one that a number is joined to.
+fn tokens(text: &str) -> Vec<String> {
+    let text = text.to_lowercase();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut inside = false;
+    for c in text.chars() {
+        if inside && is_inside(c) {
+            tokens.last_mut().unwrap().push(c);
+        } else if !c.is_whitespace() {
+            tokens.push(c.into());
+        }
+        inside = is_inside(c);
+    }
+    let is_number = |word: &str| !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_digit());
+    let times = || String::from("×");
+    tokens.into_iter().flat_map(|word| {
+        if word == "x" || word == "*" {
+            return vec![times()];
+        }
+        if let Some(number) = word.strip_prefix('x').filter(|rest| is_number(rest)) {
+            return vec![times(), number.to_owned()];
+        }
+        if let Some(number) = word.strip_suffix('x').filter(|rest| is_number(rest)) {
+            return vec![number.to_owned(), times()];
+        }
+        vec![word]
+    }).collect()
+}
+
+fn is_count(word: &str, count: usize) -> bool {
+    word == count.to_string() || count > 0 && COUNTS.get(count - 1) == Some(&word)
+}
+
+/// More than one of what is counted: with "part 2" a place is meant.
+fn is_plural(word: &str) -> bool {
+    matches!(word, "parts" | "entries")
+}
+
+/// Nothing at `at`, behind a number, makes it a number of something else: it
+/// ends the clause or its bracket, or a word for parts follows.
+fn count_ends(text: &[String], at: usize) -> bool {
+    let word = |at: usize| text.get(at).map(String::as_str);
+    match word(at) {
+        None | Some("×" | "," | ";" | "\"" | "'" | "`") => true,
+        // Without an opening bracket this is the sign behind a place: "2)".
+        Some(")" | "]" | "}") => {
+            let signs = |signs: &[&str]| text[..at].iter().filter(|word| signs.contains(&word.as_str())).count();
+            signs(&["(", "[", "{"]) > signs(&[")", "]", "}"])
+        }
+        // Digits behind a point belong to the same number.
+        Some(".") => !word(at + 1).is_some_and(|next| next.starts_with(|c: char| c.is_ascii_digit())),
+        Some(next) => ENTRIES.contains(&next) && !word(at + 1).is_some_and(|next| MORE.contains(&next)),
+    }
+}
+
+/// `count` stands directly behind the name that ends at `end`.
+fn count_behind(text: &[String], end: usize, count: usize) -> bool {
+    let behind = &text[end..];
+    let joins = |word: &&String| {
+        matches!(word.as_str(), "(" | "[" | "{" | ")" | "]" | "}" | "\"" | "'" | "`" | ":" | "×") || is_plural(word)
+    };
+    let joined = behind.iter().take_while(joins).count();
+    let Some(word) = behind.get(joined) else { return false };
+    let times = behind[..joined].iter().any(|word| word == "×");
+    word == "twice" && count == 2 || is_count(word, count) && (times || count_ends(text, end + joined + 1))
+}
+
+/// `count` stands at the end of `before`, directly before a name.
+fn count_before(before: &[String], count: usize) -> bool {
+    let joins = |word: &&String| {
+        matches!(word.as_str(), "(" | "[" | "{" | "\"" | "'" | "`" | ":" | "×") || ENTRIES.contains(&word.as_str())
+    };
+    let joined = before.iter().rev().take_while(joins).count();
+    let (before, between) = before.split_at(before.len() - joined);
+    let Some((word, before)) = before.split_last() else { return false };
+    // "2: name" could be a place in a list; "2 entries: name" is none.
+    let listed = between.iter().any(|word| word == ":")
+        && !between.iter().any(|word| word == "×" || ENTRIES.contains(&word.as_str()));
+    word == "twice" && count == 2 || is_count(word, count) && !listed && !is_place(before)
+}
+
+/// The number behind these words is that of one page or part.
+fn is_place(before: &[String]) -> bool {
+    before.last().is_some_and(|word| matches!(word.as_str(), "page" | "part" | "entry" | "number" | "no" | "#"))
+}
+
+/// A text says that `count` parts are left that it does not name.
+fn counts_more(text: &str, count: usize) -> bool {
+    let words = tokens(text);
+    let parts = |word: &&String| ENTRIES.contains(&word.as_str());
+    words.iter().enumerate().filter(|(_, word)| MORE.contains(&word.as_str())).any(|(at, _)| {
+        let (before, behind) = (&words[..at], &words[at + 1..]);
+        let end = before.len() - before.iter().rev().take_while(parts).count();
+        let of_parts = !behind.first().is_some_and(|word| matches!(word.as_str(), "page" | "pages" | "byte" | "bytes"));
+        let is_before = of_parts && before[..end].split_last()
+            .is_some_and(|(word, before)| is_count(word, count) && !is_place(before));
+        let joined = behind.iter().take_while(|word| matches!(word.as_str(), "(" | ":") || is_plural(word)).count();
+        is_before || behind.get(joined).is_some_and(|word| is_count(word, count)) && count_ends(&words, at + joined + 2)
+    })
+}
+
+fn holds_word(text: &str, word: &str) -> bool {
+    count_word(text, word) > 0
+}
+
+/// The two lists that an AC1021 file packs in the same way.
+#[derive(Clone, Copy, PartialEq)]
+enum Ac21List {
+    Pages,
+    Parts,
+}
+
+/// The decoded list of parts of an AC1021 file.
+fn ac21_map(file: &[u8]) -> Vec<u8> {
+    ac21_list(file, Ac21List::Parts)
+}
+
+fn ac21_list(file: &[u8], list: Ac21List) -> Vec<u8> {
+    use acadrust::io::dwg::{decompressor_ac21::decompress_ac21, reed_solomon::reed_solomon_decode};
+    let info = DwgReader::from_stream(Cursor::new(file)).read_file_header().unwrap();
+    let metadata = info.ac21_metadata.unwrap();
+    let (id, packed_len, length, correction) = match list {
+        Ac21List::Pages => (
+            metadata.pages_map_id, metadata.pages_map_size_compressed,
+            metadata.pages_map_size_uncompressed, metadata.pages_map_correction_factor,
+        ),
+        Ac21List::Parts => (
+            metadata.sections_map_id, metadata.sections_map_size_compressed,
+            metadata.sections_map_size_uncompressed, metadata.sections_map_correction_factor,
+        ),
+    };
+    let (offset, _) = info.page_records[&(id as i32)];
+    let packed_len = packed_len as usize;
+    let mut map = vec![0; length as usize];
+    let factor = (packed_len.next_multiple_of(8) * correction as usize).div_ceil(239);
+    let mut packed = vec![0; factor * 239];
+    reed_solomon_decode(&file[0x480 + offset as usize..], &mut packed, factor, 239);
+    if packed_len == map.len() {
+        packed.truncate(packed_len);
+        return packed;
+    }
+    decompress_ac21(&packed, 0, packed_len as u32, &mut map);
+    map
+}
+
+/// Put another list of parts in the place of the one an AC1021 file has.
+fn set_ac21_map(file: &mut [u8], map: &[u8]) {
+    set_ac21_list(file, Ac21List::Parts, map);
+}
+
+fn set_ac21_list(file: &mut [u8], list: Ac21List, map: &[u8]) {
+    use acadrust::io::dwg::{
+        compressor_ac21::compress_ac21,
+        crc::{dwg_ac21_header_crc64, dwg_ac21_mirrored_crc64, dwg_ac21_normal_crc64},
+        reed_solomon::{reed_solomon_decode, reed_solomon_encode, RS_SYSTEM_PRIM_POLY},
+    };
+    let info = DwgReader::from_stream(Cursor::new(&*file)).read_file_header().unwrap();
+    let mut metadata = info.ac21_metadata.unwrap();
+    let id = if list == Ac21List::Parts { metadata.sections_map_id } else { metadata.pages_map_id };
+    let (offset, room) = info.page_records[&(id as i32)];
+    let start = 0x480 + offset as usize;
+    let packed = compress_ac21(map);
+    let factor = packed.len().next_multiple_of(8).div_ceil(239);
+    assert!(packed.len() < map.len() && factor * 255 <= room as usize);
+    reed_solomon_encode(&packed, &mut file[start..start + factor * 255], factor, 239, RS_SYSTEM_PRIM_POLY);
+    let checksums = |seed| {
+        [&packed[..], map].map(|bytes| dwg_ac21_mirrored_crc64(seed, bytes.len() as u32, bytes))
+    };
+    if list == Ac21List::Parts {
+        metadata.sections_map_size_compressed = packed.len() as u64;
+        metadata.sections_map_size_uncompressed = map.len() as u64;
+        metadata.sections_map_correction_factor = 1;
+        [metadata.sections_map_crc_compressed, metadata.sections_map_crc_uncompressed] =
+            checksums(metadata.sections_map_crc_seed);
+    } else {
+        metadata.pages_map_size_compressed = packed.len() as u64;
+        metadata.pages_map_size_uncompressed = map.len() as u64;
+        metadata.pages_map_correction_factor = 1;
+        [metadata.pages_map_crc_compressed, metadata.pages_map_crc_uncompressed] =
+            checksums(metadata.pages_map_crc_seed);
+    }
+    metadata.header_crc64 = dwg_ac21_header_crc64(&metadata.to_bytes());
+    let bytes = metadata.to_bytes();
+    let mut head = [0; 3 * 239];
+    reed_solomon_decode(&file[0x80..], &mut head, 3, 239);
+    let crc = dwg_ac21_normal_crc64(0, bytes.len() as u32, &bytes);
+    head[16..24].copy_from_slice(&crc.to_le_bytes());
+    head[24..28].copy_from_slice(&(-(bytes.len() as i32)).to_le_bytes());
+    head[32..32 + bytes.len()].copy_from_slice(&bytes);
+    reed_solomon_encode(&head, &mut file[0x80..0x80 + 3 * 255], 3, 239, RS_SYSTEM_PRIM_POLY);
+}
+
+fn number_at(bytes: &[u8], at: usize, length: usize) -> u64 {
+    bytes[at..at + length].iter().rev().fold(0, |value, byte| value << 8 | u64::from(*byte))
+}
+
+/// One entry of an AC1021 list: 8 numbers, the name, 7 numbers for each page.
+fn ac21_entry(map: &[u8], at: usize) -> (String, std::ops::Range<usize>, usize) {
+    let name = at + 64..at + 64 + number_at(map, at + 32, 8) as usize;
+    let units: Vec<_> = map[name.clone()].chunks_exact(2).map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect();
+    let end = name.end + 56 * number_at(map, at + 56, 8) as usize;
+    (String::from_utf16(&units).unwrap().trim_end_matches('\0').to_owned(), name, end)
+}
+
+/// An entry of the list of parts as its bytes state it, a name or none.
+#[derive(Debug)]
+struct Entry {
+    part: Part,
+    /// The number that the container of AC1018 gives each entry.
+    number: Option<u64>,
+    pages: u64,
+    page_size: u64,
+}
+
+/// The place in the file of the page that holds the list of parts, and its room.
+fn ac18_map_page(file: &[u8]) -> (usize, usize) {
+    let info = DwgReader::from_stream(Cursor::new(file)).read_file_header().unwrap();
+    let mut inner: [u8; 0x6c] = file[0x80..0xec].try_into().unwrap();
+    acadrust::io::dwg::checksum::apply_magic_sequence(&mut inner);
+    let (page, room) = info.page_records[&(number_at(&inner, 0x5c, 4) as i32)];
+    (page as usize, room as usize)
+}
+
+/// The decoded list of parts of a file in the container of AC1018.
+fn ac18_map(file: &[u8]) -> Vec<u8> {
+    let page = &file[ac18_map_page(file).0..];
+    let stored = &page[20..][..number_at(page, 8, 4) as usize];
+    if number_at(page, 12, 4) == 2 {
+        acadrust::io::dwg::decompressor_ac18::decompress_ac18(stored, number_at(page, 4, 4) as usize)
+    } else {
+        stored.to_vec()
+    }
+}
+
+/// Put another list of parts in the place of the one the file has.
+fn set_ac18_map(file: &mut [u8], map: &[u8]) {
+    use acadrust::io::dwg::{checksum::adler32_checksum, compression::DwgLZ77AC18Compressor};
+    let packed = DwgLZ77AC18Compressor::new().compress(map, 0, map.len());
+    let (at, room) = ac18_map_page(file);
+    assert!(20 + packed.len() <= room, "the list fits in its page");
+    let page = &mut file[at..at + 20 + packed.len()];
+    for (place, value) in [(4, map.len() as u32), (8, packed.len() as u32), (12, 2), (16, 0)] {
+        page[place..place + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let checksum = adler32_checksum(adler32_checksum(0, &page[..20]), &packed);
+    page[16..20].copy_from_slice(&checksum.to_le_bytes());
+    page[20..].copy_from_slice(&packed);
+    assert!(ac18_map(file) == map);
+}
+
+/// The entries of an AC1018 list, each with its place in the list's bytes.
+fn ac18_entries(map: &[u8]) -> Vec<(usize, Entry)> {
+    let mut at = 20;
+    (0..number_at(map, 0, 4)).map(|_| {
+        let name = map[at + 32..at + 96].split(|byte| *byte == 0).next().unwrap();
+        let pages = number_at(map, at + 8, 4);
+        let entry = Entry {
+            part: Part::new(std::str::from_utf8(name).unwrap(), number_at(map, at, 8)),
+            number: Some(number_at(map, at + 24, 4)),
+            pages,
+            page_size: number_at(map, at + 12, 4),
+        };
+        let start = at;
+        at += 96 + 16 * pages as usize;
+        (start, entry)
+    }).collect()
+}
+
+/// Every entry of a paged file's list, those without a name too.
+fn entries(file: &[u8]) -> Vec<Entry> {
+    if !file.starts_with(b"AC1021") {
+        return ac18_entries(&ac18_map(file)).into_iter().map(|(_, entry)| entry).collect();
+    }
+    let map = ac21_map(file);
+    let (mut at, mut entries) = (0, Vec::new());
+    while at < map.len() {
+        let (name, _, end) = ac21_entry(&map, at);
+        entries.push(Entry {
+            part: Part::new(&name, number_at(&map, at, 8)),
+            number: None,
+            pages: number_at(&map, at + 56, 8),
+            page_size: number_at(&map, at + 8, 8),
+        });
+        at = end;
+    }
+    entries
+}
+
+/// The parts that a file states by a name, or by a number in AC1015, from the
+/// bytes of its own list.
+fn stated_parts(file: &[u8]) -> Vec<Part> {
+    if matches!(&file[..6], b"AC1012" | b"AC1014" | b"AC1015") {
+        let count = number_at(file, 0x15, 4) as usize;
+        return file[0x19..][..9 * count].chunks_exact(9)
+            .map(|entry| Part::new(&entry[0].to_string(), number_at(entry, 5, 4))).collect();
+    }
+    entries(file).into_iter().map(|entry| entry.part).filter(|part| !part.name.is_empty()).collect()
+}
+
+const MACROS: &str = "AcDb:VBAProject";
+const SIGNATURE: &str = "AcDb:Signature";
+const HISTORY: &str = "AcDb:AppInfoHistory";
+const NOT_WRITTEN_BACK: &str = "part-not-written-back";
+/// The formats that share the container of AC1018.
+const AC18_CONTAINER: [DxfVersion; 4] =
+    [DxfVersion::AC1018, DxfVersion::AC1024, DxfVersion::AC1027, DxfVersion::AC1032];
+
+/// `base`, put together anew by the container's public writer, with `more`,
+/// and with other bytes for the part that `changed` names.
+fn repack(base: &[u8], version: DxfVersion, more: &[Part], changed: Option<(&str, &[u8])>) -> Vec<u8> {
+    use acadrust::io::dwg::file_headers::{DwgFileHeaderWriterAC18, DwgFileHeaderWriterAC21};
+    let mut reader = DwgReader::from_stream(Cursor::new(base));
+    let info = reader.read_file_header().unwrap();
+    let mut entries: Vec<_> = info.section_descriptors.iter().collect();
+    if version == DxfVersion::AC1021 {
+        // Its list has an order of its own; keep the places in the file.
+        entries.sort_by_key(|entry| {
+            entry.pages.first().map(|page| info.page_records[&(page.page_number as i32)].0)
+        });
+    }
+    let parts: Vec<_> = entries.into_iter().map(|entry| {
+        let bytes = if let Some((_, bytes)) = changed.filter(|(name, _)| *name == entry.name) {
+            bytes.to_vec()
+        } else if entry.pages.is_empty() {
+            vec![0; entry.compressed_size as usize]
+        } else {
+            reader.get_section_buffer(&entry.name, &info).unwrap()
+        };
+        (entry, bytes)
+    }).collect();
+    let more_bytes = more.iter().map(|part| (0..part.length).map(|n| b'!' + (n % 89) as u8).collect::<Vec<_>>());
+    let mut out = Cursor::new(Vec::new());
+    if version != DxfVersion::AC1021 {
+        let mut writer = DwgFileHeaderWriterAC18::new(version, info.acad_maintenance_version, &mut out).unwrap();
+        writer.set_code_page(info.code_page);
+        for (entry, bytes) in &parts {
+            let page = entry.decompressed_size as usize;
+            writer.add_section(&mut out, &entry.name, bytes, entry.encoding == 2, page).unwrap();
+        }
+        for (part, bytes) in more.iter().zip(more_bytes) {
+            writer.add_section(&mut out, &part.name, &bytes, true, 0x7400).unwrap();
+        }
+        writer.write_file(&mut out).unwrap();
+        return out.into_inner();
+    }
+    let mut writer = DwgFileHeaderWriterAC21::new(version, &mut out).unwrap();
+    for (entry, bytes) in &parts {
+        writer.add_section(&mut out, &entry.name, bytes).unwrap();
+    }
+    // This writer takes no name it does not know: the parts are written under
+    // one that it takes, and named in the file's list afterwards.
+    for bytes in more_bytes {
+        writer.add_section(&mut out, MACROS, &bytes).unwrap();
+    }
+    writer.write_file(&mut out).unwrap();
+    let mut file = out.into_inner();
+    if more.is_empty() {
+        return file;
+    }
+    let mut map = ac21_map(&file);
+    let (mut at, mut names) = (0, more.iter());
+    while at < map.len() {
+        let (name, place, mut end) = ac21_entry(&map, at);
+        if name == MACROS {
+            let part = names.next().unwrap();
+            if part.name != MACROS {
+                let name: Vec<_> = part.name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+                end = end + name.len() - place.len();
+                map[at + 24..at + 32].fill(0); // no hash is known for it
+                map[at + 32..at + 40].copy_from_slice(&(name.len() as u64).to_le_bytes());
+                map.splice(place, name);
+            }
+        }
+        at = end;
+    }
+    assert!(names.next().is_none(), "every added part is in the list");
+    set_ac21_map(&mut file, &map);
+    file
+}
+
+/// `made` states the parts of `base` and `more`, and holds the records of
+/// `base`, which the library reads as before.
+fn assert_holds_more(base: &[u8], made: &[u8], mut expected: Vec<Part>) {
+    let mut stated = stated_parts(made);
+    for parts in [&mut stated, &mut expected] {
+        parts.sort_by(|a, b| (&a.name, a.length).cmp(&(&b.name, b.length)));
+    }
+    assert_eq!(stated, expected, "the parts the made file states");
+    assert_eq!(RawDrawing::read(made).inventory(), RawDrawing::read(base).inventory());
+    let (before, after) = (read_ordinary(base), read_ordinary(made));
+    assert!(before.entities().next().is_some() && after.entities().eq(before.entities()));
+    assert_eq!(after.objects, before.objects);
+}
+
+fn with_parts(version: DxfVersion, more: &[Part]) -> Vec<u8> {
+    let base = small_paged_source(version);
+    assert!(repack(&base, version, &[], None) == base, "{version:?}: taking a file apart changes nothing by itself");
+    let made = repack(&base, version, more, None);
+    assert_holds_more(&base, &made, [stated_parts(&base), more.to_vec()].concat());
+    made
+}
+
+/// An AC1015 file whose third part, the one on free space, has the number
+/// 201 instead, which the library does not know; with `seventh`, one part
+/// more under the number 203, in a locator behind the usual six.
+fn with_unknown_numbers(seventh: bool) -> (Vec<u8>, Vec<Part>) {
+    use acadrust::io::dwg::crc::{crc16, CRC16_SEED};
+    let base = small_paged_source(DxfVersion::AC1015);
+    let mut expected = stated_parts(&base);
+    assert_eq!(expected.len(), 6);
+    let mut made = base.clone();
+    let mut locators = base[0x19..][..54].to_vec();
+    let free_space = locators.chunks_exact_mut(9).find(|entry| entry[0] == 3).unwrap();
+    free_space[0] = 201;
+    let entry = expected.iter_mut().find(|part| part.name == "3").unwrap();
+    entry.name = "201".into();
+    let mut more = vec![entry.clone()];
+    if seventh {
+        // The longer head needs the room of the part behind it, which moves
+        // to the end of the file. No record's place changes.
+        let (start, size) = locator(&base, 0);
+        assert_eq!(start, 0x61);
+        let header = locators.chunks_exact_mut(9).find(|entry| entry[0] == 0).unwrap();
+        header[1..5].copy_from_slice(&(made.len() as u32).to_le_bytes());
+        made.extend_from_slice(&base[start..start + size]);
+        let part = Part::new("203", 777);
+        locators.push(203);
+        locators.extend((made.len() as u32).to_le_bytes());
+        locators.extend((part.length as u32).to_le_bytes());
+        made.extend((0..part.length).map(|n| b'!' + (n % 89) as u8));
+        expected.push(part.clone());
+        more.push(part);
+    }
+    let end = 0x19 + locators.len();
+    made[0x15..0x19].copy_from_slice(&(locators.len() as u32 / 9).to_le_bytes());
+    made[0x19..end].copy_from_slice(&locators);
+    let crc = crc16(CRC16_SEED, &made[..end]);
+    made[end..end + 2].copy_from_slice(&crc.to_le_bytes());
+    made[end + 2..end + 18].copy_from_slice(&base[0x51..0x61]);
+    assert_holds_more(&base, &made, expected);
+    (made, more)
+}
+
+/// The diagnostics that an ordinary read gives of parts not written back.
+fn tellings(source: &[u8]) -> Vec<String> {
+    let outcome = DwgReader::from_stream(Cursor::new(source)).read_with_stats().expect("ordinary read");
+    outcome.stats.diagnostics.iter().filter(|diagnostic| diagnostic.code == NOT_WRITTEN_BACK)
+        .map(|diagnostic| format!("{}: {}", diagnostic.section.as_deref().unwrap_or_default(), diagnostic.message))
+        .collect()
+}
+
+/// Each part is told once, with its length, and nothing else is.
+fn untold(source: &[u8], parts: &[Part]) -> Option<String> {
+    let told = tellings(source);
+    let wrong: Vec<_> = parts.iter().filter(|part| {
+        told.iter().filter(|text| part.mentions(text) > 0 && holds_word(text, &part.length.to_string())).count() != 1
+    }).collect();
+    (!wrong.is_empty() || told.len() != parts.len())
+        .then(|| format!("not told once with their lengths: {wrong:?}; told: {told:?}"))
+}
+
+/// The parts that an error names. Two parts of one name are two: the name
+/// stands there twice, or once with the length of both, or once with their
+/// count beside it.
+fn named_parts(parts: &[Part], error: &str) -> usize {
+    parts.iter().enumerate().filter(|(at, part)| {
+        let alike = || parts.iter().filter(|other| other.name == part.name);
+        let earlier = parts[..*at].iter().filter(|other| other.name == part.name).count();
+        let mentions = part.mentions(error);
+        let told_together = alike().count() > 1
+            && (part.is_counted_in(error, alike().count())
+                || alike().all(|other| holds_word(error, &other.length.to_string())));
+        mentions > earlier || mentions > 0 && told_together
+    }).count()
+}
+
+/// Every way of reading as stored ends with an error that names each part,
+/// or names some and says how many more there are.
+fn unrefused(source: &[u8], parts: &[Part]) -> Option<String> {
+    not_refused(source, parts, false)
+}
+
+/// The same, where an error has to name each part: a count is not enough.
+fn unrefused_by_each(source: &[u8], parts: &[Part]) -> Option<String> {
+    not_refused(source, parts, true)
+}
+
+fn not_refused(source: &[u8], parts: &[Part], each: bool) -> Option<String> {
+    let ways = [("read", ReadMode::Ordinary), ("visitor", ReadMode::Visitor), ("one shard", ReadMode::OneShard)];
+    let wrong: Vec<_> = ways.into_iter().filter_map(|(way, mode)| {
+        let error = match read_as_stored(source, mode) {
+            Ok(_) => return Some(format!("{way}: the read returned a document in spite of {parts:?}")),
+            Err(error) => error.to_string(),
+        };
+        let named = named_parts(parts, &error);
+        let rest = parts.len() - named;
+        let panicked = error.to_ascii_lowercase().contains("dwg reader failed:");
+        let right = !panicked && named > 0 && (rest == 0 || !each && counts_more(&error, rest));
+        let or = if each { String::new() } else { format!(", nor counts the rest beside one of {MORE:?}") };
+        (!right).then(|| format!("{way}: the error does not name {parts:?}{or}: {error}"))
+    }).collect();
+    (!wrong.is_empty()).then(|| wrong.join("; "))
+}
+
+type Check = fn(&[u8], &[Part]) -> Option<String>;
+
+fn check_single_parts(versions: &[DxfVersion], check: Check) {
+    let mut failures = Vec::new();
+    for &version in versions {
+        for part in [Part::new(MACROS, 5213), Part::new(SIGNATURE, 391), Part::new("Vendor:Notes", 1187)] {
+            let source = with_parts(version, std::slice::from_ref(&part));
+            failures.extend(check(&source, &[part]).map(|wrong| format!("{version:?}: {wrong}")));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_part_not_written_back_is_told_in_the_container_of_ac1018() {
+    check_single_parts(&AC18_CONTAINER, untold);
+}
+
+#[test]
+fn a_part_not_written_back_is_told_in_the_container_of_ac1021() {
+    check_single_parts(&[DxfVersion::AC1021], untold);
+}
+
+#[test]
+fn a_part_not_written_back_is_refused_in_the_container_of_ac1018() {
+    check_single_parts(&AC18_CONTAINER, unrefused);
+}
+
+#[test]
+fn a_part_not_written_back_is_refused_in_the_container_of_ac1021() {
+    check_single_parts(&[DxfVersion::AC1021], unrefused);
+}
+
+/// Two unknown names, one of them the beginning of a third, which has no
+/// length. AC1021 keeps two entries of one name apart; the writer of the
+/// other container puts the later in the place of the earlier, so that case
+/// is left out there.
+fn check_several_parts(check: Check) {
+    let mut failures = Vec::new();
+    for version in AC18_CONTAINER.into_iter().chain([DxfVersion::AC1021]) {
+        let mut parts = vec![
+            Part::new("Vendor:Notes", 1187), Part::new("AcDb:Later", 2311), Part::new("Vendor:NotesEmpty", 0),
+        ];
+        if version == DxfVersion::AC1021 {
+            parts.push(Part::new("Vendor:Notes", 647));
+        }
+        let source = with_parts(version, &parts);
+        failures.extend(check(&source, &parts).map(|wrong| format!("{version:?}: {wrong}")));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn each_of_several_parts_not_written_back_is_told() { check_several_parts(untold); }
+
+#[test]
+fn several_parts_not_written_back_are_refused_by_name() { check_several_parts(unrefused); }
+
+fn check_unknown_numbers(seventh: bool, check: Check) {
+    let (source, parts) = with_unknown_numbers(seventh);
+    if let Some(wrong) = check(&source, &parts) {
+        panic!("AC1015: {wrong}");
+    }
+}
+
+#[test]
+fn a_part_under_an_unknown_number_is_told_by_the_number() { check_unknown_numbers(false, untold); }
+
+#[test]
+fn a_part_under_an_unknown_number_is_refused_by_the_number() { check_unknown_numbers(false, unrefused); }
+
+#[test]
+fn each_of_two_unknown_numbers_is_told_a_seventh_locator_too() { check_unknown_numbers(true, untold); }
+
+#[test]
+fn two_unknown_numbers_are_refused_a_seventh_locator_too() { check_unknown_numbers(true, unrefused); }
+
+/// The files the parts were added to: nothing is told or refused, and both
+/// ways of reading write the parts the file has.
+#[test]
+fn a_file_without_such_a_part_is_read_and_written_with_its_parts() {
+    let names = |file: &[u8]| {
+        stated_parts(file).into_iter().map(|part| part.name).collect::<std::collections::BTreeSet<_>>()
+    };
+    for version in AC18_CONTAINER.into_iter().chain([DxfVersion::AC1015, DxfVersion::AC1021]) {
+        let source = small_paged_source(version);
+        assert!(tellings(&source).is_empty(), "{version:?}: {:?}", tellings(&source));
+        assert_eq!(names(&rewrite_ordinary(&source)), names(&source), "{version:?}, ordinary read");
+        assert_eq!(names(&rewrite_stored(&source)), names(&source), "{version:?}, stored read");
+    }
+}
+
+/// The history of who saved a file is left out by design. That is no fault
+/// to tell, and no reason to refuse the drawing.
+#[test]
+fn the_history_of_saves_is_neither_told_nor_refused() {
+    for (name, source) in [("AC1021", BLOCK_2007), ("AC1027", BLOCK_2013)] {
+        assert_eq!(&source[..6], name.as_bytes());
+        let history = stated_parts(source).into_iter().find(|part| part.name == HISTORY);
+        assert!(history.is_some_and(|part| part.length > 0), "{name}: the file names {HISTORY}");
+        assert!(tellings(source).is_empty(), "{name}: {:?}", tellings(source));
+        read_as_stored(source, ReadMode::Ordinary).unwrap_or_else(|error| panic!("{name}: {error}"));
+    }
+}
+
+/// Of the parts of this drawing two have no name. The library's reader drops
+/// such entries, so they are taken from the bytes of the file's list.
+fn drawing_with_two_nameless_parts() -> (&'static [u8], [Part; 2]) {
+    let source = include_bytes!("r2004_short_header_trailer.dwg");
+    let nameless: Vec<_> = entries(source).into_iter().enumerate()
+        .filter(|(_, entry)| entry.part.name.is_empty())
+        .map(|(place, entry)| (place + 1, entry.number, entry.part.length, entry.pages)).collect();
+    assert_eq!(nameless, [(12, Some(18), 2250, 1), (13, Some(19), 10240, 1)]);
+    (source, [Part::new("18", 2250), Part::new("19", 10240)])
+}
+
+#[test]
+fn each_of_two_parts_without_a_name_is_told_by_its_number() {
+    let (source, parts) = drawing_with_two_nameless_parts();
+    assert_eq!(untold(source, &parts), None);
+}
+
+#[test]
+fn two_parts_without_a_name_are_refused_each_by_its_number() {
+    let (source, parts) = drawing_with_two_nameless_parts();
+    assert_eq!(unrefused_by_each(source, &parts), None);
+}
+
+/// A file whose last entry has no name: it states either bytes and no page,
+/// or a page and no bytes. The library's writer makes the entry with a name,
+/// bytes and a page, and the rest is taken from it in the file's list. That
+/// of AC1021 has it near its beginning; there it is moved to the end, since a
+/// place of 1 or 2 could be a count in the text that tells of it.
+fn with_nameless_part(version: DxfVersion, paged: bool) -> (Vec<u8>, Entry) {
+    const LENGTH: u64 = 1187;
+    const NUMBER: u8 = 47;
+    let base = small_paged_source(version);
+    let mut file = repack(&base, version, &[Part::new(MACROS, LENGTH)], None);
+    if version == DxfVersion::AC1021 {
+        let mut map = ac21_map(&file);
+        let mut at = 0;
+        let (name, end) = loop {
+            let (name, place, end) = ac21_entry(&map, at);
+            if name == MACROS {
+                break (place, end);
+            }
+            at = end;
+        };
+        let mut entry: Vec<_> = map.drain(at..end).collect();
+        let pages = entry.split_off(name.end - at);
+        entry.truncate(64);
+        entry[32..40].fill(0); // the name's length in bytes
+        if paged {
+            entry[..8].fill(0);
+            entry.extend(pages);
+        } else {
+            entry[56..64].fill(0); // the count of pages
+        }
+        map.extend(entry);
+        set_ac21_map(&mut file, &map);
+    } else {
+        let mut map = ac18_map(&file);
+        let (at, _) = ac18_entries(&map).into_iter().find(|(_, entry)| entry.part.name == MACROS).unwrap();
+        map[at + 24] = NUMBER;
+        map[at + 32..at + 96].fill(0);
+        if paged {
+            map[at..at + 8].fill(0);
+        } else {
+            let pages = number_at(&map, at + 8, 4) as usize;
+            map[at + 8..at + 12].fill(0);
+            map.drain(at + 96..at + 96 + 16 * pages);
+        }
+        set_ac18_map(&mut file, &map);
+    }
+    assert_holds_more(&base, &file, stated_parts(&base));
+    let mut stated = entries(&file);
+    let place = stated.iter().position(|entry| entry.part.name.is_empty() && entry.part.length + entry.pages > 0);
+    let entry = stated.swap_remove(place.expect("the entry without a name"));
+    assert_eq!((entry.part.length, entry.pages), if paged { (0, 1) } else { (LENGTH, 0) }, "{version:?}");
+    assert_eq!(entry.number, (version != DxfVersion::AC1021).then_some(u64::from(NUMBER)));
+    // AC1021 gives an entry no number: it is told by its place in the list,
+    // counted from nought or from one.
+    let place = place.unwrap() as u64;
+    assert!(entry.number.is_some() || place > 9, "the place is no small number");
+    let number = entry.number.unwrap_or(place);
+    (file, Entry { number: Some(number), ..entry })
+}
+
+fn check_nameless_part(paged: bool, check: Check) {
+    let wrong: Vec<_> = [DxfVersion::AC1018, DxfVersion::AC1032, DxfVersion::AC1021].into_iter().filter_map(|version| {
+        let (source, entry) = with_nameless_part(version, paged);
+        let number = entry.number.unwrap();
+        let numbers = if version == DxfVersion::AC1021 { vec![number, number + 1] } else { vec![number] };
+        let wrong: Option<Vec<_>> = numbers.into_iter()
+            .map(|number| check(&source, &[Part::new(&number.to_string(), entry.part.length)])).collect();
+        wrong.map(|wrong| format!("{version:?}: {}", wrong.join("; or ")))
+    }).collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_part_without_a_name_and_without_a_page_is_told() { check_nameless_part(false, untold); }
+
+#[test]
+fn a_part_without_a_name_and_without_a_page_is_refused() { check_nameless_part(false, unrefused_by_each); }
+
+#[test]
+fn a_part_without_a_name_and_without_bytes_is_told() { check_nameless_part(true, untold); }
+
+#[test]
+fn a_part_without_a_name_and_without_bytes_is_refused() { check_nameless_part(true, unrefused_by_each); }
+
+/// An entry without a name that states neither bytes nor a page is no part,
+/// whatever size of page it states.
+#[test]
+fn an_entry_without_a_name_bytes_or_a_page_is_neither_told_nor_refused() {
+    for (source, page_size) in [(COLUMNS_2004, 29696), (COLUMNS_2007, 63488)] {
+        let stated = entries(source);
+        assert!(stated.iter().any(|entry| entry.part.name == HISTORY));
+        let nameless: Vec<_> = stated.iter().filter(|entry| entry.part.name.is_empty())
+            .map(|entry| (entry.part.length, entry.pages, entry.page_size)).collect();
+        assert_eq!(nameless, [(0, 0, page_size)]);
+        assert!(tellings(source).is_empty(), "{:?}", tellings(source));
+        read_as_stored(source, ReadMode::Ordinary).expect("an empty entry is no part");
+    }
+}
+
+#[test]
+fn no_part_that_the_library_writes_is_told_or_refused() {
+    let mut open = vec![
+        "AcDb:AcDbObjects", "AcDb:AcDsPrototype_1b", "AcDb:AppInfo", "AcDb:AuxHeader", "AcDb:Classes",
+        "AcDb:FileDepList", "AcDb:Handles", "AcDb:Header", "AcDb:ObjFreeSpace", "AcDb:Preview",
+        "AcDb:RevHistory", "AcDb:SummaryInfo", "AcDb:Template",
+    ];
+    let with_data_store = rewrite_ordinary(BLOCK_2013);
+    for source in [small_paged_source(DxfVersion::AC1021), small_paged_source(DxfVersion::AC1018), with_data_store] {
+        let stated = stated_parts(&source);
+        for told in tellings(&source) {
+            assert!(!stated.iter().any(|part| part.mentions(&told) > 0), "a part the library writes is told: {told}");
+        }
+        read_as_stored(&source, ReadMode::Ordinary).unwrap_or_else(|error| panic!("{stated:?}: {error}"));
+        open.retain(|name| !stated.iter().any(|part| part.name == *name));
+    }
+    assert!(open.is_empty(), "no source holds {open:?}");
+}
