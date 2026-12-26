@@ -1610,6 +1610,22 @@ mod tests {
     }
 
     #[test]
+    fn xref_manifest_is_a_named_section_in_the_ac21_map() {
+        let mut output = Cursor::new(Vec::new());
+        let mut writer = DwgFileHeaderWriterAC21::new(DxfVersion::AC1021, &mut output).unwrap();
+        let manifest = b"opaque file references";
+        writer.add_section(&mut output, names::XREF_MANIFEST, manifest).unwrap();
+        writer.add_section(&mut output, names::HEADER, b"header bytes").unwrap();
+        writer.write_file(&mut output).unwrap();
+
+        let mut reader = crate::DwgReader::from_stream(Cursor::new(output.into_inner()));
+        let info = reader.read_file_header().unwrap();
+        let names: Vec<_> = info.section_descriptors.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, [names::HEADER, names::XREF_MANIFEST]);
+        assert_eq!(reader.get_section_buffer(names::XREF_MANIFEST, &info).unwrap(), manifest);
+    }
+
+    #[test]
     fn test_section_map_name_readable_by_reader() {
         // Verify that the section map name data can be parsed the same way
         // the reader does: read name_length bytes, decode as UTF-16LE, trim nulls

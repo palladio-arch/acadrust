@@ -2583,6 +2583,16 @@ fn write_ac18<W: Write + Seek>(
         PAGE_SIZE,
     )?;
 
+    // Leave earlier section positions (including the preview) untouched.
+    if let Some(bytes) = document.dwg_xref_manifest_for(version) {
+        fhw.add_section(
+            output,
+            section_names::XREF_MANIFEST,
+            bytes,
+            true,
+            super::file_headers::section_definition::AC18_XREF_MANIFEST_PAGE_SIZE,
+        )?;
+    }
     // ── Write file header, section map, and page map ──
     fhw.write_file(output)?;
 
@@ -2727,6 +2737,9 @@ fn write_ac21_impl<W: Write + Seek>(
     );
     fhw.add_section(output, section_names::HEADER, &header_data)?;
 
+    if let Some(bytes) = document.dwg_xref_manifest_for(version) {
+        fhw.add_section(output, section_names::XREF_MANIFEST, bytes)?;
+    }
     // ── Finalize: section map, page map, file header, metadata ──
     fhw.write_file(output)?;
 

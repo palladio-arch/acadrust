@@ -20,12 +20,15 @@ pub mod names {
     pub const TEMPLATE: &str = "AcDb:Template";
     pub const SUMMARY_INFO: &str = "AcDb:SummaryInfo";
     pub const FILE_DEP_LIST: &str = "AcDb:FileDepList";
+    pub(crate) const XREF_MANIFEST: &str = "AcDb:XrefManifest";
     pub const PREVIEW: &str = "AcDb:Preview";
     pub const REV_HISTORY: &str = "AcDb:RevHistory";
     pub const SECURITY: &str = "AcDb:Security";
     pub const VBA_PROJECT: &str = "AcDb:VBAProject";
     pub const SIGNATURE: &str = "AcDb:Signature";
 }
+
+pub(crate) const AC18_XREF_MANIFEST_PAGE_SIZE: usize = 0x7400;
 
 /// Start sentinels for sections (16 bytes each).
 ///
@@ -119,6 +122,7 @@ pub mod ac21_section_info {
             names::FILE_DEP_LIST => Some(0x6C4205CA),
             names::SECURITY => Some(0x4A0204EA),
             names::VBA_PROJECT => Some(0x586E0544),
+            names::XREF_MANIFEST => Some(0x7AE40662),
             _ => None,
         }
     }
@@ -142,6 +146,7 @@ pub mod ac21_section_info {
             names::APP_INFO => Some(0x300),
             names::FILE_DEP_LIST => Some(0x100),
             names::SECURITY => Some(0xF800),
+            names::XREF_MANIFEST => Some(0xF800),
             // VBAProject has variable page size — caller must supply it
             names::VBA_PROJECT => None,
             _ => None,
@@ -164,7 +169,8 @@ pub mod ac21_section_info {
             | names::OBJ_FREE_SPACE
             | names::TEMPLATE
             | names::AUX_HEADER
-            | names::REV_HISTORY => Some(4),
+            | names::REV_HISTORY
+            | names::XREF_MANIFEST => Some(4),
 
             // Uncompressed sections (encoding=1)
             names::SUMMARY_INFO
@@ -207,7 +213,8 @@ pub mod ac21_section_info {
             | names::SUMMARY_INFO
             | names::PREVIEW
             | names::APP_INFO
-            | names::SECURITY => Some(0),
+            | names::SECURITY
+            | names::XREF_MANIFEST => Some(0),
 
             _ => None,
         }
@@ -229,6 +236,7 @@ pub mod ac21_section_info {
         names::FILE_DEP_LIST,
         names::SECURITY,
         names::VBA_PROJECT,
+        names::XREF_MANIFEST,
     ];
 
     /// Section map entry order per spec §5.2 section table.
@@ -252,6 +260,7 @@ pub mod ac21_section_info {
         names::CLASSES,
         names::AUX_HEADER,
         names::HEADER,
+        names::XREF_MANIFEST,
     ];
 }
 
@@ -560,14 +569,22 @@ mod tests {
     }
 
     #[test]
+    fn xref_manifest_has_known_ac21_storage() {
+        let name = names::XREF_MANIFEST;
+        assert_eq!(ac21_section_info::hash_code(name), Some(0x7AE40662));
+        assert_eq!(ac21_section_info::page_size(name), Some(0xF800));
+        assert_eq!(ac21_section_info::encoding(name), Some(4));
+        assert_eq!(ac21_section_info::encryption(name), Some(0));
+    }
+
+    #[test]
     fn test_encryption_unknown_returns_none() {
         assert_eq!(ac21_section_info::encryption("AcDb:Unknown"), None);
     }
 
     #[test]
     fn test_all_section_names_completeness() {
-        // ALL_SECTION_NAMES should contain exactly 14 entries
-        assert_eq!(ac21_section_info::ALL_SECTION_NAMES.len(), 14);
+        assert_eq!(ac21_section_info::ALL_SECTION_NAMES.len(), 15);
 
         // Every name in ALL_SECTION_NAMES should have valid hash_code and encoding
         for name in ac21_section_info::ALL_SECTION_NAMES {

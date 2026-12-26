@@ -759,3 +759,743 @@ fn write_to_file_keeps_manifest() {
 fn write_to_file_no_lz77_keeps_manifest() {
     assert_file_writer_keeps_manifest(true, "write_to_file_no_lz77 output");
 }
+
+fn manifest_source(
+    version: DxfVersion,
+    payload: &[u8],
+    ac18_page_size: usize,
+    ac21_stored: bool,
+) -> Vec<u8> {
+    let mut drawing = CadDocument::with_version(version);
+    for x in [0.0, 2.0] {
+        drawing
+            .add_entity(acadrust::EntityType::Line(acadrust::entities::Line::from_coords(
+                x, 0.0, 0.0, x + 1.0, 1.0, 0.0,
+            )))
+            .expect("add source line");
+    }
+    let base = write_drawing(&drawing, "manifest precursor");
+    let mut input = Container::open(&base, version, "manifest precursor");
+    input.assert_no_manifest("manifest precursor");
+
+    let mut output = Cursor::new(Vec::new());
+    if version == AC1021 {
+        use acadrust::io::dwg::file_headers::DwgFileHeaderWriterAC21;
+        let mut writer = DwgFileHeaderWriterAC21::new(version, &mut output).unwrap();
+        for entry in &input.info.section_descriptors {
+            let bytes = input.reader.get_section_buffer(&entry.name, &input.info).unwrap();
+            writer.add_section(&mut output, &entry.name, &bytes).unwrap();
+        }
+        writer.skip_lz77 = ac21_stored;
+        writer.add_section(&mut output, MANIFEST, payload).unwrap();
+        writer.write_file(&mut output).unwrap();
+    } else {
+        let parts = written_ac18_parts(&mut input.reader, &input.info, "manifest precursor");
+        let mut writer =
+            DwgFileHeaderWriterAC18::new(version, input.info.acad_maintenance_version, &mut output)
+                .unwrap();
+        writer.set_code_page(input.info.code_page);
+        for (entry, bytes) in parts {
+            writer
+                .add_section(
+                    &mut output,
+                    &entry.name,
+                    &bytes,
+                    entry.encoding == 2,
+                    entry.decompressed_size as usize,
+                )
+                .unwrap();
+        }
+        writer.add_section(&mut output, MANIFEST, payload, true, ac18_page_size).unwrap();
+        writer.write_file(&mut output).unwrap();
+    }
+    let file = output.into_inner();
+    let manifest = Container::open(&file, version, "generated source").manifest("generated source");
+    assert!(manifest.bytes == payload, "generated source bytes");
+    assert_eq!(read_drawing(&file, "generated source").entities().count(), 2);
+    file
+}
+
+#[test]
+fn ac1021_drop_removes_only_the_manifest() {
+    let (mut document, source) = ANNOTATIVE_2007.read();
+    assert!(document.has_dwg_xref_manifest());
+    let with = write_drawing(&document, "before manifest drop");
+    assert_written_manifest(&with, &source, AC1021, "before manifest drop");
+    document.drop_dwg_xref_manifest();
+    assert!(!document.has_dwg_xref_manifest());
+    document.drop_dwg_xref_manifest();
+    let without = write_drawing(&document, "after manifest drop");
+    assert_same_other_payloads(&with, &without, AC1021, "AC1021 manifest drop");
+}
+
+#[test]
+fn unsupported_storage_is_not_normalized_into_a_manifest() {
+    let payload = b"complete section with a different maximum page size";
+    let file = manifest_source(AC1024, payload, 0x1000, false);
+    let source = Container::open(&file, AC1024, "unsupported source").manifest("unsupported source");
+    assert_eq!(source.bytes, payload);
+    assert_eq!(source.storage.max_page_size, 0x1000);
+    let document = read_drawing(&file, "unsupported source");
+    assert!(!document.has_dwg_xref_manifest());
+    let written = write_drawing(&document, "unsupported rewrite");
+    Container::open(&written, AC1024, "unsupported rewrite").assert_no_manifest("unsupported rewrite");
+}
+
+#[test]
+fn manifest_does_not_replace_file_dependencies_on_first_save() {
+    let (source, _) = source_with_ac1024_manifest();
+    assert!(!source.file_dependencies.is_empty());
+    let written = write_drawing(&source, "file dependency rewrite");
+    let rewritten = read_drawing(&written, "file dependency rewrite");
+    assert_eq!(rewritten.file_dependencies, source.file_dependencies);
+}
+
+#[test]
+fn ac1021_keeps_a_manifest_spanning_three_pages() {
+    let payload: Vec<_> = (0..150_000)
+        .map(|index| ((index + 29 * (index / 0xf800)) % 251 + 1) as u8)
+        .collect();
+    let file = manifest_source(AC1021, &payload, AC18_PAGE_SIZE, false);
+    let source = Container::open(&file, AC1021, "long AC1021 source").manifest("long AC1021 source");
+    assert_eq!(source.storage, Storage::expected(AC1021, 3));
+    assert_two_rewrites(&read_drawing(&file, "long AC1021 source"), &source, AC1021);
+}
+
+#[test]
+fn opaque_manifest_does_not_need_a_recognized_length_prefix() {
+    let payload = b"\xff\0\x80\0\x12\x34\x56\x78opaque bytes\xfe";
+    let file = manifest_source(AC1024, payload, AC18_PAGE_SIZE, false);
+    let source = Container::open(&file, AC1024, "opaque source").manifest("opaque source");
+    assert_eq!(source.storage, Storage::expected(AC1024, 1));
+    assert_two_rewrites(&read_drawing(&file, "opaque source"), &source, AC1024);
+}
+
+#[test]
+fn ac1018_repeated_saves_of_a_live_drawing_keep_the_manifest() {
+    let (document, source) = COLUMNS_2004.read();
+    let first = write_drawing(&document, "first save of live AC1018 drawing");
+    let second = write_drawing(&document, "second save of live AC1018 drawing");
+    assert_written_manifest(&first, &source, AC1018, "first save of live AC1018 drawing");
+    assert_written_manifest(&second, &source, AC1018, "second save of live AC1018 drawing");
+}
+
+#[test]
+fn fresh_dwg_revision_history_bytes_do_not_change() {
+    const HISTORY: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+    for version in std::iter::once(AC1021).chain(AC18_FORMATS) {
+        let written = write_drawing(&CadDocument::with_version(version), "new revision history");
+        assert_eq!(
+            Container::open(&written, version, "new revision history")
+                .section("AcDb:RevHistory", "new revision history"),
+            HISTORY,
+            "{version}: fresh revision history",
+        );
+    }
+}
+
+#[test]
+fn adding_a_line_does_not_filter_the_manifest() {
+    let (mut document, source) = COLUMNS_2004.read();
+    let handle = document
+        .add_entity(acadrust::EntityType::Line(acadrust::entities::Line::from_coords(
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0,
+        )))
+        .expect("add line to drawing with a manifest");
+    let written = write_drawing(&document, "edited drawing");
+    assert_written_manifest(&written, &source, AC1018, "edited drawing");
+    let reread = read_drawing(&written, "edited drawing");
+    assert!(matches!(reread.get_entity(handle), Some(acadrust::EntityType::Line(_))));
+}
+
+#[test]
+fn public_source_version_is_not_manifest_provenance() {
+    let (mut document, source) = COLUMNS_2004.read();
+    document.dwg_source_version = None;
+    let written = write_drawing(&document, "same format with no public provenance");
+    assert_written_manifest(&written, &source, AC1018, "same format with no public provenance");
+
+    document.version = AC1032;
+    document.dwg_source_version = Some(AC1032);
+    let written = write_drawing(&document, "new format with forged public provenance");
+    Container::open(&written, AC1032, "new format with forged public provenance")
+        .assert_no_manifest("new format with forged public provenance");
+}
+
+#[test]
+fn partial_shards_do_not_carry_a_whole_drawings_manifest() {
+    let source = manifest_source(AC1024, b"manifest for both source lines", AC18_PAGE_SIZE, false);
+    let mut reader = DwgReader::from_stream(Cursor::new(source.as_slice()));
+    let mut seen = 0;
+    let count = reader
+        .read_sharded_parallel(1, 2, |outcome| {
+            let document = outcome.document;
+            assert_eq!(document.model_space_entities().count(), 1);
+            assert!(!document.has_dwg_xref_manifest());
+            let written = write_drawing(&document, "partial shard");
+            Container::open(&written, AC1024, "partial shard").assert_no_manifest("partial shard");
+            seen += 1;
+            Ok(())
+        })
+        .expect("read both partial shards");
+    assert_eq!((count, seen), (2, 2));
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn serde_cannot_export_or_supply_a_manifest() {
+    let (document, _) = COLUMNS_2004.read();
+    assert!(document.has_dwg_xref_manifest());
+    let mut json = serde_json::to_value(&document).expect("serialize drawing");
+    assert!(json.get("dwg_xref_manifest").is_none());
+    json.as_object_mut().unwrap().insert(
+        "dwg_xref_manifest".into(),
+        serde_json::json!({"source_version": document.version, "bytes": [1, 2, 3]}),
+    );
+    let restored: CadDocument = serde_json::from_value(json).expect("deserialize drawing");
+    assert!(!restored.has_dwg_xref_manifest());
+    let written = write_drawing(&restored, "deserialized drawing");
+    Container::open(&written, AC1018, "deserialized drawing").assert_no_manifest("deserialized drawing");
+}
+
+mod supply_sweep {
+    use super::*;
+    use acadrust::io::dwg::checksum::{adler32_checksum, apply_magic_sequence, apply_mask};
+    use acadrust::io::dwg::compressor_ac21::compress_ac21;
+    use acadrust::io::dwg::crc::{
+        crc32, dwg_ac21_header_crc64, dwg_ac21_mirrored_crc64, dwg_ac21_normal_crc64,
+    };
+    use acadrust::io::dwg::decompressor_ac18::decompress_ac18;
+    use acadrust::io::dwg::decompressor_ac21::decompress_ac21;
+    use acadrust::io::dwg::reed_solomon::{
+        reed_solomon_decode, reed_solomon_encode, RS_SYSTEM_PRIM_POLY,
+    };
+    use std::collections::BTreeMap;
+
+    const MISSING_PAGE: i32 = i32::MAX;
+    const AC21_PAGE_BASE: usize = 0x480;
+    const PAYLOAD: [u8; 32] = *b"manifest data for the two lines\n";
+
+    type Counts = BTreeMap<(DxfVersion, bool, &'static str), usize>;
+
+    fn word(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+    }
+
+    fn long(bytes: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+    }
+
+    fn put_word(bytes: &mut [u8], at: usize, value: u32) {
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_long(bytes: &mut [u8], at: usize, value: u64) {
+        bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn read_in_mode(file: &[u8], failsafe: bool, stage: &str) -> acadrust::io::read::ReadOutcome {
+        let options = if failsafe { DwgReadOptions::failsafe() } else { DwgReadOptions::default() };
+        DwgReader::from_stream_with_options(Cursor::new(file), options)
+            .read_with_stats()
+            .unwrap_or_else(|err| panic!("{stage}: could not read drawing: {err}"))
+    }
+
+    fn assert_map_warning(outcome: &acadrust::io::read::ReadOutcome, map: &str, stage: &str) {
+        assert!(
+            outcome.stats.diagnostics.iter().any(|d| {
+                d.code == "checksum-mismatch" && d.section.as_deref() == Some(map)
+            }),
+            "{stage}: no checksum warning for {map}",
+        );
+    }
+
+    // Each expectation is supplied by the mutation, before any drawing read.
+    fn check(
+        counts: &mut Counts,
+        version: DxfVersion,
+        file: &[u8],
+        class: &'static str,
+        damage: impl std::fmt::Display,
+        expected: Option<&[u8]>,
+    ) {
+        for failsafe in [false, true] {
+            let stage = format!("{version} failsafe={failsafe} {class}: {damage}");
+            let outcome = read_in_mode(file, failsafe, &stage);
+            if matches!(class, "AC18 section map" | "AC18 page map") {
+                assert_map_warning(&outcome, class, &stage);
+            }
+            let document = outcome.document;
+            assert_eq!(document.entities().count(), 2, "{stage}: drawing entities");
+            let written = write_drawing(&document, &stage);
+            let mut output = Container::open(&written, version, &stage);
+            match expected {
+                None => output.assert_no_manifest(&stage),
+                Some(bytes) => {
+                    let manifest = output.manifest(&stage);
+                    assert!(manifest.bytes == bytes, "{stage}: written manifest bytes differ");
+                }
+            }
+            assert_eq!(document.has_dwg_xref_manifest(), expected.is_some(), "{stage}: carried state");
+            *counts.entry((version, failsafe, class)).or_default() += 1;
+        }
+    }
+
+    fn ac18_header(file: &mut [u8], at: usize, edit: impl FnOnce(&mut [u8])) {
+        let header = &mut file[at..at + 32];
+        apply_mask(header, at as u64);
+        edit(header);
+        let data_checksum = word(header, 28);
+        put_word(header, 24, 0);
+        let header_checksum = adler32_checksum(data_checksum, header);
+        put_word(header, 24, header_checksum);
+        apply_mask(header, at as u64);
+    }
+
+    fn ac18_system_data(file: &[u8], at: usize) -> Vec<u8> {
+        let packed_size = word(file, at + 8) as usize;
+        let stored = &file[at + 20..][..packed_size];
+        if word(file, at + 12) == 2 {
+            decompress_ac18(stored, word(file, at + 4) as usize)
+        } else {
+            stored.to_vec()
+        }
+    }
+
+    fn append_ac18_system_page(file: &mut Vec<u8>, page_type: u32, bytes: &[u8]) {
+        let mut header = [0; 20];
+        put_word(&mut header, 0, page_type);
+        put_word(&mut header, 4, bytes.len() as u32);
+        put_word(&mut header, 8, bytes.len() as u32);
+        put_word(&mut header, 12, 1);
+        let checksum = adler32_checksum(adler32_checksum(0, &header), bytes);
+        put_word(&mut header, 16, checksum);
+        file.extend_from_slice(&header);
+        file.extend_from_slice(bytes);
+    }
+
+    fn ac18_map_locations(file: &[u8], info: &DwgFileHeaderInfo) -> ([u8; 0x6c], usize, usize) {
+        let mut inner: [u8; 0x6c] = file[0x80..0xec].try_into().unwrap();
+        apply_magic_sequence(&mut inner);
+        let page_map_at = long(&inner, 0x54) as usize + 0x100;
+        let section_map_id = word(&inner, 0x5c) as i32;
+        (inner, info.page_records[&section_map_id].0 as usize, page_map_at)
+    }
+
+    fn ac18_manifest_descriptor(map: &[u8]) -> usize {
+        let mut descriptor = 20;
+        for _ in 0..word(map, 0) {
+            let name = descriptor + 32;
+            if map[name..name + 64].starts_with(MANIFEST.as_bytes()) {
+                return descriptor;
+            }
+            descriptor += 96 + 16 * word(map, descriptor + 8) as usize;
+        }
+        panic!("no manifest in AC18 section map");
+    }
+
+    fn ac18_with_stored_maps(
+        file: &[u8],
+        info: &DwgFileHeaderInfo,
+        edit: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>),
+    ) -> (Vec<u8>, usize, usize) {
+        let (mut inner, section_map_at, page_map_at) = ac18_map_locations(file, info);
+        let page_map_id = word(&inner, 0x50);
+        let mut page_map = ac18_system_data(file, page_map_at);
+        let mut map = ac18_system_data(file, section_map_at);
+        edit(&mut map, &mut page_map);
+
+        // Replace the old last page map with the section map, then append
+        // the page map. Earlier data pages and their records do not move.
+        assert_eq!(info.page_records[&(page_map_id as i32)].0 as usize, page_map_at);
+        let section_out = page_map_at;
+        let mut output = file[..section_out].to_vec();
+        append_ac18_system_page(&mut output, word(file, section_map_at), &map);
+        let page_out = output.len();
+        append_ac18_system_page(&mut output, word(file, page_map_at), &page_map);
+        put_long(&mut inner, 0x54, page_out as u64 - 0x100);
+        put_word(&mut inner, 0x5c, page_map_id);
+        put_word(&mut inner, 0x68, 0);
+        let crc = crc32(&inner);
+        put_word(&mut inner, 0x68, crc);
+        apply_magic_sequence(&mut inner);
+        output[0x80..0xec].copy_from_slice(&inner);
+        (output, section_out, page_out)
+    }
+
+    fn ac18_with_missing_overlap(file: &[u8], info: &DwgFileHeaderInfo) -> Vec<u8> {
+        ac18_with_stored_maps(file, info, |map, _| {
+            let descriptor = ac18_manifest_descriptor(map);
+            let first = descriptor + 96;
+            assert_eq!(word(map, descriptor + 8), 1);
+            let mut overlapping: [u8; 16] = map[first..first + 16].try_into().unwrap();
+            put_word(&mut overlapping, 0, MISSING_PAGE as u32);
+            assert_eq!(long(&overlapping, 8), 0);
+            put_word(map, descriptor + 8, 2);
+            map.splice(first + 16..first + 16, overlapping);
+        }).0
+    }
+
+    fn ac21_edit_map(
+        file: &[u8],
+        info: &DwgFileHeaderInfo,
+        edit: impl FnOnce(&mut Vec<u8>, usize),
+    ) -> Vec<u8> {
+        let mut metadata = info.ac21_metadata.clone().unwrap();
+        let (offset, room) = info.page_records[&(metadata.sections_map_id as i32)];
+        let at = AC21_PAGE_BASE + offset as usize;
+        let stored = metadata.sections_map_size_compressed as usize;
+        let size = metadata.sections_map_size_uncompressed as usize;
+        let lanes = (stored.next_multiple_of(8) * metadata.sections_map_correction_factor as usize)
+            .div_ceil(239);
+        let mut decoded = vec![0; lanes * 239];
+        reed_solomon_decode(&file[at..], &mut decoded, lanes, 239);
+        let mut map = if stored == size {
+            decoded[..size].to_vec()
+        } else {
+            let mut output = vec![0; size];
+            decompress_ac21(&decoded, 0, stored as u32, &mut output);
+            output
+        };
+        let name: Vec<_> = MANIFEST.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        let name_at = map.windows(name.len()).position(|bytes| bytes == name).unwrap();
+        edit(&mut map, name_at + name.len());
+        let packed = compress_ac21(&map);
+        let lanes = packed.len().next_multiple_of(8).div_ceil(239);
+        assert!(packed.len() < map.len() && lanes * 255 <= room as usize);
+        let mut output = file.to_vec();
+        reed_solomon_encode(
+            &packed, &mut output[at..at + lanes * 255], lanes, 239, RS_SYSTEM_PRIM_POLY,
+        );
+        metadata.sections_map_size_compressed = packed.len() as u64;
+        metadata.sections_map_size_uncompressed = map.len() as u64;
+        metadata.sections_map_correction_factor = 1;
+        let seed = metadata.sections_map_crc_seed;
+        metadata.sections_map_crc_compressed = dwg_ac21_mirrored_crc64(seed, packed.len() as u32, &packed);
+        metadata.sections_map_crc_uncompressed = dwg_ac21_mirrored_crc64(seed, map.len() as u32, &map);
+        metadata.header_crc64 = dwg_ac21_header_crc64(&metadata.to_bytes());
+        let bytes = metadata.to_bytes();
+        let mut header = [0; 3 * 239];
+        reed_solomon_decode(&file[0x80..], &mut header, 3, 239);
+        put_long(&mut header, 16, dwg_ac21_normal_crc64(0, bytes.len() as u32, &bytes));
+        put_word(&mut header, 24, (-(bytes.len() as i32)) as u32);
+        header[32..32 + bytes.len()].copy_from_slice(&bytes);
+        reed_solomon_encode(
+            &header, &mut output[0x80..0x80 + 3 * 255], 3, 239, RS_SYSTEM_PRIM_POLY,
+        );
+        output
+    }
+
+    fn assert_overlap_fixture(file: &[u8], version: DxfVersion) {
+        let input = Container::open(file, version, "overlap fixture");
+        let entry = input.manifests().next().expect("overlap manifest");
+        let [sound, broken] = entry.pages.as_slice() else { panic!("expected two page entries") };
+        assert_eq!(sound.offset, 0);
+        assert_eq!(broken.offset, sound.offset);
+        assert!(input.info.page_records.contains_key(&(sound.page_number as i32)));
+        assert_eq!(broken.page_number, i64::from(MISSING_PAGE));
+        assert!(!input.info.page_records.contains_key(&MISSING_PAGE));
+    }
+
+    fn ac18_cases(counts: &mut Counts) {
+        let version = AC1024;
+        let mut file = manifest_source(version, &PAYLOAD, AC18_PAGE_SIZE, false);
+        let info = Container::open(&file, version, "AC18 sweep source").info;
+        let entry = info.section_descriptors.iter().find(|s| s.name == MANIFEST).unwrap();
+        let [page] = entry.pages.as_slice() else { panic!("expected one AC18 data page") };
+        let (at, _) = info.page_records[&(page.page_number as i32)];
+        let at = at as usize;
+        let mut header: [u8; 32] = file[at..at + 32].try_into().unwrap();
+        apply_mask(&mut header, at as u64);
+        let stored = word(&header, 8) as usize;
+        assert_eq!(stored as u64, page.compressed_size);
+        check(counts, version, &file, "sound", "packed page", Some(&PAYLOAD));
+        for index in 0..32 + stored {
+            let class = match index {
+                24..32 => "checked checksum",
+                _ => "checked data",
+            };
+            for bit in 0..8 {
+                file[at + index] ^= 1 << bit;
+                check(counts, version, &file, class, format_args!("byte {index} bit {bit}"), None);
+                file[at + index] ^= 1 << bit;
+            }
+        }
+
+        let mut bad = file.clone();
+        ac18_header(&mut bad, at, |header| {
+            let bad_data_checksum = word(header, 28) ^ 1;
+            put_word(header, 28, bad_data_checksum);
+        });
+        check(counts, version, &bad, "checked checksum", "data checksum only", None);
+
+        for value in [0, 1, 16_000_000] {
+            let mut bad = file.clone();
+            ac18_header(&mut bad, at, |header| put_word(header, 8, value));
+            check(counts, version, &bad, "contradictory number", format_args!("stored size {value}"), None);
+        }
+        let mut bad = file.clone();
+        ac18_header(&mut bad, at, |header| put_long(header, 16, 1));
+        check(counts, version, &bad, "contradictory number", "logical offset 1", None);
+
+        let bad = ac18_with_missing_overlap(&file, &info);
+        assert_overlap_fixture(&bad, version);
+        check(counts, version, &bad, "failed overlap", "missing page after complete page", None);
+
+        let mut bad = file.clone();
+        let mut invalid_match = vec![0, 2]; // A run of 20 literal bytes.
+        invalid_match.extend_from_slice(&PAYLOAD[..20]);
+        invalid_match.extend_from_slice(&[0x3f, 0xfc, 0xff, 0x11]); // 33 bytes from before the page.
+        assert!(invalid_match.len() <= stored);
+        let supplied_by_public_unpacker = decompress_ac18(&invalid_match, PAYLOAD.len());
+        assert_eq!(supplied_by_public_unpacker.len(), PAYLOAD.len());
+        assert_ne!(supplied_by_public_unpacker, PAYLOAD);
+        bad[at + 32..][..invalid_match.len()].copy_from_slice(&invalid_match);
+        ac18_header(&mut bad, at, |header| {
+            put_word(header, 8, invalid_match.len() as u32);
+            put_word(header, 28, adler32_checksum(0, &invalid_match));
+        });
+        let (bad, _, _) = ac18_with_stored_maps(&bad, &info, |map, _| {
+            let descriptor = ac18_manifest_descriptor(map);
+            put_word(map, descriptor + 96 + 4, invalid_match.len() as u32);
+        });
+        assert_eq!(
+            Container::open(&bad, version, "invalid reference fixture")
+                .section(MANIFEST, "invalid reference fixture"),
+            supplied_by_public_unpacker,
+        );
+        check(counts, version, &bad, "checked invalid back-reference", "invented bytes", None);
+
+        let mut two_pages = vec![b'A'; AC18_PAGE_SIZE];
+        two_pages.resize(AC18_PAGE_SIZE + 17, b'B');
+        let mut multi = manifest_source(version, &two_pages, AC18_PAGE_SIZE, false);
+        let pages = Container::open(&multi, version, "two-page manifest").info;
+        let entry = pages.section_descriptors.iter().find(|entry| entry.name == MANIFEST).unwrap();
+        assert_eq!(entry.pages.len(), 2);
+        check(counts, version, &multi, "sound multipage", "two stored pages", Some(&two_pages));
+        for (i, page) in entry.pages.iter().enumerate() {
+            let checksum_at = pages.page_records[&(page.page_number as i32)].0 as usize + 24;
+            multi[checksum_at] ^= 1;
+            check(counts, version, &multi, "damaged multipage", format_args!("page {}", i + 1), None);
+            multi[checksum_at] ^= 1;
+        }
+
+        let mut zeros = vec![b'A'; AC18_PAGE_SIZE];
+        zeros.resize(AC18_PAGE_SIZE + 17, 0);
+        let sparse = manifest_source(version, &zeros, AC18_PAGE_SIZE, false);
+        let mut input = Container::open(&sparse, version, "sparse tail source");
+        let expected = input.manifest("sparse tail source");
+        assert_eq!(expected.storage, Storage::expected(version, 1));
+        check(counts, version, &sparse, "sound sparse tail", "omitted zero remainder", Some(&zeros));
+        let document = read_drawing(&sparse, "sparse tail source");
+        assert_two_rewrites(&document, &expected, version);
+    }
+
+    fn ac21_cases(counts: &mut Counts) {
+        let version = AC1021;
+        let mut file = manifest_source(version, &PAYLOAD, AC18_PAGE_SIZE, true);
+        let info = Container::open(&file, version, "AC1021 sweep source").info;
+        let entry = info.section_descriptors.iter().find(|s| s.name == MANIFEST).unwrap();
+        let [page] = entry.pages.as_slice() else { panic!("expected one AC1021 data page") };
+        assert_eq!(entry.encoding, 4);
+        assert_eq!(page.compressed_size, PAYLOAD.len() as u64);
+        assert_eq!(page.decompressed_size, page.compressed_size);
+        let at = AC21_PAGE_BASE + info.page_records[&(page.page_number as i32)].0 as usize;
+        assert_eq!(&file[at..][..PAYLOAD.len()], &PAYLOAD, "one interleaved lane is contiguous");
+        check(counts, version, &file, "sound", "stored page in encoding 4", Some(&PAYLOAD));
+
+        let mut changed = PAYLOAD;
+        for index in 0..PAYLOAD.len() {
+            for bit in 0..8 {
+                file[at + index] ^= 1 << bit;
+                changed[index] ^= 1 << bit;
+                check(
+                    counts, version, &file, "unchecked data", format_args!("byte {index} bit {bit}"),
+                    Some(&changed),
+                );
+                file[at + index] ^= 1 << bit;
+                changed[index] ^= 1 << bit;
+            }
+        }
+
+        for (what, offset, values) in [
+            ("page number", 16, [0, MISSING_PAGE as u64]),
+            ("stored size", 32, [0, (PAYLOAD.len() - 1) as u64]),
+            ("unpacked size", 24, [0, (PAYLOAD.len() - 1) as u64]),
+            ("logical start", 0, [1, 0xf800]),
+        ] {
+            for value in values {
+                let bad = ac21_edit_map(&file, &info, |map, page| put_long(map, page + offset, value));
+                check(counts, version, &bad, "contradictory number", format_args!("{what} {value}"), None);
+            }
+        }
+        for offset in [40, 48] {
+            let bad = ac21_edit_map(&file, &info, |map, page| {
+                let changed = long(map, page + offset) ^ 1;
+                put_long(map, page + offset, changed);
+            });
+            check(counts, version, &bad, "unchecked checksum", format_args!("record offset {offset}"), Some(&PAYLOAD));
+        }
+        let bad = ac21_edit_map(&file, &info, |map, page| {
+            let name_len = (MANIFEST.len() + 1) * 2;
+            put_long(map, page - name_len - 8, 2);
+            let mut overlapping: [u8; 56] = map[page..page + 56].try_into().unwrap();
+            put_long(&mut overlapping, 16, MISSING_PAGE as u64);
+            map.splice(page + 56..page + 56, overlapping);
+        });
+        assert_overlap_fixture(&bad, version);
+        check(counts, version, &bad, "failed overlap", "missing page after complete page", None);
+    }
+
+    fn sweep_map_checksum(section_map: bool) {
+        let version = AC1024;
+        let source = manifest_source(version, &PAYLOAD, AC18_PAGE_SIZE, false);
+        let info = Container::open(&source, version, "map sweep source").info;
+        let (mut file, section_at, page_at) = ac18_with_stored_maps(&source, &info, |_, pages| {
+            // The last, unreferenced row cannot move a page used by the drawing.
+            pages.extend_from_slice(&0_u32.to_le_bytes());
+            pages.extend_from_slice(&1_u32.to_le_bytes());
+        });
+        let mut counts = Counts::new();
+        check(&mut counts, version, &file, "sound map", "stored maps", Some(&PAYLOAD));
+
+        let (class, at, number_at, number_bytes, replacements): (_, _, _, _, &[_]) =
+            if section_map {
+                let descriptor = ac18_manifest_descriptor(&file[section_at + 20..]);
+                ("AC18 section map", section_at, section_at + 20 + descriptor, 8, &[0, 31, 33, 40])
+            } else {
+                let last_size = page_at + 20 + word(&file, page_at + 8) as usize - 4;
+                ("AC18 page map", page_at, last_size, 4, &[0, 2, 64, 0x7fff_ffff])
+            };
+
+        // These mutations leave ordinary sections readable by construction.
+        // Do not recompute the map checksum.
+        for index in (at + 16..at + 20).chain(number_at..number_at + number_bytes) {
+            for bit in 0..8 {
+                file[index] ^= 1 << bit;
+                check(&mut counts, version, &file, class, format_args!("byte {} bit {bit}", index - at), None);
+                file[index] ^= 1 << bit;
+            }
+        }
+        let original = long_or_word(&file, number_at, number_bytes);
+        for &value in replacements {
+            put_long_or_word(&mut file, number_at, number_bytes, value);
+            check(&mut counts, version, &file, class, format_args!("number {value}"), None);
+        }
+        put_long_or_word(&mut file, number_at, number_bytes, original);
+        for ((version, failsafe, class), reads) in counts {
+            println!("{version} failsafe={failsafe} {class}: {reads} reads");
+        }
+    }
+
+    fn long_or_word(file: &[u8], at: usize, size: usize) -> u64 {
+        if size == 8 { long(file, at) } else { u64::from(word(file, at)) }
+    }
+
+    fn put_long_or_word(file: &mut [u8], at: usize, size: usize, value: u64) {
+        if size == 8 { put_long(file, at, value); } else { put_word(file, at, value as u32); }
+    }
+
+    #[test]
+    fn ac18_section_map_checksum_supply_sweep() {
+        sweep_map_checksum(true);
+    }
+
+    #[test]
+    fn ac18_page_map_checksum_supply_sweep() {
+        sweep_map_checksum(false);
+    }
+
+    fn assert_damaged_fixture_keeps_drawing(fixture: Fixture, damage: &[(usize, u8, usize)]) {
+        let source = fixture_bytes(fixture.path);
+        let manifest = fixture.manifest(&source);
+        let before = read_drawing(&source, fixture.path);
+        assert!(before.entities().next().is_some());
+        let input = Container::open(&source, fixture.version, fixture.path);
+        let (_, section_at, _) = ac18_map_locations(&source, &input.info);
+        for &(byte, bit, bad_size) in damage {
+            let mut bad = source.clone();
+            bad[section_at + byte] ^= 1 << bit;
+            let stage = format!("{} section map byte {byte} bit {bit}", fixture.path);
+            let mut container = Container::open(&bad, fixture.version, &stage);
+            let changed = container.section(MANIFEST, &stage);
+            assert_eq!(changed.len(), bad_size, "{stage}: damaged container manifests the fixture");
+            assert_ne!(changed, manifest.bytes, "{stage}: damaged bytes must differ");
+            for failsafe in [false, true] {
+                let stage = format!("{stage} failsafe={failsafe}");
+                let outcome = read_in_mode(&bad, failsafe, &stage);
+                assert_map_warning(&outcome, "AC18 section map", &stage);
+                assert!(outcome.document.entities().eq(before.entities()), "{stage}: drawing entities changed");
+                let written = write_drawing(&outcome.document, &stage);
+                Container::open(&written, fixture.version, &stage).assert_no_manifest(&stage);
+                assert!(!outcome.document.has_dwg_xref_manifest(), "{stage}: carried state");
+            }
+        }
+    }
+
+    #[test]
+    fn ac1018_fixture_does_not_keep_manifest_from_a_bad_map_checksum() {
+        assert_damaged_fixture_keeps_drawing(COLUMNS_2004, &[(96, 3, 205), (56, 0, 204), (56, 3, 197)]);
+    }
+
+    #[test]
+    fn ac1032_fixture_does_not_keep_manifest_from_a_bad_map_checksum() {
+        assert_damaged_fixture_keeps_drawing(BLOCK_2018, &[(97, 1, 342), (56, 0, 343)]);
+    }
+
+    fn ac1018_aux_values(file: &[u8]) -> [i32; 6] {
+        let bytes = Container::open(file, AC1018, "AuxHeader")
+            .section("AcDb:AuxHeader", "AuxHeader");
+        let short = |at| i32::from(i16::from_le_bytes(bytes[at..at + 2].try_into().unwrap()));
+        [word(&bytes, 7) as i32, short(15), short(17), short(89), word(&bytes, 103) as i32, word(&bytes, 83) as i32]
+    }
+
+    #[test]
+    fn bad_map_checksum_defaults_aux_header_without_changing_its_raw_bytes() {
+        let source = fixture_bytes(COLUMNS_2004.path);
+        let stage = COLUMNS_2004.path;
+        let before = read_drawing(&source, stage);
+        let mut input = Container::open(&source, AC1018, stage);
+        let (_, section_at, page_at) = ac18_map_locations(&source, &input.info);
+        let expected_raw = input.section("AcDb:AuxHeader", stage);
+        let expected = [1, 1, 0, 1, 1, 0];
+        let sound = ac1018_aux_values(&source);
+        assert_ne!(sound, expected, "fixture has non-default values");
+        assert_eq!(ac1018_aux_values(&write_drawing(&before, stage)), sound);
+        for (map, at) in [("AC18 section map", section_at), ("AC18 page map", page_at)] {
+            let mut bad = source.clone();
+            bad[at + 16] ^= 1; // Only the stored checksum changes.
+            assert_eq!(
+                Container::open(&bad, AC1018, map).section("AcDb:AuxHeader", map),
+                expected_raw,
+            );
+            for failsafe in [false, true] {
+                let stage = format!("{map} failsafe={failsafe}");
+                let outcome = read_in_mode(&bad, failsafe, &stage);
+                assert_map_warning(&outcome, map, &stage);
+                assert!(outcome.document.entities().eq(before.entities()), "{stage}: drawing entities changed");
+                assert_eq!(
+                    ac1018_aux_values(&write_drawing(&outcome.document, &stage)),
+                    expected,
+                    "{stage}: AuxHeader values from a failed map were carried",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_page_supply_sweep_is_repeatable() {
+        let run = || {
+            let mut counts = Counts::new();
+            ac18_cases(&mut counts);
+            ac21_cases(&mut counts);
+            counts
+        };
+        let first = run();
+        let second = run();
+        assert_eq!(first, second);
+        for ((version, failsafe, class), reads) in first {
+            println!("{version} failsafe={failsafe} {class}: {reads} reads per sweep");
+        }
+    }
+}

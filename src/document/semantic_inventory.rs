@@ -207,6 +207,7 @@ impl<'a> SemanticInventoryV1<'a> {
             preview,
             source_preview: _,
             raw_acds_data: _,
+            dwg_xref_manifest: _,
             r12_header_raw: _,
             r12_table_usage: _,
             r12_block_tags: _,

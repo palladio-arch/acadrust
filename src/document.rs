@@ -1434,6 +1434,12 @@ impl Default for DwgAuxHeaderValues {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DwgXrefManifest {
+    pub(crate) source_version: DxfVersion,
+    pub(crate) bytes: Vec<u8>,
+}
+
 /// A CAD document containing all drawing data
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1633,6 +1639,11 @@ pub struct CadDocument {
     /// Shared so document snapshots do not duplicate large modeler data.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) raw_acds_data: Option<Arc<Vec<u8>>>,
+
+    /// Original DWG file references. The library does not check their handles
+    /// or names against the document's objects.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) dwg_xref_manifest: Option<Arc<DwgXrefManifest>>,
     /// Original AC1009 fixed-layout header, retaining legacy fields without
     /// counterparts in `HeaderVariables` for native R12 saves.
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -1714,6 +1725,21 @@ pub struct CadDocument {
 }
 
 impl CadDocument {
+    /// Whether this drawing carries an XrefManifest read from DWG.
+    pub fn has_dwg_xref_manifest(&self) -> bool {
+        self.dwg_xref_manifest.is_some()
+    }
+
+    /// Discard the read XrefManifest so it is not written on a same-format save.
+    pub fn drop_dwg_xref_manifest(&mut self) {
+        self.dwg_xref_manifest = None;
+    }
+
+    pub(crate) fn dwg_xref_manifest_for(&self, version: DxfVersion) -> Option<&[u8]> {
+        let manifest = self.dwg_xref_manifest.as_deref()?;
+        (manifest.source_version == version).then_some(manifest.bytes.as_slice())
+    }
+
     /// Source layer handles removed while rebuilding annotation copies, in
     /// layer table order. These are historical IDs, not live references.
     /// Empty for new documents. Not serialized or written to the drawing.
@@ -1877,6 +1903,7 @@ impl CadDocument {
             preview: None,
             source_preview: None,
             raw_acds_data: None,
+            dwg_xref_manifest: None,
             r12_header_raw: None,
             r12_table_usage: HashMap::new(),
             r12_block_tags: HashMap::new(),

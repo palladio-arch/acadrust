@@ -114,6 +114,7 @@ pub(super) fn census(d: &CadDocument) -> Result<u64> {
         preview: _,
         source_preview: _,
         raw_acds_data: _,
+        dwg_xref_manifest: _,
         r12_header_raw: _,
         r12_table_usage: _,
         r12_block_tags: _,
@@ -155,6 +156,9 @@ pub(super) fn census(d: &CadDocument) -> Result<u64> {
     }
     if d.raw_acds_data.is_some() {
         return Err(u.unsupported("raw_acds_data"));
+    }
+    if d.has_dwg_xref_manifest() {
+        return Err(u.unsupported("dwg_xref_manifest"));
     }
     if d.r12_header_raw.is_some() {
         return Err(u.unsupported("r12_header_raw"));

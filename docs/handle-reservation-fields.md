@@ -127,6 +127,10 @@ A `reactors` slot is a `Vec<Handle>` on the typed record itself (for example `Di
 
 Additional protocol slots: numeric child/owner pairs in raw_record_owners, the first ACDS fingerprint tuple component, table controls/virtual blockmarkers, XRecordValue::Handle and typed XDATA Handle. Private SortEnts entry_map is checked against entries. Raw/private refusals cannot be waived by an independently decoded duplicate.
 
+`CadDocument.dwg_xref_manifest` is X: its opaque file-reference list can hold
+object handles. Drop the manifest to remove this refusal without affecting
+any other uninspectable backing.
+
 Tests live in `document::handle_reservation`, `document::handle_usage`, owning-module reservation tests and `tests/handle_reservation.rs`; focused sentinel cases cover header, table, entity-common, object, private-map and nested style/context/association links. Native import and paired MLINE readback are qualified separately against an explicit development pair.
 
 `HeaderVariables.legacy` is typed drafting/view/unit data, with an exhaustive scalar shape guard in `src/document/legacy_header.rs`; it is distinct from the refused `r12_header_raw` backing.

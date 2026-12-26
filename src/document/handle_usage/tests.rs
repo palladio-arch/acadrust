@@ -394,6 +394,47 @@ fn raw_sources_refuse_without_mutation() {
     assert!(d.raw_acds_data.as_ref().unwrap().is_empty());
     assert!(d.try_reserve_handles(0).unwrap().is_empty());
 }
+
+#[test]
+fn xref_manifest_refuses_reservation_only_while_carried() {
+    use crate::document::DwgXrefManifest;
+    use std::sync::Arc;
+
+    let mut d = CadDocument::new();
+    let mut without = d.clone();
+    let expected = without.try_reserve_handles(1).unwrap().get(0);
+    let state = (d.next_handle, d.header.handle_seed);
+    d.dwg_xref_manifest = Some(Arc::new(DwgXrefManifest {
+        source_version: d.version,
+        bytes: b"opaque references".to_vec(),
+    }));
+    assert!(matches!(
+        d.try_reserve_handles(1),
+        Err(HandleReservationError::UninspectableData { field_path, .. })
+            if field_path == "dwg_xref_manifest"
+    ));
+    assert!(d.try_reserve_handles(0).unwrap().is_empty());
+    assert_eq!((d.next_handle, d.header.handle_seed), state);
+    assert!(d.has_dwg_xref_manifest());
+
+    let mut other_backing = d.clone();
+    other_backing.raw_acds_data = Some(Arc::new(vec![1]));
+    other_backing.drop_dwg_xref_manifest();
+    assert!(matches!(
+        other_backing.try_reserve_handles(1),
+        Err(HandleReservationError::UninspectableData { field_path, .. })
+            if field_path == "raw_acds_data"
+    ));
+    assert_eq!((other_backing.next_handle, other_backing.header.handle_seed), state);
+
+    d.drop_dwg_xref_manifest();
+    assert_eq!(d.try_reserve_handles(1).unwrap().get(0), expected);
+    assert_eq!(
+        (d.next_handle, d.header.handle_seed),
+        (without.next_handle, without.header.handle_seed)
+    );
+}
+
 #[test]
 fn entity_index_corruption_is_not_repaired() {
     let mut d = CadDocument::new();

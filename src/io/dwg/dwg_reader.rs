@@ -33,7 +33,7 @@ use std::path::Path;
 
 use byteorder::{LittleEndian, ReadBytesExt};
 
-use crate::document::DwgAuxHeaderValues;
+use crate::document::{DwgAuxHeaderValues, DwgXrefManifest};
 use crate::error::DxfError;
 use crate::io::dwg::checksum::{adler32_checksum, apply_magic_sequence, apply_mask};
 use crate::io::dwg::decompressor_ac18::{decompress_ac18, decompress_ac18_supplied};
@@ -917,6 +917,38 @@ enum Ac21EncodedPage<'a> {
     OnDisk(&'a [u8]),
 }
 
+enum SectionCoverage<'a> {
+    Prefix(&'a mut [bool]),
+    Whole {
+        required: usize,
+        supplied: &'a mut Vec<bool>,
+    },
+}
+
+impl SectionCoverage<'_> {
+    fn is_tracked(&self) -> bool {
+        match self {
+            Self::Prefix(supplied) => !supplied.is_empty(),
+            Self::Whole { .. } => true,
+        }
+    }
+
+    // Allocate whole-section tracking only after the same checks and budget
+    // charge that authorize allocation of the section itself.
+    fn prepare(&mut self) -> Result<&mut [bool], DxfError> {
+        match self {
+            Self::Prefix(supplied) => Ok(supplied),
+            Self::Whole { required, supplied } => {
+                supplied.try_reserve_exact(*required).map_err(|error| {
+                    DxfError::Custom(format!("failed to allocate section provenance: {error}"))
+                })?;
+                supplied.resize(*required, false);
+                Ok(supplied)
+            }
+        }
+    }
+}
+
 // Mark the portion of a requested prefix actually supplied by a page.
 fn mark_supplied(coverage: &mut [bool], offset: usize, len: usize) {
     if offset < coverage.len() {
@@ -1724,6 +1756,9 @@ pub struct DwgReader<R: Read + Seek> {
     /// read_with_stats diagnostic accumulator as an argument. Keep these
     /// diagnostics on the reader and drain them when assembling ReadStats.
     pending_diagnostics: Vec<ReadDiagnostic>,
+    /// Whether either checked map failed in the current file header. This
+    /// gates section provenance, not ordinary extraction or diagnostics.
+    map_checksum_failed: bool,
     /// Decompressed bytes already charged against DwgReadOptions::max_decompressed_bytes in
     /// the current read.
     decompressed_bytes_used: usize,
@@ -1755,6 +1790,7 @@ impl DwgReader<File> {
             legacy_font_resolver: None,
             r12_code_page: None,
             pending_diagnostics: Vec::new(),
+            map_checksum_failed: false,
             decompressed_bytes_used: 0,
             shard: None,
             decryption_key: None,
@@ -1781,6 +1817,7 @@ impl DwgReader<Cursor<memmap2::Mmap>> {
             legacy_font_resolver: None,
             r12_code_page: None,
             pending_diagnostics: Vec::new(),
+            map_checksum_failed: false,
             decompressed_bytes_used: 0,
             shard: None,
             decryption_key: None,
@@ -1838,6 +1875,7 @@ impl<R: Read + Seek> DwgReader<R> {
             legacy_font_resolver: None,
             r12_code_page: None,
             pending_diagnostics: Vec::new(),
+            map_checksum_failed: false,
             decompressed_bytes_used: 0,
             shard: None,
             decryption_key: None,
@@ -1855,6 +1893,7 @@ impl<R: Read + Seek> DwgReader<R> {
             legacy_font_resolver: None,
             r12_code_page: None,
             pending_diagnostics: Vec::new(),
+            map_checksum_failed: false,
             decompressed_bytes_used: 0,
             shard: None,
             decryption_key: None,
@@ -2135,6 +2174,7 @@ impl<R: Read + Seek> DwgReader<R> {
             legacy_font_resolver: self.legacy_font_resolver.clone(),
             r12_code_page: self.r12_code_page.clone(),
             pending_diagnostics: Vec::new(),
+            map_checksum_failed: false,
             decompressed_bytes_used: 0,
             shard: Some(shard),
             decryption_key: self.decryption_key.clone(),
@@ -2497,7 +2537,8 @@ impl<R: Read + Seek> DwgReader<R> {
         // 4. Read Handle Map (AcDb:Handles). The later shards of a sharded
         //    read reuse the handles and object section the first one read.
         let resumed = self.shard.as_mut().and_then(ShardState::resume);
-        let mut handles_section_read = resumed.is_some();
+        let later_shard = resumed.is_some();
+        let mut handles_section_read = later_shard;
         let (cached_objects, handle_count, handle_map) = match resumed {
             Some((objects, handle_count, handle_map)) => (Some(objects), handle_count, handle_map),
             None => {
@@ -2759,6 +2800,13 @@ impl<R: Read + Seek> DwgReader<R> {
             document.dwg_aux_header = values;
         }
 
+        // A partial shard is a projection of the drawing, not a document
+        // with all the objects that the file's manifest can name.
+        if !later_shard && self.shard.as_ref().is_none_or(|shard| shard.count() <= 1) {
+            document.dwg_xref_manifest =
+                self.read_xref_manifest(&info, dxf_version).map(std::sync::Arc::new);
+        }
+
         // R2000/R14 down-saved gradient hatches store their gradient in the
         // ACAD round-trip mechanism, not the object stream (the DWG gradient
         // block is R2004+): the two colours in EED (GradientColor1ACI /
@@ -2884,6 +2932,7 @@ impl<R: Read + Seek> DwgReader<R> {
     /// A `DwgFileHeaderInfo` containing all extracted data.
     pub fn read_file_header(&mut self) -> Result<DwgFileHeaderInfo, DxfError> {
         self.decompressed_bytes_used = 0;
+        self.map_checksum_failed = false;
         self.stream.seek(SeekFrom::Start(0))?;
 
         // Read version string (6 bytes)
@@ -3295,6 +3344,7 @@ impl<R: Read + Seek> DwgReader<R> {
             &compressed,
         );
         self.check_page_checksum("AC18 page map", Some(page_map_address), checksum, computed);
+        self.map_checksum_failed |= checksum != computed;
 
         // Decompress
         let decompressed = if compression == 2 {
@@ -3399,6 +3449,7 @@ impl<R: Read + Seek> DwgReader<R> {
             checksum,
             computed,
         );
+        self.map_checksum_failed |= checksum != computed;
 
         // Decompress
         let decompressed = if compression == 2 {
@@ -3869,7 +3920,8 @@ impl<R: Read + Seek> DwgReader<R> {
         section_name: &str,
         info: &DwgFileHeaderInfo,
     ) -> Result<Vec<u8>, DxfError> {
-        self.get_section_buffer_tracking(section_name, info, &mut [])
+        self.get_section_buffer_tracking(section_name, info, SectionCoverage::Prefix(&mut []))
+            .map(|(bytes, _)| bytes)
     }
 
     fn read_aux_header(
@@ -3883,21 +3935,89 @@ impl<R: Read + Seek> DwgReader<R> {
         let mut supplied = [false; AUX_HEADER_LONG_PREFIX];
         let required = AUX_HEADER_SHORT_PREFIX + 3 * aux_header_release_extra(version);
         let supplied = &mut supplied[..required];
-        let buf = self.get_section_buffer_tracking("AcDb:AuxHeader", info, supplied).ok()?;
+        let (buf, _) = self
+            .get_section_buffer_tracking("AcDb:AuxHeader", info, SectionCoverage::Prefix(supplied))
+            .ok()?;
         if !supplied.iter().all(|&present| present) {
             return None;
         }
         parse_aux_header(&buf, version)
     }
 
-    /// Assemble the usual section buffer and optionally mark which bytes of
-    /// its prefix came from the file, rather than padding or skipped pages.
+    fn read_xref_manifest(
+        &mut self,
+        info: &DwgFileHeaderInfo,
+        version: crate::types::DxfVersion,
+    ) -> Option<DwgXrefManifest> {
+        use super::file_headers::section_definition::{
+            ac21_section_info, names::XREF_MANIFEST, AC18_XREF_MANIFEST_PAGE_SIZE,
+        };
+
+        let mut matching = info.section_descriptors.iter().filter(|s| s.name == XREF_MANIFEST);
+        let section = matching.next()?;
+        if matching.next().is_some()
+            || section.encrypted != 0
+            || section.pages.is_empty()
+            || section.page_count != section.pages.len() as u64
+        {
+            return None;
+        }
+        let supported = if info.is_ac18_format {
+            section.encoding == 2
+                && section.decompressed_size == AC18_XREF_MANIFEST_PAGE_SIZE as u64
+        } else {
+            version == crate::types::DxfVersion::AC1021
+                && Some(section.encoding) == ac21_section_info::encoding(XREF_MANIFEST)
+                && Some(section.decompressed_size) == ac21_section_info::page_size(XREF_MANIFEST)
+                && Some(section.hash_code) == ac21_section_info::hash_code(XREF_MANIFEST).map(u64::from)
+        };
+        if !supported {
+            return None;
+        }
+
+        let size = usize::try_from(section.compressed_size).ok()?;
+        if size == 0 {
+            return None;
+        }
+
+        // The AC18 writer omits an all-zero final partial page. Recognize
+        // that layout only after a contiguous run of full page descriptors;
+        // an absent or failed listed page must not pass as a sparse tail.
+        let full_pages = size / AC18_XREF_MANIFEST_PAGE_SIZE;
+        let sparse_tail = info.is_ac18_format
+            && size % AC18_XREF_MANIFEST_PAGE_SIZE != 0
+            && section.pages.len() == full_pages
+            && section.pages.iter().enumerate().all(|(i, page)| {
+                page.offset == (i * AC18_XREF_MANIFEST_PAGE_SIZE) as u64
+            });
+        let required = if sparse_tail {
+            full_pages * AC18_XREF_MANIFEST_PAGE_SIZE
+        } else {
+            size
+        };
+        let mut supplied = Vec::new();
+        let coverage = SectionCoverage::Whole { required, supplied: &mut supplied };
+        let (bytes, page_failed) = self.get_section_buffer_tracking(XREF_MANIFEST, info, coverage).ok()?;
+        if page_failed || bytes.len() != size || !supplied.into_iter().all(|present| present) {
+            return None;
+        }
+        Some(DwgXrefManifest { source_version: version, bytes })
+    }
+
+    /// Assemble the section and optionally mark which bytes of its prefix
+    /// came from the file. Report page failures separately: an overlapping
+    /// page can leave complete coverage even when another page failed.
     fn get_section_buffer_tracking(
         &mut self,
         section_name: &str,
         info: &DwgFileHeaderInfo,
-        supplied: &mut [bool],
-    ) -> Result<Vec<u8>, DxfError> {
+        mut coverage: SectionCoverage<'_>,
+    ) -> Result<(Vec<u8>, bool), DxfError> {
+        if self.map_checksum_failed && coverage.is_tracked() {
+            // The maps give every section its identity and location. A
+            // valid data page cannot establish those after a map failed.
+            return Err(DxfError::Parse("DWG section provenance requires intact maps".into()));
+        }
         let failsafe = self.options.failsafe;
         let max_section = self.options.section_size_limit();
         let perf = std::env::var_os("PERF").is_some();
@@ -3908,6 +4028,7 @@ impl<R: Read + Seek> DwgReader<R> {
         // directly from the file at the recorded offset.
         if !info.section_locators.is_empty() {
             if let Some(&(offset, size)) = info.section_locators.get(section_name) {
+                let supplied = coverage.prepare()?;
                 if offset < 0 || size <= 0 {
                     return Err(DxfError::Parse(format!(
                         "Section '{}' has invalid locator offset/size ({offset}, {size})",
@@ -3996,7 +4117,7 @@ impl<R: Read + Seek> DwgReader<R> {
                     );
                 }
                 mark_supplied(supplied, 0, buf.len());
-                return Ok(buf);
+                return Ok((buf, false));
             }
             return Err(DxfError::Parse(format!(
                 "Section '{}' not found in AC15 locator records",
@@ -4006,13 +4127,13 @@ impl<R: Read + Seek> DwgReader<R> {
 
         // ── AC18 path: page-based with LZ77 AC18 compression ──
         if info.is_ac18_format {
-            let result = self.get_section_buffer_ac18(section_name, info, supplied);
+            let result = self.get_section_buffer_ac18(section_name, info, coverage);
             if perf {
                 diagnostic!(
                     "[perf] dwg-section name={} format=ac18 time={:.1}ms bytes={}",
                     section_name,
                     started.elapsed().as_secs_f64() * 1000.0,
-                    result.as_ref().map_or(0, Vec::len),
+                    result.as_ref().map_or(0, |(bytes, _)| bytes.len()),
                 );
             }
             return result;
@@ -4073,6 +4194,7 @@ impl<R: Read + Seek> DwgReader<R> {
             total_size.max(page_total),
             format_args!("AC21 section '{}'", section_name),
         )?;
+        let supplied = coverage.prepare()?;
         // The pages append at most `page_total` bytes, so reserve that once,
         // fallibly: later `extend_from_slice`/`resize` calls cannot reallocate
         // (and so cannot hit the aborting allocator path) within this capacity.
@@ -4112,6 +4234,7 @@ impl<R: Read + Seek> DwgReader<R> {
         // copies of the whole section at once.
         let batch_pages = worker_count().saturating_mul(2);
         let mut skipped_pages = 0u32;
+        let mut incomplete_page = false;
         for page_batch in section.pages.chunks(batch_pages) {
             let mut prepared = Vec::with_capacity(page_batch.len());
             for page in page_batch {
@@ -4256,12 +4379,15 @@ impl<R: Read + Seek> DwgReader<R> {
                 match page_result {
                     Ok((page_data, present)) => {
                         let start = result.len();
-                        if track_supplied && offset == start as u64 {
-                            mark_supplied(
-                                supplied,
-                                start,
-                                present.min(total_size.saturating_sub(start)),
-                            );
+                        if track_supplied {
+                            incomplete_page |= offset != start as u64 || present < fill_size;
+                            if offset == start as u64 {
+                                mark_supplied(
+                                    supplied,
+                                    start,
+                                    present.min(total_size.saturating_sub(start)),
+                                );
+                            }
                         }
                         result.extend_from_slice(&page_data);
                         if track_supplied && page_data.len() < fill_size {
@@ -4307,7 +4433,7 @@ impl<R: Read + Seek> DwgReader<R> {
                 section.pages.len(),
             );
         }
-        Ok(result)
+        Ok((result, incomplete_page || skipped_pages != 0))
     }
 
     /// Get the merged decompressed buffer for a named section (AC18).
@@ -4318,8 +4444,8 @@ impl<R: Read + Seek> DwgReader<R> {
         &mut self,
         section_name: &str,
         info: &DwgFileHeaderInfo,
-        supplied: &mut [bool],
-    ) -> Result<Vec<u8>, DxfError> {
+        mut coverage: SectionCoverage<'_>,
+    ) -> Result<(Vec<u8>, bool), DxfError> {
         let failsafe = self.options.failsafe;
         let max_section = self.options.section_size_limit();
         let section = info
@@ -4393,10 +4519,12 @@ impl<R: Read + Seek> DwgReader<R> {
             total_size,
             format_args!("AC18 section '{}'", section_name),
         )?;
+        let supplied = coverage.prepare()?;
         let mut result =
             try_zeroed_vec(total_size, format_args!("AC18 section '{}'", section_name))?;
         let batch_pages = worker_count().saturating_mul(2);
         let mut skipped_pages = 0usize;
+        let mut incomplete_page = false;
 
         for page_batch in section.pages.chunks(batch_pages) {
             let mut prepared = Vec::with_capacity(page_batch.len());
@@ -4491,9 +4619,10 @@ impl<R: Read + Seek> DwgReader<R> {
                             self.check_page_checksum(&name, at, checksums[0], checksums[1]);
                             self.check_page_checksum(&name, at, checksums[2], checksums[3]);
                         }
-                        let backed = offset < supplied.len()
-                            && (section.encrypted != 0
-                                || (checksums[0] == checksums[1] && checksums[2] == checksums[3]));
+                        let checksums_match = section.encrypted != 0
+                            || (checksums[0] == checksums[1] && checksums[2] == checksums[3]);
+                        incomplete_page |= !checksums_match;
+                        let backed = offset < supplied.len() && checksums_match;
                         let supplied_input = backed.then_some(supplied_input.min(data.len()));
                         prepared.push((offset, data, supplied_input));
                     }
@@ -4542,6 +4671,7 @@ impl<R: Read + Seek> DwgReader<R> {
                         // A later overlapping page replaces both the bytes
                         // and their provenance.
                         let copied = copy_len.min(supplied.len() - dst_start);
+                        incomplete_page |= backed < copied;
                         let coverage = &mut supplied[dst_start..dst_start + copied];
                         let (real, invented) = coverage.split_at_mut(backed.min(copied));
                         real.fill(true);
@@ -4563,7 +4693,7 @@ impl<R: Read + Seek> DwgReader<R> {
             );
         }
 
-        Ok(result)
+        Ok((result, incomplete_page || skipped_pages != 0))
     }
 
     /// Find a section descriptor by name.
