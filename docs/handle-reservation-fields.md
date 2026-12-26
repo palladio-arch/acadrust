@@ -135,6 +135,13 @@ Tests live in `document::handle_reservation`, `document::handle_usage`, owning-m
 
 `HeaderVariables.legacy` is typed drafting/view/unit data, with an exhaustive scalar shape guard in `src/document/legacy_header.rs`; it is distinct from the refused `r12_header_raw` backing.
 
+`CadDocument.dwg_source_aux_header` keeps the `AcDb:AuxHeader` section of a DWG
+file as it was read, and does not refuse a document. By its layout the section
+holds no reference to an object: its next free handle is a number for giving
+out handles, repeated from the header. The meaning of some of its bytes is not
+known; they are not searched for handles. Only a section of exactly the known
+length is kept.
+
 Upstream model audit: signed AttributeDefinition/AttributeEntity.thickness is scalar; Map Object Data remains outside scope through the ClassObject refusal. Seeded private maps retain their complete key/value traversal.
 
 Valid typed multiline ATTDEF/ATTRIB carriers are inspectable when the multiline

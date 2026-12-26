@@ -6,7 +6,7 @@
 //!
 //! Based on the reference `DwgHeaderReader`.
 
-use crate::document::HeaderVariables;
+use crate::document::{DwgAuxHeaderRepeats, HeaderVariables};
 use crate::error::{DxfError, Result};
 use crate::io::dwg::dwg_stream_readers::bit_reader::DwgBitReader;
 use crate::io::dwg::dwg_stream_readers::merged_reader::DwgMergedReader;
@@ -237,6 +237,19 @@ pub fn read_header_with_encoding(
     maintenance_version: u8,
     encoding: impl Into<crate::io::dxf::code_page::LegacyEncoding>,
 ) -> Result<HeaderVariables> {
+    read_header_with_stored_values(data, version, maintenance_version, encoding)
+        .map(|(header, _)| header)
+}
+
+/// The header, and the values of it that the AuxHeader section repeats as the
+/// file stores them. The dates of `HeaderVariables` are day numbers with a
+/// fraction, which do not hold every stored pair exactly.
+pub(crate) fn read_header_with_stored_values(
+    data: &[u8],
+    version: DxfVersion,
+    maintenance_version: u8,
+    encoding: impl Into<crate::io::dxf::code_page::LegacyEncoding>,
+) -> Result<(HeaderVariables, DwgAuxHeaderRepeats)> {
     // ── Verify start sentinel ──
     if data.len() < 36 {
         return Err(DxfError::Parse("Header section too short".to_string()));
@@ -283,20 +296,24 @@ pub fn read_header_with_encoding(
     let mut r = SectionReader::with_encoding(section_data.to_vec(), version, encoding.into())?;
     let mut h = HeaderVariables::default();
 
-    read_header_fields(&mut r, version, &mut h);
+    let stored = read_header_fields(&mut r, version, &mut h);
     match &r.inner {
         SectionReaderInner::BitReader(reader) => reader.check_error()?,
         SectionReaderInner::MergedReader(reader) => reader.check_error()?,
     }
 
-    Ok(h)
+    Ok((h, stored))
 }
 
 // ════════════════════════════════════════════════════════════════════════════
 //  Header field reader — the big one (~200 fields, inverse of writer)
 // ════════════════════════════════════════════════════════════════════════════
 
-fn read_header_fields(r: &mut SectionReader, v: DxfVersion, h: &mut HeaderVariables) {
+fn read_header_fields(
+    r: &mut SectionReader,
+    v: DxfVersion,
+    h: &mut HeaderVariables,
+) -> DwgAuxHeaderRepeats {
     // R2013+: BLL REQUIREDVERSIONS
     if r2013_plus(v) {
         h.required_versions = r.read_bit_long_long();
@@ -486,6 +503,8 @@ fn read_header_fields(r: &mut SectionReader, v: DxfVersion, h: &mut HeaderVariab
     // HANDSEED is written to the main stream (not the handle sub-stream),
     // so we must read it inline from the main stream.
     h.handle_seed = r.read_handle_inline();
+    let stored =
+        DwgAuxHeaderRepeats { created: (cd, cms), updated: (ud, ums), handle_seed: h.handle_seed };
 
     // ── Style/layer/linetype handles ──
     h.current_layer_handle = Handle::new(r.read_handle());
@@ -888,6 +907,8 @@ fn read_header_fields(r: &mut SectionReader, v: DxfVersion, h: &mut HeaderVariab
             r.read_bit();
         }
     }
+
+    stored
 }
 
 // ════════════════════════════════════════════════════════════════════════════

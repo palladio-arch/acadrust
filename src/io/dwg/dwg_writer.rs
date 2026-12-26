@@ -2345,11 +2345,11 @@ fn write_ac15<W: Write + Seek>(
     fhw.add_section(section_names::TEMPLATE, template);
 
     // ── Section: AuxHeader (uses corrected HANDSEED) ──
-    let aux_data = aux_header_writer::write_aux_header_with_release(
+    let aux_data = aux_header_writer::write_document_aux_header(
+        document,
         version,
         &corrected_header,
         aux_header_writer::dwg_maintenance_version(version),
-        &document.dwg_aux_header,
     );
     fhw.add_section(section_names::AUX_HEADER, aux_data);
 
@@ -2519,11 +2519,11 @@ fn write_ac18<W: Write + Seek>(
     )?;
 
     // ── Section: AuxHeader (uses corrected HANDSEED) ──
-    let aux_data = aux_header_writer::write_aux_header_with_release(
+    let aux_data = aux_header_writer::write_document_aux_header(
+        document,
         version,
         &corrected_header,
         i16::from(maint),
-        &document.dwg_aux_header,
     );
     fhw.add_section(
         output,
@@ -2720,11 +2720,11 @@ fn write_ac21_impl<W: Write + Seek>(
     fhw.add_section(output, section_names::CLASSES, &classes_data)?;
 
     // AuxHeader (uses corrected HANDSEED)
-    let aux_data = aux_header_writer::write_aux_header_with_release(
+    let aux_data = aux_header_writer::write_document_aux_header(
+        document,
         version,
         &corrected_header,
         i16::from(maint),
-        &document.dwg_aux_header,
     );
     fhw.add_section(output, section_names::AUX_HEADER, &aux_data)?;
 

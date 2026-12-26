@@ -6,7 +6,8 @@
 //! Based on the reference `DwgAuxHeaderWriter`.
 
 use super::header_writer::split_days;
-use crate::document::{DwgAuxHeaderValues, HeaderVariables};
+use crate::document::{CadDocument, DwgAuxHeaderRepeats, DwgAuxHeaderValues, HeaderVariables};
+use crate::io::dwg::dwg_reader::aux_header_release_extra;
 use crate::io::dwg::dwg_stream_writers::DwgBitWriter;
 use crate::io::dwg::dwg_version::DwgVersion;
 use crate::types::DxfVersion;
@@ -64,6 +65,53 @@ pub fn write_aux_header(version: DxfVersion, header: &HeaderVariables) -> Vec<u8
         dwg_maintenance_version(version),
         &DwgAuxHeaderValues::default(),
     )
+}
+
+/// The values the AuxHeader section repeats, as the DWG writer stores them for
+/// `header`.
+pub(crate) fn repeated_header_values(header: &HeaderVariables) -> DwgAuxHeaderRepeats {
+    DwgAuxHeaderRepeats {
+        created: split_days(header.universal_create_or_local()),
+        updated: split_days(header.universal_update_or_local()),
+        handle_seed: header.handle_seed,
+    }
+}
+
+/// The AuxHeader section of a document whose DWG header is written as
+/// `header`.
+///
+/// In the format the document was read in this is the section as read. Of the
+/// two dates and the next free handle, each is written into it only where
+/// `header` says another than the header of the file read.
+pub(crate) fn write_document_aux_header(
+    document: &CadDocument,
+    version: DxfVersion,
+    header: &HeaderVariables,
+    maintenance_ver: i16,
+) -> Vec<u8> {
+    let own =
+        || write_aux_header_with_release(version, header, maintenance_ver, &document.dwg_aux_header);
+    let Some(source) = document.dwg_source_aux_header.as_ref().filter(|s| s.version == version)
+    else {
+        return own();
+    };
+
+    let mut section = source.bytes.clone();
+    let read = &source.header;
+    let written = repeated_header_values(header);
+    let created = 63 + 3 * aux_header_release_extra(version);
+    let values = [
+        (written.created != read.created, created, 8),
+        (written.updated != read.updated, created + 8, 8),
+        (written.handle_seed != read.handle_seed, created + 16, 4),
+    ];
+    if values.iter().any(|&(changed, ..)| changed) {
+        let own = own();
+        for (_, at, len) in values.into_iter().filter(|&(changed, ..)| changed) {
+            section[at..at + len].copy_from_slice(&own[at..at + len]);
+        }
+    }
+    section
 }
 
 pub(crate) fn write_aux_header_with_release(

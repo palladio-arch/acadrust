@@ -33,7 +33,7 @@ use std::path::Path;
 
 use byteorder::{LittleEndian, ReadBytesExt};
 
-use crate::document::{DwgAuxHeaderValues, DwgXrefManifest};
+use crate::document::{DwgAuxHeaderValues, DwgSourceAuxHeader, DwgXrefManifest};
 use crate::error::DxfError;
 use crate::io::dwg::checksum::{adler32_checksum, apply_magic_sequence, apply_mask};
 use crate::io::dwg::decompressor_ac18::{decompress_ac18, decompress_ac18_supplied};
@@ -66,7 +66,7 @@ fn report_read_error(
 }
 
 // AC1032 widens each of the three maintenance release fields by two bytes.
-fn aux_header_release_extra(version: crate::types::DxfVersion) -> usize {
+pub(crate) fn aux_header_release_extra(version: crate::types::DxfVersion) -> usize {
     if version >= crate::types::DxfVersion::AC1032 {
         2
     } else {
@@ -76,6 +76,8 @@ fn aux_header_release_extra(version: crate::types::DxfVersion) -> usize {
 
 const AUX_HEADER_SHORT_PREFIX: usize = 107;
 const AUX_HEADER_LONG_PREFIX: usize = AUX_HEADER_SHORT_PREFIX + 6;
+/// What follows the last save count in both layouts.
+const AUX_HEADER_TRAILER: usize = 16;
 
 /// Decode the save fields as a unit; do not keep just the readable prefix.
 fn parse_aux_header(data: &[u8], version: crate::types::DxfVersion) -> Option<DwgAuxHeaderValues> {
@@ -2427,15 +2429,22 @@ impl<R: Read + Seek> DwgReader<R> {
         self.report_progress(30);
 
         // 3. Read Header Variables (AcDb:Header)
+        // What the AuxHeader section is held against. A header whose own page
+        // fails its checksum is still decoded, with a warning: the document
+        // takes the same values, so the section stays as the file has it.
+        let mut header_as_read = None;
         match self.get_section_buffer("AcDb:Header", &info) {
             Ok(header_buf) => {
-                match crate::io::dwg::dwg_stream_readers::header_reader::read_header_with_encoding(
+                match crate::io::dwg::dwg_stream_readers::header_reader::read_header_with_stored_values(
                     &header_buf,
                     dxf_version,
                     info.acad_maintenance_version,
                     crate::io::dxf::code_page::encoding_from_dwg_code_page(info.code_page),
                 ) {
-                    Ok(header_vars) => document.header = header_vars,
+                    Ok((header_vars, stored)) => {
+                        header_as_read = Some(stored);
+                        document.header = header_vars;
+                    }
                     Err(e) if !failsafe => return Err(e),
                     Err(e) => report_read_error(
                         &mut self.notifications,
@@ -2796,8 +2805,11 @@ impl<R: Read + Seek> DwgReader<R> {
         }
 
         // AuxHeader is optional. Recovery padding cannot supply save metadata.
-        if let Some(values) = self.read_aux_header(&info, dxf_version) {
+        if let Some((values, whole)) = self.read_aux_header_section(&info, dxf_version) {
             document.dwg_aux_header = values;
+            document.dwg_source_aux_header = whole.zip(header_as_read).map(|(bytes, header)| {
+                std::sync::Arc::new(DwgSourceAuxHeader { version: dxf_version, bytes, header })
+            });
         }
 
         // A partial shard is a projection of the drawing, not a document
@@ -3924,24 +3936,51 @@ impl<R: Read + Seek> DwgReader<R> {
             .map(|(bytes, _)| bytes)
     }
 
+    #[cfg(test)]
     fn read_aux_header(
         &mut self,
         info: &DwgFileHeaderInfo,
         version: crate::types::DxfVersion,
     ) -> Option<DwgAuxHeaderValues> {
+        self.read_aux_header_section(info, version).map(|(values, _)| values)
+    }
+
+    /// The save values of the AuxHeader section, which need its bytes through
+    /// the last save count, and the section itself when it is whole: it has
+    /// the length of the format's layout, by its declaration too, the file
+    /// supplied every byte of it, and none of its pages failed.
+    ///
+    /// AC1021 has checksums for its pages and for its two maps that nothing
+    /// here compares, so damage they would tell of does not count as a failure.
+    fn read_aux_header_section(
+        &mut self,
+        info: &DwgFileHeaderInfo,
+        version: crate::types::DxfVersion,
+    ) -> Option<(DwgAuxHeaderValues, Option<Vec<u8>>)> {
         if version < crate::types::DxfVersion::AC1015 {
             return None;
         }
-        let mut supplied = [false; AUX_HEADER_LONG_PREFIX];
+        const NAME: &str = "AcDb:AuxHeader";
+        let mut supplied = [false; AUX_HEADER_LONG_PREFIX + AUX_HEADER_TRAILER];
         let required = AUX_HEADER_SHORT_PREFIX + 3 * aux_header_release_extra(version);
-        let supplied = &mut supplied[..required];
-        let (buf, _) = self
-            .get_section_buffer_tracking("AcDb:AuxHeader", info, SectionCoverage::Prefix(supplied))
+        let supplied = &mut supplied[..required + AUX_HEADER_TRAILER];
+        let (buf, page_failed) = self
+            .get_section_buffer_tracking(NAME, info, SectionCoverage::Prefix(supplied))
             .ok()?;
-        if !supplied.iter().all(|&present| present) {
+        let (prefix, trailer) = supplied.split_at(required);
+        if !prefix.iter().all(|&present| present) {
             return None;
         }
-        parse_aux_header(&buf, version)
+        let values = parse_aux_header(&buf, version)?;
+        let declared = match info.section_locators.get(NAME) {
+            Some(&(_, size)) => u64::try_from(size).ok(),
+            None => Self::find_section(info, NAME).map(|section| section.compressed_size),
+        };
+        let whole = !page_failed
+            && trailer.iter().all(|&present| present)
+            && buf.len() == supplied.len()
+            && declared == Some(supplied.len() as u64);
+        Some((values, whole.then_some(buf)))
     }
 
     fn read_xref_manifest(

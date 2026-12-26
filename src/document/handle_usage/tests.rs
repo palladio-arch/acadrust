@@ -380,6 +380,32 @@ fn scalar_fingerprints_do_not_raise_floor() {
 }
 
 #[test]
+fn a_source_aux_header_is_not_refused_and_does_not_raise_the_floor() {
+    use crate::document::{DwgAuxHeaderRepeats, DwgSourceAuxHeader};
+    use crate::types::DxfVersion;
+
+    let mut d = CadDocument::with_version(DxfVersion::AC1015);
+    let before = census(&d).unwrap();
+    let handle_seed = 0x7654_3210_u32;
+    assert!(u64::from(handle_seed) > before);
+    // Every byte but the signature and the next free handle is unknown data.
+    let mut bytes: Vec<u8> = (0..123).map(|at| 0x40 + at).collect();
+    bytes[..3].copy_from_slice(&[0xff, 0x77, 1]);
+    bytes[79..83].copy_from_slice(&handle_seed.to_le_bytes());
+    d.dwg_source_aux_header = Some(std::sync::Arc::new(DwgSourceAuxHeader {
+        version: DxfVersion::AC1015,
+        bytes,
+        header: DwgAuxHeaderRepeats {
+            created: (0, 0),
+            updated: (0, 0),
+            handle_seed: handle_seed.into(),
+        },
+    }));
+    assert_eq!(census(&d).unwrap(), before);
+    assert_eq!(d.try_reserve_handles(1).unwrap().len(), 1);
+}
+
+#[test]
 fn raw_sources_refuse_without_mutation() {
     let mut d = CadDocument::new();
     let next = d.next_handle;

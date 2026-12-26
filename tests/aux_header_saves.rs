@@ -102,6 +102,7 @@ impl AuxHeader {
             b"AC1015" => 23,
             b"AC1018" => 25,
             b"AC1021" => 27,
+            b"AC1024" => 29,
             b"AC1027" => 31,
             b"AC1032" => 33,
             other => panic!("unexpected DWG format {other:?}"),
@@ -400,13 +401,14 @@ fn aux_header_uses_the_corrected_handle_seed() {
 
 #[test]
 fn aux_header_constants_and_metadata_match_the_written_file() {
-    for source in [
-        POINT,
-        ANNOTATIVE_2018,
-        ANNOTATIVE_BLOCK_2007,
-        ANNOTATIVE_BLOCK_2013,
-        ANNOTATIVE_COLUMNS_2004,
-        LEGACY,
+    // Each drawing with another format to write it in; together all six.
+    for (source, other_format) in [
+        (POINT, DxfVersion::AC1027),
+        (ANNOTATIVE_2018, DxfVersion::AC1015),
+        (ANNOTATIVE_BLOCK_2007, DxfVersion::AC1024),
+        (ANNOTATIVE_BLOCK_2013, DxfVersion::AC1032),
+        (ANNOTATIVE_COLUMNS_2004, DxfVersion::AC1021),
+        (LEGACY, DxfVersion::AC1018),
     ] {
         let mut doc = read_drawing(source);
         // Editing these values makes a byte-for-byte copy of the source
@@ -416,13 +418,15 @@ fn aux_header_constants_and_metadata_match_the_written_file() {
         doc.header.handle_seed = 0x100_0000;
         let written = write_drawing(&doc);
         let aux = AuxHeader::read(&written);
-        aux.assert_constants();
-        aux.assert_releases(&written);
+        let original = AuxHeader::read(source);
         assert_eq!(aux.mark(), 0, "unmarked drawings stay unmarked");
 
         let (version, header) = read_written_header(&written);
 
         let at = 63 + 3 * aux.extra_per_release;
+        // In the format read, all but the two dates and HANDSEED is the source's.
+        assert_eq!(aux.bytes[..at], original.bytes[..at], "{version:?} before the dates");
+        assert_eq!(aux.bytes[at + 20..], original.bytes[at + 20..], "{version:?} after HANDSEED");
         for (name, offset, julian) in [
             ("creation", at, header.universal_create_date_julian),
             ("update", at + 8, header.universal_update_date_julian),
@@ -438,6 +442,16 @@ fn aux_header_constants_and_metadata_match_the_written_file() {
         }
         let seed = i32::try_from(header.handle_seed).unwrap_or(-1);
         assert_eq!(long(&aux.bytes, at + 16), seed, "{version:?} HANDSEED");
+
+        // In another format the constants and the releases are the library's.
+        assert_ne!(version, other_format);
+        doc.version = other_format;
+        let converted = write_drawing(&doc);
+        assert_eq!(read_written_header(&converted).0, other_format);
+        let aux = AuxHeader::read(&converted);
+        aux.assert_constants();
+        aux.assert_releases(&converted);
+        assert_eq!(aux.mark(), 0, "unmarked drawings stay unmarked");
     }
 }
 

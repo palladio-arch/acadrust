@@ -1440,6 +1440,27 @@ pub(crate) struct DwgXrefManifest {
     pub(crate) bytes: Vec<u8>,
 }
 
+/// The values of the DWG header that the AuxHeader section repeats: its two
+/// universal dates, as Julian day and milliseconds, and its next free handle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DwgAuxHeaderRepeats {
+    pub created: (i32, i32),
+    pub updated: (i32, i32),
+    pub handle_seed: u64,
+}
+
+/// A DWG AuxHeader section as the drawing's file held it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DwgSourceAuxHeader {
+    /// The exact format of the file.
+    pub version: DxfVersion,
+    /// The whole section, unpacked.
+    pub bytes: Vec<u8>,
+    /// What the header of the same file said, as the file stores it: before
+    /// the reader converts the dates or changes the document's.
+    pub header: DwgAuxHeaderRepeats,
+}
+
 /// A CAD document containing all drawing data
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1620,6 +1641,15 @@ pub struct CadDocument {
     /// DWG save counts and educational mark, retained across DWG versions.
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) dwg_aux_header: DwgAuxHeaderValues,
+
+    /// The AuxHeader section as read, set by the DWG reader alone. A drawing
+    /// written in the format it was read in keeps it, with the dates and the
+    /// next free handle that have changed since. It is not serialized: a
+    /// deserialized document, like a new one and one written in another
+    /// format, gets the writer's own section with the values of
+    /// `dwg_aux_header`.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) dwg_source_aux_header: Option<Arc<DwgSourceAuxHeader>>,
 
     /// Source associations with an empty source list or missing reverse links.
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -1899,6 +1929,7 @@ impl CadDocument {
             block_entity_handles: SeededMap::default(),
             dwg_source_version: None,
             dwg_aux_header: DwgAuxHeaderValues::default(),
+            dwg_source_aux_header: None,
             source_hatch_links: SeededMap::default(),
             preview: None,
             source_preview: None,
