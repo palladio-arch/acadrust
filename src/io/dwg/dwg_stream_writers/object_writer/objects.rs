@@ -343,8 +343,6 @@ pub(crate) fn object_class_names(object: &ObjectType) -> Vec<std::borrow::Cow<'_
     vec![Cow::Borrowed(name)]
 }
 
-const STALE_TABLE_STYLE_FLAG: i16 = 8;
-
 impl DwgObjectWriter<'_> {
     // ── Object dispatch ─────────────────────────────────────────────
 
@@ -1306,8 +1304,7 @@ impl DwgObjectWriter<'_> {
         if !self.version.r2010_plus() {
             self.writer.write_variable_text(&value.description);
             self.writer.write_bit_short(value.flow_direction as i16);
-            self.writer
-                .write_bit_short(value.effective_flags().bits() & !STALE_TABLE_STYLE_FLAG);
+            self.writer.write_bit_short(value.effective_flags().bits());
             self.writer.write_bit_double(value.horizontal_margin);
             self.writer.write_bit_double(value.vertical_margin);
             self.writer.write_bit(!value.has_title_row());
@@ -1320,7 +1317,7 @@ impl DwgObjectWriter<'_> {
             self.writer.write_variable_text(&value.description);
             // The R2010+ flags field carries the table style flags.
             self.writer
-                .write_bit_long((value.effective_flags().bits() & !STALE_TABLE_STYLE_FLAG) as i32);
+                .write_bit_long(value.effective_flags().bits() as i32);
             self.writer.write_bit_long(value.modern_unknown_long2);
             self.writer.write_handle(
                 DwgReferenceType::HardOwnership,
