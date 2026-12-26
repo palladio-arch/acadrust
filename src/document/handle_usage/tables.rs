@@ -275,6 +275,7 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
         vport_control_handle: _,
         appid_control_handle: _,
         dimstyle_control_handle: _,
+        dimstyle_control_pointers: _,
         vpent_hdr_control_handle: _,
         current_vx_handle: _,
         named_objects_dict_handle: _,
@@ -346,6 +347,7 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
     u.protect(h.vport_control_handle);
     u.protect(h.appid_control_handle);
     u.protect(h.dimstyle_control_handle);
+    u.refs(&h.dimstyle_control_pointers);
     u.protect(h.vpent_hdr_control_handle);
     u.protect(h.current_vx_handle);
     u.protect(h.named_objects_dict_handle);
