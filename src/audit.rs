@@ -343,9 +343,7 @@ fn invalidate_object_passthrough(object: &mut ObjectType) {
 }
 
 fn migrate_object_side_data(document: &mut CadDocument, old: Handle, new: Handle) {
-    if let Some(value) = document.eed_by_handle.remove(&old) {
-        document.eed_by_handle.insert(new, value);
-    }
+    document.move_object_eed(old, new);
     if let Some(value) = document.object_xdata.remove(&old) {
         document.object_xdata.insert(new, value);
     }

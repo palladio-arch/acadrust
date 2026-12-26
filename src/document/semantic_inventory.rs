@@ -197,6 +197,7 @@ impl<'a> SemanticInventoryV1<'a> {
             dgn_ls_definitions: _,
             dgn_ls_components: _,
             eed_by_handle,
+            read_dwg_eed: _,
             object_xdata,
             xdic_by_handle,
             reactors_by_handle,

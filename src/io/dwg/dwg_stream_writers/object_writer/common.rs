@@ -4,11 +4,91 @@
 //! object record: CRC wrapping, size encoding, entity/non-entity
 //! preambles, extended-data emission, and handle-map registration.
 
+use std::borrow::Cow;
+
 use crate::io::dwg::crc;
 use crate::io::dwg::dwg_reference_type::{DwgReferenceType, HandleRefForm};
 use crate::types::{Color, Handle, Transparency};
 
 use super::{DwgObjectWriter, StoredHeader};
+
+struct ObjectEedSource<'a> {
+    raw: &'a [(u64, Vec<u8>)],
+    decoded: &'a [crate::xdata::ExtendedDataRecord],
+}
+
+impl ObjectEedSource<'_> {
+    fn restore_order(
+        &self,
+        document: &crate::document::CadDocument,
+        blocks: &mut [(u64, Cow<'_, [u8]>)],
+    ) {
+        let decoded_handle = |record: &crate::xdata::ExtendedDataRecord| {
+            document
+                .app_ids
+                .get(&record.application_name)
+                .map(|app| app.handle.value())
+        };
+        let is_raw = |app| self.raw.iter().any(|(raw_app, _)| *raw_app == app);
+
+        // Move one selected block per slot, leaving blocks that occur in
+        // neither source list last in their existing writer order.
+        let mut placed = 0;
+        let mut place = |app| {
+            if let Some(index) = blocks[placed..]
+                .iter()
+                .position(|(candidate, _)| *candidate == app)
+            {
+                blocks[placed..=placed + index].rotate_right(1);
+                placed += 1;
+            }
+        };
+
+        let mut decoded = self.decoded;
+        let mut defer_decoded = false;
+        for (raw_index, (app, _)) in self.raw.iter().enumerate() {
+            // A shared app closes the gap; raw-only blocks in that gap
+            // have already been placed, so now place its decoded-only blocks.
+            if !defer_decoded {
+                if let Some(anchor) = decoded
+                    .iter()
+                    .position(|record| decoded_handle(record) == Some(*app))
+                {
+                    let mut crossed_anchor = false;
+                    for (index, record) in decoded[..anchor].iter().enumerate() {
+                        let Some(candidate) = decoded_handle(record) else {
+                            continue;
+                        };
+                        if is_raw(candidate) {
+                            crossed_anchor |= self.raw[raw_index + 1..]
+                                .iter()
+                                .any(|(raw_app, _)| *raw_app == candidate);
+                        } else if crossed_anchor {
+                            // The raw order wins when two anchors disagree.
+                            // No slot fits this record; defer it and the rest
+                            // of the decoded-only records in decoded order.
+                            decoded = &decoded[index..];
+                            defer_decoded = true;
+                            break;
+                        } else {
+                            place(candidate);
+                        }
+                    }
+                    if !defer_decoded {
+                        decoded = &decoded[anchor + 1..];
+                    }
+                }
+            }
+            place(*app);
+        }
+
+        for app in decoded.iter().filter_map(decoded_handle) {
+            if !is_raw(app) {
+                place(app);
+            }
+        }
+    }
+}
 
 // ── DWG fixed object-type codes ─────────────────────────────────────
 /// Standard DWG object type codes for entities and table entries.
@@ -992,17 +1072,31 @@ impl DwgObjectWriter<'_> {
             .main_mut()
             .write_handle_undefined(handle.value());
 
-        // Extended data — look up raw EED by handle for round-trip fidelity
+        // Capture this object's source lists before replacing any blocks.
+        // Only a file-derived raw entry establishes source order, even when
+        // its blocks have all been moved or edited since reading.
+        let raw = self.document.eed_by_handle.get(&handle);
+        let decoded = self
+            .document
+            .object_xdata(handle)
+            .map_or(&[][..], |data| data.records());
+        let source = raw
+            .filter(|_| self.document.has_read_eed(handle))
+            .filter(|_| match self.document.objects.get(&handle) {
+                // FIELD keeps decoded EED separately; an unloaded underlay's
+                // marker was removed outright. Neither holds a combined order.
+                Some(crate::objects::ObjectType::Field(_)) => false,
+                Some(crate::objects::ObjectType::UnderlayDefinition(def)) => !def.unloaded,
+                _ => true,
+            })
+            .map(|raw| ObjectEedSource { raw, decoded });
+
         let mut eed = crate::xdata::ExtendedData::default();
-        if let Some(raw) = self.document.eed_by_handle.get(&handle) {
+        if let Some(raw) = raw {
             eed.raw_dwg_eed = raw.clone();
         }
-        // XDATA records (from DXF) are encoded for applications that have no
-        // verbatim block.
-        if let Some(xdata) = self.document.object_xdata.get(&handle) {
-            for record in xdata.records() {
-                eed.add_record(record.clone());
-            }
+        for record in decoded {
+            eed.add_record(record.clone());
         }
         let mut opaque_extra = Vec::new();
         for (app_handle, bytes) in extra_eed {
@@ -1042,7 +1136,7 @@ impl DwgObjectWriter<'_> {
                 opaque_extra.push((app_handle, bytes));
             }
         }
-        self.write_extended_data_with(&eed, &opaque_extra);
+        self.write_extended_data_with_source(&eed, &opaque_extra, source);
 
         // ── R13-R14 Only: size placeholder (after xdata, before owner) ──
         if self.version.r13_14_only() {
@@ -1198,6 +1292,11 @@ impl DwgObjectWriter<'_> {
         rec: &crate::xdata::ExtendedDataRecord,
     ) -> Option<(u64, Vec<u8>)> {
         let app = self.document.app_ids.get(&rec.application_name)?;
+        let bytes = self.encode_xdata_values(&rec.values)?;
+        Some((app.handle.value(), bytes))
+    }
+
+    fn encode_xdata_values(&self, values: &[crate::xdata::XDataValue]) -> Option<Vec<u8>> {
         let code_page =
             crate::io::dxf::code_page::dwg_code_page_index(&self.document.header.code_page);
         // The declared DWG page decides the bytes, including its fallback for
@@ -1205,7 +1304,7 @@ impl DwgObjectWriter<'_> {
         let encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(code_page);
         let bytes = crate::io::dwg::eed_codec::encode_values_with_encoding(
             self.version.r2007_plus(),
-            &rec.values,
+            values,
             encoding,
             code_page,
             |name| {
@@ -1216,7 +1315,7 @@ impl DwgObjectWriter<'_> {
                     .unwrap_or(0)
             },
         );
-        (bytes.len() <= i16::MAX as usize).then_some((app.handle.value(), bytes))
+        (bytes.len() <= i16::MAX as usize).then_some(bytes)
     }
 
     pub fn write_extended_data(&mut self, xdata: &crate::xdata::ExtendedData) {
@@ -1227,6 +1326,15 @@ impl DwgObjectWriter<'_> {
         &mut self,
         xdata: &crate::xdata::ExtendedData,
         extra: &[(u64, Vec<u8>)],
+    ) {
+        self.write_extended_data_with_source(xdata, extra, None);
+    }
+
+    fn write_extended_data_with_source(
+        &mut self,
+        xdata: &crate::xdata::ExtendedData,
+        extra: &[(u64, Vec<u8>)],
+        source: Option<ObjectEedSource<'_>>,
     ) {
         // EED string entries (code 0) are code-page encoded pre-R2007 and
         // UTF-16 in R2007+, so verbatim `raw_dwg_eed` bytes captured from a
@@ -1278,42 +1386,53 @@ impl DwgObjectWriter<'_> {
             })
             .is_some_and(|values| values != record.values)
         };
-        let raw_blocks: Vec<(u64, Vec<u8>)> = if eed_compatible {
-            xdata
-                .raw_dwg_eed
-                .iter()
-                // A block with no bytes would write size 0, which is the EED
-                // terminator: the reader would stop there (#597).
-                .filter(|(app, bytes)| {
-                    !bytes.is_empty() && registered(*app) && !edited(*app, bytes)
-                })
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        // Encode structured records (e.g. plugin XDATA via write_record) into
-        // EED bytes. Only records whose application is registered in the APPID
-        // table can be written (the reference below is a handle into it); an
-        // unregistered app is skipped rather than emitting a dangling handle.
-        // An app already present verbatim in `raw_blocks` wins, so a clean DWG
-        // round-trip stays byte-for-byte and we never double-write one app.
-        let record_blocks: Vec<(u64, Vec<u8>)> = xdata
-            .records()
-            .iter()
-            .filter_map(|rec| self.encode_xdata_record(rec))
-            .filter(|(app, _)| !raw_blocks.iter().chain(extra).any(|(a, _)| a == app))
-            .chain(extra.iter().cloned())
-            .filter(|(_, bytes)| !bytes.is_empty())
-            .collect();
-
-        if raw_blocks.is_empty() && record_blocks.is_empty() {
-            // No EED: write BS 0 terminator
-            self.writer.write_bit_short(0);
-            return;
+        let mut blocks: Vec<(u64, Cow<'_, [u8]>)> = Vec::new();
+        if eed_compatible {
+            blocks.extend(
+                xdata
+                    .raw_dwg_eed
+                    .iter()
+                    // Size 0 is the EED terminator, not a block (#597).
+                    .filter(|(app, bytes)| {
+                        !bytes.is_empty() && registered(*app) && !edited(*app, bytes)
+                    })
+                    .map(|(app, bytes)| (*app, Cow::Borrowed(bytes.as_slice()))),
+            );
         }
-        for (app_handle, raw_bytes) in raw_blocks.iter().chain(record_blocks.iter()) {
+        let raw_count = blocks.len();
+
+        // Only registered applications can be encoded. A verbatim block or
+        // an explicit extra block for the same application takes precedence.
+        for record in xdata.records() {
+            let Some(app) = self.document.app_ids.get(&record.application_name) else {
+                continue;
+            };
+            let app = app.handle.value();
+            if blocks[..raw_count].iter().any(|(a, _)| *a == app)
+                || extra.iter().any(|(a, _)| *a == app)
+            {
+                continue;
+            }
+            if let Some(bytes) = self
+                .encode_xdata_values(&record.values)
+                .filter(|bytes| !bytes.is_empty())
+            {
+                blocks.push((app, Cow::Owned(bytes)));
+            }
+        }
+        blocks.extend(
+            extra
+                .iter()
+                .filter(|(_, bytes)| !bytes.is_empty())
+                .map(|(app, bytes)| (*app, Cow::Borrowed(bytes.as_slice()))),
+        );
+
+        if blocks.len() > 1 && blocks.len() > raw_count {
+            if let Some(source) = source {
+                source.restore_order(self.document, &mut blocks);
+            }
+        }
+        for (app_handle, raw_bytes) in &blocks {
             // BS size of this application's data block
             self.writer.write_bit_short(raw_bytes.len() as i16);
             // Application handle — always in main stream (HardPointer reference type)
@@ -1322,7 +1441,7 @@ impl DwgObjectWriter<'_> {
                 *app_handle,
             );
             // Raw xdata bytes — to main stream byte-for-byte
-            for &b in raw_bytes {
+            for &b in raw_bytes.iter() {
                 self.writer.write_byte(b);
             }
         }

@@ -103,6 +103,7 @@ pub(super) fn census(d: &CadDocument) -> Result<u64> {
         dgn_ls_definitions: _,
         dgn_ls_components: _,
         eed_by_handle: _,
+        read_dwg_eed: _,
         object_xdata: _,
         xdic_by_handle: _,
         reactors_by_handle: _,

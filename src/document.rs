@@ -1519,9 +1519,14 @@ pub struct CadDocument {
     /// component tree. Read-side view; objects stay verbatim as `Unknown`.
     pub dgn_ls_components: HashMap<Handle, crate::objects::DgnLsComponent>,
 
-    /// Raw EED blobs per handle — populated during DWG read, consumed during DWG write.
-    /// Keyed by the object/table-entry handle. Not serialized.
+    /// Raw EED blobs per object or table-entry handle, read from DWG or
+    /// supplied when constructing an object.
     pub(crate) eed_by_handle: SeededMap<Handle, Vec<(u64, Vec<u8>)>>,
+
+    /// Handles whose current raw EED entry came from a DWG read. In-memory
+    /// provenance only: deserialization does not establish source order.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) read_dwg_eed: HashSet<Handle, SeededState>,
 
     /// Structured XDATA for objects and symbol-table records, keyed by handle.
     /// Entity XDATA lives in `EntityCommon::extended_data`.
@@ -1796,6 +1801,7 @@ impl CadDocument {
             dgn_ls_definitions: HashMap::new(),
             dgn_ls_components: HashMap::new(),
             eed_by_handle: SeededMap::default(),
+            read_dwg_eed: HashSet::default(),
             object_xdata: HashMap::new(),
             xdic_by_handle: SeededMap::default(),
             reactors_by_handle: SeededMap::default(),
@@ -3758,7 +3764,7 @@ impl CadDocument {
             self.objects.insert(new_handle, object);
             // Node XDATA (e.g. loft end-profile data) travels with the node.
             if let Some(eed) = self.eed_by_handle.get(&old_handle).cloned() {
-                self.eed_by_handle.insert(new_handle, eed);
+                self.set_created_object_eed(new_handle, eed);
             }
             if let Some(xdata) = self.object_xdata.get(&old_handle).cloned() {
                 self.object_xdata.insert(new_handle, xdata);
@@ -5023,6 +5029,38 @@ impl CadDocument {
         raw || record
     }
 
+    pub(crate) fn set_read_object_eed(&mut self, handle: Handle, blocks: Vec<(u64, Vec<u8>)>) {
+        self.eed_by_handle.insert(handle, blocks);
+        self.read_dwg_eed.insert(handle);
+    }
+
+    pub(crate) fn remove_object_eed(&mut self, handle: Handle) -> Option<Vec<(u64, Vec<u8>)>> {
+        self.read_dwg_eed.remove(&handle);
+        self.eed_by_handle.remove(&handle)
+    }
+
+    pub(crate) fn has_read_eed(&self, handle: Handle) -> bool {
+        self.read_dwg_eed.contains(&handle)
+    }
+
+    fn set_created_object_eed(&mut self, handle: Handle, blocks: Vec<(u64, Vec<u8>)>) {
+        self.eed_by_handle.insert(handle, blocks);
+        self.read_dwg_eed.remove(&handle);
+    }
+
+    pub(crate) fn move_object_eed(&mut self, old: Handle, new: Handle) {
+        if old != new {
+            if let Some(blocks) = self.eed_by_handle.remove(&old) {
+                self.eed_by_handle.insert(new, blocks);
+                if self.read_dwg_eed.remove(&old) {
+                    self.read_dwg_eed.insert(new);
+                } else {
+                    self.read_dwg_eed.remove(&new);
+                }
+            }
+        }
+    }
+
     fn drop_object_raw_eed(&mut self, handle: Handle, app: &str) -> bool {
         let Some(app_handle) = self.app_ids.get(app).map(|entry| entry.handle.value()) else {
             return false;
@@ -6172,7 +6210,7 @@ impl CadDocument {
             30,
             |_| 0,
         );
-        self.eed_by_handle.insert(handle, vec![(tag.value(), payload)]);
+        self.set_created_object_eed(handle, vec![(tag.value(), payload)]);
         Ok(handle)
     }
 
@@ -6198,8 +6236,10 @@ impl CadDocument {
         } else {
             None
         };
-        if let Some(data) = self.eed_by_handle.get(&source).cloned() {
-            self.eed_by_handle.insert(target, data);
+        if source != target {
+            if let Some(data) = self.eed_by_handle.get(&source).cloned() {
+                self.set_created_object_eed(target, data);
+            }
         }
         if let Some(mut dictionary) = dictionary {
             let handle = self.allocate_handle();
@@ -7456,9 +7496,7 @@ impl CadDocument {
                     remap_object_handle(&mut value);
                     self.block_representations.insert(*new_handle, value);
                 }
-                if let Some(value) = self.eed_by_handle.remove(old_handle) {
-                    self.eed_by_handle.insert(*new_handle, value);
-                }
+                self.move_object_eed(*old_handle, *new_handle);
                 if let Some(value) = self.object_xdata.remove(old_handle) {
                     self.object_xdata.insert(*new_handle, value);
                 }

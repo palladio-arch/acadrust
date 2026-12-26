@@ -1398,9 +1398,7 @@ impl DwgDocumentBuilder {
                 }
                 // Save EED for DWG round-trip write-back
                 if !eed_raw_pass1.is_empty() {
-                    document
-                        .eed_by_handle
-                        .insert(Handle::from(obj_handle), eed_raw_pass1);
+                    document.set_read_object_eed(Handle::from(obj_handle), eed_raw_pass1);
                 }
                 // Save xdictionary handle for DWG round-trip write-back
                 if let Some(xdic) = xdic_pass1 {
@@ -2711,9 +2709,9 @@ impl DwgDocumentBuilder {
                     .saturating_add(chunk.output.entities.len())
                     .saturating_add(chunk.output.objects.len());
                 consumed_records = consumed_records.saturating_add(chunk.consumed);
-                document
-                    .eed_by_handle
-                    .extend(chunk.output.eed_by_handle.drain());
+                for (handle, blocks) in chunk.output.eed_by_handle.drain() {
+                    document.set_read_object_eed(handle, blocks);
+                }
                 document
                     .xdic_by_handle
                     .extend(chunk.output.xdic_by_handle.drain());

@@ -785,7 +785,7 @@ fn decode_field_xdata(document: &mut crate::document::CadDocument) {
         })
         .collect();
     for h in fields {
-        let Some(blocks) = document.eed_by_handle.remove(&h) else {
+        let Some(blocks) = document.remove_object_eed(h) else {
             continue;
         };
         let mut kept = Vec::new();
@@ -809,7 +809,7 @@ fn decode_field_xdata(document: &mut crate::document::CadDocument) {
             }
         }
         if !kept.is_empty() {
-            document.eed_by_handle.insert(h, kept);
+            document.set_read_object_eed(h, kept);
         }
         if let Some(crate::objects::ObjectType::Field(f)) = document.objects.get_mut(&h) {
             f.xdata = xdata;
@@ -845,6 +845,7 @@ fn decode_block_units_xdata(document: &mut crate::document::CadDocument) {
         });
         if blocks.is_empty() {
             document.eed_by_handle.remove(&record.handle);
+            document.read_dwg_eed.remove(&record.handle);
         }
     }
 }

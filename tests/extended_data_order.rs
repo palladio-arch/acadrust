@@ -595,3 +595,554 @@ fn an_application_without_a_decoded_record_keeps_its_place_and_values() {
         assert_eq!(after, before, "{case}: saved application values");
     }
 }
+
+fn check_added_application_keeps_the_raw_source_order(version: DxfVersion) {
+    let mut source = dimension_source_in_order(version, ["ZEBRA", ANNOTATIVE, VENDOR]);
+    let kind = RecordKind::DimensionStyle;
+    let handle = kind.handle(&source);
+    let mut expected = records(&source, handle).to_vec();
+    source
+        .object_xdata
+        .get_mut(&handle)
+        .unwrap()
+        .remove_record(VENDOR)
+        .unwrap();
+    register(&mut source, "NEWAPP");
+    attach_vendor(&mut source, handle, "NEWAPP", 29);
+    expected.push(
+        source
+            .object_xdata(handle)
+            .unwrap()
+            .get_record("NEWAPP")
+            .unwrap()
+            .clone(),
+    );
+    let saved = roundtrip(&source);
+    let after = records(&saved, kind.handle(&saved));
+    let case = format!("{version:?}: ordinary application added to a style read from DWG");
+    assert_same_order(&expected, after, &case);
+    assert_eq!(after, expected, "{case}: saved application values");
+}
+
+#[test]
+fn ac1021_added_application_does_not_disturb_raw_source_order() {
+    check_added_application_keeps_the_raw_source_order(DxfVersion::AC1021);
+}
+
+#[test]
+fn ac1032_added_application_does_not_disturb_raw_source_order() {
+    check_added_application_keeps_the_raw_source_order(DxfVersion::AC1032);
+}
+
+fn dimension_source_with_zebra(version: DxfVersion) -> CadDocument {
+    let mut seed = CadDocument::with_version(version);
+    register(&mut seed, "ZEBRA");
+    register(&mut seed, VENDOR);
+    let mut style = DimStyle::new(STYLE_NAME);
+    style.handle = seed.allocate_handle();
+    let handle = style.handle;
+    seed.dim_styles.add(style).unwrap();
+    attach_vendor(&mut seed, handle, "ZEBRA", 31);
+    let source = roundtrip(&seed);
+    assert_eq!(
+        applications(records(&source, RecordKind::DimensionStyle.handle(&source))),
+        ["ZEBRA"],
+        "{version:?}: source order"
+    );
+    source
+}
+
+fn check_new_applications_keep_the_order_they_were_added(version: DxfVersion) {
+    let mut source = dimension_source_with_zebra(version);
+    let kind = RecordKind::DimensionStyle;
+    let handle = kind.handle(&source);
+    source.dim_styles.get_mut(STYLE_NAME).unwrap().annotative = true;
+    attach(&mut source, handle, ANNOTATIVE, annotation_values());
+    attach_vendor(&mut source, handle, VENDOR, 17);
+    let saved = roundtrip(&source);
+    let after = records(&saved, kind.handle(&saved));
+    let case = format!("{version:?}: two applications added to a style read from DWG");
+    assert_eq!(applications(after), ["ZEBRA", ANNOTATIVE, VENDOR], "{case}");
+    assert_same_values(records(&source, handle), after, &case);
+}
+
+#[test]
+fn ac1021_applications_added_after_read_keep_the_order_they_were_added() {
+    check_new_applications_keep_the_order_they_were_added(DxfVersion::AC1021);
+}
+
+#[test]
+fn ac1032_applications_added_after_read_keep_the_order_they_were_added() {
+    check_new_applications_keep_the_order_they_were_added(DxfVersion::AC1032);
+}
+
+#[test]
+fn a_style_on_a_handle_with_an_empty_raw_entry_uses_decoded_order() {
+    let mut source = dimension_source_with_zebra(DxfVersion::AC1032);
+    let old_style = source.dim_styles.remove(STYLE_NAME).unwrap();
+    let handle = old_style.handle;
+    assert!(source.remove_object_xdata_record(handle, "ZEBRA"));
+    let mut replacement = DimStyle::new(STYLE_NAME);
+    replacement.handle = handle;
+    replacement.annotative = true;
+    source.dim_styles.add(replacement).unwrap();
+    attach(&mut source, handle, ANNOTATIVE, annotation_values());
+    attach_vendor(&mut source, handle, VENDOR, 17);
+
+    let saved = roundtrip(&source);
+    let after = records(&saved, RecordKind::DimensionStyle.handle(&saved));
+    assert_eq!(
+        applications(after),
+        [ANNOTATIVE, VENDOR],
+        "replacement style on a handle with an empty raw entry"
+    );
+}
+
+#[test]
+fn a_typeface_and_a_raw_only_application_keep_the_existing_write_order() {
+    for version in VERSIONS {
+        let kind = RecordKind::TextStyle;
+        let mut source = kind.source(version);
+        let handle = kind.handle(&source);
+        let before = records(&source, handle).to_vec();
+        // Reading the typeface already removed the raw ACAD block. Leave
+        // only the raw copy of the other application, as for an undecoded
+        // block, but use a payload the reread can expose for comparison.
+        source
+            .object_xdata
+            .get_mut(&handle)
+            .unwrap()
+            .remove_record(VENDOR)
+            .unwrap();
+
+        let saved = roundtrip(&source);
+        let after = records(&saved, kind.handle(&saved));
+        let case = format!("{version:?}: typeface beside a raw-only application");
+        assert_eq!(applications(after), [VENDOR, TYPEFACE], "{case}");
+        assert_same_values(&before, after, &case);
+    }
+}
+
+fn typeface_values() -> Vec<XDataValue> {
+    vec![
+        XDataValue::String("Arial".into()),
+        XDataValue::Integer32(FONT_FLAGS),
+    ]
+}
+
+fn text_style_source_in_order(version: DxfVersion, order: &[&str]) -> CadDocument {
+    let mut seed = CadDocument::with_version(version);
+    register(&mut seed, "ZEBRA");
+    register(&mut seed, VENDOR);
+    let mut style = TextStyle::new(STYLE_NAME);
+    style.handle = seed.allocate_handle();
+    let handle = style.handle;
+    seed.text_styles.add(style).unwrap();
+    for &app in order {
+        match app {
+            TYPEFACE => attach(&mut seed, handle, app, typeface_values()),
+            ANNOTATIVE => attach_for_source(&mut seed, handle, app, annotation_values()),
+            _ => attach_vendor(&mut seed, handle, app, 17),
+        }
+    }
+    let source = roundtrip(&seed);
+    assert_eq!(
+        applications(records(&source, RecordKind::TextStyle.handle(&source))),
+        order,
+        "{version:?}: source text style order"
+    );
+    source
+}
+
+fn check_existing_typeface_order(
+    version: DxfVersion,
+    source_order: &[&str],
+    changed_app: &str,
+    expected_order: &[&str],
+) {
+    let kind = RecordKind::TextStyle;
+    let mut source = text_style_source_in_order(version, source_order);
+    let handle = kind.handle(&source);
+    attach_vendor(&mut source, handle, changed_app, 29);
+    let saved = roundtrip(&source);
+    let after = records(&saved, kind.handle(&saved));
+    let case = format!("{version:?} text style read as {source_order:?}, set {changed_app}");
+    assert_eq!(applications(after), expected_order, "{case}");
+    assert_same_values(records(&source, handle), after, &case);
+}
+
+fn add_typeface(document: &mut CadDocument) {
+    let style = document.text_styles.get_mut(STYLE_NAME).unwrap();
+    style.true_type_font = "Arial".into();
+    style.true_type_font_flags = FONT_FLAGS;
+    let handle = style.handle;
+    attach(document, handle, TYPEFACE, typeface_values());
+}
+
+fn check_added_typeface_order(version: DxfVersion, raw_only_application: bool) {
+    let kind = RecordKind::TextStyle;
+    let order: &[&str] = if raw_only_application {
+        &[ANNOTATIVE, VENDOR]
+    } else {
+        &["ZEBRA"]
+    };
+    let mut source = text_style_source_in_order(version, order);
+    let handle = kind.handle(&source);
+    let mut expected = records(&source, handle).to_vec();
+    if raw_only_application {
+        source
+            .object_xdata
+            .get_mut(&handle)
+            .unwrap()
+            .remove_record(VENDOR)
+            .unwrap();
+    } else {
+        attach_vendor(&mut source, handle, VENDOR, 29);
+        expected.push(records(&source, handle).last().unwrap().clone());
+    }
+    add_typeface(&mut source);
+    expected.push(records(&source, handle).last().unwrap().clone());
+    let saved = roundtrip(&source);
+    let after = records(&saved, kind.handle(&saved));
+    let case = format!("{version:?} text style with a newly attached typeface");
+    assert_same_order(&expected, after, &case);
+    assert_eq!(after, expected, "{case}: saved application values");
+}
+
+macro_rules! typeface_order_tests {
+    ($ac1021:ident, $ac1032:ident, $check:expr) => {
+        #[test]
+        fn $ac1021() {
+            ($check)(DxfVersion::AC1021);
+        }
+
+        #[test]
+        fn $ac1032() {
+            ($check)(DxfVersion::AC1032);
+        }
+    };
+}
+
+typeface_order_tests!(
+    ac1021_adding_an_application_keeps_a_lone_read_typeface_first,
+    ac1032_adding_an_application_keeps_a_lone_read_typeface_first,
+    |version| check_existing_typeface_order(version, &[TYPEFACE], VENDOR, &[TYPEFACE, VENDOR])
+);
+typeface_order_tests!(
+    ac1021_editing_the_application_after_a_typeface_keeps_its_place,
+    ac1032_editing_the_application_after_a_typeface_keeps_its_place,
+    |version| check_existing_typeface_order(
+        version,
+        &[TYPEFACE, VENDOR],
+        VENDOR,
+        &[TYPEFACE, VENDOR],
+    )
+);
+typeface_order_tests!(
+    ac1021_editing_zebra_keeps_it_before_the_read_typeface,
+    ac1032_editing_zebra_keeps_it_before_the_read_typeface,
+    |version| check_existing_typeface_order(
+        version,
+        &[VENDOR, "ZEBRA", TYPEFACE],
+        "ZEBRA",
+        &[VENDOR, "ZEBRA", TYPEFACE],
+    )
+);
+typeface_order_tests!(
+    ac1021_editing_aardvark_keeps_it_before_the_read_typeface,
+    ac1032_editing_aardvark_keeps_it_before_the_read_typeface,
+    |version| check_existing_typeface_order(
+        version,
+        &["ZEBRA", VENDOR, TYPEFACE],
+        VENDOR,
+        &["ZEBRA", VENDOR, TYPEFACE],
+    )
+);
+typeface_order_tests!(
+    ac1021_new_typeface_follows_the_application_added_before_it,
+    ac1032_new_typeface_follows_the_application_added_before_it,
+    |version| check_added_typeface_order(version, false)
+);
+typeface_order_tests!(
+    ac1021_new_typeface_keeps_the_read_raw_order,
+    ac1032_new_typeface_keeps_the_read_raw_order,
+    |version| check_added_typeface_order(version, true)
+);
+
+fn check_ac1018_block_units_order(order: &[&str], changed_app: &str) {
+    const BLOCK: &str = "EedBlock";
+    let mut seed = CadDocument::with_version(DxfVersion::AC1018);
+    register(&mut seed, "ZEBRA");
+    register(&mut seed, VENDOR);
+    let mut block = acadrust::tables::BlockRecord::new(BLOCK);
+    block.handle = seed.allocate_handle();
+    let handle = block.handle;
+    seed.block_records.add(block).unwrap();
+    for &app in order {
+        if app == "ACAD" {
+            attach_for_source(
+                &mut seed,
+                handle,
+                app,
+                vec![
+                    XDataValue::String("DesignCenter Data".into()),
+                    XDataValue::ControlString("{".into()),
+                    XDataValue::Integer16(1),
+                    XDataValue::Integer16(4),
+                    XDataValue::ControlString("}".into()),
+                ],
+            );
+        } else {
+            attach_vendor(&mut seed, handle, app, 17);
+        }
+    }
+    let mut source = roundtrip(&seed);
+    let block = source.block_records.get(BLOCK).unwrap();
+    let handle = block.handle;
+    assert_eq!(block.units, 4);
+    assert_eq!(
+        applications(records(&source, handle)),
+        order,
+        "source order"
+    );
+    attach_vendor(&mut source, handle, changed_app, 29);
+
+    let saved = roundtrip(&source);
+    let saved_block = saved.block_records.get(BLOCK).unwrap();
+    let after = records(&saved, saved_block.handle);
+    let case = format!("AC1018 block record read as {order:?}, edit {changed_app}");
+    assert_eq!(applications(after), order, "{case}");
+    assert_same_values(records(&source, handle), after, &case);
+    assert_eq!(saved_block.units, 4, "{case}: saved units");
+}
+
+#[test]
+fn ac1018_editing_the_application_after_block_units_keeps_its_place() {
+    check_ac1018_block_units_order(&["ACAD", VENDOR], VENDOR);
+}
+
+#[test]
+fn ac1018_editing_the_application_before_block_units_keeps_its_place() {
+    check_ac1018_block_units_order(&[VENDOR, "ZEBRA", "ACAD"], "ZEBRA");
+}
+
+#[test]
+fn raw_order_wins_when_shared_applications_disagree() {
+    let mut source =
+        dimension_source_in_order(DxfVersion::AC1032, ["ZEBRA", ANNOTATIVE, VENDOR]);
+    let kind = RecordKind::DimensionStyle;
+    let handle = kind.handle(&source);
+    register(&mut source, "NEWAPP");
+    attach_vendor(&mut source, handle, "NEWAPP", 29);
+    let data = source.object_xdata.get_mut(&handle).unwrap();
+    // Move the first two decoded records behind the last two, without
+    // changing the raw slots that still hold the order read from DWG.
+    for app in ["ZEBRA", ANNOTATIVE] {
+        let record = data.remove_record(app).unwrap();
+        data.add_record(record);
+    }
+    let saved = roundtrip(&source);
+    let after = records(&saved, kind.handle(&saved));
+    assert_eq!(
+        applications(after),
+        ["ZEBRA", ANNOTATIVE, VENDOR, "NEWAPP"],
+        "a decoded-only application caught between reversed anchors belongs at the end"
+    );
+    assert_same_values(records(&source, handle), after, "reversed anchors");
+}
+
+const BLOCK_REP_TAG: &str = "AcDbBlockRepBTag";
+
+fn evaluated_block_source(version: DxfVersion) -> (CadDocument, Handle) {
+    use acadrust::objects::{BlockEvaluationGraph, DynamicBlockData, DynamicBlockObject, ObjectType};
+    use acadrust::tables::BlockRecord;
+
+    let mut seed = CadDocument::with_version(version);
+    register(&mut seed, VENDOR);
+    let mut record = BlockRecord::new("Dynamic");
+    record.handle = seed.allocate_handle();
+    let definition = record.handle;
+    seed.block_records.add(record).unwrap();
+    let dictionary = seed.ensure_extension_dictionary(definition);
+    let mut graph = DynamicBlockObject::new("ACAD_EVALUATION_GRAPH", "AcDbEvalGraph");
+    graph.handle = seed.allocate_handle();
+    let graph_handle = graph.handle;
+    graph.owner = dictionary;
+    graph.data = DynamicBlockData::EvaluationGraph(BlockEvaluationGraph::default());
+    seed.objects.insert(graph_handle, ObjectType::DynamicBlock(graph));
+    let Some(ObjectType::Dictionary(dictionary)) = seed.objects.get_mut(&dictionary) else {
+        panic!("dynamic block extension dictionary");
+    };
+    dictionary.entries.push(("ACAD_ENHANCEDBLOCK".into(), graph_handle));
+
+    let source = roundtrip(&seed);
+    let definition = source.block_records.get("Dynamic").unwrap().handle;
+    assert!(source.is_dynamic_block(definition), "{version:?}: source dynamic definition");
+    (source, definition)
+}
+
+fn put_evaluated_block_units(document: &mut CadDocument, handle: Handle) {
+    document
+        .block_records
+        .iter_mut()
+        .find(|record| record.handle == handle)
+        .unwrap()
+        .units = 4;
+    attach(
+        document,
+        handle,
+        "ACAD",
+        vec![
+            XDataValue::String("DesignCenter Data".into()),
+            XDataValue::ControlString("{".into()),
+            XDataValue::Integer16(1),
+            XDataValue::Integer16(4),
+            XDataValue::ControlString("}".into()),
+        ],
+    );
+}
+
+fn check_evaluated_block_applications(
+    source: &CadDocument,
+    block: Handle,
+    definition: Handle,
+    order: &[&str],
+) {
+    let saved = roundtrip(source);
+    let record = saved.block_records.iter().find(|record| record.handle == block).unwrap();
+    assert_eq!(
+        applications(records(&saved, block)),
+        order,
+        "{:?}: evaluated block application order",
+        source.version
+    );
+    assert_eq!(record.units, 4);
+    assert_eq!(saved.dynamic_block_definition(block), Some(definition));
+}
+
+fn check_first_write_of_new_evaluated_block(version: DxfVersion) {
+    let (mut source, definition) = evaluated_block_source(version);
+    let block = source.create_evaluated_block(definition).unwrap();
+    put_evaluated_block_units(&mut source, block);
+    attach_vendor(&mut source, block, VENDOR, 31);
+    check_evaluated_block_applications(&source, block, definition, &[BLOCK_REP_TAG, VENDOR, "ACAD"]);
+}
+
+#[test]
+fn ac1018_new_evaluated_block_keeps_first_write_order_in_a_read_drawing() {
+    check_first_write_of_new_evaluated_block(DxfVersion::AC1018);
+}
+
+#[test]
+fn ac1015_new_evaluated_block_keeps_first_write_order_in_a_read_drawing() {
+    check_first_write_of_new_evaluated_block(DxfVersion::AC1015);
+}
+
+#[test]
+fn a_read_evaluated_block_keeps_its_order_with_an_added_application() {
+    for version in [DxfVersion::AC1015, DxfVersion::AC1018] {
+        let (mut seed, definition) = evaluated_block_source(version);
+        let block = seed.create_evaluated_block(definition).unwrap();
+        put_evaluated_block_units(&mut seed, block);
+        let mut source = roundtrip(&seed);
+        assert_eq!(applications(records(&source, block)), [BLOCK_REP_TAG, "ACAD"]);
+        put_evaluated_block_units(&mut source, block);
+        attach_vendor(&mut source, block, VENDOR, 31);
+        check_evaluated_block_applications(
+            &source, block, definition, &[BLOCK_REP_TAG, "ACAD", VENDOR],
+        );
+    }
+}
+
+#[test]
+fn copying_evaluated_block_metadata_does_not_copy_read_order_provenance() {
+    let (mut seed, definition) = evaluated_block_source(DxfVersion::AC1018);
+    let original = seed.create_evaluated_block(definition).unwrap();
+    let mut source = roundtrip(&seed);
+    assert_eq!(applications(records(&source, original)), [BLOCK_REP_TAG]);
+
+    let mut target = acadrust::tables::BlockRecord::new("*U20");
+    target.handle = source.allocate_handle();
+    target.block_entity_handle = source.allocate_handle();
+    target.block_end_handle = source.allocate_handle();
+    target.flags.anonymous = true;
+    let block = target.handle;
+    source.block_records.add(target).unwrap();
+    source.copy_evaluated_block_metadata(original, block).unwrap();
+    put_evaluated_block_units(&mut source, block);
+    attach_vendor(&mut source, block, VENDOR, 31);
+    check_evaluated_block_applications(
+        &source, block, definition, &[BLOCK_REP_TAG, VENDOR, "ACAD"],
+    );
+}
+
+#[test]
+fn a_copied_solid_history_node_keeps_first_write_order() {
+    use acadrust::entities::{EntityType, solid3d::Solid3D};
+    use acadrust::objects::{SolidHistoryBox, SolidHistoryNodeBase, SolidHistoryOperation};
+
+    let mut seed = CadDocument::with_version(DxfVersion::AC1032);
+    register(&mut seed, "ZEBRA");
+    register(&mut seed, VENDOR);
+    let solid = seed.add_entity(EntityType::Solid3D(Solid3D::new())).unwrap();
+    let operation = SolidHistoryOperation::Box(Box::new(SolidHistoryBox {
+        base: SolidHistoryNodeBase::new(1),
+        length: 2.0,
+        width: 3.0,
+        height: 4.0,
+        ..SolidHistoryBox::default()
+    }));
+    seed.create_solid_history(solid, operation).unwrap();
+    let node = seed.solid_history_graph(solid).unwrap().nodes[0];
+    attach_vendor(&mut seed, node, "ZEBRA", 31);
+    attach_vendor(&mut seed, node, VENDOR, 47);
+    let mut source = roundtrip(&seed);
+    let node = source.solid_history_graph(solid).unwrap().nodes[0];
+    assert_eq!(applications(records(&source, node)), ["ZEBRA", VENDOR]);
+
+    let target = source.add_entity(EntityType::Solid3D(Solid3D::new())).unwrap();
+    let copied = source.copy_solid_history(solid, target).unwrap().nodes[0];
+    let mut edited = ExtendedDataRecord::new("ZEBRA");
+    edited.add_value(XDataValue::Integer16(61));
+    // Change the decoded copy alone so the writer must select fresh bytes
+    // over the copied raw block, without discarding its ordering slot.
+    source.object_xdata.get_mut(&copied).unwrap().upsert_record(edited);
+    let saved = roundtrip(&source);
+    let copied = saved.solid_history_graph(target).unwrap().nodes[0];
+    let after = records(&saved, copied);
+    assert_eq!(applications(after), [VENDOR, "ZEBRA"]);
+    assert_eq!(after[1].values, [XDataValue::Integer16(61)]);
+}
+
+#[test]
+fn a_shared_anchor_closes_a_gap_with_raw_only_records_first() {
+    for version in VERSIONS {
+        let mut source = dimension_source_in_order(version, ["ZEBRA", VENDOR, ANNOTATIVE]);
+        let kind = RecordKind::DimensionStyle;
+        let handle = kind.handle(&source);
+        source.object_xdata.get_mut(&handle).unwrap().remove_record("ZEBRA").unwrap();
+        attach_vendor(&mut source, handle, VENDOR, 29);
+        let saved = roundtrip(&source);
+        let after = records(&saved, kind.handle(&saved));
+        assert_eq!(applications(after), ["ZEBRA", VENDOR, ANNOTATIVE]);
+        assert_eq!(after[1].values[0], XDataValue::Integer16(29));
+    }
+}
+
+#[test]
+fn applications_made_from_fields_alone_follow_added_records_in_writer_order() {
+    for version in VERSIONS {
+        let mut source = text_style_source_in_order(version, &["ZEBRA"]);
+        let kind = RecordKind::TextStyle;
+        let handle = kind.handle(&source);
+        attach_vendor(&mut source, handle, VENDOR, 29);
+        let style = source.text_styles.get_mut(STYLE_NAME).unwrap();
+        style.annotative = true;
+        style.true_type_font = "Arial".into();
+        style.true_type_font_flags = FONT_FLAGS;
+
+        let saved = roundtrip(&source);
+        let after = records(&saved, kind.handle(&saved));
+        assert_eq!(applications(after), ["ZEBRA", VENDOR, ANNOTATIVE, TYPEFACE]);
+    }
+}
