@@ -150,6 +150,14 @@ mod aux_header_tests {
 
 #[cfg(test)]
 mod aux_header_supply_sweep {
+    // Exercise AuxHeader provenance after the page and section maps are
+    // decoded: the trials build those records directly. Use the normal
+    // section length for each layout; other whole lengths are not swept.
+    // Sound AC1021 packed pages use literals so the oracle can locate their
+    // bytes; this is not a sweep of general AC1021 back-reference programs.
+    // AC18's section-wide declared page size and storage selector stay fixed
+    // in each fixture (both storage methods are exercised separately).
+    // Encrypted pages are excluded because their checksums are not checked.
     use super::*;
     use crate::document::{CadDocument, HeaderVariables};
     use crate::io::dwg::compression::DwgLZ77AC18Compressor;
@@ -198,18 +206,7 @@ mod aux_header_supply_sweep {
                     } else {
                         data.to_vec()
                     };
-                    let mut header = [0_u8; 32];
-                    header[..4].copy_from_slice(&0x4163_043b_u32.to_le_bytes());
-                    header[4..8].copy_from_slice(&1_i32.to_le_bytes());
-                    header[8..12].copy_from_slice(&(payload.len() as i32).to_le_bytes());
-                    header[12..16].copy_from_slice(&(data.len() as i32).to_le_bytes());
-                    let checksum = adler32_checksum(0, &payload);
-                    header[28..32].copy_from_slice(&checksum.to_le_bytes());
-                    let head = adler32_checksum(checksum, &header);
-                    header[24..28].copy_from_slice(&head.to_le_bytes());
-                    apply_mask(&mut header, at as u64);
-                    let stored = payload.len();
-                    (header.into_iter().chain(payload).collect(), stored)
+                    (ac18_page(&payload, data.len(), at, 0), payload.len())
                 }
                 Self::Ac21Packed => {
                     // A single literal run in one RS lane. This makes the
@@ -230,6 +227,31 @@ mod aux_header_supply_sweep {
                 }
             }
         }
+    }
+
+    fn ac18_page(payload: &[u8], unpacked: usize, at: usize, logical: usize) -> Vec<u8> {
+        let mut header = [0_u8; 32];
+        header[..4].copy_from_slice(&0x4163_043b_u32.to_le_bytes());
+        header[4..8].copy_from_slice(&1_i32.to_le_bytes());
+        header[8..12].copy_from_slice(&(payload.len() as i32).to_le_bytes());
+        header[12..16].copy_from_slice(&(unpacked as i32).to_le_bytes());
+        header[16..24].copy_from_slice(&(logical as i64).to_le_bytes());
+        let checksum = adler32_checksum(0, payload);
+        header[28..32].copy_from_slice(&checksum.to_le_bytes());
+        let head = adler32_checksum(checksum, &header);
+        header[24..28].copy_from_slice(&head.to_le_bytes());
+        apply_mask(&mut header, at as u64);
+        header.into_iter().chain(payload.iter().copied()).collect()
+    }
+
+    fn ac18_literal(raw: &[u8]) -> Vec<u8> {
+        let mut packed = vec![0, (raw.len() - 18) as u8];
+        packed.extend_from_slice(raw);
+        packed
+    }
+
+    fn required_len(version: DxfVersion) -> usize {
+        if version == DxfVersion::AC1032 { 113 } else { 107 }
     }
 
     fn literal_order(len: usize) -> [u8; 32] {
@@ -419,11 +441,18 @@ mod aux_header_supply_sweep {
         }
     }
 
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Classes {
+        defaults: usize,
+        sound: usize,
+        supplied: usize,
+        opcode_either: usize,
+        failures: usize,
+    }
+
     #[derive(Default)]
     struct Tally {
-        reads: usize,
-        own_changed: usize,
-        failures: usize,
+        modes: [Classes; 2],
         examples: Vec<String>,
     }
 
@@ -434,21 +463,21 @@ mod aux_header_supply_sweep {
         ) {
             for failsafe in [false, true] {
                 let got = trial.read(failsafe);
-                self.reads += 1;
-                let allowed = got.iter().enumerate().all(|(field, &value)| {
-                    value == NEW[field] || value == SOUND[field]
-                        || permitted.is_some_and(|page| value == page[field])
-                });
-                if !allowed || require.is_some_and(|exact| got != exact) {
-                    self.failures += 1;
+                let counts = &mut self.modes[usize::from(failsafe)];
+                let matches = match require {
+                    Some(NEW) => { counts.defaults += 1; got == NEW }
+                    Some(SOUND) => { counts.sound += 1; got == SOUND }
+                    Some(expected) => { counts.supplied += 1; got == expected }
+                    None => { counts.opcode_either += 1; got == NEW || got == SOUND }
+                };
+                if !matches {
+                    counts.failures += 1;
                     if self.examples.len() < 8 {
                         self.examples.push(format!(
                             "{:?} {:?} failsafe={failsafe} {damage:?}: got {got:?}; damaged bytes {permitted:?}; exact {require:?}",
                             trial.version, trial.storage
                         ));
                     }
-                } else if got != NEW && got != SOUND && permitted.is_some() {
-                    self.own_changed += 1;
                 }
             }
         }
@@ -484,29 +513,42 @@ mod aux_header_supply_sweep {
         }
     }
 
-    fn record_outcome(trial: &Trial, word: Word, value: u64) -> Option<[i32; 6]> {
-        let required = if trial.version == DxfVersion::AC1032 { 113 } else { 107 };
+    fn record_outcome(trial: &Trial, word: Word, value: u64) -> [i32; 6] {
+        let required = required_len(trial.version) as u64;
+        let has_prefix = |enough| if enough { SOUND } else { NEW };
         match word {
             Word::Stored | Word::Unpacked
                 if trial.version == DxfVersion::AC1021 && value > MAX_DATA_PAGE_SIZE as u64 =>
             {
-                Some(NEW)
+                NEW
             }
-            Word::Section if value > MAX_SECTION_SIZE as u64 => Some(NEW),
-            Word::Number => Some(if value as i32 == PAGE { SOUND } else { NEW }),
-            Word::Start => Some(if value == PREFIX as u64 { SOUND } else { NEW }),
+            Word::Section => has_prefix(
+                value >= required && value <= MAX_SECTION_SIZE as u64
+                    // The single AC18 page permits at most one page of padding.
+                    && (!trial.storage.checks_data() || value <= 2 * trial.section_len as u64),
+            ),
+            // The reader looks up page numbers as 32-bit IDs. Flipping a
+            // higher bit of an AC1021 page number still names this page.
+            Word::Number => has_prefix(value as i32 == PAGE),
+            Word::Start => has_prefix(value == PREFIX as u64),
             Word::Stored if trial.storage == Storage::Linear => {
-                Some(if i64::from(value as i32) >= required { SOUND } else { NEW })
+                has_prefix(i64::from(value as i32) >= required as i64)
             }
-            Word::Stored if trial.storage == Storage::Ac21Stored => {
-                Some(if value >= required as u64 { SOUND } else { NEW })
+            Word::Stored if trial.storage == Storage::Ac21Stored => has_prefix(value >= required),
+            Word::Stored => {
+                // The literal must be complete. Raising the stored length
+                // within one lane leaves its bytes alone; additional lanes
+                // use a stride that no longer decodes this fixture's marker.
+                has_prefix(value >= trial.page.compressed_size && value.next_multiple_of(8) <= 251)
             }
-            Word::Stored if value < trial.page.compressed_size => Some(NEW),
-            Word::Unpacked | Word::Section if value < required as u64 => Some(NEW),
-            Word::Logical => Some(if value == 0 { SOUND } else { NEW }),
+            Word::Unpacked => has_prefix(
+                value >= required && (trial.storage != Storage::Ac21Packed
+                    || value != trial.page.compressed_size),
+            ),
+            Word::Logical => has_prefix(value == 0),
             Word::Checksum | Word::Crc => {
                 // AC1021 does not check the page's checksum or CRC.
-                Some(SOUND)
+                SOUND
             }
             Word::Whole => {
                 let limit = (value as i64).max(0) as usize;
@@ -523,11 +565,8 @@ mod aux_header_supply_sweep {
                     Storage::Ac21Packed => limit >= trial.page.compressed_size as usize,
                     Storage::Linear => unreachable!(),
                 };
-                Some(if enough { SOUND } else { NEW })
+                has_prefix(enough)
             }
-            // An inflated packed or section size can cross a reader limit;
-            // it cannot change any source byte in the required prefix.
-            _ => None,
         }
     }
 
@@ -545,7 +584,7 @@ mod aux_header_supply_sweep {
             let bits = (0..word.bits(trial.storage)).map(|bit| base ^ (1_u64 << bit));
             for value in bits.chain([base.saturating_sub(1), base + 1, 0, 1 << 24]) {
                 trial.word(word, value);
-                tally.check(trial, (word, value), None, record_outcome(trial, word, value));
+                tally.check(trial, (word, value), None, Some(record_outcome(trial, word, value)));
             }
             trial.word(word, base);
         }
@@ -564,8 +603,8 @@ mod aux_header_supply_sweep {
             } else {
                 None
             };
-            let required = own.or_else(|| record_outcome(trial, Word::Start, value as u64));
-            tally.check(trial, (Word::Start, value), own, required);
+            let required = own.unwrap_or_else(|| record_outcome(trial, Word::Start, value as u64));
+            tally.check(trial, (Word::Start, value), own, Some(required));
         }
         trial.word(Word::Start, PREFIX as u64);
 
@@ -620,13 +659,99 @@ mod aux_header_supply_sweep {
             section.pages.push(second);
             section.page_count = 2;
         }
-        tally.check(trial, "damaged over sound", None, trial.storage.checks_data().then_some(NEW));
+        // AC18 replaces bytes at their logical offsets. AC1021 appends,
+        // so an overlapping later page cannot supply the section's prefix.
+        let ac18 = trial.storage.checks_data();
+        tally.check(trial, "damaged over sound", None, Some(if ac18 { NEW } else { SOUND }));
         trial.info.section_descriptors[0].pages.swap(0, 1);
-        tally.check(trial, "sound over damaged", None, trial.storage.checks_data().then_some(SOUND));
+        tally.check(trial, "sound over damaged", None, Some(if ac18 { SOUND } else { NEW }));
     }
 
-    #[test]
-    fn aux_header_page_damage_only_keeps_values_the_file_supplied() {
+    fn checked_packed_cases(trial: &mut Trial, tally: &mut Tally, raw: &[u8]) {
+        let required = required_len(trial.version);
+        let original = std::mem::take(&mut trial.bytes);
+        let mut read_case = |damage, packed: &[u8], bound, declared, expected| {
+            // Checksums always cover the entire supplied packed stream. A
+            // shorter page record intentionally makes some of it unreachable.
+            trial.bytes.truncate(trial.at);
+            trial.bytes.resize(trial.at, 0);
+            trial.bytes.extend(ac18_page(packed, raw.len(), trial.at, 0));
+            trial.word(Word::Whole, bound as u64);
+            trial.word(Word::Section, declared as u64);
+            tally.check(trial, damage, None, Some(expected));
+        };
+
+        let mut invalid = ac18_literal(&raw[..required - 33]);
+        invalid.extend([0x3f, 0xfc, 0xff, 0x11]); // 33 bytes, distance 16384
+        read_case(
+            "checked match before page history", &invalid, 32 + invalid.len(), raw.len(), NEW,
+        );
+
+        let literal = ac18_literal(&raw[..required]);
+        read_case(
+            "checked literal cut by page record", &literal, 32 + literal.len() - 1, raw.len(), NEW,
+        );
+        read_case(
+            "checked literal cut by section size", &literal, 32 + literal.len(), required - 1, NEW,
+        );
+
+        let mut matched = ac18_literal(&raw[..required - 4]);
+        let bound = 32 + matched.len() + 1;
+        matched.extend([0x50, 0x00, 0x11]); // 4 bytes, distance 1
+        read_case("checked match cut before its operand", &matched, bound, raw.len(), NEW);
+        read_case(
+            "checked match cut by section size", &matched, 32 + matched.len(), required - 1, NEW,
+        );
+
+        let mut changed = raw.to_vec();
+        let mark = required - 24;
+        changed[mark] ^= 0x20;
+        let mut expected = SOUND;
+        expected[5] ^= 0x20;
+        let literal = ac18_literal(&changed);
+        read_case(
+            "checked literal changes its own mark", &literal, 32 + literal.len(), raw.len(), expected,
+        );
+
+        trial.bytes = original;
+        trial.word(Word::Whole, trial.whole as u64);
+        trial.word(Word::Section, raw.len() as u64);
+    }
+
+    fn split_page_cases(version: DxfVersion, storage: Storage, tally: &mut Tally, raw: &[u8]) {
+        const SPLIT: usize = 64;
+        let mut trial = Trial::new(version, storage, &raw[..SPLIT]);
+        let at = trial.bytes.len();
+        let tail = &raw[SPLIT..];
+        let (page, stored) = if storage.checks_data() {
+            let packed;
+            let payload = if storage == Storage::Ac18Packed {
+                packed = DwgLZ77AC18Compressor::new().compress(tail, 0, tail.len());
+                packed.as_slice()
+            } else {
+                tail
+            };
+            (ac18_page(payload, tail.len(), at, SPLIT), payload.len())
+        } else {
+            storage.page(tail, at)
+        };
+        let location = (at - storage.page_base()) as i64;
+        trial.info.page_records.insert(2, (location, page.len() as i64));
+        let section = &mut trial.info.section_descriptors[0];
+        section.compressed_size = raw.len() as u64;
+        section.page_count = 2;
+        section.pages.push(DwgPageCrcInfo {
+            page_number: 2, offset: SPLIT as u64, size: page.len() as i64,
+            decompressed_size: tail.len() as u64, compressed_size: stored as u64,
+            checksum: 0, crc: 0,
+        });
+        trial.bytes.extend(page);
+        tally.check(&trial, "sound section split across two pages", None, Some(SOUND));
+        trial.info.page_records.get_mut(&2).unwrap().1 = if storage.checks_data() { 32 } else { 1 };
+        tally.check(&trial, "split section missing its second page data", None, Some(NEW));
+    }
+
+    fn sweep(pass: usize) -> (Vec<(DxfVersion, Storage, [Classes; 2])>, Vec<String>) {
         let values = DwgAuxHeaderValues {
             first_save_count: SOUND[0],
             save_count_part1: SOUND[1] as i16,
@@ -636,6 +761,7 @@ mod aux_header_supply_sweep {
             educational_mark: SOUND[5],
         };
         let mut failures = Vec::new();
+        let mut summary = Vec::new();
         for version in [
             DxfVersion::AC1015, DxfVersion::AC1018, DxfVersion::AC1021,
             DxfVersion::AC1024, DxfVersion::AC1027, DxfVersion::AC1032,
@@ -664,13 +790,32 @@ mod aux_header_supply_sweep {
                     trial.bytes[trial.at..].copy_from_slice(&sound_page);
                     trial.word(Word::Stored, raw.len() as u64);
                 }
+                if storage == Storage::Ac18Packed {
+                    checked_packed_cases(&mut trial, &mut tally, &raw);
+                }
                 overlaps(&mut trial, &mut tally, &raw);
-                println!("{version:?} {storage:?}: {} reads, {} failures, {} reads kept changed values directly supplied without a checked checksum",
-                    tally.reads, tally.failures, tally.own_changed);
+                if storage != Storage::Linear {
+                    split_page_cases(version, storage, &mut tally, &raw);
+                }
+                for (failsafe, counts) in [false, true].into_iter().zip(&tally.modes) {
+                    println!(
+                        "sweep {pass} {version:?} {storage:?} failsafe={failsafe}: {counts:?}"
+                    );
+                }
+                summary.push((version, storage, tally.modes));
                 failures.extend(tally.examples);
             }
         }
+        (summary, failures)
+    }
+
+    #[test]
+    fn aux_header_page_damage_only_keeps_values_the_file_supplied() {
+        let (first, failures) = sweep(1);
         assert!(failures.is_empty(), "AuxHeader provenance failures:\n{}", failures.join("\n"));
+        let (second, failures) = sweep(2);
+        assert!(failures.is_empty(), "AuxHeader provenance failures:\n{}", failures.join("\n"));
+        assert_eq!(first, second, "sweep classes must be repeatable");
     }
 }
 

@@ -724,6 +724,19 @@ fn ac18_aux_header_does_not_read_past_its_page_record() {
 }
 
 #[test]
+fn ac18_aux_header_does_not_complete_a_match_with_an_operand_outside_its_page() {
+    check_ac18_aux_page_fault(|source, offset, size, number, aux, required| {
+        let mut payload = ac18_literal(&aux[..required - 4]);
+        let bounded = 32 + payload.len() + 1;
+        // Four bytes from distance one; the page record ends after the opcode.
+        payload.extend([0x50, 0x00, 0x11]);
+        assert!(32 + payload.len() <= size);
+        set_ac18_page_payload(source, offset, &payload);
+        shrink_ac18_page_record(source, number, bounded);
+    });
+}
+
+#[test]
 fn ac18_aux_header_rejects_a_bad_page_checksum() {
     check_ac18_aux_page_fault(|source, offset, _, _, _, _| {
         // Toggle one bit of the stored header checksum (the mask is XOR).
