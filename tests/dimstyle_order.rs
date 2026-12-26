@@ -6,6 +6,7 @@ use acadrust::io::dwg::{
     crc::{crc16, CRC16_SEED},
     dwg_document_builder::DwgDocumentBuilder,
     dwg_reference_type::DwgReferenceType,
+    DwgReadOptions,
     dwg_stream_readers::{
         handle_reader::read_handles,
         merged_reader::DwgMergedReader,
@@ -370,21 +371,30 @@ fn assert_document_and_rewrite_order(doc: &CadDocument, expected: &[u64], label:
     );
 }
 
-// AC1014 stores objects uncompressed. Zero the last entry's handle payload
-// without changing the record size or removing the style object it pointed to.
 fn null_last_ac1014_dimstyle_entry(bytes: &mut [u8], omitted: u64) {
+    replace_ac1014_dimstyle_entry(bytes, 0, omitted, 0);
+}
+
+// AC1014 stores objects uncompressed. Replace a one-byte handle payload
+// without changing the record size or the objects in the handle map.
+fn replace_ac1014_dimstyle_entry(
+    bytes: &mut [u8],
+    index_from_end: i32,
+    original: u64,
+    replacement: u8,
+) {
     let (version, base, objects) = file_objects(bytes);
     assert_eq!(version, DxfVersion::AC1014);
     let (control, offset, mut bits) = control_body(&objects);
     let count = bits.read_bit_long();
-    assert!(count > 0);
-    for _ in 1..count {
+    assert!(index_from_end < count);
+    for _ in 1..(count - index_from_end) {
         bits.read_handle_reference(control);
     }
     let before = bits.handle_remaining_bits();
     assert_eq!(
         bits.read_handle_reference(control),
-        (omitted, DwgReferenceType::SoftOwnership)
+        (original, DwgReferenceType::SoftOwnership)
     );
     bits.check_error().expect("original control record");
     let remaining = bits.handle_remaining_bits();
@@ -395,8 +405,10 @@ fn null_last_ac1014_dimstyle_entry(bytes: &mut [u8], omitted: u64) {
     assert!(size < 0x8000, "single-word modular short");
     let end = record + 2 + usize::from(size);
     let payload_bit = end * 8 - remaining as usize - 8;
-    for bit in payload_bit..payload_bit + 8 {
-        bytes[bit / 8] &= !(0x80 >> (bit % 8));
+    for (index, bit) in (payload_bit..payload_bit + 8).enumerate() {
+        let mask = 0x80 >> (bit % 8);
+        let value = if replacement & (0x80 >> index) == 0 { 0 } else { mask };
+        bytes[bit / 8] = (bytes[bit / 8] & !mask) | value;
     }
     let crc = crc16(CRC16_SEED, &bytes[record..end]);
     bytes[end..end + 2].copy_from_slice(&crc.to_le_bytes());
@@ -486,4 +498,149 @@ fn annotative_2018_keeps_second_list_order() {
     let written = DimStyleControl::read(&write_document(&doc));
     assert_eq!(written.extra_count, original.extra_count);
     assert_eq!(written.extras, original.extras, "written second list");
+}
+
+fn ac1014_primary_entries(objects: &DwgObjectReader) -> Vec<u64> {
+    let (handle, _, mut bits) = control_body(objects);
+    let count = bits.read_bit_long();
+    let entries = (0..count)
+        .map(|_| bits.read_handle_reference(handle).0)
+        .collect();
+    bits.check_error().expect("DIMSTYLE_CONTROL primary entries");
+    entries
+}
+
+#[test]
+fn dimstyle_primary_order_continues_after_a_null_entry() {
+    let mut source = CadDocument::with_version(DxfVersion::AC1014);
+    let standard = source.dim_styles.get("Standard").unwrap().handle;
+    let [low, omitted, middle, high] = std::array::from_fn(|_| source.allocate_handle());
+    for (name, handle) in [
+        ("High", high),
+        ("Omitted", omitted),
+        ("Middle", middle),
+        ("Low", low),
+    ] {
+        add_style(&mut source, name, handle);
+    }
+
+    let mut bytes = write_document(&source);
+    replace_ac1014_dimstyle_entry(&mut bytes, 2, omitted.value(), 0);
+    let (version, _, objects) = file_objects(&bytes);
+    assert_eq!(version, DxfVersion::AC1014);
+    assert_eq!(
+        ac1014_primary_entries(&objects),
+        [standard.value(), high.value(), 0, middle.value(), low.value()]
+    );
+    assert_eq!(record_kind(&objects, omitted.value()), OBJ_DIMSTYLE);
+
+    let doc = read_document(&bytes);
+    let expected = [standard, high, middle, low, omitted].map(|handle| handle.value());
+    assert_document_and_rewrite_order(&doc, &expected, "null in the primary list");
+}
+
+#[test]
+fn dimstyle_primary_order_survives_all_dwg_format_pairs() {
+    let mut mismatches = Vec::new();
+    for from in VERSIONS {
+        let (bytes, source) = write_unsorted_source(from);
+        let mut doc = read_document(&bytes);
+        let document = document_order(&doc);
+        for to in VERSIONS {
+            doc.version = to;
+            let converted = write_document(&doc);
+            let written = DimStyleControl::read(&converted);
+            assert_eq!(written.version, to, "{from:?} to {to:?}: output format");
+            let reopened = document_order(&read_document(&converted));
+            if document != source || written.entries != source || reopened != source {
+                mismatches.push((from, to, source.clone(), document.clone(), written.entries, reopened));
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "(source format, output format, source record, document, rewritten record, reopened): {mismatches:?}"
+    );
+}
+
+#[test]
+fn dimstyle_primary_order_uses_the_first_occurrence_of_a_handle() {
+    let (mut source, mut expected) = new_unsorted_document(DxfVersion::AC1014);
+    let omitted = source.allocate_handle();
+    add_style(&mut source, "Omitted", omitted);
+    let repeated = expected[1];
+    let mut bytes = write_document(&source);
+    replace_ac1014_dimstyle_entry(&mut bytes, 0, omitted.value(), u8::try_from(repeated).unwrap());
+    let (version, _, objects) = file_objects(&bytes);
+    assert_eq!(version, DxfVersion::AC1014);
+    assert_eq!(ac1014_primary_entries(&objects), [expected[0], repeated, expected[2], repeated]);
+    assert_eq!(record_kind(&objects, omitted.value()), OBJ_DIMSTYLE);
+
+    let doc = read_document(&bytes);
+    expected.push(omitted.value());
+    assert_document_and_rewrite_order(&doc, &expected, "repeated handle in the primary list");
+}
+
+#[test]
+fn dimstyle_order_survives_recovery_and_failsafe_read() {
+    let bytes = include_bytes!("fixtures/issue234/poly_self_intersection.dwg");
+    let original = DimStyleControl::read(bytes);
+    assert_eq!(original.entries, [0x30, 0x2F], "unsorted source with no Standard entry");
+    let expected = [0x30, 0x2F, 0xA9];
+
+    let recovered = DwgReader::from_stream(Cursor::new(bytes))
+        .recover()
+        .expect("recover drawing")
+        .document;
+    let failsafe =
+        DwgReader::from_stream_with_options(Cursor::new(bytes), DwgReadOptions::failsafe())
+            .read()
+            .expect("read drawing in failsafe mode");
+    let [recovered, failsafe] = [&recovered, &failsafe].map(|doc| {
+        assert_eq!(doc.dim_styles.get("Standard").expect("default style").handle.value(), 0xA9);
+        let written = DimStyleControl::read(&write_document(doc));
+        (document_order(doc), written.entries)
+    });
+    assert_eq!(
+        (
+            (recovered.0.as_slice(), recovered.1.as_slice()),
+            (failsafe.0.as_slice(), failsafe.1.as_slice()),
+        ),
+        ((expected.as_slice(), expected.as_slice()), (expected.as_slice(), expected.as_slice())),
+        "(recover(), failsafe read), each as (document order, rewritten record order), in hex: {recovered:X?}, {failsafe:X?}"
+    );
+}
+
+#[test]
+fn unlisted_dimstyles_follow_listed_styles_in_decode_order() {
+    let mut source = CadDocument::with_version(DxfVersion::AC1014);
+    let standard = source.dim_styles.get("Standard").unwrap().handle;
+    let [unlisted_low, middle, unlisted_high, high] =
+        std::array::from_fn(|_| source.allocate_handle());
+    for (name, handle) in [
+        ("High", high),
+        ("UnlistedHigh", unlisted_high),
+        ("Middle", middle),
+        ("UnlistedLow", unlisted_low),
+    ] {
+        add_style(&mut source, name, handle);
+    }
+
+    let mut bytes = write_document(&source);
+    replace_ac1014_dimstyle_entry(&mut bytes, 2, unlisted_high.value(), 0);
+    replace_ac1014_dimstyle_entry(&mut bytes, 0, unlisted_low.value(), 0);
+    let (version, _, objects) = file_objects(&bytes);
+    assert_eq!(version, DxfVersion::AC1014);
+    assert_eq!(
+        ac1014_primary_entries(&objects),
+        [standard.value(), high.value(), 0, middle.value(), 0]
+    );
+    for handle in [unlisted_low, unlisted_high] {
+        assert_eq!(record_kind(&objects, handle.value()), OBJ_DIMSTYLE);
+    }
+
+    let doc = read_document(&bytes);
+    let expected =
+        [standard, high, middle, unlisted_low, unlisted_high].map(|handle| handle.value());
+    assert_document_and_rewrite_order(&doc, &expected, "unlisted style decode order");
 }

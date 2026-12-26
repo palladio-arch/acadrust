@@ -1119,6 +1119,7 @@ impl DwgDocumentBuilder {
         // using the fully-populated handle→name maps.
         let mut block_control_entries = Vec::new();
         let mut layer_order = HashMap::default();
+        let mut dimstyle_order = HashMap::default();
         enum ParsedEntry {
             Layer(u64, tables::LayerData),
             Block(u64, tables::BlockHeaderData),
@@ -1135,7 +1136,7 @@ impl DwgDocumentBuilder {
             /// the file header's block handles are unreliable on some versions.
             BlockControl(u64, u64, Vec<u64>),
             LayerControl(Vec<u64>),
-            DimStyleControl(Vec<Handle>),
+            DimStyleControl(tables::DimStyleControlData),
             VxControl(Vec<u64>),
         }
         let mut parsed_entries: Vec<ParsedEntry> = Vec::new();
@@ -1441,11 +1442,9 @@ impl DwgDocumentBuilder {
                             let data = tables::read_table_control(&mut reader);
                             Some(ParsedEntry::LayerControl(data.entry_handles))
                         }
-                        OBJ_DIMSTYLE_CONTROL => {
-                            let pointers =
-                                tables::read_dimstyle_control(&mut reader, self.obj_reader.version());
-                            Some(ParsedEntry::DimStyleControl(pointers))
-                        }
+                        OBJ_DIMSTYLE_CONTROL => Some(ParsedEntry::DimStyleControl(
+                            tables::read_dimstyle_control(&mut reader, self.obj_reader.version()),
+                        )),
                         OBJ_BLOCK_CONTROL => {
                             // Capture the authoritative *Model_Space / *Paper_Space
                             // designation (hard-owner refs) so block-name dedup can
@@ -1557,8 +1556,10 @@ impl DwgDocumentBuilder {
                                     }
                                 }
                             }
-                            ParsedEntry::DimStyleControl(pointers) => {
-                                document.header.dimstyle_control_pointers = std::mem::take(pointers);
+                            ParsedEntry::DimStyleControl(data) => {
+                                dimstyle_order = std::mem::take(&mut data.entry_order);
+                                document.header.dimstyle_control_pointers =
+                                    std::mem::take(&mut data.pointers);
                             }
                             ParsedEntry::VxControl(handles) => {
                                 document.vx_control_entries =
@@ -2330,6 +2331,14 @@ impl DwgDocumentBuilder {
         if !layer_order.is_empty() {
             document.layers.sort_by_key(|layer| {
                 layer_order.get(&layer.handle.value()).copied().unwrap_or(usize::MAX)
+            });
+        }
+
+        // Order styles while their handles still match the control record.
+        // The stable sort leaves unlisted styles after the listed ones.
+        if !dimstyle_order.is_empty() {
+            document.dim_styles.sort_by_key(|style| {
+                dimstyle_order.get(&style.handle.value()).copied().unwrap_or(usize::MAX)
             });
         }
 

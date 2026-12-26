@@ -11,6 +11,7 @@ use super::safe_count;
 use crate::io::dwg::dwg_stream_readers::merged_reader::DwgMergedReader;
 use crate::io::dwg::dwg_version::DwgVersion;
 use crate::types::{Color, DxfVersion, Handle, Vector2, Vector3};
+use foldhash::HashMap;
 
 // ════════════════════════════════════════════════════════════════════════
 //  Result structs for each table entry type
@@ -447,11 +448,16 @@ pub fn read_table_control(reader: &mut DwgMergedReader) -> TableControlData {
     }
 }
 
-/// Read the DIMSTYLE_CONTROL body and return its additional pointers in order.
+pub(crate) struct DimStyleControlData {
+    pub(crate) entry_order: HashMap<u64, usize>,
+    pub(crate) pointers: Vec<Handle>,
+}
+
+/// Read the DIMSTYLE_CONTROL entry order and the separate additional pointer list.
 pub(crate) fn read_dimstyle_control(
     reader: &mut DwgMergedReader,
     version: DwgVersion,
-) -> Vec<Handle> {
+) -> DimStyleControlData {
     let entry_count = safe_count(reader.read_bit_long(), reader);
     let pointer_count = if version.r2000_plus() {
         reader.read_byte()
@@ -459,13 +465,20 @@ pub(crate) fn read_dimstyle_control(
         0
     };
 
-    // The builder reads the dimension style records separately.
-    for _ in 0..entry_count {
-        reader.read_handle();
+    let mut entry_order = HashMap::default();
+    for (index, _) in (0..entry_count).enumerate() {
+        let handle = reader.read_handle();
+        if handle != 0 {
+            entry_order.entry(handle).or_insert(index);
+        }
     }
-    (0..pointer_count)
+    let pointers = (0..pointer_count)
         .map(|_| Handle::from(reader.read_handle()))
-        .collect()
+        .collect();
+    DimStyleControlData {
+        entry_order,
+        pointers,
+    }
 }
 
 /// Read VX_CONTROL (R13-R2000).
