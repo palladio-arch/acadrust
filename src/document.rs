@@ -370,6 +370,10 @@ pub struct HeaderVariables {
     pub intersection_color: i16,
     /// INTERFERECOLOR - Color of interference objects
     pub interference_color: Color,
+    /// INTERFEREOBJVS - Visual style handle for interference objects
+    pub interference_object_visual_style_handle: Handle,
+    /// INTERFEREVPVS - Visual style handle for interference viewports
+    pub interference_viewport_visual_style_handle: Handle,
     /// REALWORLDSCALE - Materials use real-world scale
     pub real_world_scale: bool,
     /// LIGHTGLYPHDISPLAY - Light glyphs shown
@@ -976,6 +980,8 @@ impl Default for HeaderVariables {
             intersection_display: 0,
             intersection_color: 257,
             interference_color: Color::from_index(1),
+            interference_object_visual_style_handle: Handle::NULL,
+            interference_viewport_visual_style_handle: Handle::NULL,
             real_world_scale: true,
             light_glyph_display: 1,
             tile_model_light_synch: 1,
@@ -7495,6 +7501,8 @@ impl CadDocument {
                 &mut self.header.acad_color_dict_handle,
                 &mut self.header.acad_visualstyle_dict_handle,
                 &mut self.header.current_multiline_style_handle,
+                &mut self.header.interference_object_visual_style_handle,
+                &mut self.header.interference_viewport_visual_style_handle,
             ];
             for handle in header_handles {
                 if let Some(new_h) = remap_map.get(&handle.value()) {
