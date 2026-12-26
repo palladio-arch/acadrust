@@ -2413,25 +2413,25 @@ impl<'a> DwgObjectWriter<'a> {
 
         // Anonymous flag
         self.writer.write_bit(record.flags.anonymous);
-        // Has attributes: never on a layout block record, as AutoCAD writes it
-        // (ZWCAD's AUDIT flags a layout with the bit set).
-        // A layout handle counts only when it resolves: an orphaned block can
-        // keep a dangling one, and its ATTDEFs still need the bit.
-        let is_layout = record.is_model_space()
-            || record.is_paper_space()
-            || matches!(
-                self.document.objects.get(&record.layout),
-                Some(ObjectType::Layout(_))
-            );
-        let has_attributes = !is_layout
-            && record.entity_handles.iter().any(|handle| {
-                matches!(
-                    self.document.get_entity(*handle),
-                    Some(EntityType::AttributeDefinition(_))
-                )
-            });
-        self.writer
-            .write_bit(!is_layout && (record.flags.has_attributes || has_attributes));
+        // Preserve the record's attribute flag, even on a layout block.
+        // Infer it from attribute definitions only for non-layout blocks.
+        let has_attributes = record.flags.has_attributes || {
+            // A dangling layout handle does not make this a layout block.
+            let is_layout = record.is_model_space()
+                || record.is_paper_space()
+                || matches!(
+                    self.document.objects.get(&record.layout),
+                    Some(ObjectType::Layout(_))
+                );
+            !is_layout
+                && record.entity_handles.iter().any(|handle| {
+                    matches!(
+                        self.document.get_entity(*handle),
+                        Some(EntityType::AttributeDefinition(_))
+                    )
+                })
+        };
+        self.writer.write_bit(has_attributes);
         // Is xref
         self.writer.write_bit(record.flags.is_xref);
         // Is xref overlay
