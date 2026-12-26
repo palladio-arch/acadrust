@@ -60,6 +60,22 @@ fn header_reference_slots_protect_dangling_values() {
     }
     {
         let mut d = CadDocument::new();
+        d.header.interference_object_visual_style_handle = Handle::new(HIGH);
+        assert!(
+            census(&d).unwrap() >= HIGH,
+            "header.interference_object_visual_style_handle"
+        );
+    }
+    {
+        let mut d = CadDocument::new();
+        d.header.interference_viewport_visual_style_handle = Handle::new(HIGH);
+        assert!(
+            census(&d).unwrap() >= HIGH,
+            "header.interference_viewport_visual_style_handle"
+        );
+    }
+    {
+        let mut d = CadDocument::new();
         d.header.current_plotstyle_handle = Handle::new(HIGH);
         assert!(
             census(&d).unwrap() >= HIGH,

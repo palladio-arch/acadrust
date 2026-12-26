@@ -75,6 +75,8 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
         intersection_display: _,
         intersection_color: _,
         interference_color: _,
+        interference_object_visual_style_handle: _,
+        interference_viewport_visual_style_handle: _,
         real_world_scale: _,
         light_glyph_display: _,
         tile_model_light_synch: _,
@@ -324,6 +326,8 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
     u.protect(h.current_dimstyle_handle);
     u.protect(h.current_multiline_style_handle);
     u.protect(h.current_material_handle);
+    u.protect(h.interference_object_visual_style_handle);
+    u.protect(h.interference_viewport_visual_style_handle);
     u.protect(h.current_plotstyle_handle);
     u.protect(h.dim_text_style_handle);
     u.protect(h.dim_linetype_handle);

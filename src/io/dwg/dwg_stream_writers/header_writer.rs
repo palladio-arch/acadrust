@@ -928,8 +928,14 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
 
         w.write_cm_color(&h.interference_color);
 
-        w.write_handle_ref(DwgReferenceType::HardPointer, Handle::NULL); // INTERFEREOBJVS
-        w.write_handle_ref(DwgReferenceType::HardPointer, Handle::NULL); // INTERFEREVPVS
+        w.write_handle_ref(
+            DwgReferenceType::HardPointer,
+            h.interference_object_visual_style_handle,
+        );
+        w.write_handle_ref(
+            DwgReferenceType::HardPointer,
+            h.interference_viewport_visual_style_handle,
+        );
         w.write_handle_ref(DwgReferenceType::HardPointer, Handle::NULL); // DRAGVS
 
         w.write_byte(h.cast_shadow as u8); // CSHADOW

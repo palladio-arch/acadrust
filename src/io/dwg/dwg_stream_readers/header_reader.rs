@@ -853,8 +853,8 @@ fn read_header_fields(r: &mut SectionReader, v: DxfVersion, h: &mut HeaderVariab
 
         h.interference_color = r.read_cm_color();
 
-        r.read_handle(); // INTERFEREOBJVS
-        r.read_handle(); // INTERFEREVPVS
+        h.interference_object_visual_style_handle = Handle::new(r.read_handle());
+        h.interference_viewport_visual_style_handle = Handle::new(r.read_handle());
         r.read_handle(); // DRAGVS
 
         h.cast_shadow = r.read_byte() as i16; // CSHADOW

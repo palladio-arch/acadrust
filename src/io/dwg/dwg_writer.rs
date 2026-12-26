@@ -2093,6 +2093,16 @@ fn prepare_header(
         }
     }
 
+    // Interference styles independently reference objects in the written file.
+    for handle in [
+        &mut h.interference_object_visual_style_handle,
+        &mut h.interference_viewport_visual_style_handle,
+    ] {
+        if !emitted(*handle) {
+            *handle = Handle::NULL;
+        }
+    }
+
     // dim_text_style_handle — DXF names the style, a DWG stores its handle.
     // A null or dangling handle selects the style the name gives; when that
     // names nothing, fall back to Standard.
