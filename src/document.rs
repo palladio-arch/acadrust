@@ -6520,6 +6520,11 @@ impl CadDocument {
     /// already carry ids, that no constraint references, or whose edge chain
     /// does not cover every vertex are left untouched. Returns the number of
     /// renumbered polylines.
+    ///
+    /// Only a renumbered polyline loses its stored record, which lacks the new
+    /// ids, is reported to an active [`EntityChangeRecorder`] and is copied
+    /// out of an `Arc` it shares with a clone of the document. Every other
+    /// entity stays the one it was, stored record included.
     pub fn restore_constraint_vertex_ids(&mut self) -> usize {
         use std::collections::BTreeSet;
 
@@ -6547,9 +6552,11 @@ impl CadDocument {
             return 0;
         }
 
-        let mut assigned = 0;
-        for entity in self.entities_mut() {
-            let EntityType::LwPolyline(polyline) = entity else {
+        // Find the polylines to renumber before changing anything: a mutable
+        // walk over the entities would drop every stored record.
+        let mut renumbered: Vec<(usize, Vec<i32>)> = Vec::new();
+        for (index, entity) in self.entities.iter().enumerate() {
+            let EntityType::LwPolyline(polyline) = entity.as_ref() else {
                 continue;
             };
             if polyline.vertices.iter().any(|vertex| vertex.vertex_id != 0) {
@@ -6590,13 +6597,22 @@ impl CadDocument {
                     _ => break,
                 }
             }
-            if chain.len() != vertex_count {
-                continue;
+            if chain.len() == vertex_count {
+                renumbered.push((index, chain));
             }
-            for (vertex, id) in polyline.vertices.iter_mut().zip(chain) {
-                vertex.vertex_id = id;
+        }
+
+        let assigned = renumbered.len();
+        for (index, chain) in renumbered {
+            let before = Arc::clone(&self.entities[index]);
+            self.record_entity_before(before.common().handle, Some(before));
+            let entity = Arc::make_mut(&mut self.entities[index]);
+            entity.common_mut().raw_record = None; // the stored bytes lack the new ids
+            if let EntityType::LwPolyline(polyline) = entity {
+                for (vertex, id) in polyline.vertices.iter_mut().zip(chain) {
+                    vertex.vertex_id = id;
+                }
             }
-            assigned += 1;
         }
         assigned
     }
