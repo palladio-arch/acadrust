@@ -104,6 +104,46 @@ fn control_order(document: &CadDocument, active: Handle) -> impl Iterator<Item =
         .filter(move |record| !record.name.eq_ignore_ascii_case("*Model_Space") && record.handle != active)
 }
 
+/// Whether two lists of items are the same to the last bit: a real of minus
+/// zero is not one of zero, and one that is no number is itself.
+fn are_same_items(a: &[crate::xdata::XDataValue], b: &[crate::xdata::XDataValue]) -> bool {
+    use crate::xdata::XDataValue::{
+        Direction3D, Displacement3D, Distance, Point3D, Position3D, Real, ScaleFactor,
+    };
+
+    a.len() == b.len()
+        && a.iter().zip(b).all(|items| match items {
+            (Real(a), Real(b)) | (Distance(a), Distance(b)) | (ScaleFactor(a), ScaleFactor(b)) => {
+                a.to_bits() == b.to_bits()
+            }
+            (Point3D(a), Point3D(b))
+            | (Position3D(a), Position3D(b))
+            | (Displacement3D(a), Displacement3D(b))
+            | (Direction3D(a), Direction3D(b)) => {
+                [a.x, a.y, a.z].map(f64::to_bits) == [b.x, b.y, b.z].map(f64::to_bits)
+            }
+            (a, b) => a == b,
+        })
+}
+
+/// The items of an application's data before the first one that `decode`, which
+/// takes whole items alone, does not know.
+fn leading_eed_items(
+    bytes: &[u8],
+    decode: impl Fn(&[u8]) -> Option<Vec<crate::xdata::XDataValue>>,
+) -> Vec<crate::xdata::XDataValue> {
+    let mut items = Vec::new();
+    let mut start = 0;
+    // The shortest stretch that decodes is one item.
+    while let Some((end, item)) = (start + 1..=bytes.len())
+        .find_map(|end| decode(&bytes[start..end]).map(|item| (end, item)))
+    {
+        items.extend(item);
+        start = end;
+    }
+    items
+}
+
 // ── Public struct ───────────────────────────────────────────────────
 
 
@@ -981,22 +1021,230 @@ impl<'a> DwgObjectWriter<'a> {
         }
     }
 
-    fn write_layer(&mut self, layer: &crate::tables::Layer) {
-        let transparency_app = self.document.app_ids.get("AcCmTransparency");
-        let had_transparency_eed = self
-            .existing_xdata_values(layer.handle, "AcCmTransparency")
-            .is_some_and(|values| {
-                values
+    /// The data under `AcCmTransparency` for this layer's record, one stretch
+    /// for each that the document holds; an empty one is not written. No
+    /// stretch at all where the data is written as any application's is.
+    ///
+    /// Only a number that leads the first stretch is the layer's transparency.
+    /// More than one number says the same transparency, so the number is kept
+    /// while the layer still is what the reader takes from it, and gives way to
+    /// the crate's own number otherwise. Data that no number leads gets the
+    /// crate's own at its head, unless the layer is opaque. Everything else in
+    /// the data stays in its order, numbers further on included.
+    fn layer_transparency_eed(&self, layer: &crate::tables::Layer) -> Vec<(u64, Vec<u8>)> {
+        use crate::types::Transparency;
+        use crate::xdata::XDataValue;
+        const APPLICATION: &str = "AcCmTransparency";
+
+        let Some(app) = self.document.app_ids.get(APPLICATION) else {
+            return Vec::new();
+        };
+        let app = app.handle.value();
+        let mut stretches = self.layer_eed_stretches(layer, APPLICATION, app);
+
+        // A first stretch of which nothing can be written leaves the lead to
+        // a later one, whose number is not the layer's.
+        let first = stretches.iter().position(|data| !data.is_empty());
+        let lead = match first.map(|index| stretches[index].as_slice()) {
+            Some([71, a, b, c, d, ..]) => Some(i32::from_le_bytes([*a, *b, *c, *d])),
+            _ => None,
+        };
+        let says = lead.map_or(Transparency::OPAQUE, Transparency::of_layer_number);
+        if says != layer.transparency {
+            let own_number = layer.transparency.to_dxf_value().to_le_bytes();
+            if stretches.is_empty() {
+                stretches.push(Vec::new());
+            }
+            let index = first.unwrap_or(0);
+            let data = &mut stretches[index];
+            if lead.is_some() && index == 0 {
+                data[1..5].copy_from_slice(&own_number);
+            } else {
+                // The size of a stretch is a signed 16-bit number.
+                if data.len() + 5 > i16::MAX as usize {
+                    data.clear();
+                }
+                data.splice(0..0, std::iter::once(71).chain(own_number));
+            }
+        } else if !self.document.eed_by_handle.contains_key(&layer.handle) {
+            // Data without a number keeps its place among the applications of
+            // a layer that was not read, if it is written there just the same.
+            let mut record = crate::xdata::ExtendedDataRecord::new(APPLICATION);
+            record.values = self
+                .existing_xdata_values(layer.handle, APPLICATION)
+                .unwrap_or_default();
+            let has_number = record
+                .values
+                .iter()
+                .any(|item| matches!(item, XDataValue::Integer32(_)));
+            if !has_number
+                && stretches.len() == 1
+                && self
+                    .encode_xdata_record(&record)
+                    .is_some_and(|(_, bytes)| bytes == stretches[0])
+            {
+                return Vec::new();
+            }
+        }
+        stretches.into_iter().map(|data| (app, data)).collect()
+    }
+
+    /// The stretches of data an application has on a layer, as the written
+    /// format stores them, each at the place it has among those that were
+    /// read. A stretch of which nothing can be written is empty.
+    ///
+    /// The bytes that were read are used wherever their items are still those
+    /// the document holds, or the document holds none, and text is stored
+    /// alike. Bytes from the first item that does not decode on may hold text:
+    /// they stay where text is stored alike and are left out where it is not.
+    fn layer_eed_stretches(
+        &self,
+        layer: &crate::tables::Layer,
+        application: &str,
+        app: u64,
+    ) -> Vec<Vec<u8>> {
+        use crate::xdata::XDataValue;
+
+        let source_version = self.document.dwg_source_version.unwrap_or(self.dxf_version);
+        let source_wide = source_version >= DxfVersion::AC1021;
+        let same_text_storage = source_wide == self.version.r2007_plus();
+        let decode = |bytes: &[u8]| {
+            crate::io::dwg::eed_codec::decode_values(bytes, source_wide, |handle| {
+                self.document
+                    .layers
                     .iter()
-                    .any(|value| matches!(value, crate::xdata::XDataValue::Integer32(_)))
-            });
-        let transparency_eed = transparency_app.and_then(|app| {
-            (!layer.transparency.is_opaque() || had_transparency_eed).then(|| {
-                let mut bytes = vec![71];
-                bytes.extend_from_slice(&layer.transparency.to_dxf_value().to_le_bytes());
-                (app.handle.value(), bytes)
+                    .find(|layer| layer.handle.value() == handle)
+                    .map(|layer| layer.name.clone())
             })
-        });
+        };
+
+        let read: Vec<_> = self
+            .document
+            .eed_by_handle
+            .get(&layer.handle)
+            .into_iter()
+            .flatten()
+            .filter(|(handle, bytes)| *handle == app && !bytes.is_empty())
+            .map(|(_, bytes)| (bytes, decode(bytes)))
+            .collect();
+        let mut held: Vec<_> = self
+            .document
+            .object_xdata(layer.handle)
+            .map_or(&[][..], |data| data.records())
+            .iter()
+            .filter(|record| {
+                self.document
+                    .app_ids
+                    .get(&record.application_name)
+                    .is_some_and(|entry| entry.handle.value() == app)
+            })
+            .map(|record| record.values.as_slice())
+            .collect();
+        let bytes_alone = held.is_empty();
+        // Bytes that do not decode are written, and items put beside them are
+        // not, as in any application's data. They give way to items that hold
+        // a number or have to take one, and where they cannot be written.
+        let decoded = read.iter().filter(|(_, items)| items.is_some()).count();
+        let undecoded = decoded < read.len();
+        let undecoded_give_way = held.len() > decoded
+            && (!same_text_storage
+                || !layer.transparency.is_opaque()
+                || held
+                    .iter()
+                    .any(|items| items.iter().any(|item| matches!(item, XDataValue::Integer32(_)))));
+        let mut beside = held.split_off(decoded.min(held.len())).into_iter();
+        let mut held = held.into_iter();
+
+        let mut stretches: Vec<Vec<u8>> = read
+            .iter()
+            .map(|(bytes, items)| match items {
+                Some(items) => {
+                    let current = if bytes_alone { Some(items.as_slice()) } else { held.next() };
+                    match current {
+                        Some(current) if same_text_storage && are_same_items(current, items) => {
+                            bytes.to_vec()
+                        }
+                        Some(current) => self.encode_eed_items(application, current),
+                        None => Vec::new(),
+                    }
+                }
+                None if undecoded_give_way => beside
+                    .next()
+                    .map_or_else(Vec::new, |items| self.encode_eed_items(application, items)),
+                None if same_text_storage => bytes.to_vec(),
+                None => self.encode_eed_items(application, &leading_eed_items(bytes, decode)),
+            })
+            .collect();
+        if undecoded_give_way || !undecoded {
+            stretches.extend(beside.map(|items| self.encode_eed_items(application, items)));
+        }
+        stretches
+    }
+
+    /// Items as the written format stores them. Encoded through the EED codec
+    /// rather than by hand: a DWG string carries a length and a code page, and
+    /// from R2007 it is UTF-16.
+    ///
+    /// Ends before the first item that the format cannot state the size of: a
+    /// text longer than its length field, or one item too many for the size of
+    /// the whole.
+    fn encode_eed_items(&self, application: &str, items: &[crate::xdata::XDataValue]) -> Vec<u8> {
+        use crate::xdata::XDataValue;
+
+        let mut data = Vec::new();
+        let mut record = crate::xdata::ExtendedDataRecord::new(application);
+        for item in items {
+            let bytes = match item {
+                // The codec stores binary data in pieces, and no piece for none.
+                XDataValue::BinaryData(binary) if binary.is_empty() => vec![4, 0],
+                _ => {
+                    record.values.clear();
+                    record.values.push(item.clone());
+                    let Some((_, bytes)) = self.encode_xdata_record(&record) else {
+                        break;
+                    };
+                    bytes
+                }
+            };
+            // Before R2007 one byte holds a text's length, behind it stand
+            // two for the code page.
+            let is_too_long = matches!(item, XDataValue::String(_))
+                && !self.version.r2007_plus()
+                && bytes.len() > 4 + usize::from(u8::MAX);
+            if is_too_long || data.len() + bytes.len() > i16::MAX as usize {
+                break;
+            }
+            data.extend(bytes);
+        }
+        data
+    }
+
+    /// The data under the description's application where the description is
+    /// longer than its length field can say: it ends before that text.
+    fn layer_eed_before_description(&self, layer: &crate::tables::Layer) -> Vec<u8> {
+        use crate::tables::layer::LAYER_DESCRIPTION_APP;
+        use crate::xdata::{ExtendedData, ExtendedDataRecord, XDataValue};
+
+        let mut source = ExtendedDataRecord::new(LAYER_DESCRIPTION_APP);
+        source.values = self
+            .existing_xdata_values(layer.handle, LAYER_DESCRIPTION_APP)
+            .unwrap_or_default();
+        let mut description = ExtendedDataRecord::new(LAYER_DESCRIPTION_APP);
+        description.values = vec![
+            XDataValue::String(String::new()),
+            XDataValue::String(layer.description.clone()),
+        ];
+        let mut data = ExtendedData::new();
+        data.add_record(source);
+        data.merge_modeled_record(&description);
+        data.get_record(LAYER_DESCRIPTION_APP)
+            .map_or_else(Vec::new, |record| {
+                self.encode_eed_items(LAYER_DESCRIPTION_APP, &record.values)
+            })
+    }
+
+    fn write_layer(&mut self, layer: &crate::tables::Layer) {
+        let mut stored_eed = self.layer_transparency_eed(layer);
         // A description is stored the same way, under its own application,
         // as two strings of which the second is the text. Encoded through the
         // EED codec rather than by hand: a DWG string carries a length and a
@@ -1038,18 +1286,25 @@ impl<'a> DwgObjectWriter<'a> {
                     (app.handle.value(), bytes)
                 })
             });
-
-        let extra_eed: Vec<_> = transparency_eed
-            .into_iter()
-            .chain(description_eed)
-            .collect();
-        self.write_common_non_entity_data_eed(
+        // Before R2007 each of the two strings has four bytes before its text,
+        // one of which is the length.
+        let description_eed = match description_eed {
+            Some((app, bytes))
+                if !self.version.r2007_plus() && bytes.len() > 8 + usize::from(u8::MAX) =>
+            {
+                stored_eed.push((app, self.layer_eed_before_description(layer)));
+                None
+            }
+            fitting => fitting,
+        };
+        self.write_common_non_entity_data_stored_eed(
             common::OBJ_LAYER,
             layer.handle,
             self.document.layers.handle(),
             &[],
             &None,
-            extra_eed,
+            description_eed.into_iter().collect(),
+            &stored_eed,
         );
 
         // Entry name

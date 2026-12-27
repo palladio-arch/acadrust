@@ -73,6 +73,16 @@ impl Transparency {
         }
     }
 
+    /// The transparency of a layer in a DWG file whose `AcCmTransparency` data
+    /// this number leads. The reader and the writer both ask here, so that a
+    /// layer nobody changed is still what its number says.
+    ///
+    /// A number that [`Self::from_layer_alpha_value`] does not know leaves the
+    /// layer opaque.
+    pub(crate) fn of_layer_number(number: i32) -> Self {
+        Self::from_layer_alpha_value(number as u32).unwrap_or(Self::OPAQUE)
+    }
+
     /// Return the explicit amount, or zero for inherited values.
     pub const fn alpha(&self) -> u8 {
         match self {

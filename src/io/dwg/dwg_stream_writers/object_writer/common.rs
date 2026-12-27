@@ -926,6 +926,7 @@ impl DwgObjectWriter<'_> {
             None,
             false,
             None,
+            &[],
         );
     }
 
@@ -957,6 +958,7 @@ impl DwgObjectWriter<'_> {
             None,
             false,
             owner_form,
+            &[],
         );
     }
 
@@ -984,6 +986,36 @@ impl DwgObjectWriter<'_> {
             None,
             true,
             None,
+            &[],
+        );
+    }
+
+    /// As [`write_common_non_entity_data_eed`], but `stored_eed` is written as
+    /// given: these blocks are the whole data of their applications, in order.
+    /// An empty one holds the place of a block of the source that is left out.
+    pub(super) fn write_common_non_entity_data_stored_eed(
+        &mut self,
+        type_code: i16,
+        handle: Handle,
+        owner_handle: Handle,
+        reactors: &[Handle],
+        xdictionary_handle: &Option<Handle>,
+        extra_eed: Vec<(u64, Vec<u8>)>,
+        stored_eed: &[(u64, Vec<u8>)],
+    ) {
+        self.write_common_non_entity_data_eed_internal(
+            type_code,
+            handle,
+            owner_handle,
+            reactors,
+            xdictionary_handle,
+            extra_eed,
+            false,
+            false,
+            None,
+            false,
+            None,
+            stored_eed,
         );
     }
 
@@ -1007,6 +1039,7 @@ impl DwgObjectWriter<'_> {
             None,
             false,
             None,
+            &[],
         );
     }
 
@@ -1037,6 +1070,7 @@ impl DwgObjectWriter<'_> {
             Some(has_ds_data),
             false,
             owner_form,
+            &[],
         );
     }
 
@@ -1053,6 +1087,7 @@ impl DwgObjectWriter<'_> {
         has_ds_data_override: Option<bool>,
         replace_extra: bool,
         owner_form: Option<HandleRefForm>,
+        stored_eed: &[(u64, Vec<u8>)],
     ) {
         // ── writeCommonData portion ──
 
@@ -1098,6 +1133,9 @@ impl DwgObjectWriter<'_> {
         for record in decoded {
             eed.add_record(record.clone());
         }
+        eed.raw_dwg_eed
+            .retain(|(app, _)| !stored_eed.iter().any(|(stored, _)| stored == app));
+        let mut merged = 0;
         let mut opaque_extra = Vec::new();
         for (app_handle, bytes) in extra_eed {
             let application = self
@@ -1130,13 +1168,14 @@ impl DwgObjectWriter<'_> {
                 let mut replacement = crate::xdata::ExtendedDataRecord::new(&application.name);
                 replacement.values = values;
                 eed.merge_modeled_record(&replacement);
+                merged += 1;
                 eed.raw_dwg_eed.retain(|(app, _)| *app != app_handle);
             } else {
                 eed.raw_dwg_eed.retain(|(app, _)| *app != app_handle);
                 opaque_extra.push((app_handle, bytes));
             }
         }
-        self.write_extended_data_with_source(&eed, &opaque_extra, source);
+        self.write_extended_data_with_source(&eed, &opaque_extra, source, stored_eed, merged);
 
         // ── R13-R14 Only: size placeholder (after xdata, before owner) ──
         if self.version.r13_14_only() {
@@ -1327,14 +1366,18 @@ impl DwgObjectWriter<'_> {
         xdata: &crate::xdata::ExtendedData,
         extra: &[(u64, Vec<u8>)],
     ) {
-        self.write_extended_data_with_source(xdata, extra, None);
+        self.write_extended_data_with_source(xdata, extra, None, &[], 0);
     }
 
+    /// `stored` blocks are the whole data of their applications and are written
+    /// as given, before the last `merged` records of `xdata`.
     fn write_extended_data_with_source(
         &mut self,
         xdata: &crate::xdata::ExtendedData,
         extra: &[(u64, Vec<u8>)],
         source: Option<ObjectEedSource<'_>>,
+        stored: &[(u64, Vec<u8>)],
+        merged: usize,
     ) {
         // EED string entries (code 0) are code-page encoded pre-R2007 and
         // UTF-16 in R2007+, so verbatim `raw_dwg_eed` bytes captured from a
@@ -1403,13 +1446,17 @@ impl DwgObjectWriter<'_> {
 
         // Only registered applications can be encoded. A verbatim block or
         // an explicit extra block for the same application takes precedence.
-        for record in xdata.records() {
+        let mut stored_at = None;
+        for (index, record) in xdata.records().iter().enumerate() {
+            if !stored.is_empty() && index + merged == xdata.len() {
+                stored_at = Some(blocks.len());
+            }
             let Some(app) = self.document.app_ids.get(&record.application_name) else {
                 continue;
             };
             let app = app.handle.value();
             if blocks[..raw_count].iter().any(|(a, _)| *a == app)
-                || extra.iter().any(|(a, _)| *a == app)
+                || extra.iter().chain(stored).any(|(a, _)| *a == app)
             {
                 continue;
             }
@@ -1420,6 +1467,13 @@ impl DwgObjectWriter<'_> {
                 blocks.push((app, Cow::Owned(bytes)));
             }
         }
+        let stored_at = stored_at.unwrap_or(blocks.len());
+        blocks.splice(
+            stored_at..stored_at,
+            stored
+                .iter()
+                .map(|(app, bytes)| (*app, Cow::Borrowed(bytes.as_slice()))),
+        );
         blocks.extend(
             extra
                 .iter()
@@ -1433,6 +1487,10 @@ impl DwgObjectWriter<'_> {
             }
         }
         for (app_handle, raw_bytes) in &blocks {
+            // An empty stored block only held a place in the order.
+            if raw_bytes.is_empty() {
+                continue;
+            }
             // BS size of this application's data block
             self.writer.write_bit_short(raw_bytes.len() as i16);
             // Application handle — always in main stream (HardPointer reference type)

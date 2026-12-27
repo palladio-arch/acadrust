@@ -1910,13 +1910,10 @@ impl DwgDocumentBuilder {
                                 })
                         {
                             if bytes.first() == Some(&71) && bytes.len() >= 5 {
-                                let raw =
+                                let number =
                                     i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
-                                if let Some(transparency) =
-                                    crate::types::Transparency::from_layer_alpha_value(raw as u32)
-                                {
-                                    layer.transparency = transparency;
-                                }
+                                layer.transparency =
+                                    crate::types::Transparency::of_layer_number(number);
                             }
                         }
                     }

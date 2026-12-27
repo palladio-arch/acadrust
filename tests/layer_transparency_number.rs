@@ -1601,3 +1601,533 @@ fn control_the_repositorys_drawings_keep_their_layers_numbers() {
 fn read_version(file: &[u8]) -> DxfVersion {
     DxfVersion::from_version_string(std::str::from_utf8(&file[..6]).unwrap())
 }
+
+// ── What is written where the data is unusual ───────────────────────────────
+
+fn read_layers(version: DxfVersion, data: &[Vec<(&'static str, Vec<u8>)>]) -> CadDocument {
+    let layers: Vec<SourceLayer> =
+        data.iter().enumerate().map(|(index, blocks)| (layer_name(index), blocks.clone())).collect();
+    read(&source_file(version, APP, &layers))
+}
+
+/// The data a file holds for the first layer, and the transparency read from it.
+fn written_first_layer(document: &CadDocument) -> (Vec<Vec<u8>>, CadDocument) {
+    let file = write(document);
+    let records = layer_records(&file, document.version);
+    let data = record(&records, &layer_name(0)).transparency_data();
+    (data.into_iter().map(<[u8]>::to_vec).collect(), read(&file))
+}
+
+fn transparency_of_first(document: &CadDocument) -> Transparency {
+    document.layers.get(&layer_name(0)).unwrap().transparency
+}
+
+/// Items without a number, put beside bytes with an item the library does not
+/// know, on an opaque layer: the bytes are written where they can be, and the
+/// number at their head then says opaque. Elsewhere the items are written.
+#[test]
+fn a_layer_set_opaque_beside_items_put_over_an_item_the_library_does_not_know_is_opaque() {
+    let items = [text("put")];
+    for from in VERSIONS {
+        let mut document = read_layers(from, &[vec![(APP, before_unknown(from, &[number(0x0300_00DF)]))]]);
+        let handle = document.layers.get(&layer_name(0)).unwrap().handle;
+        let mut put = ExtendedDataRecord::new(APP);
+        put.values = items.to_vec();
+        document.object_xdata.entry(handle).or_default().upsert_record(put);
+        set_transparency(&mut document, &layer_name(0), OPAQUE);
+        for to in VERSIONS {
+            document.version = to;
+            let (data, reopened) = written_first_layer(&document);
+            let expected = if same_text_storage(from, to) {
+                before_unknown(to, &[number(own(OPAQUE))])
+            } else {
+                stored(to, &items)
+            };
+            assert_eq!(data, [expected], "{from:?} to {to:?}");
+            assert_eq!(transparency_of_first(&reopened), OPAQUE, "{from:?} to {to:?}");
+        }
+    }
+}
+
+/// Items with a number, or with a transparency to be put at their head, that a
+/// caller puts over such bytes are written in place of them.
+#[test]
+fn items_put_over_an_item_the_library_does_not_know_are_written() {
+    let after = [
+        Case::kept(vec![number(0x0212_34DF), text("changed"), reference_to_a_layer()], T_32),
+        Case::changed(vec![number(0x0300_00DF), text("changed")], T_32, T_33),
+        Case::headed(vec![text("changed"), number(0x0300_00DF)], T_33),
+    ];
+    let mut written = Written::default();
+    for from in VERSIONS {
+        let read_data = vec![(APP, before_unknown(from, &[number(0x0300_00DF)]))];
+        let mut document = read_layers(from, &[read_data.clone(), read_data.clone(), read_data]);
+        for (index, case) in after.iter().enumerate() {
+            let name = layer_name(index);
+            let handle = document.layers.get(&name).unwrap().handle;
+            let mut put = ExtendedDataRecord::new(APP);
+            put.values = case.holds.clone();
+            document.object_xdata.entry(handle).or_default().upsert_record(put);
+            set_transparency(&mut document, &name, case.set.unwrap_or(case.reads_as));
+        }
+        for to in VERSIONS {
+            document.version = to;
+            written.add(format!("{from:?} to {to:?}"), &document, &after);
+        }
+    }
+    written.assert_all(&after);
+}
+
+/// An empty binary item is an item: the number behind it does not come to lead.
+#[test]
+fn a_number_behind_an_empty_binary_item_does_not_come_to_lead() {
+    let holds = vec![XDataValue::BinaryData(vec![]), number(0x0300_00DF)];
+    let mut cases = untouched(vec![holds.clone()]);
+    cases.extend(headed(vec![holds]));
+    cases.push(Case::kept(vec![number(0x0300_00DF), XDataValue::BinaryData(vec![]), number(0)], T_32));
+    check_new(&cases);
+    check_read_to(&cases, Holds::Items, |_, _| true);
+    check_read_to(&cases, Holds::BytesAlone, |_, _| true);
+}
+
+/// Nor does the number of a second stretch, where nothing of the first can be
+/// taken over.
+#[test]
+fn a_number_of_a_second_stretch_does_not_come_to_lead() {
+    for from in VERSIONS {
+        let second = [number(0x0300_00DF), text("second")];
+        let mut document =
+            read_layers(from, &[vec![(APP, UNKNOWN_ITEM.to_vec()), (APP, stored(from, &second))]]);
+        assert_eq!(transparency_of_first(&document), OPAQUE);
+        for to in VERSIONS {
+            document.version = to;
+            let (data, reopened) = written_first_layer(&document);
+            let expected = if same_text_storage(from, to) {
+                vec![UNKNOWN_ITEM.to_vec(), stored(to, &second)]
+            } else {
+                vec![stored(to, &[&[number(own(OPAQUE))][..], &second].concat())]
+            };
+            assert_eq!(data, expected, "{from:?} to {to:?}");
+            assert_eq!(transparency_of_first(&reopened), OPAQUE, "{from:?} to {to:?}");
+        }
+    }
+}
+
+/// Two stretches of data under the application, with another application
+/// between them. The first one's number is the layer's.
+#[test]
+fn two_stretches_of_data_are_both_kept() {
+    let second = [number(0x0200_00DF), text("second")];
+    for from in VERSIONS {
+        for is_unknown in [true, false] {
+            let first = |version, n| {
+                let items = [number(n), text("first")];
+                if is_unknown && same_text_storage(from, version) {
+                    before_unknown(version, &items)
+                } else {
+                    stored(version, &items)
+                }
+            };
+            let zebra = |version| (ZEBRA, stored(version, &[number(0x0300_00AA)]));
+            let blocks =
+                vec![(APP, first(from, 0x0300_00DF)), zebra(from), (APP, stored(from, &second))];
+            for bytes_alone in [false, true] {
+                for (set, lead) in [(T_32, 0x0300_00DF), (T_33, own(T_33)), (OPAQUE, own(OPAQUE))] {
+                    let mut document = read_layers(from, &[blocks.clone()]);
+                    assert_eq!(transparency_of_first(&document), T_32);
+                    set_transparency(&mut document, &layer_name(0), set);
+                    if bytes_alone {
+                        document.object_xdata.clear();
+                    }
+                    for to in VERSIONS {
+                        document.version = to;
+                        let label = format!("{from:?} to {to:?}, {is_unknown}, {bytes_alone}, {set:?}");
+                        let (data, reopened) = written_first_layer(&document);
+                        assert_eq!(data, [first(to, lead), stored(to, &second)], "{label}");
+                        assert_eq!(transparency_of_first(&reopened), set, "{label}");
+                        if from == to {
+                            let records = layer_records(&write(&document), to);
+                            let order: Vec<_> = record(&records, &layer_name(0))
+                                .applications()
+                                .iter()
+                                .map(|(app, _)| app.to_string())
+                                .collect();
+                            assert_eq!(order, [APP, ZEBRA, APP], "{label}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Forty letters in code page 1254, one byte each there. In the documents of
+/// these tests, whose code page is 1252, each would take seven.
+const LETTERS: usize = 40;
+
+fn letters() -> XDataValue {
+    text(&"\u{15F}".repeat(LETTERS))
+}
+
+fn letters_in_1254() -> Vec<u8> {
+    let mut bytes = vec![0, LETTERS as u8, 0, 33];
+    bytes.extend([0xFE; LETTERS]);
+    bytes
+}
+
+/// The bytes behind the number are written as they were read where text is
+/// stored alike, whatever code page they name.
+#[test]
+fn a_changed_number_leaves_a_text_of_another_code_page_behind_it() {
+    let before_2007 = || VERSIONS.into_iter().filter(|&version| version < AC1021);
+    for from in before_2007() {
+        let data = |n| [stored(from, &[number(n)]), letters_in_1254(), vec![70, 7, 0]].concat();
+        let mut document = read_layers(from, &[vec![(APP, data(0x0300_00DF))]]);
+        for (set, lead) in [(T_32, 0x0300_00DF), (T_33, own(T_33)), (OPAQUE, own(OPAQUE))] {
+            set_transparency(&mut document, &layer_name(0), set);
+            for to in before_2007() {
+                document.version = to;
+                let (written, reopened) = written_first_layer(&document);
+                assert_eq!(written, [data(lead)], "{from:?} to {to:?}, {set:?}");
+                let items = [number(lead), letters(), XDataValue::Integer16(7)];
+                assert_layer(&reopened, &layer_name(0), set, &items, "reopened");
+            }
+        }
+    }
+}
+
+/// A text that is longer in the written format than its length can say is not
+/// taken over, nor is what stands behind it. What is written is well formed.
+#[test]
+fn a_text_too_long_for_the_written_format_ends_the_data() {
+    let behind = XDataValue::Integer16(7);
+    let ascii = text(&"x".repeat(300));
+    let fits = text(&"x".repeat(255));
+    for to in VERSIONS {
+        for (long, fits_before_2007) in [(letters(), false), (ascii.clone(), false), (fits.clone(), true)] {
+            let holds = [number(0x0300_00DF), XDataValue::Integer16(5), long, behind.clone()];
+            let items = if fits_before_2007 || to >= AC1021 { &holds[..] } else { &holds[..2] };
+            let mut document = new_document(to, &[Case::kept(holds.to_vec(), T_32)]);
+            let (_, reopened) = written_first_layer(&document);
+            assert_layer(&reopened, &layer_name(0), T_32, items, "new");
+            set_transparency(&mut document, &layer_name(0), T_33);
+            let (_, reopened) = written_first_layer(&document);
+            let changed = [&[number(own(T_33))][..], &items[1..]].concat();
+            assert_layer(&reopened, &layer_name(0), T_33, &changed, "new, changed");
+        }
+    }
+    for from in VERSIONS.into_iter().filter(|&version| version >= AC1021) {
+        let data = stored(from, &[number(0x0300_00DF), letters(), behind.clone()]);
+        let mut document = read_layers(from, &[vec![(APP, data)]]);
+        for to in VERSIONS.into_iter().filter(|&version| version < AC1021) {
+            document.version = to;
+            let (data, reopened) = written_first_layer(&document);
+            assert_eq!(data, [stored(to, &[number(0x0300_00DF)])], "{from:?} to {to:?}");
+            assert_eq!(transparency_of_first(&reopened), T_32);
+        }
+    }
+}
+
+/// Data that fills the size an application's data can have takes no number at
+/// its head: the number is written alone. A description's text has its limit
+/// in the formats before AC1021. What is written is well formed.
+#[test]
+fn data_that_would_grow_too_large_is_written_well_formed() {
+    let mut holds = vec![XDataValue::BinaryData(vec![7; 255]); 127];
+    holds.push(XDataValue::BinaryData(vec![7; 126]));
+    for version in VERSIONS {
+        assert_eq!(stored(version, &holds).len(), 0x7FFF);
+        let mut document = new_document(version, &[Case::kept(holds.clone(), T_33)]);
+        document.layers.get_mut(&layer_name(0)).unwrap().description = "x".repeat(300);
+        let (data, reopened) = written_first_layer(&document);
+        assert_eq!(data, [stored(version, &[number(own(T_33))])], "{version:?}");
+        let layer = reopened.layers.get(&layer_name(0)).unwrap();
+        assert_eq!(layer.transparency, T_33, "{version:?}");
+        let held = reopened.object_xdata(layer.handle).and_then(|data| data.get_record(DESCRIPTION));
+        let strings = held.map_or(0, |record| record.values.len());
+        assert_eq!(strings, if version >= AC1021 { 2 } else { 1 }, "{version:?}: description");
+    }
+}
+
+// ── The other data beside it, and the order ─────────────────────────────────
+
+/// The first layer's data in the written file, as (application, bytes).
+fn written_applications(document: &CadDocument) -> Vec<(String, Vec<u8>)> {
+    let records = layer_records(&write(document), document.version);
+    record(&records, &layer_name(0))
+        .applications()
+        .into_iter()
+        .map(|(app, data)| (app.to_string(), data.to_vec()))
+        .collect()
+}
+
+fn listed(blocks: Vec<(&str, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
+    blocks.into_iter().map(|(app, data)| (app.to_string(), data)).collect()
+}
+
+/// The mark that a visual style gets before AC1024 joins the style's data
+/// under `ACAD`; a value of a second record stays.
+#[test]
+fn a_visual_style_keeps_the_values_of_a_second_record() {
+    use acadrust::objects::{ObjectType, VisualStyle};
+    for version in [AC1015, AC1018, AC1021] {
+        let mut document = CadDocument::with_version(version);
+        let mut style = VisualStyle::new();
+        let handle = document.allocate_handle();
+        style.handle = handle;
+        style.owner = document.header.acad_visualstyle_dict_handle;
+        style.description = "two records".into();
+        document.objects.insert(handle, ObjectType::VisualStyle(style));
+        let dictionary = document.header.acad_visualstyle_dict_handle;
+        if let Some(ObjectType::Dictionary(dictionary)) = document.objects.get_mut(&dictionary) {
+            dictionary.add_entry("two records", handle);
+        }
+        for values in [vec![XDataValue::Integer32(7)], vec![XDataValue::Real(42.25)]] {
+            let mut data = ExtendedDataRecord::new("ACAD");
+            data.values = values;
+            document.object_xdata.entry(handle).or_default().add_record(data);
+        }
+        let reopened = read(&write(&document));
+        let data = reopened.object_xdata(handle).expect("the style's data");
+        let values: Vec<_> = data.records().iter().flat_map(|record| record.values.clone()).collect();
+        println!("{version:?}: {values:?}");
+        assert!(values.contains(&XDataValue::Real(42.25)), "{version:?}: {values:?}");
+        assert!(values.contains(&text("AcDbSavedByObjectVersion")), "{version:?}: {values:?}");
+    }
+}
+
+/// Two stretches under the description's application on a layer nobody changed:
+/// neither is lost beside a number that is kept. The merging of the
+/// description puts the one it is merged into last.
+#[test]
+fn two_stretches_of_a_descriptions_data_are_both_written() {
+    for version in VERSIONS {
+        let first = stored(version, &[text(""), text("first"), number(3)]);
+        let second = stored(version, &[text(""), text("second"), number(5)]);
+        for (n, set) in [(own(T_32), T_32), (0, OPAQUE), (own(T_32), T_33)] {
+            let document = {
+                let blocks = vec![
+                    (DESCRIPTION, first.clone()),
+                    (APP, stored(version, &[number(n)])),
+                    (DESCRIPTION, second.clone()),
+                ];
+                let mut document = read_layers(version, &[blocks]);
+                set_transparency(&mut document, &layer_name(0), set);
+                document
+            };
+            let data: Vec<_> = written_applications(&document)
+                .into_iter()
+                .filter(|(app, _)| app == DESCRIPTION)
+                .map(|(_, data)| data)
+                .collect();
+            println!("{version:?}, {set:?}: {data:02X?}");
+            assert_eq!(data, [second.clone(), first.clone()], "{version:?}, {set:?}");
+        }
+    }
+}
+
+/// A text that does not fit stands first: nothing of the data can be written,
+/// and nothing is, by no other way either.
+#[test]
+fn a_text_too_long_at_the_head_leaves_no_data() {
+    let before_2007 = || VERSIONS.into_iter().filter(|&version| version < AC1021);
+    for long in [text(&"x".repeat(300)), letters()] {
+        for items in [vec![long.clone(), number(0x0300_00DF)], vec![long.clone()]] {
+            for version in before_2007() {
+                let mut document = new_document(version, &[Case::kept(items.clone(), OPAQUE)]);
+                let (data, reopened) = written_first_layer(&document);
+                assert_eq!(data, Vec::<Vec<u8>>::new(), "new {version:?}");
+                assert_eq!(transparency_of_first(&reopened), OPAQUE);
+                set_transparency(&mut document, &layer_name(0), T_33);
+                let (data, reopened) = written_first_layer(&document);
+                assert_eq!(data, [stored(version, &[number(own(T_33))])], "new {version:?}");
+                assert_eq!(transparency_of_first(&reopened), T_33);
+            }
+        }
+    }
+    for from in VERSIONS.into_iter().filter(|&version| version >= AC1021) {
+        for items in [vec![letters(), number(0x0300_00DF)], vec![letters()]] {
+            let mut document = read_layers(from, &[vec![(APP, stored(from, &items))]]);
+            for bytes_alone in [false, true] {
+                if bytes_alone {
+                    document.object_xdata.clear();
+                }
+                for to in before_2007() {
+                    document.version = to;
+                    let (data, reopened) = written_first_layer(&document);
+                    assert_eq!(data, Vec::<Vec<u8>>::new(), "{from:?} to {to:?}, {bytes_alone}");
+                    assert_eq!(transparency_of_first(&reopened), OPAQUE);
+                }
+            }
+        }
+    }
+}
+
+/// A caller makes a zero of a minus zero and sets a transparency: both reach
+/// the file.
+#[test]
+fn a_changed_sign_of_a_zero_is_written_beside_a_changed_number() {
+    use acadrust::types::Vector3;
+    let items = |lead, zero: f64| {
+        vec![
+            number(lead),
+            XDataValue::Real(zero),
+            XDataValue::Distance(zero),
+            XDataValue::ScaleFactor(zero),
+            XDataValue::Point3D(Vector3::new(1.0, zero, 2.0)),
+        ]
+    };
+    let bytes = |lead: u32, zero: f64| {
+        let mut bytes = vec![71];
+        bytes.extend(lead.to_le_bytes());
+        for code in [40, 41, 42] {
+            bytes.push(code);
+            bytes.extend(zero.to_le_bytes());
+        }
+        bytes.push(10);
+        for value in [1.0, zero, 2.0] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes
+    };
+    for version in VERSIONS {
+        for (read_zero, zero) in [(-0.0, 0.0), (0.0, -0.0)] {
+            let mut document = read_layers(version, &[vec![(APP, bytes(0x0300_00DF, read_zero))]]);
+            change_through_the_field(&mut document, &layer_name(0), &items(0x0300_00DF, zero));
+            for (set, lead) in [(T_32, 0x0300_00DF), (T_33, own(T_33))] {
+                set_transparency(&mut document, &layer_name(0), set);
+                let (data, _) = written_first_layer(&document);
+                assert_eq!(data, [bytes(lead, zero)], "{version:?}, {read_zero:?}, {set:?}");
+            }
+        }
+    }
+}
+
+/// A real that is no number is the item that was read: the text of another
+/// code page beside it is left as it was.
+#[test]
+fn a_real_that_is_no_number_leaves_a_text_of_another_code_page_beside_it() {
+    for version in VERSIONS.into_iter().filter(|&version| version < AC1021) {
+        let bytes = |lead: u32| {
+            let mut bytes = stored(version, &[number(lead), XDataValue::Real(f64::NAN)]);
+            bytes.push(12);
+            [f64::NAN, 1.0, f64::NAN].iter().for_each(|value| bytes.extend(value.to_le_bytes()));
+            bytes.extend(letters_in_1254());
+            bytes
+        };
+        let mut document = read_layers(version, &[vec![(APP, bytes(0x0300_00DF))]]);
+        for (set, lead) in [(T_32, 0x0300_00DF), (T_33, own(T_33))] {
+            set_transparency(&mut document, &layer_name(0), set);
+            let (data, reopened) = written_first_layer(&document);
+            assert_eq!(data, [bytes(lead)], "{version:?}, {set:?}");
+            assert_eq!(transparency_of_first(&reopened), set);
+        }
+    }
+}
+
+/// Where nothing of a first stretch can be taken over, a second one still
+/// stands where it stood among the other applications.
+#[test]
+fn a_second_stretch_keeps_its_place_where_the_first_is_not_taken_over() {
+    for from in VERSIONS {
+        for (n, set) in [(0, OPAQUE), (0x0300_00DF, OPAQUE), (0x0300_00DF, T_32), (0, T_33)] {
+            let second = [number(n), text("second")];
+            let zebra = |version| stored(version, &[number(0x0300_00AA)]);
+            let aardvark = |version| stored(version, &[XDataValue::Integer16(17)]);
+            let mut document = read_layers(
+                from,
+                &[vec![
+                    (APP, UNKNOWN_ITEM.to_vec()),
+                    (ZEBRA, zebra(from)),
+                    (APP, stored(from, &second)),
+                    (AARDVARK, aardvark(from)),
+                ]],
+            );
+            set_transparency(&mut document, &layer_name(0), set);
+            for to in VERSIONS.into_iter().filter(|&to| !same_text_storage(from, to)) {
+                document.version = to;
+                let says_the_same = (n == 0) == (set == OPAQUE) && set != T_33;
+                let mut data = stored(to, &second);
+                if !says_the_same {
+                    data.splice(0..0, stored(to, &[number(own(set))]));
+                }
+                let expected = listed(vec![(ZEBRA, zebra(to)), (APP, data), (AARDVARK, aardvark(to))]);
+                assert_eq!(written_applications(&document), expected, "{from:?} to {to:?}, {n:#X}, {set:?}");
+            }
+        }
+    }
+}
+
+/// Items put over bytes with an item the library does not know, on an opaque
+/// layer: with a whole number among them they are written, without one the
+/// bytes are; a transparency set beside them does not turn the first of these.
+#[test]
+fn which_data_is_written_where_items_are_put_over_an_item_the_library_does_not_know() {
+    let with_a_number = [text("put"), number(7)];
+    let without = [text("put")];
+    for from in VERSIONS {
+        for (items, set, bytes_stay) in [
+            (&with_a_number[..], OPAQUE, false),
+            (&without[..], OPAQUE, true),
+            (&with_a_number[..], T_33, false),
+            (&without[..], T_33, false),
+        ] {
+            let mut document = read_layers(from, &[vec![(APP, before_unknown(from, &[number(0)]))]]);
+            let handle = document.layers.get(&layer_name(0)).unwrap().handle;
+            let mut put = ExtendedDataRecord::new(APP);
+            put.values = items.to_vec();
+            document.object_xdata.entry(handle).or_default().upsert_record(put);
+            set_transparency(&mut document, &layer_name(0), set);
+            for to in VERSIONS {
+                document.version = to;
+                let (data, reopened) = written_first_layer(&document);
+                println!("{from:?} to {to:?}, {items:?}, {set:?}: {data:02X?}");
+                let expected = if bytes_stay && same_text_storage(from, to) {
+                    before_unknown(to, &[number(0)])
+                } else if set == OPAQUE {
+                    stored(to, items)
+                } else {
+                    stored(to, &[&[number(own(set))][..], items].concat())
+                };
+                assert_eq!(data, [expected], "{from:?} to {to:?}, {items:?}, {set:?}");
+                assert_eq!(transparency_of_first(&reopened), set, "{from:?} to {to:?}");
+            }
+        }
+    }
+}
+
+/// Two records of one application on a FIELD are merged into one, here as on
+/// every object that hands over no data to be written as given.
+#[test]
+fn a_field_with_two_records_of_one_application_is_written() {
+    use acadrust::classes::{DxfClass, ProxyFlags};
+    use acadrust::objects::{Field, ObjectType};
+    // Formats before AC1018 have no FIELD.
+    for version in VERSIONS.into_iter().filter(|&version| version >= AC1018) {
+        let mut document = CadDocument::with_version(version);
+        register(&mut document, ZEBRA);
+        let mut class = DxfClass::new("FIELD", "AcDbField");
+        class.proxy_flags = ProxyFlags(1152);
+        document.classes.add_or_update(class);
+        let owner = document.header.named_objects_dict_handle;
+        let mut field = Field { handle: document.allocate_handle(), owner, ..Default::default() };
+        let handle = field.handle;
+        for last in [text("one"), XDataValue::Real(2.5)] {
+            let mut data = ExtendedDataRecord::new(ZEBRA);
+            data.values = vec![XDataValue::Integer16(field.xdata.len() as i16), last];
+            field.xdata.add_record(data);
+        }
+        document.objects.insert(handle, ObjectType::Field(Box::new(field)));
+        if let Some(ObjectType::Dictionary(dictionary)) = document.objects.get_mut(&owner) {
+            dictionary.add_entry("TWO_RECORDS", handle);
+        }
+        let reopened = read(&write(&document));
+        let Some(ObjectType::Field(field)) = reopened.objects.get(&handle) else {
+            panic!("{version:?}: the FIELD is read back");
+        };
+        let records: Vec<_> = field.xdata.records().iter().map(|record| record.values.clone()).collect();
+        println!("{version:?}: {records:?}");
+        let merged = vec![XDataValue::Integer16(1), text("one"), XDataValue::Real(2.5)];
+        assert_eq!(records, [merged], "{version:?}");
+    }
+}
