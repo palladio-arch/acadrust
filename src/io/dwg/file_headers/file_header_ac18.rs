@@ -143,7 +143,9 @@ impl DwgFileHeaderWriterAC18 {
     /// * `name` - Section name (e.g., "AcDb:Header")
     /// * `data` - Raw section data bytes
     /// * `compressed` - Whether to LZ77-compress the section pages
-    /// * `decomp_size` - Maximum decompressed page size (default: 0x7400)
+    /// * `decomp_size` - Maximum decompressed page size (default: 0x7400). An
+    ///   uncompressed page of a size that is not a multiple of 0x20 is written
+    ///   with padding behind it; pages of under four bytes are not compressed.
     pub fn add_section<W: Write + Seek>(
         &mut self,
         output: &mut W,
@@ -152,27 +154,55 @@ impl DwgFileHeaderWriterAC18 {
         compressed: bool,
         decomp_size: usize,
     ) -> Result<(), DxfError> {
+        // Every full page is stored, and the rest where it is not all zeros.
+        let paged_to = data.len() - data.len() % decomp_size;
+        self.add_section_paged_to(output, name, data, compressed, decomp_size, paged_to, 0)
+    }
+
+    /// Add a section as the file it was read from stored it: in pages up to
+    /// `paged_to`, also where they hold only zeros, and without one beyond it
+    /// while the rest is zeros. Its entry states `encryption`. Without pages
+    /// `decomp_size` may be zero.
+    #[expect(clippy::too_many_arguments, reason = "add_section and how the source stored it")]
+    pub(crate) fn add_section_paged_to<W: Write + Seek>(
+        &mut self,
+        output: &mut W,
+        name: &str,
+        data: &[u8],
+        compressed: bool,
+        decomp_size: usize,
+        paged_to: usize,
+        encryption: i32,
+    ) -> Result<(), DxfError> {
         let perf = std::env::var_os("PERF").is_some();
         let started = web_time::Instant::now();
+        // Packed data begins with a run of at least four bytes, so a smaller
+        // page is stored as it is.
+        let compressed = compressed && (decomp_size == 0 || decomp_size >= 4);
         let mut descriptor = DwgSectionDescriptor::new(name);
         descriptor.decompressed_size = decomp_size as u64;
         descriptor.compressed_size = data.len() as u64;
         descriptor.compressed_code = if compressed { 2 } else { 1 };
         descriptor.section_id = self.next_section_id;
+        descriptor.encrypted = encryption;
         self.next_section_id += 1;
 
-        let n_full_pages = data.len() / decomp_size;
-        let mut page_inputs: Vec<_> = (0..n_full_pages)
-            .map(|index| {
-                let offset = index * decomp_size;
-                (offset, decomp_size, &data[offset..offset + decomp_size])
-            })
+        // Data beyond that byte needs its page, and the pages before it. A
+        // section of over twice the size of its pages is refused on reading,
+        // so they reach at least halfway.
+        let paged_to = if is_all_zeros(&data[paged_to..]) {
+            paged_to
+        } else {
+            let zeros = data.iter().rev().take_while(|&&byte| byte == 0).count();
+            (data.len() - zeros).max(data.len().div_ceil(2))
+        };
+        let paged: &[u8] = if paged_to == 0 { &[] } else { data };
+        let page_inputs: Vec<_> = paged
+            .chunks(decomp_size.max(1))
+            .enumerate()
+            .map(|(index, bytes)| (index * decomp_size, bytes.len(), bytes))
+            .take_while(|&(offset, _, _)| offset < paged_to)
             .collect();
-        let remainder = data.len() % decomp_size;
-        let offset = n_full_pages * decomp_size;
-        if remainder > 0 && !is_all_zeros(&data[offset..]) {
-            page_inputs.push((offset, remainder, &data[offset..]));
-        }
 
         use crate::io::dwg::parallel::{map_slice, worker_count};
         let batch_pages = worker_count().saturating_mul(2);
@@ -195,7 +225,6 @@ impl DwgFileHeaderWriterAC18 {
                     &mut descriptor,
                     offset,
                     total_size,
-                    compressed,
                     encoded,
                 )?;
             }
@@ -238,7 +267,6 @@ impl DwgFileHeaderWriterAC18 {
         descriptor: &mut DwgSectionDescriptor,
         offset: usize,
         total_size: usize,
-        compressed: bool,
         compressed_data: Vec<u8>,
     ) -> Result<(), DxfError> {
         // Write magic number alignment padding
@@ -288,15 +316,9 @@ impl DwgFileHeaderWriterAC18 {
         // Write masked header + compressed data + padding
         output.write_all(&checksum_buf)?;
         output.write_all(&compressed_data)?;
-
-        if compressed {
-            let magic = magic_sequence();
-            output.write_all(&magic[..compress_diff])?;
-        } else if compress_diff != 0 {
-            return Err(DxfError::InvalidFormat(
-                "Uncompressed page has non-zero compression padding".into(),
-            ));
-        }
+        // A stored page needs this only where a file read has pages of a size
+        // that is not a multiple of 0x20.
+        output.write_all(&magic_sequence()[..compress_diff])?;
 
         // Update descriptor and local maps
         if local_map.page_number > 0 {

@@ -406,6 +406,33 @@ fn a_source_aux_header_is_not_refused_and_does_not_raise_the_floor() {
 }
 
 #[test]
+fn source_parts_are_not_refused_and_do_not_raise_the_floor() {
+    use crate::document::{DwgSourcePart, DwgSourceParts, DwgStoredSection};
+    use crate::types::DxfVersion;
+
+    fn part<T>(restated: T) -> Option<DwgSourcePart<T>> {
+        let bytes: Vec<u8> = HIGH.to_le_bytes().into_iter().cycle().take(89).collect();
+        let paged_to = bytes.len();
+        let section =
+            DwgStoredSection { bytes, mark: 2, decrypted: false, page_size: 0x7400, paged_to };
+        Some(DwgSourcePart { section: Some(section), restated })
+    }
+    let mut d = CadDocument::with_version(DxfVersion::AC1018);
+    let before = census(&d).unwrap();
+    assert!(HIGH > before);
+    d.dwg_source_parts = Some(std::sync::Arc::new(DwgSourceParts {
+        version: DxfVersion::AC1018,
+        code_page: d.header.code_page.clone(),
+        template: part((String::new(), 0)),
+        file_dependencies: part(Vec::new()),
+        summary: part(Default::default()),
+        free_space: part(((0, 0), HIGH)),
+    }));
+    assert_eq!(census(&d).unwrap(), before);
+    assert_eq!(d.try_reserve_handles(1).unwrap().len(), 1);
+}
+
+#[test]
 fn raw_sources_refuse_without_mutation() {
     let mut d = CadDocument::new();
     let next = d.next_handle;

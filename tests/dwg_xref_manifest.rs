@@ -253,9 +253,8 @@ fn source_with_ac1024_manifest() -> (CadDocument, Manifest) {
     let fixture = include_bytes!("fixtures/associative/r2010-v2-inline-group.dwg");
     let mut drawing = read_drawing(fixture, "AC1024 base fixture");
     assert_eq!(drawing.version, AC1024, "base fixture format");
-    // Give FileDepList and Template nonzero data so neither is an entirely
-    // sparse section. The container reader rejects such nonempty sections
-    // when the map has no stored pages for them.
+    // Give FileDepList and Template nonzero data so that each has a stored
+    // page. An entirely sparse section has none, and is read as its zeros.
     drawing.file_dependencies.push(FileDependency {
         feature: "Font".into(),
         file_name: "fixture-font.shx".into(),
@@ -434,7 +433,17 @@ const OTHER_SECTIONS: [&str; 13] = [
     "AcDb:Template",
 ];
 
-fn assert_other_sections(document: &CadDocument, version: DxfVersion, has_acds: bool, stage: &str) {
+/// Sections that a rewrite has only where the source named them.
+const KEPT_AS_READ: [&str; 4] =
+    ["AcDb:FileDepList", "AcDb:ObjFreeSpace", "AcDb:SummaryInfo", "AcDb:Template"];
+
+fn assert_other_sections(
+    document: &CadDocument,
+    version: DxfVersion,
+    has_acds: bool,
+    source_names: impl Fn(&str) -> bool,
+    stage: &str,
+) {
     let written = write_drawing(document, stage);
     let container = Container::open(&written, version, stage);
     let mut actual: Vec<_> = container.info.section_descriptors.iter()
@@ -444,6 +453,7 @@ fn assert_other_sections(document: &CadDocument, version: DxfVersion, has_acds: 
     actual.sort_unstable();
     let expected: Vec<_> = OTHER_SECTIONS.into_iter()
         .filter(|&name| has_acds || name != ACDS)
+        .filter(|name| !KEPT_AS_READ.contains(name) || source_names(name))
         .collect();
     assert_eq!(actual, expected, "{stage}: other written sections");
     container.assert_no_orphaned_ac18_pages(stage);
@@ -453,10 +463,14 @@ fn assert_other_sections(document: &CadDocument, version: DxfVersion, has_acds: 
 fn sources_with_a_manifest_keep_their_other_written_sections() {
     for fixture in [COLUMNS_2004, COLUMNS_2007, ANNOTATIVE_2007, BLOCK_2013, POINT_OBJECT_ID, BLOCK_2018] {
         let (document, _) = fixture.read();
-        assert_other_sections(&document, fixture.version, fixture.has_acds, fixture.path);
+        let file = fixture_bytes(fixture.path);
+        let source = Container::open(&file, fixture.version, fixture.path);
+        let named = |name: &str| source.info.section_descriptors.iter().any(|s| s.name == name);
+        assert_other_sections(&document, fixture.version, fixture.has_acds, named, fixture.path);
     }
+    // This source is packed with all the sections that the library writes.
     let (document, _) = source_with_ac1024_manifest();
-    assert_other_sections(&document, AC1024, false, "synthetic AC1024 source");
+    assert_other_sections(&document, AC1024, false, |_| true, "synthetic AC1024 source");
 }
 
 #[test]

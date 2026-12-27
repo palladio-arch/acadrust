@@ -23,7 +23,9 @@ use std::fs::File;
 use std::io::{BufWriter, Cursor, Seek, Write};
 use std::path::Path;
 
-use crate::document::{CadDocument, HeaderVariables, SummaryInfo};
+use crate::document::{
+    CadDocument, DwgSourcePart, DwgSourceParts, DwgStoredSection, HeaderVariables, SummaryInfo,
+};
 use crate::error::{DxfError, Result};
 use crate::types::{DxfVersion, Handle};
 
@@ -2336,13 +2338,30 @@ fn write_ac15<W: Write + Seek>(
     // ── Section: AcDbObjects (pre-computed) ──
     fhw.add_section(section_names::ACDB_OBJECTS, obj_data);
 
-    // ── Section: ObjFreeSpace ──
-    let obj_free_space = build_obj_free_space(version, document, handle_map_u32.len());
-    fhw.add_section(section_names::OBJ_FREE_SPACE, obj_free_space);
+    let source = source_parts(document, version);
 
     // ── Section: Template ──
-    let template = template_section(document)?;
-    fhw.add_section(section_names::TEMPLATE, template);
+    // Before ObjFreeSpace, which can hold a place in the file: a section left
+    // out makes the file header shorter.
+    match document_template(document, source)? {
+        SmallSection::Absent => fhw.omit_section(section_names::TEMPLATE),
+        SmallSection::Carried(bytes, _) => {
+            fhw.add_section(section_names::TEMPLATE, bytes.into_owned());
+        }
+        SmallSection::Made(bytes) => fhw.add_section(section_names::TEMPLATE, bytes),
+    }
+
+    // ── Section: ObjFreeSpace ──
+    let first_record = handle_map_u32.iter().map(|&(_, offset)| offset).min().unwrap_or(0);
+    let first_record = fhw.handle_section_offset() as u32 + first_record;
+    let count = handle_map_u32.len();
+    match document_free_space(document, source, version, &corrected_header, count, first_record) {
+        SmallSection::Absent => fhw.omit_section(section_names::OBJ_FREE_SPACE),
+        SmallSection::Carried(bytes, _) => {
+            fhw.add_section(section_names::OBJ_FREE_SPACE, bytes.into_owned());
+        }
+        SmallSection::Made(bytes) => fhw.add_section(section_names::OBJ_FREE_SPACE, bytes),
+    }
 
     // ── Section: AuxHeader (uses corrected HANDSEED) ──
     let aux_data = aux_header_writer::write_document_aux_header(
@@ -2450,19 +2469,9 @@ fn write_ac18<W: Write + Seek>(
     )?;
 
     // ── Section: SummaryInfo ──
-    let summary_data = build_summary_info(
-        version,
-        &document.summary_info,
-        &document.dwg_summary_times,
-        summary_encoding(document),
-    );
-    fhw.add_section(
-        output,
-        section_names::SUMMARY_INFO,
-        &summary_data,
-        false,
-        0x100,
-    )?;
+    let source = source_parts(document, version);
+    let summary = document_summary(document, source, version)?;
+    summary.add_ac18(&mut fhw, output, section_names::SUMMARY_INFO, false, 0x100)?;
 
     // ── Section: Preview ──
     // The image `start` fields are absolute file offsets, so the preview page's
@@ -2498,15 +2507,10 @@ fn write_ac18<W: Write + Seek>(
     )?;
 
     // ── Section: FileDepList ──
-    let file_dep_data = build_file_dep_list(document)?;
-    fhw.add_section(
-        output,
-        section_names::FILE_DEP_LIST,
-        &file_dep_data,
-        false,
-        // One page, as AutoCAD and AppInfo above (#1629).
-        file_dep_data.len().max(1).next_multiple_of(SMALL_PAGE),
-    )?;
+    let file_deps = document_file_dep_list(document, source)?;
+    // One page, as AppInfo above (#1629).
+    let file_deps_page = file_deps.len().max(1).next_multiple_of(SMALL_PAGE);
+    file_deps.add_ac18(&mut fhw, output, section_names::FILE_DEP_LIST, false, file_deps_page)?;
 
     // ── Section: RevHistory ──
     let rev_history_data = build_rev_history();
@@ -2557,18 +2561,13 @@ fn write_ac18<W: Write + Seek>(
     }
 
     // ── Section: ObjFreeSpace ──
-    let obj_free_space = build_obj_free_space(version, document, handle_map_u32.len());
-    fhw.add_section(
-        output,
-        section_names::OBJ_FREE_SPACE,
-        &obj_free_space,
-        true,
-        PAGE_SIZE,
-    )?;
+    let count = handle_map_u32.len();
+    document_free_space(document, source, version, &corrected_header, count, 0)
+        .add_ac18(&mut fhw, output, section_names::OBJ_FREE_SPACE, true, PAGE_SIZE)?;
 
     // ── Section: Template ──
-    let template = template_section(document)?;
-    fhw.add_section(output, section_names::TEMPLATE, &template, true, PAGE_SIZE)?;
+    let template = document_template(document, source)?;
+    template.add_ac18(&mut fhw, output, section_names::TEMPLATE, true, PAGE_SIZE)?;
 
     // ── Section: Handles (last — needs objects data) ──
     let section_offset = fhw.handle_section_offset() as i32;
@@ -2655,14 +2654,13 @@ fn write_ac21_impl<W: Write + Seek>(
     // AC21 add_section looks up encoding/encryption/page_size automatically
     // from ac21_section_info, so no page_size or compressed flag needed.
 
+    // This container is also written, without compression, for a document of
+    // another format, whose sections were read from another container.
+    let source = source_parts(document, version).filter(|_| uses_ac21_format(version));
+
     // SummaryInfo
-    let summary_data = build_summary_info(
-        version,
-        &document.summary_info,
-        &document.dwg_summary_times,
-        summary_encoding(document),
-    );
-    fhw.add_section(output, section_names::SUMMARY_INFO, &summary_data)?;
+    document_summary(document, source, version)?
+        .add_ac21(&mut fhw, output, section_names::SUMMARY_INFO)?;
 
     // Preview
     // AC21 encoding=1 stores contiguous data followed by RS parity. The preview
@@ -2677,8 +2675,8 @@ fn write_ac21_impl<W: Write + Seek>(
     fhw.add_section(output, section_names::APP_INFO, &app_info_data)?;
 
     // FileDepList
-    let file_dep_data = build_file_dep_list(document)?;
-    fhw.add_section(output, section_names::FILE_DEP_LIST, &file_dep_data)?;
+    let file_deps = document_file_dep_list(document, source)?;
+    file_deps.add_ac21(&mut fhw, output, section_names::FILE_DEP_LIST)?;
 
     // RevHistory
     let rev_history_data = build_rev_history();
@@ -2696,12 +2694,11 @@ fn write_ac21_impl<W: Write + Seek>(
     }
 
     // ObjFreeSpace
-    let obj_free_space = build_obj_free_space(version, document, handle_map_u32.len());
-    fhw.add_section(output, section_names::OBJ_FREE_SPACE, &obj_free_space)?;
+    document_free_space(document, source, version, &corrected_header, handle_map_u32.len(), 0)
+        .add_ac21(&mut fhw, output, section_names::OBJ_FREE_SPACE)?;
 
     // Template
-    let template = template_section(document)?;
-    fhw.add_section(output, section_names::TEMPLATE, &template)?;
+    document_template(document, source)?.add_ac21(&mut fhw, output, section_names::TEMPLATE)?;
 
     // Handles (needs objects data for offsets)
     let section_offset = fhw.handle_section_offset() as i32;
@@ -2750,21 +2747,244 @@ fn write_ac21_impl<W: Write + Seek>(
 //  Section data builders for simple/metadata sections
 // ════════════════════════════════════════════════════════════════════════════
 
+/// What a drawing is written with of a small section that is kept as read.
+enum SmallSection<'a> {
+    /// The file read had none, and the document gives no ground for one.
+    Absent,
+    /// As the file read had it, but for the values written into it.
+    Carried(std::borrow::Cow<'a, [u8]>, &'a DwgStoredSection),
+    /// Made from the document.
+    Made(Vec<u8>),
+}
+
+impl SmallSection<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Absent => 0,
+            Self::Carried(bytes, _) => bytes.len(),
+            Self::Made(bytes) => bytes.len(),
+        }
+    }
+
+    fn add_ac18<W: Write + Seek>(
+        &self,
+        fhw: &mut DwgFileHeaderWriterAC18,
+        output: &mut W,
+        name: &str,
+        compressed: bool,
+        page_size: usize,
+    ) -> Result<()> {
+        match self {
+            Self::Absent => Ok(()),
+            Self::Carried(bytes, read) => {
+                // A section without a page may state a size of zero for them. It
+                // is kept until a value written into the section needs a page.
+                let pageless = read.paged_to == 0 && bytes.iter().all(|&byte| byte == 0);
+                let page_size =
+                    if read.page_size == 0 && !pageless { page_size } else { read.page_size };
+                let mark = read.plain_mark() as i32;
+                let paged_to = read.paged_to;
+                fhw.add_section_paged_to(output, name, bytes, compressed, page_size, paged_to, mark)
+            }
+            Self::Made(bytes) => fhw.add_section(output, name, bytes, compressed, page_size),
+        }
+    }
+
+    fn add_ac21<W: Write + Seek>(
+        &self,
+        fhw: &mut DwgFileHeaderWriterAC21,
+        output: &mut W,
+        name: &str,
+    ) -> Result<()> {
+        match self {
+            Self::Absent => Ok(()),
+            Self::Carried(bytes, read) => {
+                let page_size = read.page_size as u64;
+                fhw.add_section_in_pages(output, name, bytes, page_size, read.plain_mark())
+            }
+            Self::Made(bytes) => fhw.add_section(output, name, bytes),
+        }
+    }
+}
+
+/// The sections read with the document, when it is written in their format.
+fn source_parts(document: &CadDocument, version: DxfVersion) -> Option<&DwgSourceParts> {
+    document.dwg_source_parts.as_deref().filter(|parts| parts.version == version)
+}
+
+/// A section of texts: as it was read while `unchanged` holds for what the
+/// document said of it then, and otherwise as `make` gives it.
+fn text_section<'a, T: 'a>(
+    document: &CadDocument,
+    source: Option<&'a DwgSourceParts>,
+    part: impl FnOnce(&'a DwgSourceParts) -> Option<&'a DwgSourcePart<T>>,
+    unchanged: impl FnOnce(&T) -> bool,
+    make: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<SmallSection<'a>> {
+    if let Some(source) = source {
+        if let Some(part) = part(source).filter(|part| unchanged(&part.restated)) {
+            match &part.section {
+                None => return Ok(SmallSection::Absent),
+                // The same bytes are other letters in another code page.
+                Some(read)
+                    if source.version >= DxfVersion::AC1021
+                        || document.header.code_page == source.code_page =>
+                {
+                    return Ok(SmallSection::Carried(std::borrow::Cow::Borrowed(&read.bytes), read));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    make().map(SmallSection::Made)
+}
+
+fn document_template<'a>(
+    document: &CadDocument,
+    source: Option<&'a DwgSourceParts>,
+) -> Result<SmallSection<'a>> {
+    let header = &document.header;
+    text_section(
+        document,
+        source,
+        |source| source.template.as_ref(),
+        |(description, measurement)| {
+            *description == header.template_description && *measurement == header.measurement
+        },
+        || template_section(document),
+    )
+}
+
+fn document_file_dep_list<'a>(
+    document: &CadDocument,
+    source: Option<&'a DwgSourceParts>,
+) -> Result<SmallSection<'a>> {
+    text_section(
+        document,
+        source,
+        |source| source.file_dependencies.as_ref(),
+        |files| *files == document.file_dependencies,
+        || build_file_dep_list(document),
+    )
+}
+
+fn document_summary<'a>(
+    document: &CadDocument,
+    source: Option<&'a DwgSourceParts>,
+    version: DxfVersion,
+) -> Result<SmallSection<'a>> {
+    text_section(
+        document,
+        source,
+        |source| source.summary.as_ref(),
+        |(info, times)| *info == document.summary_info && *times == document.dwg_summary_times,
+        || {
+            Ok(build_summary_info(
+                version,
+                &document.summary_info,
+                &document.dwg_summary_times,
+                summary_encoding(document),
+            ))
+        },
+    )
+}
+
+/// The ObjFreeSpace section of a document whose DWG header is written as
+/// `header`. `first_record` is where the first object record of the file
+/// lies, for the formats before AC1015.
+fn document_free_space<'a>(
+    document: &CadDocument,
+    source: Option<&'a DwgSourceParts>,
+    version: DxfVersion,
+    header: &HeaderVariables,
+    handle_count: usize,
+    first_record: u32,
+) -> SmallSection<'a> {
+    if let Some(part) = source.and_then(|source| source.free_space.as_ref()) {
+        let Some(read) = &part.section else {
+            return SmallSection::Absent;
+        };
+        let written = aux_header_writer::repeated_header_values(header);
+        let written = (written.updated, written.handle_seed);
+        if let Some(bytes) =
+            carried_free_space(version, &read.bytes, part.restated, written, first_record)
+        {
+            return SmallSection::Carried(bytes, read);
+        }
+    }
+    SmallSection::Made(build_obj_free_space(version, document, handle_count))
+}
+
+/// An ObjFreeSpace section as read, for a file whose header states another
+/// date of the last save or next free handle than the header `read` with it.
+/// `None` where the section cannot say what it has to.
+fn carried_free_space(
+    version: DxfVersion,
+    section: &[u8],
+    read: ((i32, i32), u64),
+    written: ((i32, i32), u64),
+    first_record: u32,
+) -> Option<std::borrow::Cow<'_, [u8]>> {
+    const MARK: [u8; 4] = 0xFFFF_0000_u32.to_le_bytes();
+
+    let moved = written.1.checked_sub(read.1)?;
+    let mut bytes = std::borrow::Cow::Borrowed(section);
+    // The two known layouts: a number, the date, and in the short one a place.
+    // The long one is known from AC1018 on: before, such a length says nothing
+    // of where the values are.
+    let (number, date) = match section.len() {
+        53 => (4..8, 8..16),
+        89 if version >= DxfVersion::AC1018 => (8..16, 16..24),
+        _ => {
+            let same = version >= DxfVersion::AC1015 && moved == 0 && written.0 == read.0;
+            return same.then_some(bytes);
+        }
+    };
+    // Some short sections hold a mark in both leading words, and no number.
+    let is_mark = number.len() == 4 && section[..4] == MARK && section[4..8] == MARK;
+    if moved != 0 && !is_mark {
+        let width = number.len();
+        let mut value = [0; 8];
+        value[..width].copy_from_slice(&section[number.clone()]);
+        let value = u64::from_le_bytes(value).checked_add(moved)?.to_le_bytes();
+        if value[width..].iter().any(|&byte| byte != 0) {
+            return None;
+        }
+        bytes.to_mut()[number].copy_from_slice(&value[..width]);
+    }
+    if written.0 != read.0 {
+        let (day, milliseconds) = written.0;
+        let slot = &mut bytes.to_mut()[date];
+        slot[..4].copy_from_slice(&day.to_le_bytes());
+        slot[4..].copy_from_slice(&milliseconds.to_le_bytes());
+    }
+    if version < DxfVersion::AC1015 {
+        // The reader keeps no section that names another place than that of
+        // the first record. Zero names none.
+        if section[16..20] != [0; 4] {
+            bytes.to_mut()[16..20].copy_from_slice(&first_record.to_le_bytes());
+        }
+    }
+    Some(bytes)
+}
+
 /// Build ObjFreeSpace section data.
 ///
-/// Contains approximate object count and a fixed data template.
-/// Matches the reference `writeObjFreeSpace`.
+/// Contains approximate object count, the date of the last save and a fixed
+/// data template. Matches the reference `writeObjFreeSpace`.
 fn build_obj_free_space(
     version: DxfVersion,
-    _document: &CadDocument, // future: use TDUPDATE
+    document: &CadDocument,
     handle_count: usize,
 ) -> Vec<u8> {
+    let (day, milliseconds) = aux_header_writer::repeated_header_values(&document.header).updated;
     // R2004+: 64-bit fields, 8 + 8 + 8 + 1 + 4 × 16 = 89 bytes.
     if version >= DxfVersion::AC1018 {
         let mut data = Vec::with_capacity(89);
         data.extend_from_slice(&0u64.to_le_bytes());
         data.extend_from_slice(&(handle_count as u64).to_le_bytes());
-        data.extend_from_slice(&0u64.to_le_bytes()); // Julian date
+        data.extend_from_slice(&day.to_le_bytes());
+        data.extend_from_slice(&milliseconds.to_le_bytes());
         data.push(4);
         for v in [0x32u64, 0x64, 0x200, 0xFFFF_FFFF] {
             data.extend_from_slice(&v.to_le_bytes());
@@ -2781,9 +3001,8 @@ fn build_obj_free_space(
     data.extend_from_slice(&(handle_count as u32).to_le_bytes());
 
     // Julian datetime (8 bytes)
-    // For simplicity, write zeros (ODA-compatible)
-    data.extend_from_slice(&0i32.to_le_bytes()); // jdate
-    data.extend_from_slice(&0i32.to_le_bytes()); // milli
+    data.extend_from_slice(&day.to_le_bytes());
+    data.extend_from_slice(&milliseconds.to_le_bytes());
 
     // UInt32: offset of objects section (0 for paged format)
     data.extend_from_slice(&0u32.to_le_bytes());

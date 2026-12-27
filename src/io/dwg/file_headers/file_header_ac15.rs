@@ -7,11 +7,12 @@
 //! ## File Layout
 //!
 //! ```text
-//! [File Header - 0x61 bytes]
+//! [File Header - 0x61 bytes with six records, 9 less for each one fewer]
 //!   Version string (6 bytes) + padding (7 bytes)
 //!   Preview seeker (4 bytes) + magic bytes (2)
 //!   Code page (2 bytes) + record count (4 bytes)
-//!   6 × Section locator records (9 bytes each)
+//!   Section locator records (9 bytes each): six in R2000, five before,
+//!   and one less for each section left out
 //!   CRC-16 (2 bytes) + end sentinel (16 bytes)
 //! [Header Variables]
 //! [Classes]
@@ -35,10 +36,12 @@ use crate::error::DxfError;
 use crate::io::dwg::crc;
 use crate::types::DxfVersion;
 
-const FILE_HEADER_SIZE_R13_R14: usize = 0x58;
-const FILE_HEADER_SIZE_R2000: usize = 0x61;
+/// The file header without its section locator records.
+const FILE_HEADER_BASE_SIZE: usize = 0x2B;
+const LOCATOR_RECORD_SIZE: usize = 9;
+/// With the six locator records of R2000.
 #[cfg(test)]
-const FILE_HEADER_SIZE: usize = FILE_HEADER_SIZE_R2000;
+const FILE_HEADER_SIZE: usize = 0x61;
 
 /// AC15 file header writer for the linear DWG format.
 ///
@@ -156,6 +159,14 @@ impl DwgFileHeaderWriterAC15 {
         }
     }
 
+    /// Leave a section out of the file, with its locator record.
+    ///
+    /// The file header is shorter by the record, so call this before
+    /// anything asks where a section lies.
+    pub(crate) fn omit_section(&mut self, name: &str) {
+        self.records.shift_remove(name);
+    }
+
     /// File offset where the next section added will begin.
     ///
     /// Equals the file header size plus every section already added. Because the
@@ -207,7 +218,8 @@ impl DwgFileHeaderWriterAC15 {
         }
     }
 
-    /// Write the 0x61-byte file header to the output stream.
+    /// Write the file header to the output stream. It is as long as its
+    /// section locator records make it.
     fn write_file_header<W: Write>(&self, output: &mut W) -> Result<(), DxfError> {
         let mut buf: Vec<u8> = Vec::with_capacity(self.file_header_size());
 
@@ -233,14 +245,9 @@ impl DwgFileHeaderWriterAC15 {
         // 0x13: Compact DWG code-page index.
         buf.write_u16::<LittleEndian>(self.code_page)?;
 
-        let locator_count = self
-            .records
-            .values()
-            .filter(|(record, _)| record.number.is_some())
-            .count();
-        buf.write_i32::<LittleEndian>(locator_count as i32)?;
+        buf.write_i32::<LittleEndian>(self.locator_count() as i32)?;
 
-        // 0x19: 6 × Section locator records (9 bytes each = 54 bytes)
+        // 0x19: Section locator records (9 bytes each)
         // Locator records must be written by section number, independently of
         // the dictionary order that defines the physical section layout.
         let mut locator_records: Vec<_> = self
@@ -272,12 +279,12 @@ impl DwgFileHeaderWriterAC15 {
         Ok(())
     }
 
+    fn locator_count(&self) -> usize {
+        self.records.values().filter(|(record, _)| record.number.is_some()).count()
+    }
+
     fn file_header_size(&self) -> usize {
-        if self.version >= DxfVersion::AC1015 {
-            FILE_HEADER_SIZE_R2000
-        } else {
-            FILE_HEADER_SIZE_R13_R14
-        }
+        FILE_HEADER_BASE_SIZE + LOCATOR_RECORD_SIZE * self.locator_count()
     }
 
     /// Write a single section locator record (9 bytes).

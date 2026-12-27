@@ -510,11 +510,6 @@ impl DwgFileHeaderWriterAC21 {
         name: &str,
         data: &[u8],
     ) -> Result<(), DxfError> {
-        let perf = std::env::var_os("PERF").is_some();
-        let started = web_time::Instant::now();
-        let hash_code = ac21_section_info::hash_code(name)
-            .ok_or_else(|| DxfError::InvalidFormat(format!("Unknown AC21 section: {}", name)))?;
-        let encoding = ac21_section_info::encoding(name).unwrap_or(1);
         // We don't implement XOR obfuscation (encryption=2), so always
         // store encryption=0 in the section map.  ACAD will read the
         // data without attempting to decrypt, which is correct.
@@ -525,6 +520,24 @@ impl DwgFileHeaderWriterAC21 {
             // Splitting it would insert RS parity in the middle of the image.
             max_page_size = max_page_size.max(align32(data.len()) as u64);
         }
+        self.add_section_in_pages(output, name, data, max_page_size, encryption)
+    }
+
+    /// Add a section in pages of `max_page_size`, with `encryption` stated in
+    /// its entry. The data is stored plain whatever that says.
+    pub(crate) fn add_section_in_pages<W: Write + Seek>(
+        &mut self,
+        output: &mut W,
+        name: &str,
+        data: &[u8],
+        max_page_size: u64,
+        encryption: u64,
+    ) -> Result<(), DxfError> {
+        let perf = std::env::var_os("PERF").is_some();
+        let started = web_time::Instant::now();
+        let hash_code = ac21_section_info::hash_code(name)
+            .ok_or_else(|| DxfError::InvalidFormat(format!("Unknown AC21 section: {}", name)))?;
+        let encoding = ac21_section_info::encoding(name).unwrap_or(1);
 
         let mut section = AC21SectionInfo {
             name: name.to_string(),

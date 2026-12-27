@@ -1461,6 +1461,63 @@ pub(crate) struct DwgSourceAuxHeader {
     pub header: DwgAuxHeaderRepeats,
 }
 
+/// A section of a DWG file as the file supplied it, whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DwgStoredSection {
+    /// The section, unpacked.
+    pub bytes: Vec<u8>,
+    /// The mark for encryption of the section's entry, as stated.
+    pub mark: u64,
+    /// Whether the section was decrypted with a password.
+    pub decrypted: bool,
+    /// The size of the section's pages, as its entry states it; 0 in the
+    /// formats before AC1018, which have no pages.
+    pub page_size: usize,
+    /// Up to which byte the file gave pages. What follows is zeros.
+    pub paged_to: usize,
+}
+
+impl DwgStoredSection {
+    /// The mark for the section's plain bytes: the one read, unless that one
+    /// says that they are encrypted.
+    pub(crate) fn plain_mark(&self) -> u64 {
+        const ENCRYPTED: u64 = 1;
+        if self.decrypted || self.mark == ENCRYPTED {
+            0
+        } else {
+            self.mark
+        }
+    }
+}
+
+/// What a DWG file held of one section, with what the document said of the
+/// same things when it was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DwgSourcePart<T> {
+    /// `None` where the file names no such section.
+    pub section: Option<DwgStoredSection>,
+    pub restated: T,
+}
+
+/// The four small sections of a DWG file that a drawing gets back as they
+/// were read. One that the file names but did not supply whole is `None`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DwgSourceParts {
+    /// The exact format of the file.
+    pub version: DxfVersion,
+    /// The code page that texts are stored in before AC1021.
+    pub code_page: String,
+    /// Restates the description and the unit of measurement.
+    pub template: Option<DwgSourcePart<(String, i16)>>,
+    pub file_dependencies: Option<DwgSourcePart<Vec<FileDependency>>>,
+    /// Restates the texts and properties, and the three times.
+    pub summary: Option<DwgSourcePart<(SummaryInfo, [u8; 24])>>,
+    /// Restates the date of the last save, as Julian day and milliseconds.
+    /// Its number moves with the header's next free handle. Both are what the
+    /// file's header stated.
+    pub free_space: Option<DwgSourcePart<((i32, i32), u64)>>,
+}
+
 /// A CAD document containing all drawing data
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1650,6 +1707,13 @@ pub struct CadDocument {
     /// `dwg_aux_header`.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) dwg_source_aux_header: Option<Arc<DwgSourceAuxHeader>>,
+
+    /// The Template, FileDepList, SummaryInfo and ObjFreeSpace sections as
+    /// read, or that the file had none, set by the DWG reader alone. A drawing
+    /// written in the format it was read in keeps each while the document
+    /// says of it what it said then. Not serialized.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) dwg_source_parts: Option<Arc<DwgSourceParts>>,
 
     /// Source associations with an empty source list or missing reverse links.
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -1930,6 +1994,7 @@ impl CadDocument {
             dwg_source_version: None,
             dwg_aux_header: DwgAuxHeaderValues::default(),
             dwg_source_aux_header: None,
+            dwg_source_parts: None,
             source_hatch_links: SeededMap::default(),
             preview: None,
             source_preview: None,

@@ -205,6 +205,7 @@ impl<'a> SemanticInventoryV1<'a> {
             dwg_source_version,
             dwg_aux_header: _,
             dwg_source_aux_header: _,
+            dwg_source_parts: _,
             preview,
             source_preview: _,
             raw_acds_data: _,

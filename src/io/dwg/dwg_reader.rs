@@ -33,7 +33,10 @@ use std::path::Path;
 
 use byteorder::{LittleEndian, ReadBytesExt};
 
-use crate::document::{DwgAuxHeaderValues, DwgSourceAuxHeader, DwgXrefManifest};
+use crate::document::{
+    DwgAuxHeaderRepeats, DwgAuxHeaderValues, DwgSourceAuxHeader, DwgSourcePart, DwgSourceParts,
+    DwgStoredSection, DwgXrefManifest,
+};
 use crate::error::DxfError;
 use crate::io::dwg::checksum::{adler32_checksum, apply_magic_sequence, apply_mask};
 use crate::io::dwg::decompressor_ac18::{decompress_ac18, decompress_ac18_supplied};
@@ -925,13 +928,17 @@ enum SectionCoverage<'a> {
         required: usize,
         supplied: &'a mut Vec<bool>,
     },
+    /// Hold each listed page to the section's entry, as part of what makes a
+    /// page fail. That tells which bytes the file supplied without a list of
+    /// them.
+    Pages,
 }
 
 impl SectionCoverage<'_> {
     fn is_tracked(&self) -> bool {
         match self {
             Self::Prefix(supplied) => !supplied.is_empty(),
-            Self::Whole { .. } => true,
+            Self::Whole { .. } | Self::Pages => true,
         }
     }
 
@@ -947,6 +954,7 @@ impl SectionCoverage<'_> {
                 supplied.resize(*required, false);
                 Ok(supplied)
             }
+            Self::Pages => Ok(&mut []),
         }
     }
 }
@@ -1758,8 +1766,10 @@ pub struct DwgReader<R: Read + Seek> {
     /// read_with_stats diagnostic accumulator as an argument. Keep these
     /// diagnostics on the reader and drain them when assembling ReadStats.
     pending_diagnostics: Vec<ReadDiagnostic>,
-    /// Whether either checked map failed in the current file header. This
-    /// gates section provenance, not ordinary extraction or diagnostics.
+    /// Whether either checked map failed in the current file header, or in
+    /// the formats before AC1018 the head, which lists the sections there, or
+    /// whether that one's checksum was not compared.
+    /// This gates section provenance, not ordinary extraction or diagnostics.
     map_checksum_failed: bool,
     /// Decompressed bytes already charged against DwgReadOptions::max_decompressed_bytes in
     /// the current read.
@@ -2398,7 +2408,7 @@ impl<R: Read + Seek> DwgReader<R> {
         document.remove_default_writer_apps();
 
         // 2. Read Classes (AcDb:Classes)
-        match self.get_section_buffer("AcDb:Classes", &info) {
+        match self.get_paged_section_buffer("AcDb:Classes", &info) {
             Ok(classes_buf) => {
                 match crate::io::dwg::dwg_stream_readers::classes_reader::read_classes_with_encoding(
                     &classes_buf,
@@ -2429,11 +2439,13 @@ impl<R: Read + Seek> DwgReader<R> {
         self.report_progress(30);
 
         // 3. Read Header Variables (AcDb:Header)
-        // What the AuxHeader section is held against. A header whose own page
-        // fails its checksum is still decoded, with a warning: the document
-        // takes the same values, so the section stays as the file has it.
+        // What the AuxHeader and ObjFreeSpace sections are held against. A
+        // header whose own page fails its checksum is still decoded, with a
+        // warning. AuxHeader is then kept as read, but for a date or a next
+        // free handle that the writer stores another value of. ObjFreeSpace is
+        // made anew, since its number would move by the difference.
         let mut header_as_read = None;
-        match self.get_section_buffer("AcDb:Header", &info) {
+        match self.get_paged_section_buffer("AcDb:Header", &info) {
             Ok(header_buf) => {
                 match crate::io::dwg::dwg_stream_readers::header_reader::read_header_with_stored_values(
                     &header_buf,
@@ -2479,7 +2491,9 @@ impl<R: Read + Seek> DwgReader<R> {
 
         // MEASUREMENT is stored in the optional Template section, independently
         // of insertion units. Older files may omit the section entirely.
-        if let Ok(template_buf) = self.get_section_buffer("AcDb:Template", &info) {
+        // One without a page is all zeros, which is what a document says that
+        // has none.
+        if let Ok(template_buf) = self.get_paged_section_buffer("AcDb:Template", &info) {
             let encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(info.code_page);
             match parse_template(&template_buf, dxf_version, encoding) {
                 Ok((description, measurement)) => {
@@ -2497,6 +2511,8 @@ impl<R: Read + Seek> DwgReader<R> {
                 Err(error) => return Err(error),
             }
         }
+        let file_dep_list_mark =
+            Self::find_section(&info, "AcDb:FileDepList").map_or(0, |section| section.encrypted);
         let empty_sparse_dependencies = info.is_ac18_format
             && info.section_descriptors.iter().any(|s| {
                 s.name == "AcDb:FileDepList"
@@ -2551,7 +2567,7 @@ impl<R: Read + Seek> DwgReader<R> {
         let (cached_objects, handle_count, handle_map) = match resumed {
             Some((objects, handle_count, handle_map)) => (Some(objects), handle_count, handle_map),
             None => {
-                let handle_map = match self.get_section_buffer("AcDb:Handles", &info) {
+                let handle_map = match self.get_paged_section_buffer("AcDb:Handles", &info) {
                     Ok(handle_buf) => {
                         handles_section_read = true;
                         match crate::io::dwg::dwg_stream_readers::handle_reader::read_checked_handle_map(
@@ -2612,6 +2628,13 @@ impl<R: Read + Seek> DwgReader<R> {
             }
         };
         self.report_progress(50);
+        // Where the first object record lies in the file. ObjFreeSpace holds
+        // it in the formats before AC1015.
+        let first_record = if dxf_version < crate::types::DxfVersion::AC1015 {
+            handle_map.values().min().map(|&offset| offset + info.objects_base_offset)
+        } else {
+            None
+        };
 
         // 5. Read Objects (AcDb:AcDbObjects) and build document
         let mut objects_section_read = false;
@@ -2625,7 +2648,7 @@ impl<R: Read + Seek> DwgReader<R> {
             let objects_buf = match cached_objects {
                 Some(objects) => Ok(objects),
                 None => self
-                    .get_section_buffer("AcDb:AcDbObjects", &info)
+                    .get_paged_section_buffer("AcDb:AcDbObjects", &info)
                     .map(std::sync::Arc::new),
             };
             match objects_buf {
@@ -2708,7 +2731,7 @@ impl<R: Read + Seek> DwgReader<R> {
         //    Store) section. Extract those blobs and attach them, in document
         //    order, to the modeler-geometry entities that arrived with only a
         //    stub. Files without an AcDs section keep their inline data.
-        let acds_buf = match self.get_section_buffer("AcDb:AcDsPrototype_1b", &info) {
+        let acds_buf = match self.get_paged_section_buffer("AcDb:AcDsPrototype_1b", &info) {
             Ok(acds_buf) => Some(acds_buf),
             Err(error) => {
                 // Many drawings have no AcDs section; one that has it but
@@ -2900,6 +2923,16 @@ impl<R: Read + Seek> DwgReader<R> {
         // edge subentities already reference them; rebuild the ids so the
         // references survive a re-encode to R2010+ formats.
         document.restore_constraint_vertex_ids();
+
+        // Last, so that it takes nothing from what the drawing is read with.
+        let parts = self.read_source_parts(
+            &info,
+            &document,
+            file_dep_list_mark,
+            header_as_read,
+            first_record,
+        );
+        document.dwg_source_parts = Some(std::sync::Arc::new(parts));
 
         if perf {
             diagnostic!(
@@ -3176,6 +3209,7 @@ impl<R: Read + Seek> DwgReader<R> {
             self.stream.seek(SeekFrom::Start(crc_at + 2))?;
             let computed = crate::io::dwg::crc::crc16(crate::io::dwg::crc::CRC16_SEED, &bytes);
             if stored != computed {
+                self.map_checksum_failed = true;
                 let message = format!(
                     "AC15 file header: CRC mismatch (stored {stored:#06X}, computed {computed:#06X})"
                 );
@@ -3188,6 +3222,9 @@ impl<R: Read + Seek> DwgReader<R> {
                     message,
                 );
             }
+        } else {
+            // Not compared, so the head does not establish what it lists.
+            self.map_checksum_failed = true;
         }
 
         // Calculate AcDbObjects position.
@@ -3936,6 +3973,254 @@ impl<R: Read + Seek> DwgReader<R> {
             .map(|(bytes, _)| bytes)
     }
 
+    /// `get_section_buffer` for a section that zeros cannot make: one that has
+    /// a length and no page is an error, and the drawing is read without it.
+    fn get_paged_section_buffer(
+        &mut self,
+        section_name: &str,
+        info: &DwgFileHeaderInfo,
+    ) -> Result<Vec<u8>, DxfError> {
+        if info.is_ac18_format {
+            if let Some(section) = Self::find_section(info, section_name)
+                .filter(|section| section.page_count == 0 && section.compressed_size != 0)
+            {
+                return Err(DxfError::Parse(format!(
+                    "AC18 section '{}' of size {} has 0 page(s)",
+                    section_name, section.compressed_size
+                )));
+            }
+        }
+        self.get_section_buffer(section_name, info)
+    }
+
+    /// Whether the pages of a section are taken as encrypted. The section map
+    /// marks FileDepList 2 ("unknown") where other sections hold 0; without a
+    /// password its pages are plain.
+    fn is_encrypted(&self, section: &DwgSectionInfo) -> bool {
+        section.encrypted != 0
+            && !(section.encrypted == 2
+                && section.name == "AcDb:FileDepList"
+                && self.options.password.is_none()
+                && self.decryption_key.is_none())
+    }
+
+    /// What the file holds of the four small sections that a drawing gets back
+    /// as they were read, with what `document` says of each. `header` is what
+    /// the header of the file stated, and `file_dep_list_mark` what the
+    /// entry of FileDepList did.
+    fn read_source_parts(
+        &mut self,
+        info: &DwgFileHeaderInfo,
+        document: &crate::document::CadDocument,
+        file_dep_list_mark: u64,
+        header: Option<DwgAuxHeaderRepeats>,
+        first_record: Option<i64>,
+    ) -> DwgSourceParts {
+        let version = document.version;
+        let template = self.read_source_section("AcDb:Template", info).map(|section| {
+            let header = &document.header;
+            let restated = (header.template_description.clone(), header.measurement);
+            DwgSourcePart { section, restated }
+        });
+        let file_dependencies =
+            self.read_source_section("AcDb:FileDepList", info).map(|mut section| {
+                if let Some(section) = &mut section {
+                    section.mark = file_dep_list_mark;
+                }
+                DwgSourcePart { section, restated: document.file_dependencies.clone() }
+            });
+        let summary = self.read_source_section("AcDb:SummaryInfo", info).map(|section| {
+            let restated = (document.summary_info.clone(), document.dwg_summary_times);
+            DwgSourcePart { section, restated }
+        });
+        let free_space = self.read_source_section("AcDb:ObjFreeSpace", info).and_then(|section| {
+            let Some(section) = section else {
+                return Some(DwgSourcePart { section: None, restated: ((0, 0), 0) });
+            };
+            // Four bytes of the older formats name the place of the first
+            // object record, or are zero. Any other place cannot be moved.
+            if version < crate::types::DxfVersion::AC1015 {
+                let place = section.bytes.get(16..20)?;
+                let place = u32::from_le_bytes(place.try_into().unwrap());
+                if place != 0 && first_record != Some(i64::from(place)) {
+                    return None;
+                }
+            }
+            // The section's number moves with the next free handle, so that one
+            // must not come from a damaged header. Before AC1018 and in AC1021
+            // the reader compares no checksum over the header's bytes: there
+            // a changed bit of them is not told.
+            let header = header.filter(|_| self.supplies_whole_section("AcDb:Header", info))?;
+            let restated = (header.updated, header.handle_seed);
+            Some(DwgSourcePart { section: Some(section), restated })
+        });
+
+        DwgSourceParts {
+            version,
+            code_page: document.header.code_page.clone(),
+            template,
+            file_dependencies,
+            summary,
+            free_space,
+        }
+    }
+
+    /// A section to be written back as the file stored it: `Some(None)` where
+    /// the file names no such section, and `None` where that is not certain,
+    /// the file did not supply the section whole, or its pages cannot be laid
+    /// out again: one is left out in the middle, or they contradict its entry.
+    fn read_source_section(
+        &mut self,
+        name: &str,
+        info: &DwgFileHeaderInfo,
+    ) -> Option<Option<DwgStoredSection>> {
+        if info.section_locators.contains_key(name) {
+            let (bytes, paged_to) = self.read_whole_section(name, info)?;
+            return Some(Some(DwgStoredSection {
+                bytes,
+                mark: 0,
+                decrypted: false,
+                page_size: 0,
+                paged_to: paged_to?,
+            }));
+        }
+
+        let Some(section) = Self::find_section(info, name) else {
+            // Only a list of sections that is intact tells what the file lacks.
+            return (!self.map_checksum_failed).then_some(None);
+        };
+        let mark = section.encrypted;
+        let decrypted = mark != 0 && self.decryption_key.is_some();
+        let pages = section.pages.len();
+        let pageless = info.is_ac18_format && section.page_count == 0;
+        let page_size = usize::try_from(section.decompressed_size).ok()?;
+        let (bytes, paged_to) = self.read_whole_section(name, info)?;
+        let paged_to = paged_to?;
+        // The section is written in pages of this size up to that byte: they
+        // have to be the pages it came in.
+        if !pageless
+            && (!(1..=MAX_DATA_PAGE_SIZE).contains(&page_size)
+                || paged_to.div_ceil(page_size) != pages)
+        {
+            return None;
+        }
+        Some(Some(DwgStoredSection { bytes, mark, decrypted, page_size, paged_to }))
+    }
+
+    /// Whether the file supplies a section that it names whole: each byte
+    /// comes from a page, or is a zero for which the AC18 container has none.
+    ///
+    /// Such zeros may be the whole section, its end or a page in its middle.
+    /// The answer is no where
+    ///
+    /// - the file does not name the section, or its list of sections fails its
+    ///   checksum. Before AC1018 the head is that list, and one that states a
+    ///   number of locators outside 0 to 6 counts as failed, since the reader
+    ///   does not compare its checksum;
+    /// - the entry states another count of pages than it lists;
+    /// - a listed page fails or is short, or in the AC18 container holds more
+    ///   than the size of the section's pages, also where another page covers
+    ///   what is missing;
+    /// - a listed page begins elsewhere than its entry says, or at or beyond
+    ///   the section's stated end;
+    /// - a page is listed twice, or two pages overlap;
+    /// - what the reading so far has left of the caller's limits does not allow
+    ///   the section to be read once more.
+    ///
+    /// Nothing is reported or kept, and what the reading is charged is given
+    /// back. A checksum that the reader does not compare is not asked: that
+    /// of an encrypted page, and those of the pages of AC1021.
+    pub(crate) fn supplies_whole_section(&mut self, name: &str, info: &DwgFileHeaderInfo) -> bool {
+        let charged = self.decompressed_bytes_used;
+        let whole = self.read_whole_section(name, info).is_some();
+        self.decompressed_bytes_used = charged;
+        whole
+    }
+
+    /// A section that `supplies_whole_section` holds for, with up to which
+    /// byte pages gave it, if none is left out before that byte. Its bytes are
+    /// charged.
+    fn read_whole_section(
+        &mut self,
+        name: &str,
+        info: &DwgFileHeaderInfo,
+    ) -> Option<(Vec<u8>, Option<usize>)> {
+        // What is wrong with a section is reported where the drawing is read
+        // from it.
+        let notifications = std::mem::take(&mut self.notifications);
+        let diagnostics = std::mem::take(&mut self.pending_diagnostics);
+        let whole = self.read_whole_section_reporting(name, info);
+        self.notifications = notifications;
+        self.pending_diagnostics = diagnostics;
+        whole
+    }
+
+    fn read_whole_section_reporting(
+        &mut self,
+        name: &str,
+        info: &DwgFileHeaderInfo,
+    ) -> Option<(Vec<u8>, Option<usize>)> {
+        let (size, paged_to) = if let Some(&(_, size)) = info.section_locators.get(name) {
+            let size = usize::try_from(size).ok()?;
+            (size, Some(size))
+        } else {
+            let section = Self::find_section(info, name)?;
+            (usize::try_from(section.compressed_size).ok()?, self.listed_extent(section, info.is_ac18_format)?)
+        };
+        let (bytes, page_failed) =
+            self.get_section_buffer_tracking(name, info, SectionCoverage::Pages).ok()?;
+        (!page_failed && bytes.len() == size).then_some((bytes, paged_to))
+    }
+
+    /// Up to which byte the entry of a section lists pages, with `Some(None)`
+    /// where it leaves one out before the last. `None` where the list
+    /// contradicts itself: another count of pages is stated, one is listed
+    /// twice, or one begins at or beyond the section's end or within another.
+    fn listed_extent(
+        &mut self,
+        section: &DwgSectionInfo,
+        is_ac18_format: bool,
+    ) -> Option<Option<usize>> {
+        let size = section.compressed_size;
+        let count = section.pages.len();
+        if section.page_count != count as u64 {
+            return None;
+        }
+        // The list is as long as the file says, and charged as the section is.
+        let bytes = count.checked_mul(size_of::<u64>())?;
+        self.charge_decompressed_bytes(bytes, "section page list").ok()?;
+        let mut listed: Vec<u64> = Vec::new();
+        listed.try_reserve_exact(count).ok()?;
+
+        // The page map is asked for the low 32 bits of a page's number.
+        listed.extend(section.pages.iter().map(|page| page.page_number as u32 as u64));
+        listed.sort_unstable();
+        if listed.windows(2).any(|pair| pair[0] == pair[1]) {
+            return None;
+        }
+
+        listed.clear();
+        listed.extend(section.pages.iter().map(|page| page.offset));
+        listed.sort_unstable();
+        if listed.last().is_some_and(|&last| last >= size) {
+            return None;
+        }
+        if !is_ac18_format {
+            // The reading puts these pages one behind the other, and holds
+            // each to its place.
+            return Some(usize::try_from(size).ok());
+        }
+        let (mut end, mut contiguous) = (0, true);
+        for offset in listed {
+            if offset < end {
+                return None;
+            }
+            contiguous &= offset == end;
+            end = offset.checked_add(section.decompressed_size)?;
+        }
+        Some(if contiguous { usize::try_from(end.min(size)).ok() } else { None })
+    }
+
     #[cfg(test)]
     fn read_aux_header(
         &mut self,
@@ -4058,6 +4343,7 @@ impl<R: Read + Seek> DwgReader<R> {
             return Err(DxfError::Parse("DWG section provenance requires intact maps".into()));
         }
         let failsafe = self.options.failsafe;
+        let track_supplied = coverage.is_tracked();
         let max_section = self.options.section_size_limit();
         let perf = std::env::var_os("PERF").is_some();
         let started = web_time::Instant::now();
@@ -4084,7 +4370,7 @@ impl<R: Read + Seek> DwgReader<R> {
                 // what the file holds past the offset can be read.
                 let file_len = self.stream.seek(SeekFrom::End(0))?;
                 let available = file_len.saturating_sub(offset as u64);
-                if !failsafe && supplied.is_empty() && requested_size as u64 > available {
+                if !failsafe && !track_supplied && requested_size as u64 > available {
                     return Err(DxfError::Parse(format!(
                         "Section '{}' size {} runs past the end of the file",
                         section_name, requested_size
@@ -4141,7 +4427,7 @@ impl<R: Read + Seek> DwgReader<R> {
                             ),
                         );
                     }
-                } else if supplied.is_empty() {
+                } else if !track_supplied {
                     self.stream.read_exact(&mut buf)?;
                 } else {
                     let filled = read_supplied_page(&mut self.stream, &mut buf)?;
@@ -4188,7 +4474,8 @@ impl<R: Read + Seek> DwgReader<R> {
                 DxfError::Parse(format!("Section '{}' not found in file", section_name))
             })?;
 
-        if section.encrypted != 0 && self.decryption_key.is_none() {
+        let encrypted = self.is_encrypted(section);
+        if encrypted && self.decryption_key.is_none() {
             self.ensure_decryption_key(info)?;
         }
 
@@ -4247,7 +4534,6 @@ impl<R: Read + Seek> DwgReader<R> {
         // but those are decoded separately in read_page_map_ac21 / read_section_map_ac21.
         let encoding = section.encoding;
         let block_size: usize = 251;
-        let track_supplied = !supplied.is_empty();
 
         enum PagePayload {
             Ready(Vec<u8>),
@@ -4300,7 +4586,7 @@ impl<R: Read + Seek> DwgReader<R> {
                             } else {
                                 self.stream.read_exact(&mut bytes)?;
                             }
-                            if section.encrypted != 0 {
+                            if encrypted {
                                 if let Some(key) = &self.decryption_key {
                                     let mut rc4 = crate::io::dwg::security::Rc4::new(key);
                                     rc4.apply(&mut bytes);
@@ -4378,7 +4664,7 @@ impl<R: Read + Seek> DwgReader<R> {
                 });
             }
 
-            let key_ref = if section.encrypted != 0 {
+            let key_ref = if encrypted {
                 self.decryption_key.as_deref()
             } else {
                 None
@@ -4486,6 +4772,7 @@ impl<R: Read + Seek> DwgReader<R> {
         mut coverage: SectionCoverage<'_>,
     ) -> Result<(Vec<u8>, bool), DxfError> {
         let failsafe = self.options.failsafe;
+        let check_pages = matches!(coverage, SectionCoverage::Pages);
         let max_section = self.options.section_size_limit();
         let section = info
             .section_descriptors
@@ -4495,7 +4782,8 @@ impl<R: Read + Seek> DwgReader<R> {
                 DxfError::Parse(format!("Section '{}' not found in AC18 file", section_name))
             })?;
 
-        if section.encrypted != 0 && self.decryption_key.is_none() {
+        let encrypted = self.is_encrypted(section);
+        if encrypted && self.decryption_key.is_none() {
             self.ensure_decryption_key(info)?;
         }
 
@@ -4533,7 +4821,8 @@ impl<R: Read + Seek> DwgReader<R> {
         let page_capacity = page_count
             .saturating_mul(max_page_size)
             .max(furthest_page_end);
-        if total_size > page_capacity {
+        // A section that states no page at all is stored as zeros.
+        if total_size > page_capacity && section.page_count != 0 {
             // Some AC1032 writers include a small amount of section padding in the
             // declared size, beyond the sum of the parsed page capacities. Keep the
             // bounded allocation and zero-filled tail, while rejecting a declaration
@@ -4629,7 +4918,7 @@ impl<R: Read + Seek> DwgReader<R> {
                     zeroed[0x18..0x1C].fill(0);
                     let computed_header = adler32_checksum(stored_data, &zeroed);
                     let checksums = [stored_header, computed_header, stored_data, computed_data];
-                    if section.encrypted != 0 {
+                    if encrypted {
                         if let Some(key) = &self.decryption_key {
                             let mut rc4 = crate::io::dwg::security::Rc4::new(key);
                             rc4.apply(&mut compressed);
@@ -4649,7 +4938,7 @@ impl<R: Read + Seek> DwgReader<R> {
                     Ok((offset, data, checksums, supplied_input)) => {
                         // An encrypted page's checksums are not checked: what
                         // they cover is not settled for that layout.
-                        if section.encrypted == 0 {
+                        if !encrypted {
                             let at = info
                                 .page_records
                                 .get(&page_number)
@@ -4658,10 +4947,11 @@ impl<R: Read + Seek> DwgReader<R> {
                             self.check_page_checksum(&name, at, checksums[0], checksums[1]);
                             self.check_page_checksum(&name, at, checksums[2], checksums[3]);
                         }
-                        let checksums_match = section.encrypted != 0
+                        let checksums_match = encrypted
                             || (checksums[0] == checksums[1] && checksums[2] == checksums[3]);
-                        incomplete_page |= !checksums_match;
-                        let backed = offset < supplied.len() && checksums_match;
+                        incomplete_page |=
+                            !checksums_match || (check_pages && offset as u64 != page.offset);
+                        let backed = (check_pages || offset < supplied.len()) && checksums_match;
                         let supplied_input = backed.then_some(supplied_input.min(data.len()));
                         prepared.push((offset, data, supplied_input));
                     }
@@ -4692,9 +4982,11 @@ impl<R: Read + Seek> DwgReader<R> {
                 }
             }
 
+            // One byte more tells a page that holds more than its size.
+            let unpack_to = max_page_size + usize::from(check_pages);
             let decoded = map_ordered(prepared, |(dst_start, compressed, supplied_input)| {
                 let (decompressed, backed) = match (is_compressed, supplied_input) {
-                    (true, Some(limit)) => decompress_ac18_supplied(&compressed, max_page_size, limit),
+                    (true, Some(limit)) => decompress_ac18_supplied(&compressed, unpack_to, limit),
                     (true, None) => (decompress_ac18(&compressed, max_page_size), 0),
                     (false, limit) => (compressed, limit.unwrap_or(0)),
                 };
@@ -4702,6 +4994,10 @@ impl<R: Read + Seek> DwgReader<R> {
             });
 
             for (dst_start, decompressed, backed) in decoded {
+                if check_pages {
+                    let expected = max_page_size.min(total_size.saturating_sub(dst_start));
+                    incomplete_page |= backed < expected || decompressed.len() > max_page_size;
+                }
                 if dst_start < total_size {
                     let copy_len = decompressed.len().min(total_size - dst_start);
                     result[dst_start..dst_start + copy_len]
@@ -5767,6 +6063,336 @@ pub(crate) fn recover_mtext_bg_roundtrip(document: &mut crate::document::CadDocu
             m.background_scale = scale;
             m.background_color = color;
             m.background_transparency = transp;
+        }
+    }
+}
+
+#[cfg(test)]
+mod whole_section_tests {
+    use super::*;
+    use crate::io::dwg::file_headers::{
+        section_names::{FILE_DEP_LIST, HEADER, TEMPLATE},
+        DwgFileHeaderWriterAC15, DwgFileHeaderWriterAC18, DwgFileHeaderWriterAC21,
+    };
+    use crate::types::DxfVersion::{AC1015, AC1021, AC1024};
+
+    type Reader = DwgReader<Cursor<Vec<u8>>>;
+
+    /// Four pages of 32 bytes, of which the last holds eight.
+    const LEN: usize = 104;
+
+    fn data(zeros: std::ops::Range<usize>) -> Vec<u8> {
+        (0..LEN).map(|at| if zeros.contains(&at) { 0 } else { at as u8 + 1 }).collect()
+    }
+
+    fn open(file: &[u8], failsafe: bool) -> (Reader, DwgFileHeaderInfo) {
+        let mut options = DwgReadOptions::default();
+        options.failsafe = failsafe;
+        let mut reader = DwgReader::from_stream_with_options(Cursor::new(file.to_vec()), options);
+        let info = reader.read_file_header().unwrap();
+        (reader, info)
+    }
+
+    fn ac18(bytes: &[u8], compressed: bool, paged_to: usize) -> Vec<u8> {
+        let mut out = Cursor::new(Vec::new());
+        let mut writer = DwgFileHeaderWriterAC18::new(AC1024, 0, &mut out).unwrap();
+        writer
+            .add_section_paged_to(&mut out, TEMPLATE, bytes, compressed, 32, paged_to, 0)
+            .unwrap();
+        writer.write_file(&mut out).unwrap();
+        out.into_inner()
+    }
+
+    /// The answer in both modes, for the section map as `edit` leaves it.
+    fn answer(file: &[u8], name: &str, edit: impl Fn(&mut DwgSectionInfo)) -> bool {
+        let [strict, failsafe] = [false, true].map(|failsafe| {
+            let (mut reader, mut info) = open(file, failsafe);
+            if let Some(section) = info.section_descriptors.iter_mut().find(|s| s.name == name) {
+                edit(section);
+            }
+            let before = format!("{:?}", info.section_descriptors);
+            let state = |reader: &Reader| {
+                (
+                    reader.notifications.len(),
+                    reader.pending_diagnostics.len(),
+                    reader.decompressed_bytes_used,
+                )
+            };
+            let reader_before = state(&reader);
+            let whole = reader.supplies_whole_section(name, &info);
+            assert_eq!(format!("{:?}", info.section_descriptors), before, "the map stays");
+            assert_eq!(state(&reader), reader_before, "nothing is reported or charged");
+            whole
+        });
+        assert_eq!(strict, failsafe);
+        strict
+    }
+
+    fn leave_out(section: &mut DwgSectionInfo, page: usize) {
+        section.pages.remove(page);
+        section.page_count -= 1;
+    }
+
+    fn entry<'a>(info: &'a mut DwgFileHeaderInfo, name: &str) -> &'a mut DwgSectionInfo {
+        info.section_descriptors.iter_mut().find(|section| section.name == name).unwrap()
+    }
+
+    #[test]
+    fn zeros_that_the_ac18_container_leaves_out_are_supplied() {
+        for compressed in [false, true] {
+            let same = |_: &mut DwgSectionInfo| {};
+            assert!(answer(&ac18(&data(0..0), compressed, LEN), TEMPLATE, same), "every page");
+            assert!(answer(&ac18(&[0; LEN], compressed, 0), TEMPLATE, same), "no page");
+            assert!(answer(&ac18(&data(64..LEN), compressed, 64), TEMPLATE, same), "no end");
+            let middle = ac18(&data(32..64), compressed, LEN);
+            assert!(answer(&middle, TEMPLATE, |section| leave_out(section, 1)), "no middle");
+            // Which leaves the bytes as they are.
+            let (mut reader, mut info) = open(&middle, false);
+            leave_out(&mut info.section_descriptors[0], 1);
+            let whole = reader.read_whole_section(TEMPLATE, &info).unwrap();
+            assert_eq!(whole, (data(32..64), None));
+        }
+    }
+
+    #[test]
+    fn a_listed_page_that_fails_or_is_cut_is_not_supplied() {
+        for compressed in [false, true] {
+            let end = ac18(&data(64..LEN), compressed, 64);
+            let middle = ac18(&data(32..64), compressed, LEN);
+            let same = |_: &mut DwgSectionInfo| {};
+            let gap = |section: &mut DwgSectionInfo| leave_out(section, 1);
+            let layouts: [(&Vec<u8>, &dyn Fn(&mut DwgSectionInfo)); 2] =
+                [(&end, &same), (&middle, &gap)];
+            for (file, edit) in layouts {
+                let missing = |section: &mut DwgSectionInfo| {
+                    edit(section);
+                    section.pages[1].page_number = 0x7fff;
+                };
+                assert!(!answer(file, TEMPLATE, missing), "a page that is not in the file");
+                let cut = |section: &mut DwgSectionInfo| {
+                    edit(section);
+                    section.decompressed_size = 31;
+                };
+                assert!(!answer(file, TEMPLATE, cut), "pages that hold more than their size");
+                let short = |section: &mut DwgSectionInfo| {
+                    edit(section);
+                    section.decompressed_size = 33;
+                };
+                assert!(!answer(file, TEMPLATE, short), "pages that hold less than their size");
+                let moved = |section: &mut DwgSectionInfo| {
+                    edit(section);
+                    section.pages[1].offset += 1;
+                };
+                assert!(!answer(file, TEMPLATE, moved), "a page that is not where it is listed");
+
+                let info = open(file, false).1;
+                let page = info.section_descriptors[0].pages.last().unwrap().page_number;
+                let mut damaged = file.clone();
+                damaged[info.page_records[&(page as i32)].0 as usize + 33] ^= 1;
+                assert!(!answer(&damaged, TEMPLATE, edit), "a page with a wrong checksum");
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_of_sections_with_a_wrong_checksum_supplies_none() {
+        for (bytes, paged_to) in [(data(0..0), LEN), (data(64..LEN), 64), (vec![0; LEN], 0)] {
+            let file = ac18(&bytes, false, paged_to);
+            for kind in [0x4163_003b_u32, 0x4163_0e3b] {
+                let at = file.windows(4).position(|bytes| bytes == kind.to_le_bytes()).unwrap();
+                let mut damaged = file.clone();
+                damaged[at + 16] ^= 1;
+                assert!(!answer(&damaged, TEMPLATE, |_| {}), "map {kind:#x}");
+            }
+        }
+
+        let mut writer = DwgFileHeaderWriterAC15::new(AC1015);
+        writer.add_section(HEADER, data(0..0));
+        writer.add_section(TEMPLATE, data(0..0));
+        let mut out = Cursor::new(Vec::new());
+        writer.write_file(&mut out).unwrap();
+        let mut file = out.into_inner();
+        assert!(answer(&file, TEMPLATE, |_| {}));
+        file[0x19 + 6 * 9] ^= 1;
+        assert!(!answer(&file, TEMPLATE, |_| {}), "the head of the older containers");
+    }
+
+    #[test]
+    fn ac1021_supplies_a_section_by_its_pages_alone() {
+        let mut out = Cursor::new(Vec::new());
+        let mut writer = DwgFileHeaderWriterAC21::new(AC1021, &mut out).unwrap();
+        writer.add_section_in_pages(&mut out, FILE_DEP_LIST, &data(32..64), 32, 0).unwrap();
+        writer.write_file(&mut out).unwrap();
+        let file = out.into_inner();
+        assert!(answer(&file, FILE_DEP_LIST, |_| {}));
+        // Its reading puts the pages one behind the other.
+        assert!(!answer(&file, FILE_DEP_LIST, |section| leave_out(section, 1)), "no middle");
+        assert!(!answer(&file, FILE_DEP_LIST, |section| leave_out(section, 3)), "no end");
+        // As it does with one that is listed twice, or that begins beyond.
+        assert!(!answer(&file, FILE_DEP_LIST, |section| {
+            section.pages[1].page_number = section.pages[0].page_number;
+        }));
+        assert!(
+            !answer(&file, FILE_DEP_LIST, |section| {
+                section.pages[1].page_number = section.pages[0].page_number + (1 << 32);
+            }),
+            "two numbers of one page"
+        );
+        assert!(!answer(&file, FILE_DEP_LIST, |section| section.compressed_size = 96), "beyond");
+        for count in [3, 5] {
+            assert!(!answer(&file, FILE_DEP_LIST, |section| section.page_count = count), "{count}");
+        }
+        assert!(!answer(&file, TEMPLATE, |_| {}), "not named");
+    }
+
+    /// Every page has right checksums, and every byte of the section comes from
+    /// one, although the first is not what its entry says.
+    #[test]
+    fn a_page_cut_to_the_size_of_its_entry_supplies_no_section() {
+        for compressed in [false, true] {
+            // Another section with one page, longer than the first page of
+            // the template.
+            for long in [41, 64] {
+                let mut out = Cursor::new(Vec::new());
+                let mut writer = DwgFileHeaderWriterAC18::new(AC1024, 0, &mut out).unwrap();
+                let bytes = data(0..0);
+                writer
+                    .add_section_paged_to(&mut out, TEMPLATE, &bytes, compressed, 32, LEN, 0)
+                    .unwrap();
+                let long_page = &bytes[..long];
+                writer
+                    .add_section_paged_to(&mut out, HEADER, long_page, compressed, long, long, 0)
+                    .unwrap();
+                writer.write_file(&mut out).unwrap();
+                let file = out.into_inner();
+                let page = entry(&mut open(&file, false).1, HEADER).pages[0].page_number;
+                let cut = |section: &mut DwgSectionInfo| section.pages[0].page_number = page;
+                assert!(!answer(&file, TEMPLATE, cut), "a page of {long} bytes cut to 32");
+                // The same page where nothing covers what is cut off.
+                let alone = |section: &mut DwgSectionInfo| {
+                    cut(section);
+                    section.pages.truncate(1);
+                    section.page_count = 1;
+                    section.compressed_size = 32;
+                };
+                assert!(!answer(&file, TEMPLATE, alone), "a page of {long} bytes alone");
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_that_begins_at_the_sections_end_supplies_no_section() {
+        for compressed in [false, true] {
+            let file = ac18(&data(0..0), compressed, LEN);
+            let beyond = |section: &mut DwgSectionInfo| {
+                leave_out(section, 3);
+                leave_out(section, 1);
+                section.compressed_size = 64;
+            };
+            assert!(!answer(&file, TEMPLATE, beyond));
+        }
+    }
+
+    #[test]
+    fn a_page_listed_twice_supplies_no_section() {
+        for compressed in [false, true] {
+            let file = ac18(&data(0..0), compressed, LEN);
+            let twice = |section: &mut DwgSectionInfo| {
+                section.pages.truncate(2);
+                section.pages[1] = section.pages[0].clone();
+                section.page_count = 2;
+                section.compressed_size = 64;
+            };
+            assert!(!answer(&file, TEMPLATE, twice));
+        }
+    }
+
+    #[test]
+    fn a_page_listed_at_another_place_supplies_no_section() {
+        for compressed in [false, true] {
+            let file = ac18(&data(0..0), compressed, LEN);
+            let elsewhere = |section: &mut DwgSectionInfo| {
+                section.pages.truncate(1);
+                section.pages[0].offset = 1;
+                section.page_count = 1;
+                section.compressed_size = 32;
+            };
+            assert!(!answer(&file, TEMPLATE, elsewhere));
+        }
+    }
+
+    #[test]
+    fn another_count_of_pages_than_is_listed_supplies_no_section() {
+        for compressed in [false, true] {
+            let file = ac18(&data(0..0), compressed, LEN);
+            for count in [0, 3, 5, u64::MAX] {
+                let stated = |section: &mut DwgSectionInfo| section.page_count = count;
+                assert!(!answer(&file, TEMPLATE, stated), "{count} pages stated for four");
+            }
+            let empty = |section: &mut DwgSectionInfo| {
+                section.pages.clear();
+                section.page_count = u64::MAX;
+                section.compressed_size = 0;
+            };
+            assert!(!answer(&file, TEMPLATE, empty), "a count below zero beside no length");
+        }
+    }
+
+    /// Both pages whole, uncut and where they are listed: the second lies
+    /// within the first.
+    #[test]
+    fn overlapping_pages_supply_no_section() {
+        let mut out = Cursor::new(Vec::new());
+        let mut writer = DwgFileHeaderWriterAC18::new(AC1024, 0, &mut out).unwrap();
+        let bytes = data(0..0);
+        writer.add_section_paged_to(&mut out, TEMPLATE, &bytes[..64], false, 64, 64, 0).unwrap();
+        writer.add_section_paged_to(&mut out, HEADER, &bytes[..64], false, 32, 64, 0).unwrap();
+        writer.write_file(&mut out).unwrap();
+        let file = out.into_inner();
+        assert!(answer(&file, TEMPLATE, |_| {}));
+        let within = entry(&mut open(&file, false).1, HEADER).pages[1].clone();
+        assert_eq!(within.offset, 32);
+        let overlap = |section: &mut DwgSectionInfo| {
+            section.pages.push(within.clone());
+            section.page_count = 2;
+        };
+        assert!(!answer(&file, TEMPLATE, overlap));
+    }
+
+    #[test]
+    fn the_answer_stays_within_the_limit_on_the_whole_read_and_is_not_charged() {
+        let file = ac18(&data(64..LEN), false, 64);
+        // The section, and eight bytes for each of its two listed pages.
+        let needed = LEN + 2 * 8;
+        // What the reading of the drawing used before, and what it left.
+        const USED: usize = 1000;
+        for (left, whole) in [(0, false), (needed - 1, false), (needed, true)] {
+            let (mut reader, info) = open(&file, false);
+            reader.options.max_decompressed_bytes = Some(USED + left);
+            reader.decompressed_bytes_used = USED;
+            assert_eq!(reader.supplies_whole_section(TEMPLATE, &info), whole, "{left} bytes left");
+            assert_eq!(reader.decompressed_bytes_used, USED, "{left} bytes left: charged");
+        }
+    }
+
+    /// A locator may state any length: what the file does not hold is not
+    /// allocated.
+    #[test]
+    fn a_locator_that_runs_past_the_file_supplies_no_section() {
+        let mut writer = DwgFileHeaderWriterAC15::new(AC1015);
+        writer.add_section(TEMPLATE, data(0..0));
+        let mut out = Cursor::new(Vec::new());
+        writer.write_file(&mut out).unwrap();
+        let file = out.into_inner();
+        for failsafe in [false, true] {
+            let (mut reader, mut info) = open(&file, failsafe);
+            let (offset, size) = info.section_locators[TEMPLATE];
+            // Only what lies in the file is charged, before the answer is no.
+            reader.options.max_decompressed_bytes = Some(file.len());
+            for size in [size + file.len() as i64, i64::from(i32::MAX)] {
+                info.section_locators.insert(TEMPLATE.into(), (offset, size));
+                assert!(!reader.supplies_whole_section(TEMPLATE, &info));
+            }
         }
     }
 }

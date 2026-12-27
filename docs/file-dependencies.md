@@ -15,9 +15,14 @@ The all-zero eight-byte AC18 dependency list can be stored as a sparse section
 with no pages and is recognized as an empty list. Malformed present records
 fail strict reading; failsafe reading records a decode diagnostic.
 
-The DWG writer emits the list in AC1018 and newer. Older DWG versions have
-no FileDepList section, so a drawing saved to one is written without it. DXF has no
-new private dependency-list extension in this contribution. The current
+The DWG writer emits the list in AC1018 and newer, except in a drawing saved
+in the version it was read in. There the list is written back as the file
+stored it if the file supplied it whole, the writer can lay it out as it was
+stored, which it cannot where a page of zeros is left out before the last one,
+the records are unchanged and, before AC1021, so is the drawing's code page. A
+file that had none gets one only for a record added to it. Older DWG versions
+have no FileDepList section, so a drawing saved to one is written without it.
+DXF has no new private dependency-list extension in this contribution. The current
 semantic inventory V1 does not enumerate the physical dependency list;
 regression tests compare these typed records separately.
 

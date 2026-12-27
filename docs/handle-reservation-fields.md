@@ -142,6 +142,21 @@ out handles, repeated from the header. The meaning of some of its bytes is not
 known; they are not searched for handles. Only a section of exactly the known
 length is kept.
 
+`CadDocument.dwg_source_parts` keeps four small sections of a DWG file as they
+were read, and does not refuse a document. By their layouts none of the four
+names an object:
+
+- `template` (`AcDb:Template`): a description and the unit of measurement.
+- `file_dependencies` (`AcDb:FileDepList`): names, paths and identifiers of
+  files, with their dates, sizes and reference counts.
+- `summary` (`AcDb:SummaryInfo`): texts, custom properties and three times.
+- `free_space` (`AcDb:ObjFreeSpace`): a date, numbers and, before AC1015, a
+  place in the file. With it the document keeps the next free handle that the
+  file's header stated, which is a number for giving out handles.
+
+What a section holds beyond its known layout is kept as read and is not
+searched for handles.
+
 Upstream model audit: signed AttributeDefinition/AttributeEntity.thickness is scalar; Map Object Data remains outside scope through the ClassObject refusal. Seeded private maps retain their complete key/value traversal.
 
 Valid typed multiline ATTDEF/ATTRIB carriers are inspectable when the multiline

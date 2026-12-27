@@ -2573,3 +2573,1909 @@ fn control_ac1021_failed_template_page_is_rebuilt_after_recovery() {
     assert_eq!(doc.header.measurement, 0);
     equal(&written_part(&doc, TEMPLATE), &[0; 4], "failed template is rebuilt, not carried with its padded length");
 }
+
+/// What a file supplies of the four parts, and what becomes of each.
+mod supplied {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use acadrust::io::dwg::checksum::{adler32_checksum, apply_magic_sequence, apply_mask};
+    use acadrust::io::dwg::crc::{
+        crc16, crc32, dwg_ac21_header_crc64, dwg_ac21_mirrored_crc64, dwg_ac21_normal_crc64,
+        CRC16_SEED,
+    };
+    use acadrust::io::dwg::decompressor_ac21::decompress_copy_n_reordered;
+    use acadrust::io::dwg::dwg_reader::{DwgPageCrcInfo, DwgSectionInfo};
+    use acadrust::io::dwg::reed_solomon::{
+        reed_solomon_decode, reed_solomon_encode, reed_solomon_encode_compact,
+        RS_DATA_PRIM_POLY, RS_SYSTEM_PRIM_POLY,
+    };
+    use acadrust::io::dwg::DwgReadOptions;
+
+    const HEADER: &str = "AcDb:Header";
+    /// Added to the offset of a page of an AC1021 file.
+    const AC21_DATA_START: usize = 0x480;
+    const NUMBER: u32 = 0x1_0023;
+    const FAR: u64 = 1 << 30;
+    const FIRST_PAGE_ID: i64 = 0x7100;
+    const MISSING_ID: i64 = 0x7fff;
+
+    fn read_as(file: &[u8], recovery: bool) -> acadrust::Result<CadDocument> {
+        let mut options = DwgReadOptions::default();
+        options.failsafe = recovery;
+        DwgReader::from_stream_with_options(Cursor::new(file), options).read()
+    }
+
+    fn entry_of(file: &[u8], version: DxfVersion, part: &str) -> Option<DwgSectionInfo> {
+        Container::open(file, version).info.section_descriptors.into_iter().find(|e| e.name == part)
+    }
+
+    // ── Laying a part into a file ───────────────────────────────────────────
+
+    /// A page of a part, as it lies in the file but for the mask of its header.
+    #[derive(Clone)]
+    struct RawPage {
+        id: i64,
+        bytes: Vec<u8>,
+        /// The length that the page map states.
+        record: i64,
+    }
+
+    /// The entry of a part in the section map, and its pages.
+    #[derive(Clone)]
+    struct Laid {
+        entry: DwgSectionInfo,
+        pages: Vec<RawPage>,
+        /// Added to where the page map says that the first page begins.
+        shift: i64,
+    }
+
+    fn put(out: &mut Vec<u8>, words: &[i32]) {
+        for word in words {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    fn put_long(out: &mut Vec<u8>, words: &[u64]) {
+        for word in words {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    fn ac18_map_page(kind: u32, data: &[u8]) -> Vec<u8> {
+        let mut page = Vec::new();
+        let len = data.len() as i32;
+        put(&mut page, &[kind as i32, len, len, 1, 0]); // 1: not compressed
+        let checksum = adler32_checksum(adler32_checksum(0, &page), data);
+        set32(&mut page, 16, checksum);
+        page.extend_from_slice(data);
+        page
+    }
+
+    /// Puts pages at the end of a file, between a section map with `laid` for
+    /// the part of its name and a page map. Nothing in the file moves. Gives
+    /// the file and where the first page lies.
+    fn lay(base: &[u8], version: DxfVersion, laid: &Laid) -> (Vec<u8>, usize) {
+        let info = Container::open(base, version).info;
+        let ac21 = version == AC1021;
+        let start = if ac21 { AC21_DATA_START } else { 0x100 };
+        let mut entries = info.section_descriptors.clone();
+        *entries.iter_mut().find(|e| e.name == laid.entry.name).unwrap() = laid.entry.clone();
+        let section_map = if ac21 { ac21_section_map(&entries) } else { ac18_section_map(&entries) };
+
+        // The pages of the file, with what no page covers between them.
+        let mut old: Vec<_> = info.page_records.iter()
+            .map(|(&id, &(offset, size))| (offset, size, i64::from(id))).collect();
+        old.sort_unstable();
+        let mut records = Vec::new();
+        let mut end = if ac21 { 0 } else { 0x100 };
+        // AC1021 drops the sign of a gap's number, so it is no page's.
+        let mut gap_id = -0x6000;
+        let mut gap = |records: &mut Vec<(i64, i64)>, size: i64| {
+            if size != 0 {
+                records.push((gap_id, size));
+                gap_id -= 1;
+            }
+        };
+        for (offset, size, id) in old {
+            gap(&mut records, offset - end);
+            records.push((id, size));
+            end = offset + size;
+        }
+        let mut file = base.to_vec();
+        file.resize(file.len().next_multiple_of(32), 0xa5);
+        let at = |file: &[u8]| (file.len() - if ac21 { start } else { 0 }) as i64;
+
+        const SECTION_MAP_ID: i64 = 0x7001;
+        const PAGE_MAP_ID: i64 = 0x7002;
+        gap(&mut records, at(&file) - end);
+        records.push((SECTION_MAP_ID, section_map.len() as i64));
+        file.extend_from_slice(&section_map);
+        gap(&mut records, 32 + laid.shift);
+        file.extend_from_slice(&[0xa5; 32]);
+        let first = file.len();
+        for page in &laid.pages {
+            let place = file.len();
+            if page.id != MISSING_ID { records.push((page.id, page.record)); }
+            file.extend_from_slice(&page.bytes);
+            if !ac21 { apply_mask(&mut file[place..place + 32], place as u64); }
+        }
+
+        let page_map_at = file.len();
+        if ac21 {
+            let map: Vec<u8> = records.iter()
+                .flat_map(|&(id, size)| [size.to_le_bytes(), id.to_le_bytes()].concat()).collect();
+            file.extend(ac21_map_page(&map));
+            let raw = ac21_section_map_bytes(&entries);
+            let mut metadata = info.ac21_metadata.unwrap();
+            let seed = metadata.crc_seed;
+            let crc = |bytes: &[u8]| dwg_ac21_mirrored_crc64(seed, bytes.len() as u32, bytes);
+            metadata.pages_map_id = PAGE_MAP_ID as u64;
+            metadata.map2_id = PAGE_MAP_ID as u64;
+            metadata.pages_map_offset = (page_map_at - start) as u64;
+            metadata.map2_offset = metadata.pages_map_offset;
+            metadata.pages_map_correction_factor = 1;
+            metadata.pages_map_size_compressed = map.len() as u64;
+            metadata.pages_map_size_uncompressed = map.len() as u64;
+            metadata.pages_map_crc_compressed = crc(&map);
+            metadata.pages_map_crc_uncompressed = crc(&map);
+            metadata.sections_map_id = SECTION_MAP_ID as u64;
+            metadata.sections_map2_id = SECTION_MAP_ID as u64;
+            metadata.sections_map_correction_factor = 1;
+            metadata.sections_map_size_compressed = raw.len() as u64;
+            metadata.sections_map_size_uncompressed = raw.len() as u64;
+            metadata.sections_map_crc_compressed = crc(&raw);
+            metadata.sections_map_crc_uncompressed = crc(&raw);
+            metadata.header_crc64 = dwg_ac21_header_crc64(&metadata.to_bytes());
+            let metadata = metadata.to_bytes();
+            let mut header = [0; 3 * 239];
+            reed_solomon_decode(&file[0x80..], &mut header, 3, 239);
+            let checksum = dwg_ac21_normal_crc64(0, metadata.len() as u32, &metadata);
+            header[16..24].copy_from_slice(&checksum.to_le_bytes());
+            header[24..28].copy_from_slice(&(-(metadata.len() as i32)).to_le_bytes());
+            header[32..32 + metadata.len()].copy_from_slice(&metadata);
+            reed_solomon_encode(&header, &mut file[0x80..0x80 + 3 * 255], 3, 239, RS_SYSTEM_PRIM_POLY);
+        } else {
+            let mut map = Vec::new();
+            for (id, size) in records { put(&mut map, &[id as i32, size as i32]); }
+            file.extend(ac18_map_page(AC18_PAGE_MAP, &map));
+            let mut inner: [u8; 0x6c] = file[0x80..0xec].try_into().unwrap();
+            apply_magic_sequence(&mut inner);
+            inner[0x54..0x5c].copy_from_slice(&(page_map_at as u64 - 0x100).to_le_bytes());
+            set32(&mut inner, 0x5c, SECTION_MAP_ID as u32);
+            set32(&mut inner, 0x68, 0);
+            let checksum = crc32(&inner);
+            set32(&mut inner, 0x68, checksum);
+            apply_magic_sequence(&mut inner);
+            file[0x80..0xec].copy_from_slice(&inner);
+        }
+        (file, first)
+    }
+
+    fn ac18_section_map(entries: &[DwgSectionInfo]) -> Vec<u8> {
+        let mut map = Vec::new();
+        let count = entries.len() as i32;
+        put(&mut map, &[count, 2, 0x7400, 0, count]);
+        for (id, entry) in entries.iter().enumerate() {
+            put_long(&mut map, &[entry.compressed_size]);
+            put(&mut map, &[
+                entry.page_count as i32, entry.decompressed_size as i32, 1,
+                entry.encoding as i32, id as i32 + 1, entry.encrypted as i32,
+            ]);
+            let mut name = [0; 64];
+            name[..entry.name.len()].copy_from_slice(entry.name.as_bytes());
+            map.extend_from_slice(&name);
+            for page in &entry.pages {
+                put(&mut map, &[page.page_number as i32, page.compressed_size as i32]);
+                put_long(&mut map, &[page.offset]);
+            }
+        }
+        ac18_map_page(AC18_SECTION_MAP, &map)
+    }
+
+    fn ac21_section_map_bytes(entries: &[DwgSectionInfo]) -> Vec<u8> {
+        let mut map = Vec::new();
+        for entry in entries {
+            let name: Vec<u8> =
+                entry.name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+            put_long(&mut map, &[
+                entry.compressed_size, entry.decompressed_size, entry.encrypted, entry.hash_code,
+                name.len() as u64, 0, entry.encoding, entry.page_count,
+            ]);
+            map.extend_from_slice(&name);
+            for page in &entry.pages {
+                put_long(&mut map, &[
+                    page.offset, page.size as u64, page.page_number as u64,
+                    page.decompressed_size, page.compressed_size, page.checksum, page.crc,
+                ]);
+            }
+        }
+        map
+    }
+
+    fn ac21_section_map(entries: &[DwgSectionInfo]) -> Vec<u8> {
+        ac21_map_page(&ac21_section_map_bytes(entries))
+    }
+
+    /// A map of AC1021 that is stored without compression.
+    fn ac21_map_page(map: &[u8]) -> Vec<u8> {
+        let factor = map.len().next_multiple_of(8).div_ceil(239);
+        let mut data = map.to_vec();
+        data.resize(factor * 239, 0);
+        let mut page = vec![0; factor * 255];
+        reed_solomon_encode(&data, &mut page, factor, 239, RS_SYSTEM_PRIM_POLY);
+        page
+    }
+
+    /// A page with right checksums, whose own header says that it begins at
+    /// `offset` of the part.
+    fn ac18_page(payload: &[u8], offset: u64) -> Vec<u8> {
+        let mut page = Vec::new();
+        put(&mut page, &[0x4163_043b, 0, payload.len() as i32, payload.len() as i32 + 32]);
+        put_long(&mut page, &[offset]);
+        let data = adler32_checksum(0, payload);
+        put(&mut page, &[0, data as i32]);
+        let checksum = adler32_checksum(data, &page);
+        set32(&mut page, 24, checksum);
+        page.extend_from_slice(payload);
+        page
+    }
+
+    /// Packed data of an AC18 page: one run of literals, without its end.
+    fn ac18_run(data: &[u8]) -> Vec<u8> {
+        assert!((4..=273).contains(&data.len()));
+        if data.len() <= 18 {
+            [&[(data.len() - 3) as u8], data].concat()
+        } else {
+            [&[0, (data.len() - 18) as u8], data].concat()
+        }
+    }
+
+    /// The instruction before the literals of `ac18_run`.
+    fn run_of(data: &[u8]) -> Vec<u8> {
+        let mut run = ac18_run(data);
+        run.truncate(run.len() - data.len());
+        run
+    }
+
+    fn ac18_literal(data: &[u8]) -> Vec<u8> { [&ac18_run(data)[..], &[0x11, 0, 0]].concat() }
+
+    /// Packed data of an AC1021 page: one run of literals.
+    fn ac21_literal(data: &[u8]) -> Vec<u8> {
+        assert!((23..=278).contains(&data.len()));
+        let mut payload = vec![0x0f, (data.len() - 23) as u8];
+        let mut chunks = data.chunks_exact(32);
+        for chunk in &mut chunks {
+            for lane in chunk.chunks_exact(8).rev() { payload.extend_from_slice(lane); }
+        }
+        let tail = chunks.remainder();
+        let places: [u8; 32] = std::array::from_fn(|index| index as u8);
+        let mut order = [0; 32];
+        decompress_copy_n_reordered(&places, 0, &mut order, 0, tail.len());
+        let start = payload.len();
+        payload.resize(start + tail.len(), 0);
+        for (&place, &byte) in order.iter().zip(tail) { payload[start + usize::from(place)] = byte; }
+        payload
+    }
+
+    /// `bytes` as the part `name`, in pages of `page_size` up to `paged_to`.
+    fn laid(base: &[u8], version: DxfVersion, name: &str, bytes: &[u8], page_size: usize, paged_to: usize) -> Laid {
+        lay_out(base, version, name, bytes, page_size, paged_to, true)
+    }
+
+    /// The same, with every page stored as it is where `pack` does not hold.
+    fn lay_out(
+        base: &[u8], version: DxfVersion, name: &str, bytes: &[u8], page_size: usize, paged_to: usize, pack: bool,
+    ) -> Laid {
+        let mut entry = entry_of(base, version, name).unwrap();
+        let ac21 = version == AC1021;
+        if !pack { entry.encoding = 1; }
+        let packed = entry.encoding != 1;
+        entry.compressed_size = bytes.len() as u64;
+        entry.decompressed_size = page_size as u64;
+        entry.pages.clear();
+        let mut pages = Vec::new();
+        for (index, data) in bytes[..paged_to].chunks(page_size).enumerate() {
+            let offset = (index * page_size) as u64;
+            let payload = match (packed, ac21) {
+                (false, _) => data.to_vec(),
+                (true, false) => ac18_literal(data),
+                (true, true) => ac21_literal(data),
+            };
+            let page = match (packed, ac21) {
+                (_, false) => ac18_page(&payload, offset),
+                (false, true) => reed_solomon_encode_compact(&payload, 251),
+                (true, true) => {
+                    let mut page = vec![0; 255];
+                    reed_solomon_encode(&payload, &mut page, 1, 251, RS_DATA_PRIM_POLY);
+                    page
+                }
+            };
+            let id = FIRST_PAGE_ID + index as i64;
+            entry.pages.push(DwgPageCrcInfo {
+                page_number: id, offset, size: page_size as i64,
+                decompressed_size: data.len() as u64, compressed_size: payload.len() as u64,
+                checksum: 0, crc: 0,
+            });
+            pages.push(RawPage { id, record: page.len() as i64, bytes: page });
+        }
+        entry.page_count = pages.len() as u64;
+        Laid { entry, pages, shift: 0 }
+    }
+
+    // ── What a damage is, and what has to come of it ────────────────────────
+
+    /// Decided for each damage before the file is read, by what the damage is.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum Class {
+        /// The part and all that says how it is stored are as they were.
+        Sound,
+        /// A number contradicts the page. For this part and this layout the
+        /// bytes that the reader takes, those that count as supplied, and the
+        /// pages' size, count and end are shown to be what they were.
+        Idle,
+        /// The file states another length, page size, mark or count of pages,
+        /// and nothing in it speaks against that: this is what it supplies.
+        Stated,
+        /// Bytes of the part changed, and no checksum that the reader compares
+        /// covers them.
+        Unseen,
+        /// The file contradicts itself, and the check of what it supplied has
+        /// no comparison that would tell. The bytes are what the container
+        /// gives by the changed number.
+        Limit,
+        /// A compared checksum, a number that the reader goes by, a page that
+        /// failed or bytes that are missing tell of it.
+        MustTell,
+        /// The file does not name the part.
+        Unnamed,
+        /// An instruction of packed data became another one. What it unpacks
+        /// to cannot be said without an unpacker of the test's own, so either
+        /// the part is made anew or it is exactly what the container gives.
+        Open,
+    }
+
+    /// How an AC18 or AC1021 file stores a part.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Shape { page_size: u64, pages: usize, end: u64, mark: u64 }
+
+    /// What the ordinary strict reading takes out of the container for the
+    /// part of a damaged file, where the part is made anew.
+    #[derive(Clone, Debug)]
+    enum Given {
+        /// Nothing: a page fails or is missing, or a number is out of bounds.
+        Nothing,
+        Bytes(Vec<u8>),
+        /// Not said beforehand, for packed data alone: another instruction, or
+        /// in AC1021 another stored length to unpack.
+        Unpacked,
+    }
+
+    #[derive(Clone, Debug)]
+    enum Outcome { Carried(Vec<u8>, Option<Shape>), Rebuilt(Given), Absent, Open }
+
+    enum Damage { Bit(usize), File(Vec<u8>) }
+
+    struct Case {
+        name: String,
+        class: Class,
+        /// The checksum of the head failed or is not compared, so that no part
+        /// counts as supplied.
+        head_failed: bool,
+        /// The head lists nothing, not even the objects.
+        drawing_lost: bool,
+        damage: Damage,
+        outcome: Outcome,
+    }
+
+    fn shape(file: &[u8], version: DxfVersion, part: &str) -> Option<Shape> {
+        let entry = entry_of(file, version, part)?;
+        let end = entry.pages.iter().map(|page| page.offset + entry.decompressed_size).max().unwrap_or(0);
+        Some(Shape {
+            page_size: entry.decompressed_size, pages: entry.pages.len(),
+            end: end.min(entry.compressed_size), mark: entry.encrypted,
+        })
+    }
+
+    fn take<'a>(bytes: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+        let (taken, rest) = bytes.split_at_checked(len)?;
+        *bytes = rest;
+        Some(taken)
+    }
+
+    /// A length in characters without a sign, a text of that length, and the
+    /// unit of measurement, 0 or 1.
+    fn template_decodes(mut bytes: &[u8], version: DxfVersion) -> Option<()> {
+        let units = u16_at(take(&mut bytes, 2)?, 0);
+        if units > 0x7fff { return None; }
+        take(&mut bytes, wide(version) * usize::from(units))?;
+        (u16_at(take(&mut bytes, 2)?, 0) <= 1).then_some(())
+    }
+
+    /// Counted features, then counted files: four texts, a feature's index,
+    /// two numbers, a flag of 0 or 1 in two bytes, a number; then only zeros.
+    /// ANSI_1252, the code page here, has a letter for every byte.
+    fn list_decodes(mut bytes: &[u8], version: DxfVersion) -> Option<()> {
+        fn number(bytes: &mut &[u8]) -> Option<usize> { Some(u32_at(take(bytes, 4)?, 0) as usize) }
+        fn text(bytes: &mut &[u8], version: DxfVersion) -> Option<()> {
+            let len = number(bytes)?;
+            let text = take(bytes, len)?;
+            if version < AC1021 { return Some(()); }
+            if len % 2 != 0 { return None; }
+            // Texts of four bytes a letter occur beside UTF-16.
+            let long = len % 4 == 0 && text.chunks_exact(4).all(|letter| letter[2..] == [0, 0]);
+            let units = text.chunks_exact(if long { 4 } else { 2 }).map(|unit| u16_at(unit, 0));
+            char::decode_utf16(units).all(|letter| letter.is_ok()).then_some(())
+        }
+        let left = &mut bytes;
+        let features = number(left)?;
+        for _ in 0..features { text(left, version)?; }
+        for _ in 0..number(left)? {
+            for _ in 0..4 { text(left, version)?; }
+            if number(left)? >= features { return None; }
+            take(left, 8)?;
+            if take(left, 2)?[0] > 1 { return None; }
+            take(left, 4)?;
+        }
+        left.iter().all(|&byte| byte == 0).then_some(())
+    }
+
+    struct Sweep {
+        version: DxfVersion,
+        part: usize,
+        storage: &'static str,
+        /// The four parts of the sound file.
+        parts: [Vec<u8>; 4],
+        sound: Vec<u8>,
+        next: u64,
+        cases: Vec<Case>,
+    }
+
+    impl Sweep {
+        fn new(version: DxfVersion, part: usize, storage: &'static str, parts: [Vec<u8>; 4], sound: Vec<u8>) -> Self {
+            let next = stored_next_handle(&sound, version);
+            let mut sweep = Self { version, part, storage, parts, sound, next, cases: Vec::new() };
+            let doc = read(&sweep.sound);
+            // A part made anew has to be another than the one that is carried.
+            assert_ne!(sweep.rebuilt(&doc, &write(&doc)), sweep.parts[part], "{version:?} {}", PARTS[part]);
+            let shape = shape(&sweep.sound, version, PARTS[part]);
+            let sound = Damage::File(sweep.sound.clone());
+            sweep.add("sound", Class::Sound, sound, Outcome::Carried(sweep.parts[part].clone(), shape));
+            sweep
+        }
+
+        fn add(&mut self, name: impl Into<String>, class: Class, damage: Damage, outcome: Outcome) {
+            self.cases.push(Case { name: name.into(), class, head_failed: false, drawing_lost: false, damage, outcome });
+        }
+
+        /// A damage behind which the head's checksum says nothing for it.
+        fn add_failed_head(&mut self, name: impl Into<String>, damage: Damage, given: Given) {
+            self.add(name, Class::MustTell, damage, Outcome::Rebuilt(given));
+            self.cases.last_mut().unwrap().head_failed = true;
+        }
+
+        /// What the library makes of the part for `doc`, from a drawing that
+        /// has no part of the format it is written in.
+        fn rebuilt(&self, doc: &CadDocument, written: &[u8]) -> Vec<u8> {
+            self.rebuilt_part(PARTS[self.part], doc, written)
+        }
+
+        fn rebuilt_part(&self, part: &str, doc: &CadDocument, written: &[u8]) -> Vec<u8> {
+            let version = self.version;
+            if part == FREE {
+                let mut bytes = written_part(&seed(version, "Any"), FREE);
+                set_count(&mut bytes, Container::open(written, version).index().len() as u64);
+                let (day, millis) = stored_header_date(written, version);
+                set_date(&mut bytes, day, millis);
+                return bytes;
+            }
+            if version == AC1018 {
+                // No other format stores its texts so. The times are zero.
+                let mut fresh = CadDocument::with_version(version);
+                fresh.header.code_page.clone_from(&doc.header.code_page);
+                fresh.header.template_description.clone_from(&doc.header.template_description);
+                fresh.header.measurement = doc.header.measurement;
+                fresh.file_dependencies.clone_from(&doc.file_dependencies);
+                fresh.summary_info.clone_from(&doc.summary_info);
+                return written_part(&fresh, part);
+            }
+            // The same bytes hold these texts there, and nothing read in
+            // another format is carried.
+            let mut other = doc.clone();
+            other.version = match version {
+                AC1014 => AC1012,
+                AC1015 => AC1014,
+                AC1021 | AC1027 => AC1024,
+                _ => AC1027,
+            };
+            written_part(&other, part)
+        }
+
+        /// Whether the ordinary read refuses the file, which it does for a list
+        /// of files that cannot be taken out or decoded, and for a template
+        /// that is taken out and does not decode; one that cannot be taken out
+        /// is passed over. The case says what is taken out, and whether that
+        /// decodes is said here without the library. It is asked only for the
+        /// cases of `Given::Unpacked` and `Class::Open`: a packing instruction
+        /// that changed, AC1021's stored length, and data that are not the
+        /// part's own packed ones, from another place or section or stored
+        /// plain and read as packed.
+        fn strict_read_refuses(&self, file: &[u8], outcome: &Outcome) -> bool {
+            let part = PARTS[self.part];
+            if !matches!(part, TEMPLATE | FILES) { return false; }
+            let asked;
+            let given = match outcome {
+                Outcome::Absent => return false,
+                Outcome::Carried(bytes, _) | Outcome::Rebuilt(Given::Bytes(bytes)) => bytes,
+                Outcome::Rebuilt(Given::Nothing) => return part == FILES,
+                Outcome::Rebuilt(Given::Unpacked) | Outcome::Open => {
+                    let mut container = Container::open(file, self.version);
+                    match container.reader.get_section_buffer(part, &container.info) {
+                        Ok(bytes) => { asked = bytes; &asked }
+                        Err(_) => return part == FILES,
+                    }
+                }
+            };
+            let decodes = if part == FILES { list_decodes } else { template_decodes };
+            decodes(given, self.version).is_none()
+        }
+
+        fn judge(&self, case: &Case, recovery: bool) -> Result<bool, String> {
+            let (version, part) = (self.version, PARTS[self.part]);
+            let mut flipped;
+            let file = match &case.damage {
+                Damage::File(file) => file,
+                Damage::Bit(bit) => {
+                    flipped = self.sound.clone();
+                    flipped[bit / 8] ^= 1 << (bit % 8);
+                    &flipped
+                }
+            };
+            if let Outcome::Rebuilt(given) = &case.outcome {
+                // What the case says of the container holds for the library.
+                let mut container = Container::open(file, version);
+                let taken = container.reader.get_section_buffer(part, &container.info);
+                match (given, taken) {
+                    (Given::Nothing, Ok(_)) => return Err("the part is taken out of the container".into()),
+                    (Given::Bytes(given), taken) if taken.as_ref().ok() != Some(given) => {
+                        return Err(format!("the container gives {taken:02x?} for {given:02x?}"));
+                    }
+                    _ => {}
+                }
+            }
+            let refused = !recovery && self.strict_read_refuses(file, &case.outcome);
+            let doc = match read_as(file, recovery) {
+                Ok(_) if refused => return Err("read, though the part cannot be taken out or decoded".into()),
+                Ok(doc) => doc,
+                Err(_) if refused => return Ok(false),
+                Err(error) => return Err(format!("the drawing is not read: {error}")),
+            };
+            if doc.entities().count() != usize::from(!case.drawing_lost) { return Err("another drawing is read".into()); }
+            let written = write(&doc);
+            if !case.drawing_lost && stored_next_handle(&written, version) != self.next {
+                return Err("another next free handle is written".into());
+            }
+            let mut container = Container::open(&written, version);
+            for (other, bytes) in PARTS.into_iter().zip(&self.parts).filter(|&(other, _)| other != part) {
+                if container.entry(other).is_none() { continue; }
+                let mut bytes = bytes.clone();
+                if case.head_failed {
+                    bytes = self.rebuilt_part(other, &doc, &written);
+                } else if other == FREE && version < AC1015 {
+                    // The records lie elsewhere behind a shorter head.
+                    set32(&mut bytes, 16, places(&mut container).0);
+                }
+                if container.bytes(other) != bytes { return Err(format!("{other} changed too")); }
+            }
+            let actual = container.entry(part).is_some().then(|| container.bytes(part));
+            let actual_shape = shape(&written, version, part);
+            let carried = |bytes: &[u8]| {
+                if actual.as_deref() == Some(bytes) { Ok(true) } else {
+                    let made = actual.as_ref() == Some(&self.rebuilt(&doc, &written));
+                    Err(format!("not carried; made anew: {made}"))
+                }
+            };
+            let made = || {
+                let own = self.rebuilt(&doc, &written);
+                if actual.as_ref() != Some(&own) {
+                    return Err(format!("not made anew: {actual:02x?} for {own:02x?}"));
+                }
+                let library = match part {
+                    _ if version < AC1018 => return Ok(true),
+                    FREE | TEMPLATE if version != AC1021 => 0x7400,
+                    SUMMARY if version != AC1021 => 0x100,
+                    FILES if version != AC1021 => own.len().next_multiple_of(0x80) as u64,
+                    FREE => 0xF800,
+                    TEMPLATE => 0x400,
+                    SUMMARY => 0x80,
+                    _ => 0x100,
+                };
+                let shape = actual_shape.unwrap();
+                if (shape.page_size, shape.mark) == (library, 0) { Ok(true) } else {
+                    Err(format!("made anew, but stored as {shape:?}"))
+                }
+            };
+            match &case.outcome {
+                Outcome::Carried(bytes, shape) => {
+                    carried(bytes)?;
+                    if actual_shape == *shape { Ok(true) } else {
+                        Err(format!("carried, but stored as {actual_shape:?} for {shape:?}"))
+                    }
+                }
+                Outcome::Rebuilt(_) => made(),
+                Outcome::Absent if actual.is_none() => Ok(true),
+                Outcome::Absent => Err("added to a file without it".into()),
+                Outcome::Open => {
+                    let mut container = Container::open(file, version);
+                    let given = container.reader.get_section_buffer(part, &container.info);
+                    if given.is_ok_and(|given| carried(&given).is_ok()) { Ok(true) } else { made() }
+                }
+            }
+        }
+
+        /// Runs every case in both modes, and gives what failed.
+        fn run(&self) -> Vec<String> {
+            let threads = std::thread::available_parallelism().map_or(1, usize::from);
+            let label = format!("{} {} {}", self.version.as_str(), PARTS[self.part], self.storage);
+            let results: Vec<_> = std::thread::scope(|scope| {
+                let sweep_label = &label;
+                let threads: Vec<_> = self.cases.chunks(self.cases.len().div_ceil(threads))
+                    .map(|cases| scope.spawn(move || {
+                        let mut results = Vec::new();
+                        for case in cases {
+                            for recovery in [false, true] {
+                                let result = self.judge(case, recovery).map_err(|error| format!(
+                                    "{sweep_label}, recovery={recovery}, {:?}: {}: {error}", case.class, case.name
+                                ));
+                                results.push((case.class, recovery, result));
+                            }
+                        }
+                        results
+                    })).collect();
+                threads.into_iter().flat_map(|thread| thread.join().expect("sweep thread")).collect()
+            });
+            // Reads by class: strict, recovering, and refused where strict.
+            let mut counts = BTreeMap::<Class, [usize; 3]>::new();
+            let mut failures = Vec::new();
+            for (class, recovery, result) in results {
+                let count = counts.entry(class).or_default();
+                count[usize::from(recovery)] += 1;
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => count[2] += 1,
+                    Err(error) => failures.push(error),
+                }
+            }
+            let asked = self.cases.iter()
+                .filter(|case| matches!(case.outcome, Outcome::Rebuilt(Given::Unpacked) | Outcome::Open)).count();
+            println!("ASKED\t{label}\t{asked} of {}", self.cases.len());
+            for (class, [strict, recovering, refused]) in counts {
+                println!("SWEEP\t{label}\t{class:?}\tstrict {strict}\trecovery {recovering}\trefused {refused}");
+            }
+            failures
+        }
+    }
+
+    fn assert_none_failed(failures: &[String]) {
+        let shown = &failures[..failures.len().min(60)];
+        assert!(failures.is_empty(), "{} reads went otherwise:\n{}", failures.len(), shown.join("\n"));
+    }
+
+    // ── The formats with pages ──────────────────────────────────────────────
+
+    /// One part of a drawing in one page that is larger than the part.
+    fn one_page(version: DxfVersion, part: usize) -> (Made, Laid, Sweep) {
+        let source = made(version, "Sweep", u64::from(NUMBER), false);
+        let bytes = &source.original[part];
+        let page_size = (bytes.len() + 1).next_multiple_of(32);
+        let laid = laid(&source.file, version, PARTS[part], bytes, page_size, bytes.len());
+        let sound = lay(&source.file, version, &laid).0;
+        let sweep = Sweep::new(version, part, "one page", source.original.clone(), sound);
+        (source, laid, sweep)
+    }
+
+    fn padded(bytes: &[u8], len: usize) -> Given {
+        let mut bytes = bytes.to_vec();
+        bytes.resize(len, 0);
+        Given::Bytes(bytes)
+    }
+
+    /// What an AC18 page at this place of a file gives a part of `len` bytes,
+    /// by the length and the offset that the page's own header states.
+    /// `run` is the instruction that begins the page's packed data, a run of
+    /// literals as long as the part; it is empty for a page that is not packed.
+    /// While it is what it was, the bytes behind it are the part's as far as
+    /// they go, and what follows them unpacks to bytes beyond the part.
+    fn page_at(file: &[u8], at: usize, len: usize, run: &[u8]) -> Given {
+        let Some(header) = file.get(at..at + 32) else { return Given::Nothing };
+        let mut header = header.to_vec();
+        apply_mask(&mut header, at as u64);
+        let size = u32_at(&header, 8) as usize;
+        let offset = u64::from_le_bytes(header[16..24].try_into().unwrap());
+        // No page is stored in more than ten million bytes, and no offset is
+        // below zero.
+        if !(1..=10_000_000).contains(&size) || offset > i64::MAX as u64 { return Given::Nothing; }
+        let Some(data) = file.get(at + 32..at + 32 + size) else { return Given::Nothing };
+        let mut bytes = vec![0; len];
+        // Data that end within the instruction have no literal.
+        if data.len() < run.len() && run.starts_with(data) { return Given::Bytes(bytes); }
+        let Some(literals) = data.strip_prefix(run) else { return Given::Unpacked };
+        if offset < len as u64 {
+            let room = &mut bytes[offset as usize..];
+            let taken = literals.len().min(room.len());
+            room[..taken].copy_from_slice(&literals[..taken]);
+        }
+        Given::Bytes(bytes)
+    }
+
+    fn flip_page_bits(source: &Made, laid: &Laid, sweep: &mut Sweep) {
+        let version = sweep.version;
+        let part = sweep.parts[sweep.part].clone();
+        let shape = shape(&sweep.sound, version, PARTS[sweep.part]);
+        let at = lay(&source.file, version, laid).1;
+        let packed = laid.entry.encoding != 1;
+        // Which byte of the part each byte of the packed literals is.
+        let places = if packed && version == AC1021 {
+            ac21_literal(&(0..part.len() as u8).collect::<Vec<_>>())
+        } else { Vec::new() };
+        let run = if packed && version != AC1021 { run_of(&part) } else { Vec::new() };
+        let mut file = sweep.sound.clone();
+        for byte in 0..laid.pages[0].bytes.len() {
+            for bit in 0..8 {
+                let (class, outcome) = if version != AC1021 {
+                    // The header's checksum covers the header, and the other
+                    // one the data.
+                    file[at + byte] ^= 1 << bit;
+                    let given = page_at(&file, at, part.len(), &run);
+                    file[at + byte] ^= 1 << bit;
+                    (Class::MustTell, Outcome::Rebuilt(given))
+                } else {
+                    let place = if packed {
+                        places.get(byte).map(|&place| usize::from(place))
+                    } else { (byte < part.len()).then_some(byte) };
+                    match place {
+                        // The second byte is the length: a longer run than the
+                        // page has is no run.
+                        _ if packed && byte == 1 && places[1] & (1 << bit) == 0 => {
+                            (Class::MustTell, Outcome::Rebuilt(Given::Unpacked))
+                        }
+                        _ if packed && byte < 2 => (Class::Open, Outcome::Open),
+                        Some(place) => {
+                            let mut part = part.clone();
+                            part[place] ^= 1 << bit;
+                            (Class::Unseen, Outcome::Carried(part, shape))
+                        }
+                        // Error correction and padding, one bit of each byte.
+                        None if bit != byte % 8 => continue,
+                        None => (Class::Sound, Outcome::Carried(part.clone(), shape)),
+                    }
+                };
+                let name = format!("bit {bit} of byte {byte} of the page");
+                sweep.add(name, class, Damage::Bit(8 * (at + byte) + bit), outcome);
+            }
+        }
+    }
+
+    /// Changes one number at a time in the two maps, and the pages that they
+    /// name; the maps' checksums are right for what they state.
+    fn change_numbers(source: &Made, sound: &Laid, sweep: &mut Sweep) {
+        use Class::{Idle, Limit, MustTell, Open, Sound, Stated, Unseen};
+
+        let version = sweep.version;
+        let ac21 = version == AC1021;
+        let part = sweep.parts[sweep.part].clone();
+        let name = PARTS[sweep.part];
+        let packed = sound.entry.encoding != 1;
+        let len = part.len() as u64;
+        let page_size = sound.entry.decompressed_size;
+        let payload = if packed && ac21 { ac21_literal(&part) } else if packed { ac18_literal(&part) } else { part.clone() };
+        let stored = payload.len() as u64;
+        let kept = Shape { page_size, pages: 1, end: len, mark: 0 };
+        let same = Outcome::Carried(part.clone(), Some(kept));
+        let given = |bytes: &[u8]| {
+            Outcome::Carried(bytes.to_vec(), Some(Shape { end: bytes.len() as u64, ..kept }))
+        };
+        // Made anew, where the strict reading takes nothing out, the part's own
+        // bytes, or others.
+        let nothing = Outcome::Rebuilt(Given::Nothing);
+        let whole = Outcome::Rebuilt(Given::Bytes(part.clone()));
+        let empty = Outcome::Rebuilt(Given::Bytes(Vec::new()));
+        let unpacked = Outcome::Rebuilt(Given::Unpacked);
+        let zeros = Outcome::Rebuilt(padded(&[], part.len()));
+        // Without its last byte, and in AC18 with a zero for it.
+        let cut = Outcome::Rebuilt(padded(&part[..part.len() - 1], if ac21 { part.len() - 1 } else { part.len() }));
+
+        let mut change = |what: String, class, outcome: &Outcome, edit: &dyn Fn(&mut Laid)| {
+            let mut laid = sound.clone();
+            edit(&mut laid);
+            let file = lay(&source.file, version, &laid).0;
+            sweep.add(what, class, Damage::File(file), outcome.clone());
+        };
+
+        // The length of the part. A page may hold more than the part does.
+        change("part one byte shorter".into(), Stated, &given(&part[..part.len() - 1]), &|laid| {
+            laid.entry.compressed_size = len - 1;
+        });
+        for value in [0, len + 1, page_size, 2 * page_size, 2 * page_size + 1, FAR + 1, u64::MAX] {
+            // AC18 fills up to twice its pages with zeros.
+            let fits = if ac21 { value <= FAR } else { value <= 2 * page_size };
+            let outcome = match value {
+                0 => empty.clone(),
+                _ if !fits => nothing.clone(),
+                _ if ac21 => whole.clone(),
+                _ => Outcome::Rebuilt(padded(&part, value as usize)),
+            };
+            change(format!("part of {value} bytes"), MustTell, &outcome, &|laid| {
+                laid.entry.compressed_size = value;
+            });
+        }
+
+        // The pages that the entry has.
+        if ac21 {
+            change("no page".into(), MustTell, &empty, &|laid| {
+                laid.entry.pages.clear();
+                laid.entry.page_count = 0;
+            });
+        } else {
+            // In this container that is how zeros are stored.
+            let pageless = Shape { pages: 0, end: 0, ..kept };
+            let outcome = Outcome::Carried(vec![0; part.len()], Some(pageless));
+            change("no page".into(), Stated, &outcome, &|laid| {
+                laid.entry.pages.clear();
+                laid.entry.page_count = 0;
+            });
+            change("a count of pages below zero".into(), MustTell, &nothing, &|laid| {
+                laid.entry.pages.clear();
+                laid.entry.page_count = u64::MAX;
+            });
+            change("a count of pages below zero beside no length".into(), MustTell, &empty, &|laid| {
+                laid.entry.pages.clear();
+                laid.entry.page_count = u64::MAX;
+                laid.entry.compressed_size = 0;
+            });
+        }
+        change("one page more, which is not in the file".into(), MustTell, &nothing, &|laid| {
+            let mut page = laid.entry.pages[0].clone();
+            page.page_number = MISSING_ID;
+            page.offset = page_size;
+            laid.entry.pages.push(page);
+            laid.entry.page_count = 2;
+        });
+        for value in [0, MISSING_ID] {
+            change(format!("page number {value}"), MustTell, &nothing, &|laid| {
+                laid.entry.pages[0].page_number = value;
+            });
+        }
+        // The page of another section says itself of which it is, and nothing
+        // compares that. Its checksums are right, and it has bytes enough.
+        let other = Container::open(&source.file, version).info;
+        let header = other.section_descriptors.iter().find(|e| e.name == HEADER).unwrap();
+        let header_page = header.pages[0].page_number;
+        let mut foreign = Container::open(&source.file, version).bytes(HEADER);
+        let mut foreign_class = Limit;
+        if ac21 || !packed {
+            let at = other.page_records[&(header_page as i32)].0 as usize;
+            let at = if ac21 { AC21_DATA_START + at } else { at + 32 };
+            foreign = source.file[at..].to_vec();
+            if packed { foreign_class = Open; }
+        }
+        if !ac21 {
+            // It holds more than this entry says that a page does. An entry
+            // with pages of its size fits it.
+            let outcome = Outcome::Rebuilt(Given::Bytes(foreign[..part.len()].to_vec()));
+            change("the longer page of another section".into(), MustTell, &outcome, &|laid| {
+                laid.entry.pages[0].page_number = header_page;
+            });
+        }
+        let foreign_size = if ac21 { page_size } else { header.decompressed_size };
+        let outcome = if foreign_class == Open { Outcome::Open } else {
+            Outcome::Carried(foreign[..part.len()].to_vec(), Some(Shape { page_size: foreign_size, ..kept }))
+        };
+        change("the page of another section".into(), foreign_class, &outcome, &|laid| {
+            laid.entry.pages[0].page_number = header_page;
+            laid.entry.decompressed_size = foreign_size;
+        });
+        // Where the entry says that the page begins. An AC18 page says it too,
+        // and is put where it says itself, but is not the page listed then.
+        for value in [1, FAR] {
+            change(format!("page at byte {value}"), MustTell, &whole, &|laid| {
+                laid.entry.pages[0].offset = value;
+            });
+        }
+
+        // The size of the pages. The page holds the part, so a size that has
+        // room for it fits the page; it is what the entry states, and kept.
+        for value in [len, page_size - 1, page_size + 32] {
+            let stated = Outcome::Carried(part.clone(), Some(Shape { page_size: value, ..kept }));
+            change(format!("pages of {value} bytes"), Stated, &stated, &|laid| {
+                laid.entry.decompressed_size = value;
+            });
+        }
+        for value in [0, 1, len - 1, FAR] {
+            // AC1021 goes by each page's own size.
+            let outcome = if ac21 { &whole } else if value != len - 1 { &nothing } else if packed { &cut } else { &whole };
+            change(format!("pages of {value} bytes"), MustTell, outcome, &|laid| {
+                laid.entry.decompressed_size = value;
+            });
+        }
+
+        // The way the page is packed.
+        match (ac21, packed) {
+            (false, true) => {
+                assert!(stored <= page_size, "packed bytes that fit a page");
+                change("packed page read as stored".into(), Limit, &given(&payload[..part.len()]),
+                    &|laid| laid.entry.encoding = 1);
+            }
+            (false, false) => change("stored page read as packed".into(), Open, &Outcome::Open,
+                &|laid| laid.entry.encoding = 2),
+            (true, true) => change("packed page read as stored".into(), Limit, &given(&payload[..part.len()]),
+                &|laid| laid.entry.encoding = 1),
+            // Interleaving one block of 251 bytes leaves the order as it is.
+            (true, false) => {
+                assert!(len <= 251);
+                change("stored page read as interleaved".into(), Idle, &same, &|laid| laid.entry.encoding = 4);
+            }
+        }
+
+        if ac21 {
+            for value in [0, len - 1, len + 1, FAR] {
+                let outcome = match value {
+                    0 => &empty,
+                    FAR => &nothing,
+                    _ if value < len => &cut,
+                    _ => &whole,
+                };
+                change(format!("unpacked length {value}"), MustTell, outcome, &|laid| {
+                    laid.entry.pages[0].decompressed_size = value;
+                });
+            }
+            if packed {
+                // A page as long packed as unpacked is taken as it stands.
+                change("stored length as the unpacked one".into(), Limit, &given(&payload[..part.len()]),
+                    &|laid| laid.entry.pages[0].compressed_size = len);
+            }
+            for value in [0, 1, stored - 1, FAR] {
+                // A page that is not packed has its unpacked length.
+                let outcome = match value {
+                    FAR => &nothing,
+                    _ if !packed => &whole,
+                    0 => &nothing,
+                    _ => &unpacked,
+                };
+                change(format!("stored length {value}"), MustTell, outcome, &|laid| {
+                    laid.entry.pages[0].compressed_size = value;
+                });
+            }
+            // One byte of the page's padding more: the part has ended by then.
+            change("stored length one higher".into(), Idle, &same, &|laid| {
+                laid.entry.pages[0].compressed_size = stored + 1;
+            });
+            // No reading compares these three.
+            change("page checksum".into(), Idle, &same, &|laid| laid.entry.pages[0].checksum = 1);
+            change("page CRC".into(), Idle, &same, &|laid| laid.entry.pages[0].crc = 1);
+            change("page size at the page".into(), Idle, &same, &|laid| laid.entry.pages[0].size = 1);
+        } else {
+            // The page's own header has its stored length too, and is gone by.
+            for value in [0, stored - 1, stored + 1, FAR] {
+                change(format!("stored length {value}"), Idle, &same, &|laid| {
+                    laid.entry.pages[0].compressed_size = value;
+                });
+            }
+        }
+
+        // Each of the cases above that is carried stands on maps that are
+        // intact and on a page that did not fail: `lay` puts the maps'
+        // checksums right, and the page is the sound one.
+
+        // The mark of the entry. No password is given: 2 says nothing of the
+        // list of files, and AC1021 takes a packed page as plain at any mark.
+        for mark in [1, 2] {
+            let plain = if ac21 { packed || (mark == 2 && name == FILES) } else { mark == 2 && name == FILES };
+            let written = if mark == 1 { 0 } else { mark };
+            let marked = Outcome::Carried(part.clone(), Some(Shape { mark: written, ..kept }));
+            let (class, outcome) = if plain { (Stated, &marked) } else { (MustTell, &nothing) };
+            change(format!("mark {mark}"), class, outcome, &|laid| laid.entry.encrypted = mark);
+        }
+
+        // How long the page map says that the page is. A packed page has two
+        // bytes before the part's and, in AC18, its end behind them.
+        let head = if ac21 { stored - len } else if packed { 32 + stored - len - 3 } else { 32 };
+        for (value, class) in [
+            (head + len, Sound), (FAR, Sound), (head + len - 1, MustTell), (1, MustTell), (0, MustTell),
+        ] {
+            // An AC18 map has no page of no length. The rest is read all the same.
+            let outcome = if class == Sound { &same } else if value == 0 && !ac21 { &nothing } else { &whole };
+            change(format!("page of {value} bytes in the page map"), class, outcome, &|laid| {
+                laid.pages[0].record = value as i64;
+            });
+        }
+        // Where it says that the page lies.
+        let run = if packed && !ac21 { run_of(&part) } else { Vec::new() };
+        for shift in [-1_i64, 1, 1 << 24] {
+            let (file, at) = lay(&source.file, version, &Laid { shift, ..sound.clone() });
+            let from = (at as i64 + shift) as usize;
+            let (class, outcome) = if !ac21 { (MustTell, Outcome::Rebuilt(page_at(&file, from, part.len(), &run))) }
+                // Beyond the file AC1021 takes zeros for a page's packed data,
+                // which are literals of zero.
+                else if shift > 1 { (MustTell, if packed { zeros.clone() } else { nothing.clone() }) }
+                else if packed { (Open, Outcome::Open) }
+                else { (Unseen, given(&file[from..from + part.len()])) };
+            change(format!("page moved by {shift}"), class, &outcome, &|laid| laid.shift = shift);
+        }
+
+        if !ac21 {
+            // Pages that contradict the entry, with right checksums.
+            let outcome = Outcome::Rebuilt(Given::Bytes([&[0], &part[..part.len() - 1]].concat()));
+            change("page says that it begins one byte on".into(), MustTell, &outcome, &|laid| {
+                laid.pages[0].bytes = ac18_page(&payload, 1);
+            });
+            if packed {
+                let cut = [&ac18_run(&part[..part.len() - 1])[..], &[0x3f, 0xfc, 0xff, 0x11, 0, 0]].concat();
+                // It is taken from the page's first byte, here for the last.
+                let outcome = Outcome::Rebuilt(Given::Bytes([&part[..part.len() - 1], &part[..1]].concat()));
+                change("a reference to before the page".into(), MustTell, &outcome, &|laid| {
+                    laid.pages[0].bytes = ac18_page(&cut, 0);
+                    laid.pages[0].record = laid.pages[0].bytes.len() as i64;
+                });
+            }
+        }
+    }
+
+    fn sweep_pages(version: DxfVersion, bits: bool) {
+        let mut failures = Vec::new();
+        for part in 0..4 {
+            let (source, laid, mut sweep) = one_page(version, part);
+            if bits { flip_page_bits(&source, &laid, &mut sweep); }
+            change_numbers(&source, &laid, &mut sweep);
+            failures.extend(sweep.run());
+        }
+        assert_none_failed(&failures);
+    }
+
+    #[test]
+    fn ac1021_damage_to_each_part_gives_what_the_file_supplied() { sweep_pages(AC1021, true); }
+    #[test]
+    fn ac1024_damage_to_each_part_gives_what_the_file_supplied() { sweep_pages(AC1024, true); }
+    #[test]
+    fn contradicting_numbers_of_each_part_in_the_other_ac18_formats() {
+        for version in [AC1018, AC1027, AC1032] { sweep_pages(version, false); }
+    }
+
+    /// The part in two whole pages, and four zeros that have none.
+    #[test]
+    fn damage_to_pages_before_a_tail_without_one_gives_what_the_file_supplied() {
+        use Class::{MustTell, Stated};
+        let mut failures = Vec::new();
+        for version in AC18_FORMATS {
+            for part in 1..4 {
+                let source = made(version, "Sweep", u64::from(NUMBER), false);
+                let half = (source.original[part].len().div_ceil(2)).next_multiple_of(32);
+                let mut parts = source.original.clone();
+                parts[part].resize(2 * half + 4, 0);
+                let bytes = parts[part].clone();
+                let sound = laid(&source.file, version, PARTS[part], &bytes, half, 2 * half);
+                let (page_size, len) = (half as u64, bytes.len() as u64);
+                let file = lay(&source.file, version, &sound).0;
+                let mut sweep = Sweep::new(version, part, "two pages and a tail", parts, file);
+                let kept = Shape { page_size, pages: 2, end: 2 * page_size, mark: 0 };
+                assert_eq!(shape(&sweep.sound, version, PARTS[part]), Some(kept));
+                let mut change = |name: &str, class, outcome, edit: &dyn Fn(&mut Laid)| {
+                    let mut laid = sound.clone();
+                    edit(&mut laid);
+                    let file = lay(&source.file, version, &laid).0;
+                    sweep.add(name, class, Damage::File(file), outcome);
+                };
+                let mut longer = bytes.clone();
+                longer.push(0);
+                change("a longer tail", Stated, Outcome::Carried(longer, Some(kept)),
+                    &|laid| laid.entry.compressed_size = len + 1);
+                let whole = Outcome::Rebuilt(Given::Bytes(bytes.clone()));
+                let packed = sound.entry.encoding == 2;
+                // The reader refuses a part of over twice its pages' size.
+                change("the second page is not listed", MustTell, Outcome::Rebuilt(Given::Nothing), &|laid| {
+                    laid.entry.pages.truncate(1);
+                    laid.entry.page_count = 1;
+                });
+                let mut later = bytes.clone();
+                later[..half].fill(0);
+                change("the first page is not listed", MustTell, Outcome::Rebuilt(Given::Bytes(later)), &|laid| {
+                    laid.entry.pages.remove(0);
+                    laid.entry.page_count = 1;
+                });
+                for value in [page_size - 1, page_size + 1] {
+                    let mut given = bytes.clone();
+                    // Unpacking ends at the size that is stated.
+                    if packed && value < page_size { for end in [half, 2 * half] { given[end - 1] = 0; } }
+                    change(&format!("pages of {value} bytes"), MustTell, Outcome::Rebuilt(Given::Bytes(given)),
+                        &|laid| laid.entry.decompressed_size = value);
+                }
+                change("the last page begins one byte on", MustTell, whole.clone(),
+                    &|laid| laid.entry.pages[1].offset += 1);
+                // The second page covers what the size cuts off the first.
+                change("the first page holds nine bytes more", MustTell, whole.clone(), &|laid| {
+                    let long = [&bytes[..half], &[0xee; 9]].concat();
+                    let payload = if laid.entry.encoding == 2 { ac18_literal(&long) } else { long };
+                    laid.pages[0].bytes = ac18_page(&payload, 0);
+                    laid.pages[0].record = laid.pages[0].bytes.len() as i64;
+                });
+                change("a wrong checksum of the last page", MustTell, whole.clone(),
+                    &|laid| laid.pages[1].bytes[24] ^= 1);
+                change("a byte of the last page is missing", MustTell, whole.clone(), &|laid| {
+                    let packed = if laid.entry.encoding == 2 { 2 } else { 0 };
+                    laid.pages[1].record = (32 + packed + half - 1) as i64;
+                });
+                failures.extend(sweep.run());
+
+                // One page that holds a byte more than its entry says pages
+                // have: what follows that size is no zeros left out.
+                let one = laid(&source.file, version, PARTS[part], &source.original[part], half * 2, source.original[part].len());
+                let size = source.original[part].len() as u64;
+                let file = lay(&source.file, version, &one).0;
+                let mut sweep = Sweep::new(version, part, "a cut page", source.original.clone(), file);
+                let mut cut = one.clone();
+                cut.entry.decompressed_size = size - 1;
+                let file = lay(&source.file, version, &cut).0;
+                let original = &source.original[part];
+                let given = if packed { padded(&original[..original.len() - 1], original.len()) }
+                    else { Given::Bytes(original.clone()) };
+                sweep.add("pages one byte too small", MustTell, Damage::File(file), Outcome::Rebuilt(given));
+                failures.extend(sweep.run());
+            }
+        }
+        assert_none_failed(&failures);
+    }
+
+    // ── The formats without pages ───────────────────────────────────────────
+
+    fn linear_source(version: DxfVersion) -> (Vec<u8>, [Vec<u8>; 4]) {
+        let mut file = write(&seed(version, "LinearX"));
+        let mut free = inject_linear_free_space(&mut file, version, NUMBER);
+        let mut c = Container::open(&file, version);
+        if version < AC1015 {
+            let first = places(&mut c).0;
+            let at = c.info.section_locators[FREE].0 as usize;
+            set32(&mut file, at + 16, first);
+            set32(&mut free, 16, first);
+        }
+        let mut c = Container::open(&file, version);
+        let at = c.info.section_locators[TEMPLATE].0 as usize;
+        let mut template = c.bytes(TEMPLATE);
+        let end = 2 + usize::from(u16_at(&template, 0));
+        template[end - 1] = 0;
+        file[at..at + template.len()].copy_from_slice(&template);
+        (file, [free, template, Vec::new(), Vec::new()])
+    }
+
+    /// Changes the head of the file, and puts its checksum right.
+    fn with_locators(file: &[u8], edit: impl FnOnce(&mut Vec<[u8; LOCATOR_BYTES]>)) -> Vec<u8> {
+        let mut out = file.to_vec();
+        let mut table = linear_locator_table(file).to_vec();
+        let old_end = LOCATORS_START + table.len() * LOCATOR_BYTES;
+        edit(&mut table);
+        let end = LOCATORS_START + table.len() * LOCATOR_BYTES;
+        set32(&mut out, 0x15, table.len() as u32);
+        out[LOCATORS_START..end].copy_from_slice(table.as_flattened());
+        let checksum = crc16(CRC16_SEED, &out[..end]);
+        out[end..end + 2].copy_from_slice(&checksum.to_le_bytes());
+        out.copy_within(old_end + 2..old_end + 18, end + 2);
+        out
+    }
+
+    /// The head with locators of no known number behind its own, seven in all.
+    /// The reader takes the first six, and compares no checksum then. They fit
+    /// the place of the checksum and what follows it, before the first section.
+    fn with_seven_locators(file: &[u8]) -> Vec<u8> {
+        let mut out = file.to_vec();
+        let end = LOCATORS_START + linear_locator_table(file).len() * LOCATOR_BYTES;
+        let seven = LOCATORS_START + 7 * LOCATOR_BYTES;
+        assert!(seven <= end + 18);
+        out[end..seven].fill(0);
+        for record in out[end..seven].chunks_exact_mut(LOCATOR_BYTES) { record[0] = 6; }
+        set32(&mut out, 0x15, 7);
+        out
+    }
+
+    fn sweep_linear(version: DxfVersion) {
+        use Class::{MustTell, Stated, Unnamed, Unseen};
+        let mut failures = Vec::new();
+        for part in [0, 1] {
+            let (file, parts) = linear_source(version);
+            let name = PARTS[part];
+            let bytes = parts[part].clone();
+            let (at, len) = Container::open(&file, version).info.section_locators[name];
+            let (at, len) = (at as usize, len as usize);
+            let mut sweep = Sweep::new(version, part, "in the file", parts, file.clone());
+            let has_place = version < AC1015 && name == FREE;
+            // Nothing covers the bytes. In the two oldest formats four of them
+            // name a place, and a place that is not the first record's cannot
+            // be moved with it.
+            let outcome = |bytes: &[u8]| {
+                let place = if has_place { u32_at(bytes, 16) } else { 0 };
+                let known = !has_place
+                    || (bytes.len() == 53 && (place == 0 || place == u32_at(&sweep.parts[0], 16)));
+                if known { (Unseen, Outcome::Carried(bytes.to_vec(), None)) }
+                else { (MustTell, Outcome::Rebuilt(Given::Bytes(bytes.to_vec()))) }
+            };
+            let mut cases = Vec::new();
+            for bit in 0..8 * len {
+                let mut changed = bytes.clone();
+                changed[bit / 8] ^= 1 << (bit % 8);
+                let (class, outcome) = outcome(&changed);
+                cases.push((format!("bit {bit}"), class, Damage::Bit(8 * at + bit), outcome));
+            }
+            let number = if name == FREE { 3 } else { 4 };
+            let mut locator = |what: &str, from: i32, size: i32, class: Class, outcome: Outcome| {
+                let file = with_locators(&file, |table| {
+                    let record = table.iter_mut().find(|record| record[0] == number).unwrap();
+                    set32(record, 1, from as u32);
+                    set32(record, 5, size as u32);
+                });
+                cases.push((what.into(), class, Damage::File(file), outcome));
+            };
+            let (from, size) = (at as i32, len as i32);
+            for (what, start, end) in [
+                ("start one lower", at - 1, at + len - 1), ("start one higher", at + 1, at + len + 1),
+                ("one byte shorter", at, at + len - 1), ("one byte longer", at, at + len + 1),
+            ] {
+                let (class, outcome) = outcome(&file[start..end]);
+                let class = if class == Unseen && end - start != len { Stated } else { class };
+                locator(what, start as i32, (end - start) as i32, class, outcome);
+            }
+            for (what, start, size) in [
+                ("start beyond the file", file.len() as i32 + 1, size), ("start below zero", -1, size),
+                ("length zero", from, 0), ("length below zero", from, -1),
+                ("length beyond the file", from, i32::MAX),
+                ("one byte more than the file has", from, (file.len() - at) as i32 + 1),
+            ] {
+                locator(what, start, size, MustTell, Outcome::Rebuilt(Given::Nothing));
+            }
+            let unnamed = with_locators(&file, |table| table.retain(|record| record[0] != number));
+            let mut unnamed_failed = unnamed.clone();
+            cases.push(("no locator".into(), Unnamed, Damage::File(unnamed), Outcome::Absent));
+            for (name, class, damage, outcome) in cases {
+                sweep.add(name, class, damage, outcome);
+            }
+
+            // The head's checksum covers its list of parts. Where it fails,
+            // the list says neither where a part lies nor that there is none.
+            let table = linear_locator_table(&file);
+            let end = LOCATORS_START + table.len() * LOCATOR_BYTES;
+            for bit in 0..16 {
+                sweep.add_failed_head(format!("bit {bit} of the head's checksum"),
+                    Damage::Bit(8 * end + bit), Given::Bytes(bytes.clone()));
+            }
+            // A bit of the list itself, with the checksum as it was.
+            let record = LOCATORS_START
+                + LOCATOR_BYTES * table.iter().position(|record| record[0] == number).unwrap();
+            for (word, what) in ["place", "length"].into_iter().enumerate() {
+                for bit in 0..32 {
+                    let mut stated = [from, size];
+                    stated[word] ^= 1 << bit;
+                    // All of what is stated has to lie in the file.
+                    let [start, size] = stated.map(|value| usize::try_from(value).ok());
+                    let given = start.zip(size).filter(|&(_, size)| size > 0)
+                        .and_then(|(start, size)| file.get(start..start + size))
+                        .map_or(Given::Nothing, |bytes| Given::Bytes(bytes.to_vec()));
+                    sweep.add_failed_head(format!("bit {bit} of the {what} in the head"),
+                        Damage::Bit(8 * (record + 1 + 4 * word) + bit), given);
+                }
+            }
+            unnamed_failed[end - LOCATOR_BYTES] ^= 1;
+            sweep.add_failed_head("no locator behind a wrong checksum", Damage::File(unnamed_failed), Given::Nothing);
+            sweep.add_failed_head("seven locators", Damage::File(with_seven_locators(&file)), Given::Bytes(bytes));
+            // The reader takes no locator then, and compares no checksum.
+            let mut below_zero = file.clone();
+            set32(&mut below_zero, 0x15, u32::MAX);
+            sweep.add_failed_head("a count of locators below zero", Damage::File(below_zero), Given::Nothing);
+            sweep.cases.last_mut().unwrap().drawing_lost = true;
+            failures.extend(sweep.run());
+        }
+        assert_none_failed(&failures);
+    }
+
+    #[test]
+    fn ac1014_damage_to_each_part_gives_what_the_file_supplied() { sweep_linear(AC1014); }
+    #[test]
+    fn ac1015_damage_to_each_part_gives_what_the_file_supplied() { sweep_linear(AC1015); }
+
+    // ── Beside the sweep ────────────────────────────────────────────────────
+
+    /// Nothing is lost to the head's checksum where no byte is damaged.
+    #[test]
+    fn the_head_of_each_older_repository_drawing_has_the_checksum_it_states() {
+        let mut paths = Vec::new();
+        fixtures(Path::new("tests"), &mut paths);
+        let mut checked = 0;
+        for path in paths {
+            let bytes = fs::read(&path).unwrap();
+            if !LINEAR_FORMATS.iter().any(|version| bytes.starts_with(version.as_str().as_bytes())) {
+                continue;
+            }
+            let outcome = DwgReader::from_stream(Cursor::new(&bytes)).read_with_stats().unwrap();
+            let failed = outcome.stats.diagnostics.iter()
+                .any(|d| d.code == "checksum-mismatch" && d.section.as_deref() == Some("FileHeader"));
+            assert!(!failed, "{}", path.display());
+            println!("HEAD\t{}\tright", path.display());
+            checked += 1;
+        }
+        assert!(checked > 0, "drawings without pages");
+    }
+
+    /// The size of the pages, their count and end, and the mark, as each
+    /// drawing's own section map states them.
+    #[test]
+    fn each_repository_drawing_keeps_how_it_stores_the_parts() {
+        let mut paths = Vec::new();
+        fixtures(Path::new("tests"), &mut paths);
+        paths.sort();
+        let mut failures = Vec::new();
+        for path in paths {
+            let bytes = fs::read(&path).unwrap();
+            let doc = read(&bytes);
+            if !PAGED_FORMATS.contains(&doc.version) { continue; }
+            let written = write(&doc);
+            for part in PARTS {
+                let [source, kept] = [&bytes, &written].map(|file| shape(file, doc.version, part));
+                println!("SHAPE\t{}\t{part}\t{source:?}\t{kept:?}", path.display());
+                if source != kept { failures.push(format!("{} {part}: {source:?}, written {kept:?}", path.display())); }
+            }
+        }
+        assert_none_failed(&failures);
+    }
+
+    /// Three pages, of which the entry lists the first and the last. The one
+    /// between holds other bytes of the part, or only zeros, as a container
+    /// leaves out. The writer lays out no part with such a gap.
+    #[test]
+    fn a_part_with_a_page_left_out_in_the_middle_is_made_anew() {
+        let mut failures = Vec::new();
+        for version in PAGED_FORMATS {
+            for part in 0..4 {
+                let source = made(version, "Sweep", u64::from(NUMBER), false);
+                let mut parts = source.original.clone();
+                let (page_size, zeros) = if PARTS[part] == FREE { (32, false) } else {
+                    let page_size = parts[part].len().next_multiple_of(32);
+                    parts[part].resize(3 * page_size, 0);
+                    (page_size, true)
+                };
+                let bytes = parts[part].clone();
+                assert_eq!(bytes[page_size..2 * page_size].iter().all(|&byte| byte == 0), zeros);
+                let mut laid = laid(&source.file, version, PARTS[part], &bytes, page_size, bytes.len());
+                assert_eq!(laid.pages.len(), 3);
+                let sound = lay(&source.file, version, &laid).0;
+                let mut sweep = Sweep::new(version, part, "three pages", parts, sound);
+                laid.entry.pages.remove(1);
+                laid.entry.page_count = 2;
+                let file = lay(&source.file, version, &laid).0;
+                if zeros && version != AC1021 {
+                    equal(&Container::open(&file, version).bytes(PARTS[part]), &bytes, "the same bytes without the page");
+                }
+                // AC1021 puts its pages one behind the other.
+                let middle = page_size..2 * page_size;
+                let mut given = bytes.clone();
+                if version == AC1021 { given.drain(middle); } else { given[middle].fill(0); }
+                let outcome = Outcome::Rebuilt(Given::Bytes(given));
+                sweep.add("no page in the middle", Class::MustTell, Damage::File(file), outcome);
+                failures.extend(sweep.run());
+            }
+        }
+        assert_none_failed(&failures);
+    }
+
+    /// Twelve zeros without a page have nothing to be supplied; but the maps
+    /// have to be intact for that to say anything.
+    #[test]
+    fn a_part_without_a_page_behind_a_damaged_map_is_made_anew() {
+        for version in AC18_FORMATS {
+            let base = write(&seed(version, "Zero list"));
+            let source = repack(&base, version, &[(FILES, Some(&[0; 12]))], None);
+            equal(&written_part(&read(&source), FILES), &[0; 12], "behind intact maps");
+            for map in [AC18_SECTION_MAP, AC18_PAGE_MAP] {
+                let mut file = source.clone();
+                let at = ac18_system_page(&source, map).0;
+                file[at + 16] ^= 1;
+                equal(&Container::open(&file, version).bytes(FILES), &[0; 12], "the ordinary reading");
+                for recovery in [false, true] {
+                    let doc = read_as(&file, recovery).unwrap();
+                    let written = write(&doc);
+                    let context = format!("{version:?}, map {map:#x}, recovery={recovery}");
+                    equal(&Container::open(&written, version).bytes(FILES), &[0; 8], &context);
+                }
+            }
+        }
+    }
+
+    /// Without a section map that is intact nothing says that a part is not
+    /// in the file.
+    #[test]
+    fn a_part_missing_from_a_damaged_map_is_written_as_for_a_new_drawing() {
+        let base = write(&seed(AC1024, "Missing"));
+        let source = repack(&base, AC1024, &[(FILES, None)], None);
+        assert!(Container::open(&write(&read(&source)), AC1024).entry(FILES).is_none());
+        let mut file = source.clone();
+        file[ac18_system_page(&source, AC18_SECTION_MAP).0 + 16] ^= 1;
+        let written = write(&read(&file));
+        assert_eq!(Container::open(&written, AC1024).entry(FILES), Some(Entry { len: 8, pages: Some(0) }));
+    }
+
+    #[test]
+    fn a_number_that_moves_in_free_space_without_a_page_gets_one() {
+        for version in AC18_FORMATS {
+            let base = write(&seed(version, "Zero free space"));
+            let source = repack(&base, version, &[(FREE, Some(&[0; 89]))], None);
+            assert_empty_storage(&Container::open(&source, version), FREE, 89);
+            let mut doc = read(&source);
+            let unchanged = write(&doc);
+            assert_empty_storage(&Container::open(&unchanged, version), FREE, 89);
+
+            doc.add_entity(line()).unwrap();
+            let written = write(&doc);
+            assert_eq!(stored_next_handle(&written, version), stored_next_handle(&source, version) + 1);
+            let mut expected = vec![0; 89];
+            set_count(&mut expected, 1);
+            let mut c = Container::open(&written, version);
+            assert_eq!(c.entry(FREE), Some(Entry { len: 89, pages: Some(1) }), "{version:?}: the number's page");
+            equal(&c.bytes(FREE), &expected, "only the number is written into the zeros");
+            let again = write(&read(&written));
+            equal(&Container::open(&again, version).bytes(FREE), &expected, "read and written again");
+        }
+    }
+
+    /// The same in pages that are smaller than the part: the number's page
+    /// alone would be too little of the part for the reader.
+    #[test]
+    fn a_number_that_moves_in_free_space_without_a_page_gets_pages_enough() {
+        for version in AC18_FORMATS {
+            let base = write(&seed(version, "Small pages"));
+            for page_size in [8, 16, 32, 44, 45, 88, 89] {
+                let context = format!("{version:?}, pages of {page_size}");
+                let entry = laid(&base, version, FREE, &[0; 89], page_size, 0);
+                let source = lay(&base, version, &entry).0;
+                let pageless = Some(Shape { page_size: page_size as u64, pages: 0, end: 0, mark: 0 });
+                assert_eq!(shape(&source, version, FREE), pageless, "{context}: source");
+                let mut doc = read(&source);
+                let unchanged = write(&doc);
+                assert_eq!(shape(&unchanged, version, FREE), pageless, "{context}: nothing changed");
+                equal(&Container::open(&unchanged, version).bytes(FREE), &[0; 89], &context);
+
+                doc.add_entity(line()).unwrap();
+                let mut expected = vec![0; 89];
+                set_count(&mut expected, 1);
+                // From the first byte to the middle of the part, at the least.
+                let pages = 45_usize.div_ceil(page_size);
+                let stored = Some(Shape {
+                    page_size: page_size as u64, pages,
+                    end: (pages * page_size).min(89) as u64, mark: 0,
+                });
+                let mut written = write(&doc);
+                for rewrite in 1..=2 {
+                    let context = format!("{context}, written {rewrite}");
+                    equal(&Container::open(&written, version).bytes(FREE), &expected, &context);
+                    assert_eq!(shape(&written, version, FREE), stored, "{context}");
+                    written = write(&read(&written));
+                }
+            }
+        }
+    }
+
+    /// The second header of AC1015 lies where the head says. Behind a head
+    /// whose checksum is wrong, or is not compared, it is the library's own,
+    /// with the save counts and the mark of a new document, though every byte
+    /// of it is there.
+    #[test]
+    fn the_second_header_behind_a_wrong_checksum_of_the_head_is_the_librarys_own() {
+        const AUX: &str = "AcDb:AuxHeader";
+        let base = write(&seed(AC1015, "Second header"));
+        let mut c = Container::open(&base, AC1015);
+        let own = c.bytes(AUX);
+        assert_eq!(own.len(), 123);
+        // 1, 1, 0, a mark of 0, 1 and 1: what a new document has.
+        let six = [7..11, 15..17, 17..19, 83..87, 89..91, 103..107];
+        let new = [1, 1, 0, 0, 1, 1];
+        for (range, value) in six.clone().into_iter().zip(new) {
+            assert_eq!(own[range.start], value);
+            assert!(own[range.start + 1..range.end].iter().all(|&byte| byte == 0));
+        }
+        // All but the signature, the two dates and the next free handle.
+        let mut unlike = own.clone();
+        for at in (3..63).chain(83..123) { unlike[at] ^= 0x55; }
+        let at = c.info.section_locators[AUX].0 as usize;
+        let mut file = base.clone();
+        file[at..at + unlike.len()].copy_from_slice(&unlike);
+        let head_end = LOCATORS_START + linear_locator_table(&file).len() * LOCATOR_BYTES;
+        for recovery in [false, true] {
+            let sound = read_as(&file, recovery).unwrap();
+            equal(&written_part(&sound, AUX), &unlike, "behind a sound head");
+            let mut damaged = file.clone();
+            damaged[head_end] ^= 1;
+            for (damaged, what) in [(damaged, "a damaged head"), (with_seven_locators(&file), "seven locators")] {
+                let doc = read_as(&damaged, recovery).unwrap();
+                assert!(doc.entities().eq(sound.entities()), "the drawing is read behind {what}, recovery={recovery}");
+                equal(&written_part(&doc, AUX), &own, &format!("behind {what}, recovery={recovery}"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_clone_is_written_as_the_document_it_was_made_from() {
+        let mut documents: Vec<_> =
+            PAGED_FORMATS.map(|version| made(version, "Clone", u64::from(NUMBER), false).doc).into();
+        documents.extend(LINEAR_FORMATS.map(|version| linear_parts(version, NUMBER).0));
+        documents.push(read(&fixture(ANONYMOUS)));
+        for doc in &documents {
+            let version = doc.version;
+            let expected = write(doc);
+            assert!(write(&doc.clone()) == expected, "{version:?}: a clone gives another file");
+            // An edited clone leaves the document its own parts.
+            let mut edited = doc.clone();
+            edited.header.template_description = "Another".into();
+            edited.file_dependencies.push(dependency("another"));
+            edited.summary_info.title = "Another".into();
+            Records::Add.apply(&mut edited);
+            Edit::Date.apply(&mut edited);
+            let other = write(&edited);
+            let mut other = Container::open(&other, version);
+            let mut own = Container::open(&expected, version);
+            for part in PARTS {
+                if own.entry(part).is_some() {
+                    assert_ne!(other.bytes(part), own.bytes(part), "{version:?}: edited {part}");
+                }
+            }
+            assert!(write(doc) == expected, "{version:?}: the clone's edit reached the document");
+        }
+    }
+
+    /// The date and the next free handle that free space goes with are the
+    /// header's. Without a header that can be read there are none.
+    #[test]
+    fn free_space_beside_an_unreadable_header_is_made_anew() {
+        let source = made(AC1024, "Header", u64::from(NUMBER), false);
+        let mut header = Container::open(&source.file, AC1024).bytes(HEADER);
+        header[0] ^= 1;
+        let file = repack(&source.file, AC1024, &[(HEADER, Some(&header))], None);
+        let doc = read_as(&file, true).unwrap();
+        let written = write(&doc);
+        let mut c = Container::open(&written, AC1024);
+        let index = c.index().len() as u64;
+        assert_eq!(count(&c.bytes(FREE)), index, "the library's own number");
+        for part in 1..4 { equal(&c.bytes(PARTS[part]), &source.original[part], PARTS[part]); }
+    }
+
+    /// A section that states no page is read as its zeros; a drawing that was
+    /// read without one is read as before.
+    #[test]
+    fn a_drawing_is_read_without_a_header_or_objects_that_have_no_page() {
+        for (name, len) in [(HEADER, 800), ("AcDb:AcDbObjects", 4000), (TEMPLATE, 2)] {
+            let base = write(&seed(AC1024, "No page"));
+            let file = repack(&base, AC1024, &[(name, Some(&vec![0; len]))], None);
+            let mut c = Container::open(&file, AC1024);
+            assert_empty_storage(&c, name, len);
+            equal(&c.bytes(name), &vec![0; len], name);
+            for recovery in [false, true] {
+                let doc = read_as(&file, recovery).unwrap_or_else(|error| panic!("{name}: {error}"));
+                assert_eq!(doc.version, AC1024);
+                assert_eq!(doc.entities().count(), usize::from(name != "AcDb:AcDbObjects"), "{name}");
+            }
+        }
+    }
+
+    /// Free space of a length that is no known layout holds values in places
+    /// that nobody can say.
+    #[test]
+    fn free_space_of_an_unknown_length_is_carried_until_a_value_changes() {
+        let base = write(&seed(AC1024, "Layout"));
+        let bytes: Vec<u8> = (1..=61).collect();
+        let doc = read(&repack(&base, AC1024, &[(FREE, Some(&bytes))], None));
+        equal(&written_part(&doc, FREE), &bytes, "nothing changed");
+        for entity in [true, false] {
+            let mut doc = doc.clone();
+            if entity { Records::Add.apply(&mut doc) } else { Edit::Date.apply(&mut doc) }
+            assert_rebuilt_free_space(&write(&doc), AC1024, "a value to write and no place for it");
+        }
+    }
+
+    /// Pages of a size that is no multiple of 32, as an entry may state it.
+    #[test]
+    fn a_page_size_that_is_no_multiple_of_32_is_kept() {
+        for version in PAGED_FORMATS {
+            for part in 0..4 {
+                let source = made(version, "Odd pages", u64::from(NUMBER), false);
+                let bytes = &source.original[part];
+                // Two pages, or one where the second would be too short to
+                // hold a run of packed data.
+                let half = (bytes.len().div_ceil(2) + 9) | 1;
+                let paged = if bytes.len() < half + 23 { bytes.len() | 1 } else { half };
+                let laid = laid(&source.file, version, PARTS[part], bytes, paged, bytes.len());
+                let file = lay(&source.file, version, &laid).0;
+                let written = write(&read(&file));
+                let context = format!("{version:?} {} in pages of {paged}", PARTS[part]);
+                assert_eq!(shape(&written, version, PARTS[part]), shape(&file, version, PARTS[part]), "{context}");
+                equal(&Container::open(&written, version).bytes(PARTS[part]), bytes, &context);
+            }
+        }
+    }
+
+    /// One bit at a time of the header's page, under a checksum that stays as
+    /// it was: the next free handle read from it is no value to move a number
+    /// by.
+    #[test]
+    fn free_space_beside_a_damaged_header_page_is_made_anew() {
+        let mut failures = Vec::new();
+        for version in AC18_FORMATS {
+            let source = made(version, "Header page", u64::from(NUMBER), false);
+            let next = stored_next_handle(&source.file, version);
+            let info = Container::open(&source.file, version).info;
+            let entry = entry_of(&source.file, version, HEADER).unwrap();
+            assert_eq!(entry.pages.len(), 1);
+            let at = info.page_records[&(entry.pages[0].page_number as i32)].0;
+            // Its own header and its data; no checksum covers what pads it.
+            let len = 32 + entry.pages[0].compressed_size;
+            // Every bit in one format, one of each byte in the others.
+            let bits: Vec<_> = (0..8 * len as usize)
+                .filter(|bit| version == AC1018 || bit % 8 == bit / 8 % 8)
+                .map(|bit| 8 * at as usize + bit).collect();
+            let own = written_part(&seed(version, "Any"), FREE);
+
+            // Nothing where the file is refused, and whether another next
+            // free handle is read.
+            let judge = |bit: usize, recovery: bool| -> Result<Option<bool>, String> {
+                let mut file = source.file.clone();
+                file[bit / 8] ^= 1 << (bit % 8);
+                let mut c = Container::open(&file, version);
+                let given = c.reader.get_section_buffer(HEADER, &c.info).ok();
+                let header = given.map(|bytes| acadrust::io::dwg::dwg_stream_readers::header_reader::read_header(
+                    &bytes, version, c.info.acad_maintenance_version,
+                ));
+                // The ordinary read refuses a header that does not decode.
+                let refused = !recovery && matches!(header, Some(Err(_)));
+                let doc = match read_as(&file, recovery) {
+                    Ok(_) if refused => return Err("read".into()),
+                    Ok(doc) => doc,
+                    Err(_) if refused => return Ok(None),
+                    Err(error) => return Err(format!("not read: {error}")),
+                };
+                let written = DwgWriter::write_to_vec(&doc).map_err(|error| format!("not written: {error}"))?;
+                let mut c = Container::open(&written, version);
+                let mut expected = own.clone();
+                set_count(&mut expected, c.index().len() as u64);
+                let mut actual = c.bytes(FREE);
+                // The header's date can be any number now.
+                let date = date_at(&actual)..date_at(&actual) + 8;
+                actual[date.clone()].fill(0);
+                expected[date].fill(0);
+                if actual != expected { return Err(format!("not made anew: number {}", count(&actual))); }
+                Ok(Some(matches!(header, Some(Ok(header)) if header.handle_seed != next)))
+            };
+            // Undamaged, the part is carried.
+            equal(&written_part(&read(&source.file), FREE), &source.original[0], "a sound header");
+
+            let threads = std::thread::available_parallelism().map_or(1, usize::from);
+            let results: Vec<_> = std::thread::scope(|scope| {
+                let judge_bit = &judge;
+                let threads: Vec<_> = bits.chunks(bits.len().div_ceil(threads)).map(|bits| scope.spawn(move || {
+                    bits.iter().flat_map(|&bit| [false, true].map(|recovery| (bit, recovery, judge_bit(bit, recovery))))
+                        .collect::<Vec<_>>()
+                })).collect();
+                threads.into_iter().flat_map(|thread| thread.join().expect("header thread")).collect()
+            });
+            let (mut read, mut moved, mut refused) = (0, 0, 0);
+            for (bit, recovery, result) in results {
+                match result {
+                    Ok(Some(other)) => { read += 1; moved += usize::from(other); }
+                    Ok(None) => refused += 1,
+                    Err(error) => failures.push(format!(
+                        "{version:?}, bit {} of the header's page, recovery={recovery}: {error}", bit - 8 * at as usize
+                    )),
+                }
+            }
+            println!("HEADERPAGE\t{version:?}\tfiles {}\tread {read}\tanother handle {moved}\trefused {refused}", bits.len());
+            assert!(moved > 0, "{version:?}: a damage that reaches the next free handle");
+        }
+        assert_none_failed(&failures);
+    }
+
+    /// The header of a file with another date of the last save, found by its
+    /// bits: two of zero and 32 for each of its two numbers.
+    fn with_stored_date(header: &[u8], version: DxfVersion, old: (i32, i32), new: (i32, i32)) -> Vec<u8> {
+        fn bits(bytes: &[u8]) -> Vec<bool> {
+            bytes.iter().flat_map(|byte| (0..8).rev().map(move |bit| byte >> bit & 1 != 0)).collect()
+        }
+        let date = |(day, millis): (i32, i32)| {
+            [day, millis].iter().flat_map(|word| [vec![false; 2], bits(&word.to_le_bytes())].concat()).collect::<Vec<_>>()
+        };
+        let (all, old) = (bits(header), date(old));
+        let found: Vec<_> = (0..all.len() - old.len()).filter(|&at| all[at..].starts_with(&old)).collect();
+        assert_eq!(found.len(), 1, "{version:?}: the header has the date once");
+        let mut header = header.to_vec();
+        for (at, bit) in (found[0]..).zip(date(new)) {
+            let mask = 0x80 >> (at % 8);
+            header[at / 8] = header[at / 8] & !mask | if bit { mask } else { 0 };
+        }
+        // The checksum covers the size, a word more in some formats, and the data.
+        let words = if version == AC1015 { 1 } else { 2 };
+        let end = 16 + 4 * words + u32_at(&header, 16) as usize;
+        let checksum = crc16(CRC16_SEED, &header[16..end]);
+        header[end..end + 2].copy_from_slice(&checksum.to_le_bytes());
+        header
+    }
+
+    /// The document's number for a date does not hold every pair that a file
+    /// can store. Where the written header has another pair than the header
+    /// read, free space says it too; where it has the same, free space keeps
+    /// its own date.
+    #[test]
+    fn a_date_that_the_header_does_not_keep_is_written_into_free_space() {
+        // The one that `seed` gives.
+        const DATE: (i32, i32) = (2_460_000, 21_600_000);
+        for version in [AC1015, AC1024, AC1032] {
+            let (file, free) = if version == AC1015 {
+                let mut file = write(&seed(version, "Stored date"));
+                let free = inject_linear_free_space(&mut file, version, NUMBER);
+                (file, free)
+            } else {
+                let source = made(version, "Stored date", u64::from(NUMBER), false);
+                (source.file, source.original[0].clone())
+            };
+            let header = Container::open(&file, version).bytes(HEADER);
+            for (stored, written) in [
+                // So far off, the number does not hold each millisecond.
+                ((134_217_728, 1000), (134_217_728, 999)),
+                // More milliseconds than a day has.
+                ((2_450_814, 90_000_000), (2_450_815, 3_600_000)),
+                ((134_217_728, 999), (134_217_728, 999)),
+            ] {
+                let changed = with_stored_date(&header, version, DATE, stored);
+                let source = if version == AC1015 {
+                    let at = Container::open(&file, version).info.section_locators[HEADER].0 as usize;
+                    let mut source = file.clone();
+                    source[at..at + changed.len()].copy_from_slice(&changed);
+                    source
+                } else {
+                    repack(&file, version, &[(HEADER, Some(&changed))], None)
+                };
+                let output = write(&read(&source));
+                let mut c = Container::open(&output, version);
+                // Panics unless the written header has that pair.
+                with_stored_date(&c.bytes(HEADER), version, written, written);
+                let mut expected = free.clone();
+                if stored != written { set_date(&mut expected, written.0 as u32, written.1 as u32); }
+                equal(&c.bytes(FREE), &expected, &format!("{version:?}, stored as {stored:?}"));
+            }
+        }
+    }
+
+    /// Pages too small for a run of packed data, for the parts whose pages the
+    /// library packs.
+    #[test]
+    fn a_part_in_pages_of_one_to_four_bytes_reads_back_as_kept() {
+        for version in PAGED_FORMATS {
+            let source = made(version, "Tiny pages", u64::from(NUMBER), false);
+            for part in [0, 1] {
+                let bytes = &source.original[part];
+                for page_size in 1..=4 {
+                    let laid = lay_out(&source.file, version, PARTS[part], bytes, page_size, bytes.len(), false);
+                    let file = lay(&source.file, version, &laid).0;
+                    let context = format!("{version:?} {} in pages of {page_size}", PARTS[part]);
+                    equal(&Container::open(&file, version).bytes(PARTS[part]), bytes, &context);
+                    let stored = shape(&file, version, PARTS[part]);
+                    assert_eq!(stored.unwrap().page_size, page_size as u64);
+                    let mut written = write(&read(&file));
+                    for rewrite in 1..=2 {
+                        let context = format!("{context}, written {rewrite}");
+                        equal(&Container::open(&written, version).bytes(PARTS[part]), bytes, &context);
+                        assert_eq!(shape(&written, version, PARTS[part]), stored, "{context}");
+                        written = write(&read(&written));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_size_of_zero_is_kept_while_the_part_has_no_page() {
+        for version in AC18_FORMATS {
+            let base = write(&seed(version, "No page size"));
+            for (part, len) in [(FREE, 89), (TEMPLATE, 4), (FILES, 8), (SUMMARY, 64)] {
+                let mut laid = laid(&base, version, part, &vec![0; len], 32, 0);
+                laid.entry.decompressed_size = 0;
+                let source = lay(&base, version, &laid).0;
+                let stated = Some(Shape { page_size: 0, pages: 0, end: 0, mark: 0 });
+                assert_eq!(shape(&source, version, part), stated, "{version:?} {part}: source");
+                let mut doc = read(&source);
+                let mut written = write(&doc);
+                for _ in 0..2 {
+                    assert_eq!(shape(&written, version, part), stated, "{version:?} {part}");
+                    equal(&Container::open(&written, version).bytes(part), &vec![0; len], part);
+                    written = write(&read(&written));
+                }
+                if part != FREE { continue; }
+                // A value written into it gets a page of the usual size.
+                doc.add_entity(line()).unwrap();
+                let written = write(&doc);
+                let mut expected = vec![0; len];
+                set_count(&mut expected, 1);
+                equal(&Container::open(&written, version).bytes(FREE), &expected, "the number moves");
+                let usual = Some(Shape { page_size: 0x7400, pages: 1, end: 89, mark: 0 });
+                assert_eq!(shape(&written, version, FREE), usual, "{version:?}: a page for the number");
+            }
+        }
+    }
+
+    /// The writer without packing makes a file of AC1021 for a document of
+    /// any format. What was read from another container has no place in it.
+    #[test]
+    fn the_writer_without_packing_carries_what_was_read_in_ac1021_alone() {
+        fn unpacked(doc: &CadDocument) -> Vec<u8> {
+            let mut output = Cursor::new(Vec::new());
+            DwgWriter::write_to_writer_no_lz77(&mut output, doc).expect("write without packing");
+            let mut file = output.into_inner();
+            assert!(file.starts_with(doc.version.as_str().as_bytes()));
+            // The container is that of AC1021 whatever the signature says.
+            file[..6].copy_from_slice(b"AC1021");
+            file
+        }
+        for version in LINEAR_FORMATS.into_iter().chain(PAGED_FORMATS) {
+            let source = if version < AC1018 { linear_source(version).0 } else {
+                made(version, "No packing", u64::from(NUMBER), false).file
+            };
+            let file = unpacked(&read(&source));
+            if version == AC1021 {
+                keep_all(&part_bytes(&file, AC1021), &part_bytes(&source, AC1021), "read in AC1021");
+                continue;
+            }
+            // The same drawing with nothing kept: the list of its parts has a
+            // wrong checksum, and says what it said.
+            let mut failed = source.clone();
+            let at = if version < AC1018 {
+                LOCATORS_START + linear_locator_table(&source).len() * LOCATOR_BYTES
+            } else {
+                ac18_system_page(&source, AC18_SECTION_MAP).0 + 16
+            };
+            failed[at] ^= 1;
+            let own = unpacked(&read(&failed));
+            for part in PARTS {
+                let context = format!("{version:?} {part}");
+                equal(&Container::open(&file, AC1021).bytes(part), &Container::open(&own, AC1021).bytes(part), &context);
+                assert_eq!(shape(&file, AC1021, part), shape(&own, AC1021, part), "{context}");
+            }
+            let mut own = Container::open(&own, AC1021);
+            let mut read_part = Container::open(&source, version);
+            for part in [FREE, TEMPLATE] {
+                assert_ne!(own.bytes(part), read_part.bytes(part), "{version:?} {part}: kept and made differ");
+            }
+        }
+    }
+
+    /// Eighty-nine bytes are the long layout from AC1018 on. Before, they can
+    /// be the short one with something behind it.
+    #[test]
+    fn free_space_of_89_bytes_is_no_known_layout_before_ac1018() {
+        for version in LINEAR_FORMATS {
+            let (base, parts) = linear_source(version);
+            let mut bytes = parts[0].clone();
+            // A place of zero, which names none.
+            set32(&mut bytes, 16, 0);
+            bytes.extend(1..=36);
+            assert_eq!(bytes.len(), 89);
+            let at = base.len();
+            let mut file = with_locators(&base, |table| {
+                let record = table.iter_mut().find(|record| record[0] == 3).unwrap();
+                set32(record, 1, at as u32);
+                set32(record, 5, 89);
+            });
+            file.extend_from_slice(&bytes);
+            let doc = read(&file);
+            let written = write(&doc);
+            if version < AC1015 {
+                assert_rebuilt_free_space(&written, version, "a place to write and none known");
+                continue;
+            }
+            equal(&Container::open(&written, version).bytes(FREE), &bytes, "nothing to write");
+            for entity in [true, false] {
+                let mut doc = doc.clone();
+                if entity { Records::Add.apply(&mut doc) } else { Edit::Date.apply(&mut doc) }
+                assert_rebuilt_free_space(&write(&doc), version, "a value to write and no place known");
+            }
+        }
+    }
+}

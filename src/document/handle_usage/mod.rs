@@ -113,6 +113,7 @@ pub(super) fn census(d: &CadDocument) -> Result<u64> {
         // Holds no object reference by its layout; its other bytes are not
         // searched (docs/handle-reservation-fields.md).
         dwg_source_aux_header: _,
+        dwg_source_parts,
         source_hatch_links: _,
         preview: _,
         source_preview: _,
@@ -134,6 +135,19 @@ pub(super) fn census(d: &CadDocument) -> Result<u64> {
         section_view_reps: _,
         next_handle: _,
     } = d;
+
+    if let Some(parts) = dwg_source_parts {
+        // None of the four names an object, by its layout
+        // (docs/handle-reservation-fields.md).
+        let crate::document::DwgSourceParts {
+            version: _,
+            code_page: _,
+            template: _,
+            file_dependencies: _,
+            summary: _,
+            free_space: _,
+        } = parts.as_ref();
+    }
 
     let mut u = HandleUsage::new();
     if !d.eed_by_handle.is_empty() {
