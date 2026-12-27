@@ -4,7 +4,7 @@
 //! indexes and identities when the intended result is unambiguous; duplicate
 //! handles and uncertain references remain visible in the report.
 
-use crate::document::{in_key_order, CadDocument};
+use crate::document::{for_each_owned_handle, in_key_order, CadDocument};
 use crate::entities::EntityType;
 use crate::objects::ObjectType;
 use crate::tables::TableEntry;
@@ -190,7 +190,7 @@ impl Default for RepairReport {
 
 fn table_handles(
     document: &CadDocument,
-    seen: &mut HashMap<Handle, Vec<AuditLocation>>,
+    seen: &mut HashSet<Handle>,
     report: &mut AuditReport,
 ) {
     macro_rules! table {
@@ -214,17 +214,16 @@ fn table_handles(
                         true,
                     );
                 }
-                if !handle.is_null() && !seen.entry(handle).or_default().is_empty() {
+                if !seen.insert(handle) && !handle.is_null() {
                     report.issue(
                         AuditIssueCode::DuplicateHandle,
                         AuditSeverity::Error,
-                        location.clone(),
+                        location,
                         Some(handle),
                         format!("duplicate handle in {} table", $name),
                         false,
                     );
                 }
-                seen.entry(handle).or_default().push(location);
             }
         };
     }
@@ -241,7 +240,7 @@ fn table_handles(
 }
 
 fn add_handle(
-    seen: &mut HashMap<Handle, Vec<AuditLocation>>,
+    seen: &mut HashSet<Handle>,
     report: &mut AuditReport,
     handle: Handle,
     location: AuditLocation,
@@ -250,22 +249,21 @@ fn add_handle(
         report.issue(
             AuditIssueCode::NullHandle,
             AuditSeverity::Error,
-            location.clone(),
+            location,
             Some(handle),
             "record has a null handle",
             true,
         );
-    } else if seen.get(&handle).is_some_and(|items| !items.is_empty()) {
+    } else if !seen.insert(handle) {
         report.issue(
             AuditIssueCode::DuplicateHandle,
             AuditSeverity::Error,
-            location.clone(),
+            location,
             Some(handle),
             "duplicate handle",
             false,
         );
     }
-    seen.entry(handle).or_default().push(location);
 }
 
 /// Hook for entity-specific geometry checks.  The common invariants are
@@ -372,6 +370,27 @@ fn migrate_object_side_data(document: &mut CadDocument, old: Handle, new: Handle
     document.original_objects.remove(&old);
 }
 
+/// How many entries of the symbol tables have no handle.
+fn null_table_entries(document: &CadDocument) -> usize {
+    let mut count = 0;
+    macro_rules! count_null {
+        ($table:expr) => {
+            count += $table.iter().filter(|entry| entry.handle().is_null()).count();
+        };
+    }
+    count_null!(document.layers);
+    count_null!(document.line_types);
+    count_null!(document.text_styles);
+    count_null!(document.block_records);
+    count_null!(document.dim_styles);
+    count_null!(document.app_ids);
+    count_null!(document.views);
+    count_null!(document.vports);
+    count_null!(document.ucss);
+    count_null!(document.vx_table);
+    count
+}
+
 fn known_reference(known: &HashSet<Handle>, target: Handle) -> bool {
     target.is_null() || known.contains(&target)
 }
@@ -380,7 +399,7 @@ impl CadDocument {
     /// Run a read-only structural consistency audit.
     pub fn audit(&self) -> AuditReport {
         let mut report = AuditReport::default();
-        let mut handles: HashMap<Handle, Vec<AuditLocation>> = HashMap::new();
+        let mut handles: HashSet<Handle> = HashSet::new();
         table_handles(self, &mut handles, &mut report);
 
         for app in self.app_ids.iter().filter(|app| app.name.trim().is_empty()) {
@@ -420,23 +439,11 @@ impl CadDocument {
                     true,
                 );
             }
-            // Attributes and the SEQEND live inside their insert, but other
-            // records (extension dictionaries, reactors) still name them.
-            if let EntityType::Insert(insert) = entity.as_ref() {
-                let nested = insert
-                    .attributes
-                    .iter()
-                    .map(|attribute| attribute.common.handle)
-                    .chain(insert.seqend_handle);
-                for handle in nested.filter(|handle| !handle.is_null()) {
-                    add_handle(
-                        &mut handles,
-                        &mut report,
-                        handle,
-                        AuditLocation::Entity { handle },
-                    );
-                }
-            }
+            // Attributes, corners, faces and the SEQEND live inside their owner,
+            // but other records (extension dictionaries, reactors) still name them.
+            for_each_owned_handle(entity, |handle, _| {
+                add_handle(&mut handles, &mut report, handle, AuditLocation::Entity { handle });
+            });
         }
         let objects = in_key_order(&self.objects);
         for &(key, object) in &objects {
@@ -482,12 +489,9 @@ impl CadDocument {
             header.dimstyle_control_handle,
             header.vpent_hdr_control_handle,
         ];
-        let known: HashSet<Handle> = handles
-            .keys()
-            .copied()
-            .chain(controls)
-            .filter(|handle| !handle.is_null())
-            .collect();
+        let mut known = handles;
+        known.extend(controls);
+        known.remove(&Handle::NULL);
         for &(&key, _) in &objects {
             if let Some(owner) = self.object_owner(key) {
                 if !known_reference(&known, owner) {
@@ -885,12 +889,18 @@ impl CadDocument {
 
     /// Apply only deterministic structural repairs and return before/after
     /// diagnostics.  Ambiguous references and duplicate handles are retained.
+    ///
+    /// Where a handle in use is so high that too few are left above it, those
+    /// are given out in the order of the repairs, and what would need one more
+    /// is left as it is.
     pub fn repair(&mut self) -> RepairReport {
         let before = self.audit();
+        let counts = [self.next_handle(), self.header.handle_seed];
         let mut actions = Vec::new();
         // Synchronize before allocating replacements. Parsed objects may
         // carry handles above the allocator's cached value.
         self.synchronize_handle_allocator();
+        self.count_owned_handles();
         let stale: Vec<Handle> = self
             .block_records
             .iter()
@@ -909,28 +919,13 @@ impl CadDocument {
         if renamed > 0 {
             actions.push(RepairAction::ResyncTableKeys { count: renamed });
         }
-        let mut null_tables = 0usize;
-        macro_rules! count_null {
-            ($table:expr) => {
-                null_tables += $table
-                    .iter()
-                    .filter(|entry| entry.handle().is_null())
-                    .count();
-            };
-        }
-        count_null!(self.layers);
-        count_null!(self.line_types);
-        count_null!(self.text_styles);
-        count_null!(self.block_records);
-        count_null!(self.dim_styles);
-        count_null!(self.app_ids);
-        count_null!(self.views);
-        count_null!(self.vports);
-        count_null!(self.ucss);
-        count_null!(self.vx_table);
+        let null_tables = null_table_entries(self);
         if null_tables > 0 {
-            self.assign_table_entry_handles();
-            actions.push(RepairAction::AssignTableHandles { count: null_tables });
+            self.give_table_entry_handles(Self::allocate_handle_if_left);
+            let count = null_tables - null_table_entries(self);
+            if count > 0 {
+                actions.push(RepairAction::AssignTableHandles { count });
+            }
         }
 
         let null_entities: Vec<usize> = self
@@ -939,11 +934,11 @@ impl CadDocument {
             .enumerate()
             .filter_map(|(index, entity)| entity.common().handle.is_null().then_some(index))
             .collect();
-        let needs_reindex =
-            !null_entities.is_empty() || before.count(AuditIssueCode::EntityIndexMismatch) > 0;
+        let mut given = 0usize;
         if !null_entities.is_empty() {
             for index in null_entities.iter().copied() {
-                let handle = self.allocate_handle();
+                let Some(handle) = self.allocate_handle_if_left() else { break };
+                given += 1;
                 let (owner, old_member) = {
                     let common = self.entities[index].common();
                     let owner = common.owner_handle;
@@ -974,10 +969,11 @@ impl CadDocument {
                     }
                 }
             }
-            actions.push(RepairAction::AssignEntityHandles {
-                count: null_entities.len(),
-            });
         }
+        if given > 0 {
+            actions.push(RepairAction::AssignEntityHandles { count: given });
+        }
+        let needs_reindex = given > 0 || before.count(AuditIssueCode::EntityIndexMismatch) > 0;
 
         // A non-null object map key is an unambiguous identity for an object
         // whose decoded payload omitted its handle.  Null map keys are moved
@@ -1007,8 +1003,8 @@ impl CadDocument {
             .filter(|handle| handle.is_null())
             .collect();
         for old in null_keys {
+            let Some(new) = self.allocate_handle_if_left() else { break };
             if let Some(mut object) = self.objects.remove(&old) {
-                let new = self.allocate_handle();
                 object.set_handle(new);
                 invalidate_object_passthrough(&mut object);
                 migrate_object_side_data(self, old, new);
@@ -1045,10 +1041,10 @@ impl CadDocument {
             });
         }
 
-        self.resolve_references();
+        self.resolve_references_giving(true);
 
         if needs_reindex {
-            self.entity_index.clear();
+            let former_index = std::mem::take(&mut self.entity_index);
             for (index, entity) in self.entities.iter().enumerate() {
                 if !entity.common().handle.is_null()
                     && !self.entity_index.contains_key(&entity.common().handle)
@@ -1056,9 +1052,12 @@ impl CadDocument {
                     self.entity_index.insert(entity.common().handle, index);
                 }
             }
-            actions.push(RepairAction::ReindexEntities {
-                count: self.entity_index.len(),
-            });
+            // What is left as it is, is reported again by every audit.
+            if self.entity_index != former_index {
+                actions.push(RepairAction::ReindexEntities {
+                    count: self.entity_index.len(),
+                });
+            }
         }
         let dangling: Vec<Handle> = self
             .entities()
@@ -1095,7 +1094,12 @@ impl CadDocument {
         }
         if before.count(AuditIssueCode::InvalidHandleSeed) > 0 || !actions.is_empty() {
             self.synchronize_handle_allocator();
-            actions.push(RepairAction::SynchronizeHandleAllocator);
+            // At the largest value a count can go no higher, whatever else is repaired.
+            let counted = [self.next_handle(), self.header.handle_seed];
+            let at_the_top = counted.contains(&u64::MAX);
+            if counted != counts || !(at_the_top || actions.is_empty()) {
+                actions.push(RepairAction::SynchronizeHandleAllocator);
+            }
         }
         let after = self.audit();
         let unresolved = after.issues.clone();

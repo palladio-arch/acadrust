@@ -414,7 +414,7 @@ fn recompose(
     }
 
     consumed.extend(copies.iter().map(|copy| copy.copy_layer));
-    document.replace_entity_arc(handle, Arc::new(object));
+    document.replace_loaded_entity(handle, Arc::new(object));
     if !gone.is_empty() {
         redirect_reactors(document, &gone, handle);
     }

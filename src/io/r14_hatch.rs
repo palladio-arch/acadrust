@@ -86,7 +86,7 @@ pub(crate) fn convert_r14_hatches(document: &mut CadDocument) -> bool {
             continue;
         };
         let block_name = insert.block_name.clone();
-        document.replace_entity_arc(handle, Arc::new(EntityType::Hatch(Box::new(hatch))));
+        document.replace_loaded_entity(handle, Arc::new(EntityType::Hatch(Box::new(hatch))));
         rebuilt = true;
         // The block goes once nothing else draws it.
         let key = block_name.to_ascii_uppercase();

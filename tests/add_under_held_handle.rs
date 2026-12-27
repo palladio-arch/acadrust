@@ -4023,3 +4023,426 @@ fn control_every_other_drawing_gives_the_report_it_gives() {
 fn a_drawing_gives_its_report_but_for_the_parts_the_audit_did_not_know() {
     check_reports(true);
 }
+
+/// What the fix of the refusal and of the count is held by beside the tests above.
+mod added {
+    use super::*;
+
+    fn counts(doc: &CadDocument) -> [u64; 2] {
+        [doc.next_handle(), doc.header.handle_seed]
+    }
+
+    /// The document with its header's count at the handle it gives next, returned, and its own count
+    /// 0x20 above that one.
+    fn header_below(doc: &mut CadDocument) -> u64 {
+        let low = next(doc);
+        for _ in 0..0x20 {
+            doc.allocate_handle();
+        }
+        doc.header.handle_seed = low;
+        assert_eq!(counts(doc), [low + 0x20, low]);
+        low
+    }
+
+    /// The fourth position of the two counts and a brought handle, beside those of
+    /// `a_part_is_counted_before_another_handle_is_given`: the document's own count stands above the
+    /// header's, and the handle on the header's or between the two.
+    #[test]
+    fn a_handle_between_the_headers_count_and_a_higher_own_one_is_counted() {
+        let drawing = built();
+        let (mut cases, mut found) = (0, Vec::new());
+        for (kind, way) in KINDS.into_iter().flat_map(|kind| WAYS.map(|way| (kind, way))) {
+            let count = kind.parts().len();
+            // The last of the places is the owner itself, which can be put in alone by an add.
+            for part in 0..count + usize::from(ADDS.contains(&way)) {
+                for above in [0, 5] {
+                    cases += 1;
+                    let mut doc = drawing.doc.clone();
+                    let mut entity = fresh(kind, &mut doc, &drawing.block, 500.0);
+                    way.prepare(&mut doc, &mut entity);
+                    let low = header_below(&mut doc);
+                    let brought = Handle::new(low + above);
+                    if part == count {
+                        entity.common_mut().handle = brought;
+                    } else {
+                        set_part(&mut entity, part, brought);
+                    }
+                    assert!(!told_too_low(&doc));
+                    let own = entity.common().handle;
+                    assert_eq!(way.put(&mut doc, &drawing.layout, entity).ok(), Some(own));
+                    let (told, now) = (told_too_low(&doc), counts(&doc));
+                    if told || now[0] != low + 0x20 || now[1] <= brought.value() {
+                        found.push(format!(
+                            "{way:?} of {kind:?} with place {part} at {brought:X}, the header's count {low:X}: \
+                             the counts are {now:X?}, and the audit reports it: {told}"
+                        ));
+                    }
+                }
+            }
+        }
+        report(cases, &found);
+    }
+
+    /// A count that is above what is brought is left where it stands, on either side.
+    #[test]
+    fn control_a_count_that_is_high_enough_is_left() {
+        let drawing = built();
+        for (kind, way) in KINDS.into_iter().flat_map(|kind| WAYS.map(|way| (kind, way))) {
+            let mut doc = drawing.doc.clone();
+            let mut entity = fresh(kind, &mut doc, &drawing.block, 500.0);
+            way.prepare(&mut doc, &mut entity);
+            let low = header_below(&mut doc);
+            way.put(&mut doc, &drawing.layout, entity).unwrap();
+            assert_eq!(counts(&doc), [low + 0x20, low], "{way:?} of {kind:?}");
+        }
+    }
+
+    #[test]
+    fn control_a_refused_add_changes_neither_count() {
+        let drawing = built();
+        for way in ADDS {
+            for on_no_handle in [false, true] {
+                let mut doc = drawing.doc.clone();
+                let mut entity = fresh(Spatial, &mut doc, &drawing.block, 500.0);
+                let low = header_below(&mut doc);
+                if on_no_handle {
+                    doc.header.handle_seed = NO_HANDLE;
+                } else {
+                    set_part(&mut entity, 1, Handle::new(low + 5));
+                }
+                set_part(&mut entity, 0, drawing.line);
+                let before = doc.clone();
+                way.put(&mut doc, &drawing.layout, entity).unwrap_err();
+                assert_eq!(counts(&doc), counts(&before), "{way:?}");
+                assert!(doc == before, "{way:?}");
+            }
+        }
+    }
+
+    /// Nothing that is brought needs counting, and the count goes off the value all the same.
+    #[test]
+    fn a_count_on_the_value_that_is_no_handle_is_moved_off_it() {
+        let drawing = built();
+        let (mut cases, mut found) = (0, Vec::new());
+        for (kind, way) in KINDS.into_iter().flat_map(|kind| WAYS.map(|way| (kind, way))) {
+            cases += 1;
+            let mut doc = drawing.doc.clone();
+            let mut entity = fresh(kind, &mut doc, &drawing.block, 500.0);
+            way.prepare(&mut doc, &mut entity);
+            doc.header.handle_seed = NO_HANDLE;
+            let own = entity.common().handle;
+            assert_eq!(way.put(&mut doc, &drawing.layout, entity).ok(), Some(own));
+            let now = counts(&doc);
+            let given = doc.add_entity(line(900.0)).unwrap();
+            if now.contains(&NO_HANDLE) || given != Handle::new(NO_HANDLE + 1) {
+                found.push(format!("{way:?} of {kind:?}: the counts are {now:X?}, given next {given:X}"));
+            }
+        }
+        report(cases, &found);
+    }
+
+    /// The report of a repair, or the failure of this test where the library stops.
+    fn repaired(doc: &mut CadDocument) -> acadrust::RepairReport {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.repair()))
+            .unwrap_or_else(|_| panic!("the library stopped in a repair"))
+    }
+
+    /// It may report what is unmended, and that is all.
+    fn assert_second_run_does_nothing(doc: &mut CadDocument) {
+        let before = doc.clone();
+        let report = repaired(doc);
+        assert!(report.actions.is_empty(), "{:?}", report.actions);
+        assert_eq!(report.before, report.after);
+        assert!(*doc == before);
+    }
+
+    /// The document with the first corner of its 3D polyline at `corner`, and that polyline.
+    fn with_corner(drawing: &Drawing, corner: u64) -> (CadDocument, Handle) {
+        (altered(drawing, Spatial, 0, Handle::new(corner)), own(drawing, Spatial))
+    }
+
+    fn layer_handle(doc: &CadDocument, name: &str) -> Handle {
+        doc.layers.get(name).unwrap().handle
+    }
+
+    #[test]
+    fn a_repair_leaves_a_layer_without_a_handle_where_none_is_left_to_give() {
+        let drawing = built();
+        for corner in [LARGEST - 1, LARGEST] {
+            let (mut doc, polyline) = with_corner(&drawing, corner);
+            doc.layers.add(Layer::new("WITHOUT")).unwrap();
+            for run in 0..2 {
+                let report = repaired(&mut doc);
+                assert_eq!(parts(doc.get_entity(polyline).unwrap())[0], Handle::new(corner));
+                assert!(layer_handle(&doc, "WITHOUT").is_null());
+                assert_eq!(counts(&doc), [LARGEST; 2]);
+                assert_eq!(report.after.count(AuditIssueCode::NullHandle), 1);
+                assert_eq!(report.after.count(AuditIssueCode::DuplicateHandle), 0);
+                assert_eq!(report.unresolved, report.after.issues);
+                // The count goes up once. At the largest value it is reported as too low for good.
+                let actions: &[RepairAction] =
+                    if run == 0 { &[RepairAction::SynchronizeHandleAllocator] } else { &[] };
+                assert_eq!(report.actions, actions, "a corner at {corner:X}, run {run}");
+                let too_low = report.after.count(AuditIssueCode::InvalidHandleSeed);
+                assert_eq!(too_low, usize::from(corner == LARGEST));
+            }
+        }
+    }
+
+    /// The last handle there is to give is given once, and is said to be one.
+    #[test]
+    fn a_repair_gives_the_last_handle_once() {
+        let drawing = built();
+        let (mut doc, polyline) = with_corner(&drawing, LARGEST - 2);
+        for name in ["WITHOUT_ONE", "WITHOUT_TWO"] {
+            doc.layers.add(Layer::new(name)).unwrap();
+        }
+        let report = repaired(&mut doc);
+        assert_eq!(parts(doc.get_entity(polyline).unwrap())[0], Handle::new(LARGEST - 2));
+        let now = ["WITHOUT_ONE", "WITHOUT_TWO"].map(|name| layer_handle(&doc, name));
+        assert_eq!(now, [Handle::new(LARGEST - 1), Handle::NULL]);
+        assert!(report.actions.contains(&RepairAction::AssignTableHandles { count: 1 }));
+        assert_eq!(report.after.count(AuditIssueCode::NullHandle), 1);
+        assert_eq!(report.after.count(AuditIssueCode::DuplicateHandle), 0);
+        assert_second_run_does_nothing(&mut doc);
+    }
+
+    /// Everything else a repair would give a handle to: an entity and an object without one, a block's
+    /// record without those of its beginning and end, and an application's record, an object and a table
+    /// at a handle that another record has. What needs no handle is repaired all the same.
+    #[test]
+    fn a_repair_leaves_every_record_as_it_is_where_no_handle_is_left() {
+        let drawing = built();
+        for corner in [LARGEST - 1, LARGEST] {
+            let (mut doc, _) = with_corner(&drawing, corner);
+            let line = drawing.line;
+            doc.get_entity_mut(drawing.later).unwrap().common_mut().handle = Handle::NULL;
+            let mut dictionary = Dictionary::new();
+            doc.objects.insert(Handle::NULL, ObjectType::Dictionary(dictionary.clone()));
+            dictionary.handle = line;
+            doc.objects.insert(line, ObjectType::Dictionary(dictionary));
+            let mut app = AppId::new("AT_A_LINE");
+            app.handle = line;
+            doc.app_ids.add(app).unwrap();
+            let mut block = BlockRecord::new("WITHOUT_MARKERS");
+            block.handle = drawing.unused;
+            doc.block_records.add(block).unwrap();
+            doc.layers.set_handle(line);
+            let mut unnamed = AppId::new("");
+            unnamed.handle = doc.allocate_handle();
+            doc.app_ids.add(unnamed).unwrap();
+
+            let report = repaired(&mut doc);
+            assert_eq!(counts(&doc), [LARGEST; 2]);
+            assert_eq!(doc.entities().filter(|entity| entity.common().handle.is_null()).count(), 1);
+            assert!(doc.objects.contains_key(&Handle::NULL) && doc.objects.contains_key(&line));
+            assert_eq!(doc.app_ids.get("AT_A_LINE").unwrap().handle, line);
+            let block = doc.block_records.get("WITHOUT_MARKERS").unwrap();
+            assert_eq!((block.block_entity_handle, block.block_end_handle), (Handle::NULL, Handle::NULL));
+            assert_eq!(doc.layers.handle(), line);
+            assert_eq!(line_ends(doc.get_entity(line).unwrap()), line_ends(drawing.doc.get_entity(line).unwrap()));
+            for action in &report.actions {
+                let gave = matches!(
+                    action,
+                    RepairAction::AssignTableHandles { .. }
+                        | RepairAction::AssignEntityHandles { .. }
+                        | RepairAction::ReindexObject { .. }
+                );
+                assert!(!gave, "{action:?}");
+            }
+            assert!(report.actions.contains(&RepairAction::RemoveUnnamedAppIds { count: 1 }));
+            assert!(doc.app_ids.get("").is_none());
+            assert_second_run_does_nothing(&mut doc);
+        }
+    }
+
+    /// A block's record without handles for its beginning and end.
+    fn without_markers(doc: &mut CadDocument, name: &str) {
+        let mut block = BlockRecord::new(name);
+        block.handle = doc.allocate_handle();
+        doc.block_records.add(block).unwrap();
+    }
+
+    fn markers(doc: &CadDocument, name: &str) -> [Handle; 2] {
+        let block = doc.block_records.get(name).unwrap();
+        [block.block_entity_handle, block.block_end_handle]
+    }
+
+    /// What a repair gives in its pass over the references passes over that value as well: the beginning
+    /// and the end of a block, the end of each of two blocks, and two tables whose own handle a line has.
+    #[test]
+    fn a_repair_gives_references_handles_over_the_value_that_is_no_handle() {
+        let drawing = built();
+        let given = [NO_HANDLE - 1, NO_HANDLE + 1].map(Handle::new);
+        let corner = NO_HANDLE - 2;
+
+        let (mut doc, _) = with_corner(&drawing, corner);
+        without_markers(&mut doc, "ONE");
+        repaired(&mut doc);
+        assert_eq!(markers(&doc, "ONE"), given);
+        assert_eq!(counts(&doc), [NO_HANDLE + 2; 2]);
+        assert_second_run_does_nothing(&mut doc);
+
+        let (mut doc, _) = with_corner(&drawing, corner);
+        for name in ["ONE", "TWO"] {
+            without_markers(&mut doc, name);
+            let begin = doc.allocate_handle();
+            doc.block_records.get_mut(name).unwrap().block_entity_handle = begin;
+        }
+        repaired(&mut doc);
+        assert_eq!(["ONE", "TWO"].map(|name| markers(&doc, name)[1]), given);
+        assert_second_run_does_nothing(&mut doc);
+
+        let (mut doc, _) = with_corner(&drawing, corner);
+        doc.layers.set_handle(drawing.line);
+        doc.text_styles.set_handle(drawing.line);
+        repaired(&mut doc);
+        assert_eq!([doc.layers.handle(), doc.text_styles.handle()], given);
+        assert_second_run_does_nothing(&mut doc);
+    }
+
+    /// The header's count alone at the largest value: no handle is above both counts.
+    #[test]
+    fn a_repair_gives_references_no_handle_where_the_headers_count_is_the_largest() {
+        let mut drawing = built();
+        let line = drawing.line;
+        let doc = &mut drawing.doc;
+        without_markers(doc, "ONE");
+        doc.layers.set_handle(line);
+        let mut app = AppId::new("AT_A_LINE");
+        app.handle = line;
+        doc.app_ids.add(app).unwrap();
+        let mut dictionary = Dictionary::new();
+        dictionary.handle = line;
+        doc.objects.insert(line, ObjectType::Dictionary(dictionary));
+        doc.header.handle_seed = LARGEST;
+        let own = doc.next_handle();
+        repaired(doc);
+        assert_eq!(markers(doc, "ONE"), [Handle::NULL; 2]);
+        assert_eq!(doc.layers.handle(), line);
+        assert_eq!(doc.app_ids.get("AT_A_LINE").unwrap().handle, line);
+        assert!(doc.objects.contains_key(&line));
+        assert_eq!(counts(doc), [own, LARGEST]);
+        assert_second_run_does_nothing(doc);
+    }
+
+    /// Two entities at one handle stay so, and the index is said to be written again only where it is
+    /// another than it was, with handles left and without.
+    #[test]
+    fn a_second_repair_of_two_entities_at_one_handle_does_nothing() {
+        let drawing = built();
+        for corner in [None, Some(LARGEST - 1), Some(LARGEST)] {
+            let mut doc = corner.map_or_else(|| drawing.doc.clone(), |at| with_corner(&drawing, at).0);
+            doc.get_entity_mut(drawing.later).unwrap().common_mut().handle = drawing.line;
+            let actions = repaired(&mut doc).actions;
+            let right = matches!(
+                actions[..],
+                [RepairAction::ReindexEntities { .. }, RepairAction::SynchronizeHandleAllocator]
+            );
+            assert!(right, "a corner at {corner:X?}: {actions:?}");
+            assert_second_run_does_nothing(&mut doc);
+            assert_eq!(issues(&doc, AuditIssueCode::DuplicateHandle, Some(drawing.line)).len(), 1);
+        }
+    }
+
+    /// Where the counts stand at the largest value already, a repair that needs no handle names itself alone.
+    #[test]
+    fn a_repair_does_not_name_a_count_that_did_not_move() {
+        let drawing = built();
+        for corner in [LARGEST - 1, LARGEST] {
+            let (mut doc, _) = with_corner(&drawing, corner);
+            assert_eq!(repaired(&mut doc).actions, [RepairAction::SynchronizeHandleAllocator]);
+            let mut unnamed = AppId::new("");
+            unnamed.handle = drawing.unused;
+            doc.app_ids.add(unnamed).unwrap();
+            assert_eq!(repaired(&mut doc).actions, [RepairAction::RemoveUnnamedAppIds { count: 1 }]);
+            assert_eq!(counts(&doc), [LARGEST; 2]);
+            assert_second_run_does_nothing(&mut doc);
+        }
+    }
+
+    /// With handles left a repair gives them as before.
+    #[test]
+    fn control_a_repair_gives_handles_where_some_are_left() {
+        let drawing = built();
+        let mut doc = drawing.doc.clone();
+        doc.layers.add(Layer::new("WITHOUT")).unwrap();
+        let free = next(&doc);
+        let report = repaired(&mut doc);
+        assert_eq!(layer_handle(&doc, "WITHOUT"), Handle::new(free));
+        assert!(report.actions.contains(&RepairAction::AssignTableHandles { count: 1 }));
+        assert!(report.after.is_clean(), "{:?}", report.after.issues);
+    }
+
+    /// A drawing of the oldest format as text, with the count `seed` and `lines` lines without a handle.
+    fn oldest_text(seed: u64, lines: usize) -> CadDocument {
+        let seed = format!("{seed:X}");
+        let mut pairs = vec![
+            ("0", "SECTION"), ("2", "HEADER"), ("9", "$ACADVER"), ("1", "AC1009"), ("9", "$HANDSEED"),
+            ("5", seed.as_str()), ("0", "ENDSEC"), ("0", "SECTION"), ("2", "ENTITIES"),
+        ];
+        for _ in 0..lines {
+            pairs.extend([
+                ("0", "LINE"), ("8", "0"), ("10", "1.0"), ("20", "2.0"), ("30", "0.0"), ("11", "3.0"),
+                ("21", "4.0"), ("31", "0.0"),
+            ]);
+        }
+        pairs.extend([("0", "ENDSEC"), ("0", "EOF")]);
+        let text: String = pairs.iter().flat_map(|(code, value)| [*code, "\r\n", *value, "\r\n"]).collect();
+        read_dxf(text.into_bytes())
+    }
+
+    fn entity_handles(doc: &CadDocument) -> Vec<Handle> {
+        doc.entities().map(|entity| entity.common().handle).collect()
+    }
+
+    /// Where a read gives handles out over the value that is no handle, that value is passed over: the
+    /// entity that would have been given none gets the next one, and the count is not left on the value.
+    #[test]
+    fn a_read_that_gives_handles_out_over_that_value_gives_none_of_them_no_handle() {
+        for (lines, expected) in [(1, vec![NO_HANDLE - 1]), (2, vec![NO_HANDLE - 1, NO_HANDLE + 1])] {
+            let mut doc = oldest_text(NO_HANDLE - 1, lines);
+            let expected: Vec<Handle> = expected.into_iter().map(Handle::new).collect();
+            assert_eq!(entity_handles(&doc), expected);
+            let count = NO_HANDLE + u64::try_from(lines).unwrap();
+            assert_eq!(counts(&doc), [count; 2], "{lines} lines");
+            assert_eq!(doc.add_entity(line(1.0)).unwrap(), Handle::new(count), "{lines} lines");
+        }
+    }
+
+    /// A limit: a read that takes that count over from the file and gives nothing out leaves it. The next
+    /// handle given is one all the same.
+    #[test]
+    fn limit_a_read_that_gives_nothing_out_takes_that_count_over() {
+        let mut doc = oldest_text(NO_HANDLE, 0);
+        assert!(entity_handles(&doc).is_empty());
+        // The document's own count is the one the same file gives with a count beside that value.
+        for beside in [NO_HANDLE - 1, NO_HANDLE + 1] {
+            let other = oldest_text(beside, 0);
+            assert_eq!(counts(&other), [doc.next_handle(), beside]);
+        }
+        assert_eq!(doc.header.handle_seed, NO_HANDLE);
+        assert_eq!(doc.allocate_handle(), Handle::new(NO_HANDLE + 1));
+        assert_eq!(counts(&doc), [NO_HANDLE + 2; 2]);
+    }
+
+    /// A limit: a save in the oldest format renews no held end marker or 2D polyline's corner, and its
+    /// file has both records under the one handle.
+    #[test]
+    fn limit_the_oldest_format_writes_a_held_part_under_its_handle() {
+        for kind in KINDS {
+            for part in (0..kind.parts().len()).filter(|part| !kind.refused(*part)) {
+                let mut drawing = built_as(DxfVersion::AC1009);
+                let mut entity = fresh(kind, &mut drawing.doc, &drawing.block, 500.0);
+                set_part(&mut entity, part, drawing.line);
+                let own = drawing.doc.add_entity(entity).unwrap();
+                let bytes = DwgWriter::write_to_vec(&drawing.doc).unwrap();
+                let read = DwgReader::from_stream(Cursor::new(bytes)).read().unwrap();
+                let what = format!("{kind:?}, part {part}");
+                assert!(line_ends(read.get_entity(drawing.line).unwrap()).is_some(), "{what}");
+                assert_eq!(parts(read.get_entity(own).unwrap())[part], drawing.line, "{what}");
+                assert_eq!(issues(&read, AuditIssueCode::DuplicateHandle, Some(drawing.line)).len(), 1, "{what}");
+            }
+        }
+    }
+}

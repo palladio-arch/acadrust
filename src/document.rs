@@ -74,6 +74,131 @@ pub(crate) fn subentity_records(
         )
 }
 
+/// Which of its records an entity brings a handle for.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum OwnedRecord {
+    Attribute,
+    Corner,
+    Face,
+    EndMarker,
+}
+
+impl OwnedRecord {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Attribute => "attribute",
+            Self::Corner => "corner",
+            Self::Face => "face",
+            Self::EndMarker => "end marker",
+        }
+    }
+}
+
+/// Give `each` the handle of every record `entity` owns: a block reference's
+/// attributes, a polyline's or a mesh's corners and faces, and the end marker.
+/// A record that has no handle is passed over.
+pub(crate) fn for_each_owned_handle(
+    entity: &EntityType,
+    mut each: impl FnMut(Handle, OwnedRecord),
+) {
+    let mut give = |handle: Handle, record| {
+        if !handle.is_null() {
+            each(handle, record);
+        }
+    };
+    let end = match entity {
+        EntityType::Polyline2D(p) => {
+            p.vertices.iter().for_each(|v| give(v.handle, OwnedRecord::Corner));
+            p.seqend_handle
+        }
+        EntityType::Polyline3D(p) => {
+            p.vertices.iter().for_each(|v| give(v.handle, OwnedRecord::Corner));
+            p.seqend_handle
+        }
+        EntityType::PolygonMesh(p) => {
+            p.vertices.iter().for_each(|v| give(v.common.handle, OwnedRecord::Corner));
+            p.seqend_handle
+        }
+        EntityType::PolyfaceMesh(p) => {
+            p.vertices.iter().for_each(|v| give(v.common.handle, OwnedRecord::Corner));
+            p.faces.iter().for_each(|f| give(f.common.handle, OwnedRecord::Face));
+            p.seqend_handle
+        }
+        EntityType::Insert(p) => {
+            p.attributes.iter().for_each(|a| give(a.common.handle, OwnedRecord::Attribute));
+            p.seqend_handle
+        }
+        _ => None,
+    };
+    if let Some(end) = end {
+        give(end, OwnedRecord::EndMarker);
+    }
+}
+
+/// The highest handle `entity` brings, its own or that of a record it owns.
+fn highest_brought(entity: &EntityType) -> u64 {
+    let mut highest = entity.common().handle.value();
+    for_each_owned_handle(entity, |handle, _| highest = highest.max(handle.value()));
+    highest
+}
+
+/// Whether something is lost when the DWG writer gives records of `entity`
+/// another handle, as it does where an end marker's or a 2D polyline's corner's
+/// is taken: it renews the end marker, and with a 2D polyline every corner too.
+/// A renewed record keeps its extended data, but not its reactors or its
+/// extension dictionary.
+fn renewal_loses_links(entity: &EntityType) -> bool {
+    let linked = |data: Option<&SubentityData>| {
+        data.is_some_and(|data| {
+            !data.reactors.is_empty()
+                || !matches!(data.xdictionary_handle, None | Some(Handle::NULL))
+        })
+    };
+    match entity {
+        EntityType::Polyline2D(_) => subentity_records(entity).any(|(_, data)| linked(data)),
+        EntityType::Polyline3D(p) => linked(p.seqend_data.as_deref()),
+        EntityType::PolygonMesh(p) => linked(p.seqend_data.as_deref()),
+        EntityType::PolyfaceMesh(p) => linked(p.seqend_data.as_deref()),
+        EntityType::Insert(p) => linked(p.seqend_data.as_deref()),
+        _ => false,
+    }
+}
+
+/// `count`, or the next number where `count` is the one that is no handle.
+fn usable_handle(count: u64) -> u64 {
+    count + u64::from(count == Handle::RESERVED)
+}
+
+/// The number after `handle`. With `if_left` the largest stays what it is,
+/// where it otherwise runs over.
+fn number_after(handle: u64, if_left: bool) -> u64 {
+    if if_left {
+        handle.saturating_add(1)
+    } else {
+        handle + 1
+    }
+}
+
+/// Take the next free handle off a document's two counts, its own and that of
+/// its header; `None`, with nothing changed, where they could not go above it.
+fn take_handle_if_left(count: &mut u64, seed: &mut u64) -> Option<Handle> {
+    let free = usable_handle((*count).max(*seed));
+    let above = usable_handle(free.checked_add(1)?);
+    (*count, *seed) = (above, above);
+    Some(Handle::new(free))
+}
+
+/// [`take_handle_if_left`] with `if_left`; without it, the number `count`
+/// stands on, whatever it is and `seed` says.
+fn take_handle(count: &mut u64, seed: &mut u64, if_left: bool) -> Option<Handle> {
+    if if_left {
+        return take_handle_if_left(count, seed);
+    }
+    let next = *count;
+    *count = next + 1;
+    Some(Handle::new(next))
+}
+
 /// Drop the references belonging to a source record, leaving its extended data.
 pub(crate) fn clear_subentity_links(data: &mut Option<Box<SubentityData>>) {
     if let Some(data) = data {
@@ -3261,14 +3386,18 @@ impl CadDocument {
         // true max+1. Respect that as a floor so a post-load add (a new
         // linetype, a drawn entity) never re-issues a higher-handled existing
         // object's handle — which silently overwrites it and corrupts the file.
-        if self.header.handle_seed > self.next_handle {
-            self.next_handle = self.header.handle_seed;
-        }
+        self.next_handle = usable_handle(self.next_handle.max(self.header.handle_seed));
         let handle = Handle::new(self.next_handle);
-        self.next_handle += 1;
+        self.next_handle = usable_handle(self.next_handle + 1);
         // Keep HANDSEED in sync — DWG header requires this to be ≥ next_handle
         self.header.handle_seed = self.next_handle;
         handle
+    }
+
+    /// [`allocate_handle`](Self::allocate_handle) where one is left; `None`,
+    /// with nothing changed, where the count could not go above it.
+    pub(crate) fn allocate_handle_if_left(&mut self) -> Option<Handle> {
+        take_handle_if_left(&mut self.next_handle, &mut self.header.handle_seed)
     }
 
     /// Advance the allocator above every stored record identity.
@@ -3324,6 +3453,186 @@ impl CadDocument {
 
         self.next_handle = next_handle;
         self.header.handle_seed = self.header.handle_seed.max(next_handle);
+    }
+
+    /// Advance the allocator above the handles of the records entities own.
+    ///
+    /// [`synchronize_handle_allocator`](Self::synchronize_handle_allocator)
+    /// leaves them out, and the readers with it; a repair counts them.
+    pub(crate) fn count_owned_handles(&mut self) {
+        let mut highest = 0;
+        for entity in &self.entities {
+            for_each_owned_handle(entity, |handle, _| highest = highest.max(handle.value()));
+        }
+        if highest >= self.next_handle.min(self.header.handle_seed) {
+            let count = self.count_above(highest).unwrap_or(u64::MAX);
+            self.raise_count(highest, count);
+        }
+    }
+
+    /// The next free handle once `highest` is in use, never below the present
+    /// one; `None` where no number is above `highest`.
+    fn count_above(&self, highest: u64) -> Option<u64> {
+        let above = highest.checked_add(1)?;
+        Some(usable_handle(above.max(self.next_handle).max(self.header.handle_seed)))
+    }
+
+    /// Set each of the document's two counts to `count`, from
+    /// [`count_above`](Self::count_above), if it is not above `highest` or
+    /// stands on the value that is no handle.
+    fn raise_count(&mut self, highest: u64, count: u64) {
+        for counted in [&mut self.next_handle, &mut self.header.handle_seed] {
+            if *counted <= highest || *counted == Handle::RESERVED {
+                *counted = count;
+            }
+        }
+    }
+
+    /// Count every handle `entity` brings; `None`, with nothing changed, where
+    /// the next free handle cannot be above them.
+    fn count_brought(&mut self, entity: &EntityType) -> Option<()> {
+        let highest = highest_brought(entity);
+        let count = self.count_above(highest)?;
+        self.raise_count(highest, count);
+        Some(())
+    }
+
+    /// Count every handle `entity` brings, or refuse it with nothing changed:
+    /// see [`add_entity`](Self::add_entity). `owner` is the block it goes into.
+    fn admit(&mut self, entity: &EntityType, owner: Handle) -> Result<()> {
+        let own = entity.common().handle;
+        let highest = highest_brought(entity);
+        let count = self
+            .count_above(highest)
+            .filter(|count| !own.is_null() || *count != u64::MAX)
+            .ok_or_else(|| self.no_handle_left(entity, highest))?;
+
+        // The handles the drawing must not hold yet. Any other is an end
+        // marker's or a 2D polyline's corner's, which the writer renews.
+        let renewed_freely = !renewal_loses_links(entity);
+        let mut brought: Vec<(Handle, Option<OwnedRecord>)> = Vec::new();
+        if !own.is_null() {
+            brought.push((own, None));
+        }
+        for_each_owned_handle(entity, |handle, record| {
+            let renewed = record == OwnedRecord::EndMarker
+                || matches!(entity, EntityType::Polyline2D(_));
+            if !(renewed && renewed_freely) {
+                brought.push((handle, Some(record)));
+            }
+        });
+        if !brought.is_empty() {
+            // Stable, so the entity's own handle stays ahead of an equal one.
+            brought.sort_by_key(|(handle, _)| *handle);
+            if let Some((handle, record, holder)) = self.holder_of(&brought, entity, owner) {
+                let kind = entity.as_entity().entity_type();
+                let what = match record {
+                    None => format!("its own handle {handle:X}"),
+                    Some(record) => format!("the handle {handle:X} of its {}", record.name()),
+                };
+                return Err(crate::error::DxfError::Custom(format!(
+                    "Cannot add {kind}: {what} is already held by {holder}"
+                )));
+            }
+        }
+        self.raise_count(highest, count);
+        Ok(())
+    }
+
+    /// Why no next free handle is left with `entity`, whose highest handle is
+    /// `highest`.
+    fn no_handle_left(&self, entity: &EntityType, highest: u64) -> crate::error::DxfError {
+        let kind = entity.as_entity().entity_type();
+        if highest < u64::MAX - 1 {
+            return crate::error::DxfError::Custom(format!(
+                "Cannot add {kind}: the document has no handle left to give it"
+            ));
+        }
+        let mut what = String::from("its own handle");
+        for_each_owned_handle(entity, |handle, record| {
+            if handle.value() == highest {
+                what = format!("the handle of its {}", record.name());
+            }
+        });
+        crate::error::DxfError::Custom(format!(
+            "Cannot add {kind}: {what}, {highest:X}, leaves none above it to give out"
+        ))
+    }
+
+    /// The first of `brought`, in handle order, that a record of the document
+    /// holds, and what holds it. `entity` brings them into the block `owner`;
+    /// where it is that block's own beginning or end, the handle the block's
+    /// record keeps for it is not another's.
+    ///
+    /// Not looked at: a handle only a record owned by another entity holds,
+    /// which nothing indexes, and that of the VX table, which only some formats
+    /// have a record for.
+    fn holder_of(
+        &self,
+        brought: &[(Handle, Option<OwnedRecord>)],
+        entity: &EntityType,
+        owner: Handle,
+    ) -> Option<(Handle, Option<OwnedRecord>, String)> {
+        for &(handle, record) in brought {
+            if let Some(held) = self.get_entity(handle) {
+                let kind = held.as_entity().entity_type();
+                return Some((handle, record, format!("another entity, {kind}")));
+            }
+            if self.objects.contains_key(&handle) {
+                return Some((handle, record, String::from("an object")));
+            }
+        }
+
+        let find = |handle: Handle| {
+            let at = brought.partition_point(|(other, _)| *other < handle);
+            brought.get(at).filter(|(other, _)| *other == handle).copied()
+        };
+        macro_rules! records {
+            ($table:expr, $name:literal) => {
+                for entry in $table.iter() {
+                    if let Some((handle, record)) = find(entry.handle()) {
+                        let holder = format!("the record '{}' of the {} table", entry.name(), $name);
+                        return Some((handle, record, holder));
+                    }
+                }
+            };
+        }
+        macro_rules! table {
+            ($table:expr, $name:literal) => {
+                if let Some((handle, record)) = find($table.handle()) {
+                    return Some((handle, record, format!("the {} table", $name)));
+                }
+                records!($table, $name);
+            };
+        }
+        table!(self.block_records, "BLOCK_RECORD");
+        table!(self.layers, "LAYER");
+        table!(self.text_styles, "STYLE");
+        table!(self.line_types, "LTYPE");
+        table!(self.views, "VIEW");
+        table!(self.ucss, "UCS");
+        table!(self.vports, "VPORT");
+        table!(self.app_ids, "APPID");
+        table!(self.dim_styles, "DIMSTYLE");
+        records!(self.vx_table, "VXTABLE");
+
+        for block in self.block_records.iter() {
+            let begins = matches!(entity, EntityType::Block(_)) && owner == block.handle;
+            let ends = matches!(entity, EntityType::BlockEnd(_)) && owner == block.handle;
+            for (marker, is_own, which) in [
+                (block.block_entity_handle, begins, "beginning"),
+                (block.block_end_handle, ends, "end"),
+            ] {
+                if is_own {
+                    continue;
+                }
+                if let Some((handle, record)) = find(marker) {
+                    let holder = format!("the {which} of block '{}'", block.name);
+                    return Some((handle, record, holder));
+                }
+            }
+        }
+        None
     }
 
     /// Get the next handle value (without allocating)
@@ -4385,12 +4694,59 @@ impl CadDocument {
     ///
     /// The entity is stored in both the flat entity map (used by the DXF
     /// writer) and the *Model_Space block record (used by the DWG writer).
-    /// It never fails.
+    ///
+    /// An entity without a handle is given the next free one. The handles it
+    /// brings, its own and those of the records it owns (attributes, corners,
+    /// faces, the end marker), are kept and counted: the next free handle is
+    /// then above all of them. In a document whose handles are all different
+    /// and counted, no handle is given out twice. For any other document
+    /// nothing is promised; [`audit`](Self::audit) reports such a one.
+    ///
+    /// # Errors
+    ///
+    /// The document is as it was, and the error names the handle, what brought
+    /// it and what holds it, where
+    /// - another entity, an object, a table or a record of one, or the
+    ///   beginning or end of a block already holds the entity's own handle or
+    ///   that of an attribute, of a corner or of a face. A block's own beginning
+    ///   and end are added under the handles the block's record keeps for them.
+    ///   Of the table of the viewports' headers ([`vx_table`](Self::vx_table))
+    ///   the records count, but the handle of the table itself does not;
+    /// - one of them holds the handle of an end marker or of a 2D polyline's
+    ///   corner, and a reactor or an extension dictionary would be lost by it.
+    ///   In every format but the oldest, AC1009, the DWG writer gives such an
+    ///   end marker another handle, and with a 2D polyline every corner too, and
+    ///   drops what these refer to. If none of them refers to anything, the
+    ///   entity is added. In AC1009 the writer renews none of them: the file
+    ///   then has both records, under the one handle;
+    /// - the entity brings a handle so high that no free one is left above it.
+    ///
+    /// A handle that only a record owned by another entity holds is not looked
+    /// for.
     pub fn add_entity(&mut self, entity: EntityType) -> Result<Handle> {
+        let owner = self.owner_or_space(entity.common());
+        self.admit(&entity, owner)?;
         Ok(self.push_entity(entity))
     }
 
-    /// [`add_entity`](Self::add_entity), without the `Result` it never fails with.
+    /// The owner of an entity to be added: the one it names, else model space,
+    /// or paper space when it carries the paper-space flag (R12 code 67 →
+    /// entity_mode 1). Without the paper-space branch, R12 paper-space entities
+    /// (layout viewports, etc.) fall into model space.
+    fn owner_or_space(&self, common: &EntityCommon) -> Handle {
+        let paper_space = self.header.paper_space_block_handle;
+        if !common.owner_handle.is_null() {
+            common.owner_handle
+        } else if common.entity_mode == Some(1) && !paper_space.is_null() {
+            paper_space
+        } else {
+            self.header.model_space_block_handle
+        }
+    }
+
+    /// [`add_entity`](Self::add_entity) as the readers and the library's own
+    /// makers of entities add: nothing is refused, and of the handles the
+    /// entity brings its own alone is counted.
     pub(crate) fn push_entity(&mut self, mut entity: EntityType) -> Handle {
         forget_read_form(&mut entity);
         entity.common_mut().raw_record = None; // (re)placed in the document: owner/handle may differ from the source bytes
@@ -4412,22 +4768,8 @@ impl CadDocument {
         };
         self.record_entity_before(handle, None);
 
-        // Default an unowned entity to model space — or paper space when it
-        // carries the paper-space flag (R12 code 67 → entity_mode 1). Without
-        // the paper-space branch, R12 paper-space entities (layout viewports,
-        // etc.) fall into model space.
-        let ms_handle = self.header.model_space_block_handle;
-        let ps_handle = self.header.paper_space_block_handle;
-        if entity.common().owner_handle.is_null() {
-            let target = if entity.common().entity_mode == Some(1) && !ps_handle.is_null() {
-                ps_handle
-            } else {
-                ms_handle
-            };
-            if !target.is_null() {
-                entity.common_mut().owner_handle = target;
-            }
-        }
+        let owner = self.owner_or_space(entity.common());
+        entity.common_mut().owner_handle = owner;
 
         // AttributeEntity is a sub-entity owned by INSERT, not a direct
         // block-record child.  Never add it to entity_handles.
@@ -4438,7 +4780,6 @@ impl CadDocument {
         );
 
         // Route entity handle to the correct block record based on owner handle.
-        let owner = entity.common().owner_handle;
         let mut added_to_block = false;
         if !is_excluded && !owner.is_null() {
             if let Some(br) = self.block_record_owning(owner) {
@@ -4572,14 +4913,32 @@ impl CadDocument {
     /// form it was read in (`MText::dwg_frame_form`). Add an entity that comes
     /// from another drawing with [`add_entity`](Self::add_entity) or another of
     /// the ways of adding one, or set that field of a text to its default first.
+    ///
+    /// The handles the image brings are counted as
+    /// [`add_entity`](Self::add_entity) counts them, but not held against those
+    /// in use. `None`, with nothing changed, where the image has another handle
+    /// than `handle`, no entity has that, or no free handle would be left above
+    /// one the image brings.
     pub fn replace_entity_arc(
         &mut self,
         handle: Handle,
         entity: Arc<EntityType>,
     ) -> Option<Arc<EntityType>> {
-        if entity.common().handle != handle {
+        if entity.common().handle != handle || !self.entity_index.contains_key(&handle) {
             return None;
         }
+        self.count_brought(&entity)?;
+        self.replace_loaded_entity(handle, entity)
+    }
+
+    /// [`replace_entity_arc`](Self::replace_entity_arc) for the readers, with
+    /// an image that has the handle `handle`: it counts no handle, and declines
+    /// only where no entity has that one.
+    pub(crate) fn replace_loaded_entity(
+        &mut self,
+        handle: Handle,
+        entity: Arc<EntityType>,
+    ) -> Option<Arc<EntityType>> {
         let idx = *self.entity_index.get(&handle)?;
         self.record_entity_before(handle, Some(Arc::clone(&self.entities[idx])));
         Some(std::mem::replace(&mut self.entities[idx], entity))
@@ -4599,16 +4958,18 @@ impl CadDocument {
     /// form it was read in (`MText::dwg_frame_form`). Add an entity that comes
     /// from another drawing with [`add_entity`](Self::add_entity) or another of
     /// the ways of adding one, or set that field of a text to its default first.
+    ///
+    /// The handles the entity brings are counted as
+    /// [`add_entity`](Self::add_entity) counts them. `None`, with nothing
+    /// changed, where it has no handle, another entity has the same, or no free
+    /// handle would be left above one it brings.
     pub fn restore_entity_arc(&mut self, entity: Arc<EntityType>) -> Option<Handle> {
         let handle = entity.common().handle;
         if handle.is_null() || self.entity_index.contains_key(&handle) {
             return None;
         }
+        self.count_brought(&entity)?;
         self.record_entity_before(handle, None);
-        if handle.value() >= self.next_handle {
-            self.next_handle = handle.value() + 1;
-            self.header.handle_seed = self.header.handle_seed.max(self.next_handle);
-        }
         let idx = self.entities.len();
         self.entities.push(entity);
         self.entity_index.insert(handle, idx);
@@ -4705,6 +5066,9 @@ impl CadDocument {
     ///
     /// For documents with multiple layouts, use
     /// [`add_entity_to_layout`](Self::add_entity_to_layout) instead.
+    ///
+    /// Handles are counted, and an entity refused, as by
+    /// [`add_entity`](Self::add_entity).
     pub fn add_paper_space_entity(&mut self, entity: EntityType) -> Result<Handle> {
         self.add_entity_to_block(entity, "*Paper_Space")
     }
@@ -4713,7 +5077,9 @@ impl CadDocument {
     ///
     /// Looks up the [`Layout`](crate::objects::Layout) object by name (e.g.
     /// `"Layout1"`, `"Layout2"`) and adds the entity to the layout's
-    /// backing block record.  Returns an error if the layout is not found.
+    /// backing block record.  Returns an error if the layout is not found, or
+    /// where [`add_entity`](Self::add_entity) refuses an entity for a handle it
+    /// brings.
     ///
     /// # Example
     /// ```ignore
@@ -4788,34 +5154,30 @@ impl CadDocument {
     /// Add an entity to a named block record.
     ///
     /// Sets the entity's owner handle and routes it to the specified block
-    /// record.  Used internally by [`add_entity`](Self::add_entity),
-    /// [`add_paper_space_entity`](Self::add_paper_space_entity), and
+    /// record.  Used internally by
+    /// [`add_paper_space_entity`](Self::add_paper_space_entity) and
     /// [`add_entity_to_layout`](Self::add_entity_to_layout).
     fn add_entity_to_block(&mut self, mut entity: EntityType, block_name: &str) -> Result<Handle> {
+        // The target block record is the owner
+        let owner = self
+            .block_records
+            .get(block_name)
+            .map_or(entity.common().owner_handle, |br| br.handle);
+        self.admit(&entity, owner)?;
         forget_read_form(&mut entity);
         entity.common_mut().raw_record = None;
+        entity.common_mut().owner_handle = owner;
         // Allocate a handle if the entity doesn't have one
         let handle = if entity.common().handle.is_null() {
             let h = self.allocate_handle();
             entity.as_entity_mut().set_handle(h);
             h
         } else {
-            let h = entity.common().handle;
-            if h.value() >= self.next_handle {
-                self.next_handle = h.value() + 1;
-                self.header.handle_seed = self.header.handle_seed.max(self.next_handle);
-            }
-            h
+            entity.common().handle
         };
         self.record_entity_before(handle, None);
 
-        // Set owner to the target block record
-        if let Some(br) = self.block_records.get(block_name) {
-            entity.common_mut().owner_handle = br.handle;
-        }
-
         // Route entity handle to the block record
-        let owner = entity.common().owner_handle;
         let mut added_to_block = false;
         if !owner.is_null() {
             for br in self.block_records.iter_mut() {
@@ -7132,6 +7494,12 @@ impl CadDocument {
     /// calls this on a cloned document before writing (issue #51/#64
     /// class of bug).
     pub fn assign_table_entry_handles(&mut self) {
+        self.give_table_entry_handles(|document| Some(document.allocate_handle()));
+    }
+
+    /// [`assign_table_entry_handles`](Self::assign_table_entry_handles) with
+    /// the handles that `give` has, and only as long as it has one.
+    pub(crate) fn give_table_entry_handles(&mut self, give: impl Fn(&mut Self) -> Option<Handle>) {
         let mut missing_handles: Vec<(&'static str, String)> = Vec::new();
         macro_rules! collect_missing {
             ($tag:literal, $table:expr) => {
@@ -7154,7 +7522,7 @@ impl CadDocument {
         collect_missing!("block_records", self.block_records);
 
         for (tag, name) in missing_handles.drain(..) {
-            let new = self.allocate_handle();
+            let Some(new) = give(self) else { break };
             macro_rules! apply_missing {
                 ($t:literal, $table:expr) => {
                     if tag == $t {
@@ -7187,6 +7555,13 @@ impl CadDocument {
     ///
     /// Call this once after loading (the DXF reader calls it automatically).
     pub fn resolve_references(&mut self) {
+        self.resolve_references_giving(false);
+    }
+
+    /// [`resolve_references`](Self::resolve_references), for a repair with
+    /// `if_left`: a record that needs a new handle then stays as it is where
+    /// none is left to give.
+    pub(crate) fn resolve_references_giving(&mut self, if_left: bool) {
         self.synchronize_handle_allocator();
 
         // --- 1. Find the max handle in use across the whole document ---
@@ -7196,7 +7571,7 @@ impl CadDocument {
         for entity in self.entities.iter() {
             let h = entity.common().handle.value();
             if h >= max_handle {
-                max_handle = h + 1;
+                max_handle = number_after(h, if_left);
             }
         }
 
@@ -7205,7 +7580,7 @@ impl CadDocument {
         for (handle, _) in &self.objects {
             let h = handle.value();
             if h >= max_handle {
-                max_handle = h + 1;
+                max_handle = number_after(h, if_left);
             }
         }
 
@@ -7213,12 +7588,12 @@ impl CadDocument {
         for br in self.block_records.iter() {
             let h = br.handle.value();
             if h >= max_handle {
-                max_handle = h + 1;
+                max_handle = number_after(h, if_left);
             }
             for eh in &br.entity_handles {
                 let h = eh.value();
                 if h >= max_handle {
-                    max_handle = h + 1;
+                    max_handle = number_after(h, if_left);
                 }
             }
         }
@@ -7230,7 +7605,7 @@ impl CadDocument {
                 for e in $tbl.iter() {
                     let h = e.handle().value();
                     if h >= max_handle {
-                        max_handle = h + 1;
+                        max_handle = number_after(h, if_left);
                     }
                 }
             };
@@ -7290,8 +7665,15 @@ impl CadDocument {
             .map(|(key, _)| *key)
             .collect();
 
+        let give = |document: &mut Self| {
+            if if_left {
+                document.allocate_handle_if_left()
+            } else {
+                Some(document.allocate_handle())
+            }
+        };
         for (tag, name) in missing_handles.drain(..) {
-            let new = self.allocate_handle();
+            let Some(new) = give(self) else { break };
             macro_rules! apply_missing {
                 ($t:literal, $table:expr) => {
                     if tag == $t {
@@ -7313,7 +7695,7 @@ impl CadDocument {
             apply_missing!("block_records", self.block_records);
         }
         for _ in null_object_keys.iter() {
-            let new = self.allocate_handle();
+            let Some(new) = give(self) else { break };
             if let Some(mut object) = self.objects.remove(&Handle::NULL) {
                 object.set_handle(new);
                 self.objects.insert(new, object);
@@ -7424,66 +7806,27 @@ impl CadDocument {
         }
 
         // Reassign any table control handle that collides with a used handle
-        if used_handles.contains(&self.vports.handle().value()) {
-            let h = Handle::new(self.next_handle);
-            self.next_handle += 1;
-            self.vports.set_handle(h);
-            self.header.vport_control_handle = h;
+        macro_rules! renew_control {
+            ($table:expr, $control:expr) => {
+                if used_handles.contains(&$table.handle().value()) {
+                    let seed = &mut self.header.handle_seed;
+                    if let Some(h) = take_handle(&mut self.next_handle, seed, if_left) {
+                        $table.set_handle(h);
+                        $control = h;
+                    }
+                }
+            };
         }
-        if used_handles.contains(&self.line_types.handle().value()) {
-            let h = Handle::new(self.next_handle);
-            self.next_handle += 1;
-            self.line_types.set_handle(h);
-            self.header.linetype_control_handle = h;
-        }
-        if used_handles.contains(&self.layers.handle().value()) {
-            let h = Handle::new(self.next_handle);
-            self.next_handle += 1;
-            self.layers.set_handle(h);
-            self.header.layer_control_handle = h;
-        }
-        if used_handles.contains(&self.text_styles.handle().value()) {
-            let h = Handle::new(self.next_handle);
-            self.next_handle += 1;
-            self.text_styles.set_handle(h);
-            self.header.style_control_handle = h;
-        }
-        if used_handles.contains(&self.views.handle().value()) {
-            let h = Handle::new(self.next_handle);
-            self.next_handle += 1;
-            self.views.set_handle(h);
-            self.header.view_control_handle = h;
-        }
-        if used_handles.contains(&self.ucss.handle().value()) {
-            let h = Handle::new(self.next_handle);
-            self.next_handle += 1;
-            self.ucss.set_handle(h);
-            self.header.ucs_control_handle = h;
-        }
-        if used_handles.contains(&self.app_ids.handle().value()) {
-            let h = Handle::new(self.next_handle);
-            self.next_handle += 1;
-            self.app_ids.set_handle(h);
-            self.header.appid_control_handle = h;
-        }
-        if used_handles.contains(&self.dim_styles.handle().value()) {
-            let h = Handle::new(self.next_handle);
-            self.next_handle += 1;
-            self.dim_styles.set_handle(h);
-            self.header.dimstyle_control_handle = h;
-        }
-        if used_handles.contains(&self.block_records.handle().value()) {
-            let h = Handle::new(self.next_handle);
-            self.next_handle += 1;
-            self.block_records.set_handle(h);
-            self.header.block_control_handle = h;
-        }
-        if used_handles.contains(&self.vx_table.handle().value()) {
-            let h = Handle::new(self.next_handle);
-            self.next_handle += 1;
-            self.vx_table.set_handle(h);
-            self.header.vpent_hdr_control_handle = h;
-        }
+        renew_control!(self.vports, self.header.vport_control_handle);
+        renew_control!(self.line_types, self.header.linetype_control_handle);
+        renew_control!(self.layers, self.header.layer_control_handle);
+        renew_control!(self.text_styles, self.header.style_control_handle);
+        renew_control!(self.views, self.header.view_control_handle);
+        renew_control!(self.ucss, self.header.ucs_control_handle);
+        renew_control!(self.app_ids, self.header.appid_control_handle);
+        renew_control!(self.dim_styles, self.header.dimstyle_control_handle);
+        renew_control!(self.block_records, self.header.block_control_handle);
+        renew_control!(self.vx_table, self.header.vpent_hdr_control_handle);
 
         // --- 1c. Resolve missing or colliding BLOCK/ENDBLK handles ---
         // Reserve table controls as well as entry/entity/object identities,
@@ -7511,9 +7854,10 @@ impl CadDocument {
             if br.block_entity_handle.is_null()
                 || used_handles.contains(&br.block_entity_handle.value())
             {
-                let h = Handle::new(self.next_handle);
-                self.next_handle += 1;
-                br.block_entity_handle = h;
+                let seed = &mut self.header.handle_seed;
+                if let Some(h) = take_handle(&mut self.next_handle, seed, if_left) {
+                    br.block_entity_handle = h;
+                }
             }
             if old_block_handle != br.block_entity_handle {
                 marker_remaps.push((old_block_handle, br.block_entity_handle, br.handle, true));
@@ -7523,9 +7867,10 @@ impl CadDocument {
             let old_end_handle = br.block_end_handle;
             if br.block_end_handle.is_null() || used_handles.contains(&br.block_end_handle.value())
             {
-                let h = Handle::new(self.next_handle);
-                self.next_handle += 1;
-                br.block_end_handle = h;
+                let seed = &mut self.header.handle_seed;
+                if let Some(h) = take_handle(&mut self.next_handle, seed, if_left) {
+                    br.block_end_handle = h;
+                }
             }
             if old_end_handle != br.block_end_handle {
                 marker_remaps.push((old_end_handle, br.block_end_handle, br.handle, false));
@@ -7607,9 +7952,10 @@ impl CadDocument {
         for entry in self.app_ids.iter_mut() {
             let handle = entry.handle.value();
             if handle != 0 && !taken.insert(handle) {
-                entry.handle = Handle::new(next_handle);
-                taken.insert(next_handle);
-                next_handle += 1;
+                let seed = &mut self.header.handle_seed;
+                let Some(new) = take_handle(&mut next_handle, seed, if_left) else { break };
+                entry.handle = new;
+                taken.insert(new.value());
             }
         }
         self.next_handle = next_handle;
@@ -7622,8 +7968,8 @@ impl CadDocument {
         obj_handles.sort_by_key(|handle| handle.value());
         for old_h in obj_handles {
             if non_object_used.contains(&old_h.value()) {
-                let new_h = Handle::new(self.next_handle);
-                self.next_handle += 1;
+                let seed = &mut self.header.handle_seed;
+                let Some(new_h) = take_handle(&mut self.next_handle, seed, if_left) else { break };
                 remap.push((old_h, new_h));
             }
         }

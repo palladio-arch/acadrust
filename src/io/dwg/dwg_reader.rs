@@ -2471,11 +2471,11 @@ impl<R: Read + Seek> DwgReader<R> {
                             if entity.common().handle == handle
                                 && entity.common().owner_handle == owner =>
                         {
-                            document.replace_entity_arc(handle, std::sync::Arc::new(entity));
+                            document.replace_loaded_entity(handle, std::sync::Arc::new(entity));
                         }
                         Some(entity) => {
                             document.remove_entity(handle);
-                            document.add_entity(entity)?;
+                            document.push_entity(entity);
                         }
                         None => {
                             document.remove_entity_arc(handle);
