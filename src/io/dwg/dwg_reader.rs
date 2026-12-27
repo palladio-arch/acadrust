@@ -34,15 +34,22 @@ use std::path::Path;
 use byteorder::{LittleEndian, ReadBytesExt};
 
 use crate::document::{
-    DwgAuxHeaderRepeats, DwgAuxHeaderValues, DwgSourceAuxHeader, DwgSourcePart, DwgSourceParts,
-    DwgStoredSection, DwgXrefManifest,
+    DwgAuxHeaderRepeats, DwgAuxHeaderValues, DwgPartId, DwgReadRecord, DwgRebuilding,
+    DwgSourceAuxHeader, DwgSourcePart, DwgSourceParts, DwgStoredForm, DwgStoredSection,
+    DwgUnwrittenKind, DwgUnwrittenPart, DwgXrefManifest,
 };
 use crate::error::DxfError;
 use crate::io::dwg::checksum::{adler32_checksum, apply_magic_sequence, apply_mask};
 use crate::io::dwg::decompressor_ac18::{decompress_ac18, decompress_ac18_supplied};
 use crate::io::dwg::decompressor_ac21::{decompress_ac21, decompress_ac21_supplied};
 use crate::io::dwg::dwg21_metadata::Dwg21CompressedMetadata;
+use crate::io::dwg::dwg_document_builder::joined_faults;
+use crate::io::dwg::dwg_stream_readers::handle_reader::count_framed_pairs;
 use crate::io::dwg::dwg_version::DwgVersion;
+use crate::io::dwg::dwg_writer::records_changed_by_a_save;
+use crate::io::dwg::file_headers::section_definition::{
+    names, LEFT_OUT_SECTIONS, WRITTEN_SECTIONS,
+};
 use crate::io::dwg::parallel::{map_ordered, worker_count};
 use crate::io::dwg::preview;
 use crate::io::dwg::reed_solomon::reed_solomon_decode;
@@ -959,6 +966,59 @@ impl SectionCoverage<'_> {
     }
 }
 
+/// The parts of a file, one entry for each of its own list, taken before the
+/// reader gives an entry a name or drops it.
+#[derive(Default)]
+struct ListedParts {
+    entries: Vec<ListedPart>,
+    /// Why the list may hold more than `entries`.
+    cut: Option<String>,
+}
+
+struct ListedPart {
+    id: DwgPartId,
+    /// The length the entry states for the part.
+    length: u64,
+    /// The count of pages the entry states; none in the formats before AC1018.
+    page_count: u64,
+}
+
+/// Most locators that the head of a file before AC1018 is taken to hold. Its
+/// count is not trusted; a part's number is one byte.
+const MAX_LOCATORS: i32 = 256;
+
+/// Most locators of such a head that the reader takes a section from.
+const READ_LOCATORS: usize = 6;
+
+/// The sections that the reader takes something from, in the order in which a
+/// read as stored checks them. Those come last whose bytes the check keeps for
+/// the reading, and with them what they are charged: for each of the others,
+/// also the preview, which the reading does not charge, the check has what the
+/// file's maps left of the caller's limit.
+const READ_SECTIONS: [&str; 13] = [
+    names::TEMPLATE,
+    names::FILE_DEP_LIST,
+    names::SUMMARY_INFO,
+    names::AUX_HEADER,
+    names::OBJ_FREE_SPACE,
+    names::XREF_MANIFEST,
+    names::PREVIEW,
+    names::SECURITY,
+    names::CLASSES,
+    names::HEADER,
+    names::HANDLES,
+    names::ACDB_OBJECTS,
+    names::ACDS_PROTOTYPE,
+];
+
+/// Most parts that an error names; it counts the others.
+const MAX_NAMED_PARTS: usize = 20;
+
+/// The error of a read as stored: what was found, and that the read ends.
+fn stored_form_error(cause: impl std::fmt::Display) -> DxfError {
+    DxfError::Parse(format!("the drawing cannot be read as it is stored: {cause}"))
+}
+
 // Mark the portion of a requested prefix actually supplied by a page.
 fn mark_supplied(coverage: &mut [bool], offset: usize, len: usize) {
     if offset < coverage.len() {
@@ -1774,6 +1834,15 @@ pub struct DwgReader<R: Read + Seek> {
     /// whether that one's checksum was not compared.
     /// This gates section provenance, not ordinary extraction or diagnostics.
     map_checksum_failed: bool,
+    /// See [`Self::with_stored_form`].
+    stored_form: bool,
+    /// The parts that the current file lists.
+    listed_parts: ListedParts,
+    /// Sections that a read as stored has checked and not taken yet, so that
+    /// the large ones are read once.
+    checked_sections: HashMap<&'static str, Vec<u8>>,
+    /// The first refusal of `max_decompressed_bytes` in the current read.
+    budget_refusal: Option<String>,
     /// Decompressed bytes already charged against DwgReadOptions::max_decompressed_bytes in
     /// the current read.
     decompressed_bytes_used: usize,
@@ -1806,6 +1875,10 @@ impl DwgReader<File> {
             r12_code_page: None,
             pending_diagnostics: Vec::new(),
             map_checksum_failed: false,
+            stored_form: false,
+            listed_parts: ListedParts::default(),
+            checked_sections: HashMap::new(),
+            budget_refusal: None,
             decompressed_bytes_used: 0,
             shard: None,
             decryption_key: None,
@@ -1833,6 +1906,10 @@ impl DwgReader<Cursor<memmap2::Mmap>> {
             r12_code_page: None,
             pending_diagnostics: Vec::new(),
             map_checksum_failed: false,
+            stored_form: false,
+            listed_parts: ListedParts::default(),
+            checked_sections: HashMap::new(),
+            budget_refusal: None,
             decompressed_bytes_used: 0,
             shard: None,
             decryption_key: None,
@@ -1891,6 +1968,10 @@ impl<R: Read + Seek> DwgReader<R> {
             r12_code_page: None,
             pending_diagnostics: Vec::new(),
             map_checksum_failed: false,
+            stored_form: false,
+            listed_parts: ListedParts::default(),
+            checked_sections: HashMap::new(),
+            budget_refusal: None,
             decompressed_bytes_used: 0,
             shard: None,
             decryption_key: None,
@@ -1909,10 +1990,78 @@ impl<R: Read + Seek> DwgReader<R> {
             r12_code_page: None,
             pending_diagnostics: Vec::new(),
             map_checksum_failed: false,
+            stored_form: false,
+            listed_parts: ListedParts::default(),
+            checked_sections: HashMap::new(),
+            budget_refusal: None,
             decompressed_bytes_used: 0,
             shard: None,
             decryption_key: None,
         }
+    }
+
+    /// Read the drawing as it is stored, for a caller that writes it back.
+    ///
+    /// The ordinary read rebuilds things: it puts the copies that an older
+    /// format stores of an annotative object together into one object, turns
+    /// hatches of release 14 into hatches, merges the lines of a multiline
+    /// attribute, restores styles from their round-trip records, and makes
+    /// records and links that the file lacks. A drawing read this way has none
+    /// of that. The reader adds no object, takes none out and gives none
+    /// another handle or kind; a record that it does not decode is kept with
+    /// its bytes. Values may still be set right, as in the ordinary read.
+    ///
+    /// The read ends with an error, and no document, where the file cannot be
+    /// read so: in the failsafe mode and for [`Self::recover`]; for a format
+    /// before AC1012; where the file does not supply a part whole that the
+    /// reader takes something from, or the budget of
+    /// [`DwgReadOptions::max_decompressed_bytes`] leaves no room to see that;
+    /// where the classes, the header, the object index or the objects do not
+    /// decode; where the document has no place for a record; where a save would
+    /// write another record in the place of one, leave one out or add one; and
+    /// where the file has a part that a save cannot give back (see
+    /// [`CadDocument::dwg_unwritten_parts`](crate::CadDocument::dwg_unwritten_parts)).
+    /// Stop on every error: the text of one is for a reader's eyes, and says
+    /// nothing that a program can go by.
+    ///
+    /// [`CadDocument::is_read_as_stored`](crate::CadDocument::is_read_as_stored)
+    /// tells such a document. A save as DWG in the format it was read in holds
+    /// back six preparations for the records that the file held and that
+    /// nobody changed: it does not drop the dictionaries kept for the lines of
+    /// a multiline attribute, does not fold the round-trip records of visual
+    /// and table styles into the styles, adds no viewport to a layout that was
+    /// never opened and no version mark to a multileader style, leaves a plain
+    /// dictionary of plot style names plain, and does not take out a sun of a
+    /// format before R2007. What was added or changed
+    /// since is prepared as in any save. This is no promise of equal bytes:
+    /// records are encoded anew, and what the writer leaves out of every save,
+    /// such as spatial and layer indexes, is left out here too.
+    ///
+    /// To see what a save would write, the read ends with preparing one and
+    /// encoding every record once. It so takes longer than the ordinary one,
+    /// and holds the encoded records beside the drawing for that time, which no
+    /// limit bounds. A caller who sets
+    /// [`DwgReadOptions::max_decompressed_bytes`] has to allow for each part
+    /// once, for the small parts that are written back as they were read a
+    /// second time, for eight bytes for each page that the file lists, and for
+    /// the size of the preview beside what the file's maps took.
+    ///
+    /// A read in shards or with a visitor rebuilds nothing either, but gives no
+    /// whole drawing, and its documents do not say so.
+    ///
+    /// ```rust,no_run
+    /// use acadrust::{DwgReader, DwgWriter};
+    ///
+    /// # fn main() -> acadrust::Result<()> {
+    /// let document = DwgReader::from_file("plan.dwg")?.with_stored_form().read()?;
+    /// assert!(document.is_read_as_stored());
+    /// DwgWriter::write_to_file("copy.dwg", &document)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_stored_form(mut self) -> Self {
+        self.stored_form = true;
+        self
     }
 
     /// Receive monotonic parsing progress in the inclusive range 0..=1000.
@@ -2023,9 +2172,11 @@ impl<R: Read + Seek> DwgReader<R> {
         let used = self.decompressed_bytes_used;
         let remaining = limit.saturating_sub(used);
         if bytes > remaining {
-            return Err(DxfError::InvalidFormat(format!(
+            let message = format!(
                 "{what} needs {bytes} decompressed bytes but only {remaining} of the {limit}-byte budget remains; raise or remove DwgReadOptions.max_decompressed_bytes"
-            )));
+            );
+            self.budget_refusal.get_or_insert_with(|| message.clone());
+            return Err(DxfError::InvalidFormat(message));
         }
         self.decompressed_bytes_used = used + bytes;
         Ok(())
@@ -2190,6 +2341,10 @@ impl<R: Read + Seek> DwgReader<R> {
             r12_code_page: self.r12_code_page.clone(),
             pending_diagnostics: Vec::new(),
             map_checksum_failed: false,
+            stored_form: self.stored_form,
+            listed_parts: ListedParts::default(),
+            checked_sections: HashMap::new(),
+            budget_refusal: None,
             decompressed_bytes_used: 0,
             shard: Some(shard),
             decryption_key: self.decryption_key.clone(),
@@ -2234,7 +2389,15 @@ impl<R: Read + Seek> DwgReader<R> {
         let total_started = web_time::Instant::now();
         let mut diagnostics = Vec::new();
         self.decompressed_bytes_used = 0;
+        self.budget_refusal = None;
+        self.checked_sections.clear();
         self.report_progress(0);
+        let stored = self.stored_form;
+        // Shards and what a visitor lets through are parts of a drawing.
+        let whole_drawing = visit.is_none() && self.shard.is_none();
+        if stored && failsafe {
+            return Err(stored_form_error("the failsafe mode, which recover() uses, does not offer it"));
+        }
 
         // AC1009/R12 predates the section-map/object-stream model used by the
         // normal DWG reader. Dispatch it to the byte-aligned pre-R13 codec
@@ -2245,6 +2408,12 @@ impl<R: Read + Seek> DwgReader<R> {
         self.stream.read_exact(&mut magic)?;
         self.stream.seek(SeekFrom::Start(0))?;
         if magic == *b"AC1009" || magic == *b"AD1009" || magic == *b"AC1006" {
+            if stored {
+                return Err(stored_form_error(format_args!(
+                    "the format {} is not offered",
+                    String::from_utf8_lossy(&magic)
+                )));
+            }
             let mut bytes = Vec::new();
             self.stream.read_to_end(&mut bytes)?;
             let mut document = match crate::io::dwg::r12::read_document(
@@ -2402,6 +2571,35 @@ impl<R: Read + Seek> DwgReader<R> {
 
         let dxf_version = crate::types::DxfVersion::parse(&info.version_string)
             .unwrap_or(crate::types::DxfVersion::Unknown);
+        // One place on the way of every read, before anything is handed out.
+        let unwritten_parts = self.unwritten_parts(&info, dxf_version);
+        for part in &unwritten_parts {
+            if part.kind == DwgUnwrittenKind::CannotBeGivenBack {
+                let message = format!("{part} is not written back");
+                let mut diagnostic =
+                    ReadDiagnostic::new("part-not-written-back", ReadStage::Section, message);
+                diagnostic.section = Some(part.id.to_string());
+                push_read_diagnostic(&mut diagnostics, diagnostic);
+            }
+        }
+        let file_dep_list_mark = Self::find_section(&info, names::FILE_DEP_LIST)
+            .map_or(0, |section| section.encrypted);
+        // The section map marks this section 2 ("unknown") where other
+        // sections hold 0; without a password its pages are plain.
+        if self.decryption_key.is_none() {
+            for s in &mut info.section_descriptors {
+                if s.name == names::FILE_DEP_LIST && s.encrypted == 2 {
+                    s.encrypted = 0;
+                }
+            }
+        }
+        if stored {
+            self.refuse_unwritten_parts(&unwritten_parts)?;
+            // The first of several shards has checked the file for all.
+            if self.shard.as_ref().is_none_or(|shard| shard.objects.is_none()) {
+                self.check_supplied_sections(&info, dxf_version)?;
+            }
+        }
         self.report_progress(20);
         let mut document = crate::document::CadDocument::with_version(dxf_version);
         document.maintenance_version = info.acad_maintenance_version;
@@ -2421,6 +2619,9 @@ impl<R: Read + Seek> DwgReader<R> {
                     crate::io::dxf::code_page::encoding_from_dwg_code_page(info.code_page),
                 ) {
                     Ok(classes) => document.classes = classes,
+                    Err(e) if stored => {
+                        return Err(stored_form_error(format_args!("AcDb:Classes does not decode: {e}")))
+                    }
                     Err(e) => report_read_error(
                         &mut self.notifications,
                         &mut diagnostics,
@@ -2430,6 +2631,9 @@ impl<R: Read + Seek> DwgReader<R> {
                         format!("Failed to read classes: {}", e),
                     ),
                 }
+            }
+            Err(e) if stored => {
+                return Err(stored_form_error(format_args!("AcDb:Classes is not supplied: {e}")))
             }
             Err(e) => report_read_error(
                 &mut self.notifications,
@@ -2461,6 +2665,9 @@ impl<R: Read + Seek> DwgReader<R> {
                         header_as_read = Some(stored);
                         document.header = header_vars;
                     }
+                    Err(e) if stored => {
+                        return Err(stored_form_error(format_args!("AcDb:Header does not decode: {e}")))
+                    }
                     Err(e) if !failsafe => return Err(e),
                     Err(e) => report_read_error(
                         &mut self.notifications,
@@ -2471,6 +2678,9 @@ impl<R: Read + Seek> DwgReader<R> {
                         format!("Failed to read header: {}", e),
                     ),
                 }
+            }
+            Err(e) if stored => {
+                return Err(stored_form_error(format_args!("AcDb:Header is not supplied: {e}")))
             }
             Err(e) => report_read_error(
                 &mut self.notifications,
@@ -2512,11 +2722,12 @@ impl<R: Read + Seek> DwgReader<R> {
                     Some("AcDb:Template"),
                     error.to_string(),
                 ),
+                Err(error) if stored => {
+                    return Err(stored_form_error(format_args!("AcDb:Template does not decode: {error}")))
+                }
                 Err(error) => return Err(error),
             }
         }
-        let file_dep_list_mark =
-            Self::find_section(&info, "AcDb:FileDepList").map_or(0, |section| section.encrypted);
         let empty_sparse_dependencies = info.is_ac18_format
             && info.section_descriptors.iter().any(|s| {
                 s.name == "AcDb:FileDepList"
@@ -2530,15 +2741,6 @@ impl<R: Read + Seek> DwgReader<R> {
                 .iter()
                 .any(|s| s.name == "AcDb:FileDepList")
         {
-            // The section map marks this section 2 ("unknown") where other
-            // sections hold 0; without a password its pages are plain.
-            if self.decryption_key.is_none() {
-                for s in &mut info.section_descriptors {
-                    if s.name == "AcDb:FileDepList" && s.encrypted == 2 {
-                        s.encrypted = 0;
-                    }
-                }
-            }
             let dependencies =
                 self.get_section_buffer("AcDb:FileDepList", &info)
                     .and_then(|bytes| {
@@ -2558,6 +2760,9 @@ impl<R: Read + Seek> DwgReader<R> {
                     Some("AcDb:FileDepList"),
                     error.to_string(),
                 ),
+                Err(error) if stored => {
+                    return Err(stored_form_error(format_args!("AcDb:FileDepList does not decode: {error}")))
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -2578,6 +2783,14 @@ impl<R: Read + Seek> DwgReader<R> {
                             &handle_buf,
                         ) {
                             Ok((mut hm, whole)) => {
+                                if stored
+                                    && (!whole || count_framed_pairs(&handle_buf) != Some(hm.len()))
+                                {
+                                    return Err(stored_form_error(format_args!(
+                                        "the object index AcDb:Handles is not whole; {} objects are left in it",
+                                        hm.len()
+                                    )));
+                                }
                                 if !whole {
                                     report_read_error(
                                         &mut self.notifications,
@@ -2603,6 +2816,11 @@ impl<R: Read + Seek> DwgReader<R> {
                                 }
                                 hm
                             }
+                            Err(e) if stored => {
+                                return Err(stored_form_error(format_args!(
+                                    "the object index AcDb:Handles does not decode: {e}"
+                                )))
+                            }
                             Err(e) => {
                                 report_read_error(
                                     &mut self.notifications,
@@ -2615,6 +2833,11 @@ impl<R: Read + Seek> DwgReader<R> {
                                 Default::default()
                             }
                         }
+                    }
+                    Err(e) if stored => {
+                        return Err(stored_form_error(format_args!(
+                            "the object index AcDb:Handles is not supplied: {e}"
+                        )))
                     }
                     Err(e) => {
                         report_read_error(
@@ -2646,6 +2869,7 @@ impl<R: Read + Seek> DwgReader<R> {
         let mut decoded_source_records = 0usize;
         let mut skipped_source_records = 0usize;
         let mut consumed_source_records = 0usize;
+        let mut stored_records = Vec::new();
         let mut ignored_source_records = 0usize;
         let objects_started = web_time::Instant::now();
         if !handle_map.is_empty() {
@@ -2679,26 +2903,36 @@ impl<R: Read + Seek> DwgReader<R> {
                         let mut builder = crate::io::dwg::dwg_document_builder::DwgDocumentBuilder::new(obj_reader);
                         builder.set_failsafe(failsafe);
                         builder.set_skip_roundtrip_data(self.options.skip_roundtrip_data);
+                        builder.set_stored_form(stored, whole_drawing);
                         if let Some(progress) = &self.progress {
                             builder.set_progress_callback(std::sync::Arc::clone(progress));
                         }
-                        let build_outcome = match visit {
-                            Some(visit) => builder.build_with_visitor_stats(&mut document, visit),
-                            None => builder.build_with_stats(&mut document),
-                        };
+                        let (build_outcome, records) =
+                            builder.build_with_optional_visitor(&mut document, visit);
                         decoded_source_records = build_outcome.decoded_records;
                         skipped_source_records = build_outcome.skipped_records;
                         consumed_source_records = build_outcome.consumed_records;
                         ignored_source_records = build_outcome.ignored_records;
                         if !failsafe && skipped_source_records != 0 {
-                            return Err(DxfError::Parse(build_outcome.diagnostics.iter()
+                            let cause = build_outcome.diagnostics.iter()
                                 .find(|diagnostic| diagnostic.code != "auxiliary-object-preserved")
                                 .map(|diagnostic| diagnostic.message.clone())
-                                .unwrap_or_else(|| "Invalid DWG object records".to_string())));
+                                .unwrap_or_else(|| "Invalid DWG object records".to_string());
+                            return Err(if stored {
+                                stored_form_error(format_args!("AcDb:AcDbObjects does not decode: {cause}"))
+                            } else {
+                                DxfError::Parse(cause)
+                            });
                         }
-                        diagnostics.extend(build_outcome.diagnostics);
+                        stored_records = records.map_err(stored_form_error)?;
+                        for diagnostic in build_outcome.diagnostics {
+                            push_read_diagnostic(&mut diagnostics, diagnostic);
+                        }
                         self.notifications.extend(build_outcome.notifications);
                     },
+                    Err(e) if stored => {
+                        return Err(stored_form_error(format_args!("AcDb:AcDbObjects does not decode: {e}")))
+                    }
                     Err(e) => report_read_error(
                         &mut self.notifications,
                         &mut diagnostics,
@@ -2708,6 +2942,9 @@ impl<R: Read + Seek> DwgReader<R> {
                         format!("Failed to init object reader: {}", e),
                     ),
                     }
+                }
+                Err(e) if stored => {
+                    return Err(stored_form_error(format_args!("AcDb:AcDbObjects is not supplied: {e}")))
                 }
                 Err(e) => report_read_error(
                     &mut self.notifications,
@@ -2817,8 +3054,16 @@ impl<R: Read + Seek> DwgReader<R> {
         document.source_path = self.source_path.clone();
         decode_field_xdata(&mut document);
         decode_block_units_xdata(&mut document);
-        crate::objects::restore_visual_style_roundtrip(&mut document);
-        crate::objects::restore_table_style_roundtrip(&mut document);
+        // Each rebuilding says itself whether it changed anything.
+        let mut rebuildings = Vec::new();
+        if !stored {
+            if crate::objects::restore_visual_style_roundtrip(&mut document) {
+                rebuildings.push(DwgRebuilding::VisualStyles);
+            }
+            if crate::objects::restore_table_style_roundtrip(&mut document) {
+                rebuildings.push(DwgRebuilding::TableStyles);
+            }
+        }
 
         // Document summary information (Author/Title/Subject/… → the
         // Document-category dynamic-text fields).
@@ -2877,10 +3122,14 @@ impl<R: Read + Seek> DwgReader<R> {
         // An annotative object saved down to an older format is stored as
         // one copy per scale; rebuild it as AutoCAD does on open.
         let copy_layers = self.shard.as_ref().map_or(&[][..], |s| s.copy_layers.as_slice());
-        crate::io::recompose_annotative_objects(&mut document, copy_layers);
+        if !stored && crate::io::recompose_annotative_objects(&mut document, copy_layers) {
+            rebuildings.push(DwgRebuilding::AnnotativeObjects);
+        }
         // An R14 hatch is an INSERT of a block with its definition in the
         // INSERT's XDATA; AutoCAD opens it as a HATCH.
-        crate::io::convert_r14_hatches(&mut document);
+        if !stored && crate::io::convert_r14_hatches(&mut document) {
+            rebuildings.push(DwgRebuilding::LegacyHatches);
+        }
         document.source_hatch_links = document
             .entities()
             .filter_map(|e| {
@@ -2938,6 +3187,16 @@ impl<R: Read + Seek> DwgReader<R> {
         );
         document.dwg_source_parts = Some(std::sync::Arc::new(parts));
 
+        // A section that the budget had no room for would be made anew.
+        if let Some(cause) = self.budget_refusal.take().filter(|_| stored) {
+            return Err(stored_form_error(cause));
+        }
+        document.dwg_read = Some(std::sync::Arc::new(DwgReadRecord {
+            stored: (stored && whole_drawing).then(|| DwgStoredForm::of(&document)),
+            rebuildings,
+            unwritten_parts,
+        }));
+
         if perf {
             diagnostic!(
                 "[perf] dwg-read total={:.1}ms entities={} objects={} classes={}",
@@ -2949,7 +3208,9 @@ impl<R: Read + Seek> DwgReader<R> {
         }
         self.report_progress(1000);
         crate::document::sync_dimension_arrow_header(&mut document);
-        diagnostics.extend(std::mem::take(&mut self.pending_diagnostics));
+        for diagnostic in std::mem::take(&mut self.pending_diagnostics) {
+            push_read_diagnostic(&mut diagnostics, diagnostic);
+        }
         let source_sections =
             usize::from(handles_section_read).saturating_add(usize::from(objects_section_read));
         let mut stats = crate::io::read::ReadStats::from_document(
@@ -2966,7 +3227,24 @@ impl<R: Read + Seek> DwgReader<R> {
         );
         stats.consumed_source_records = consumed_source_records;
         stats.ignored_source_records = ignored_source_records;
-        Ok(crate::io::read::ReadOutcome::new(document, stats))
+        let outcome = crate::io::read::ReadOutcome::new(document, stats);
+        // What a save would not write back as the file has it, asked of the
+        // save, of the document as the caller gets it.
+        if stored && whole_drawing {
+            let check_started = web_time::Instant::now();
+            let changes = records_changed_by_a_save(&outcome.document, stored_records)
+                .map_err(|error| stored_form_error(format_args!("a save of it fails: {error}")))?;
+            if perf {
+                diagnostic!(
+                    "[perf] dwg-read save-check={:.1}ms",
+                    check_started.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            if let Some(cause) = joined_faults(changes) {
+                return Err(stored_form_error(cause));
+            }
+        }
+        Ok(outcome)
     }
 
     /// Read the file header and extract all CRC values.
@@ -2982,6 +3260,7 @@ impl<R: Read + Seek> DwgReader<R> {
     pub fn read_file_header(&mut self) -> Result<DwgFileHeaderInfo, DxfError> {
         self.decompressed_bytes_used = 0;
         self.map_checksum_failed = false;
+        self.listed_parts = ListedParts::default();
         self.stream.seek(SeekFrom::Start(0))?;
 
         // Read version string (6 bytes)
@@ -3121,6 +3400,210 @@ impl<R: Read + Seek> DwgReader<R> {
         Ok(())
     }
 
+    /// List every locator that the head of a file before AC1018 declares, from
+    /// the current place in the stream, and come back to that place.
+    fn list_locators(
+        &mut self,
+        count: i32,
+        name_of: impl Fn(u8) -> &'static str,
+    ) -> Result<(), DxfError> {
+        let start = self.stream.stream_position()?;
+        for index in 0..count {
+            let mut locator = [0u8; 9];
+            if index == MAX_LOCATORS || read_supplied_page(&mut self.stream, &mut locator)? < 9 {
+                self.listed_parts.cut =
+                    Some(format!("the head declares {count} parts and holds {index} locators"));
+                break;
+            }
+            let id = match name_of(locator[0]) {
+                "Unknown" => DwgPartId::Number(locator[0].into()),
+                name => DwgPartId::Name(name.to_owned()),
+            };
+            let length = u32::from_le_bytes([locator[5], locator[6], locator[7], locator[8]]);
+            self.listed_parts.entries.push(ListedPart { id, length: length.into(), page_count: 0 });
+        }
+        self.stream.seek(SeekFrom::Start(start))?;
+        Ok(())
+    }
+
+    /// The parts of the file's own list that a file written from the drawing
+    /// does not hold, in the order of that list.
+    fn unwritten_parts(
+        &self,
+        info: &DwgFileHeaderInfo,
+        version: crate::types::DxfVersion,
+    ) -> Vec<DwgUnwrittenPart> {
+        use DwgUnwrittenKind::{CannotBeGivenBack, LeftOutByDesign};
+
+        let xref_manifest = Self::carried_xref_manifest(info, version);
+        // The entry of a name that the reader takes: the first of a map, and
+        // the last among the first locators of an older head.
+        let paged = info.section_locators.is_empty();
+        let entries = &self.listed_parts.entries;
+        let mut taken: HashMap<&str, usize> = HashMap::new();
+        let readable = if paged { entries.len() } else { entries.len().min(READ_LOCATORS) };
+        for (index, part) in entries[..readable].iter().enumerate() {
+            if let DwgPartId::Name(name) = &part.id {
+                let entry = taken.entry(name).or_insert(index);
+                if !paged {
+                    *entry = index;
+                }
+            }
+        }
+        entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, part)| {
+                let (kind, reason) = match &part.id {
+                    DwgPartId::Name(name) => {
+                        if let Some((_, reason)) = LEFT_OUT_SECTIONS.iter().find(|(n, _)| n == name) {
+                            (LeftOutByDesign, *reason)
+                        } else if name == names::XREF_MANIFEST {
+                            (CannotBeGivenBack, xref_manifest.err()?)
+                        } else if WRITTEN_SECTIONS.contains(&name.as_str()) {
+                            let reason = match taken.get(name.as_str()) {
+                                Some(&entry) if entry == index => return None,
+                                Some(_) => "the file names it more than once, and this library reads another entry of it",
+                                None => "the head names it behind the locators that this library reads",
+                            };
+                            (CannotBeGivenBack, reason)
+                        } else {
+                            let reason = match name.as_str() {
+                                names::VBA_PROJECT => "a macro project, which this library does not carry",
+                                names::SIGNATURE => "a signature, which this library does not carry",
+                                _ => "this library knows no part of this name",
+                            };
+                            (CannotBeGivenBack, reason)
+                        }
+                    }
+                    DwgPartId::Number(_) | DwgPartId::Place(_) => {
+                        // An intact map can hold an empty entry, which is no part.
+                        if paged && part.length == 0 && part.page_count == 0 {
+                            return None;
+                        }
+                        (CannotBeGivenBack, "it has no name, and this library does not know it")
+                    }
+                };
+                Some(DwgUnwrittenPart { id: part.id.clone(), length: part.length, kind, reason })
+            })
+            .collect()
+    }
+
+    /// End a read as stored for a part that a save cannot give back. The error
+    /// names each, or the first of many and how many more there are.
+    fn refuse_unwritten_parts(&self, parts: &[DwgUnwrittenPart]) -> Result<(), DxfError> {
+        if let Some(cause) = &self.listed_parts.cut {
+            return Err(stored_form_error(format_args!("the file's list of its parts is cut off: {cause}")));
+        }
+        let lost: Vec<_> =
+            parts.iter().filter(|part| part.kind == DwgUnwrittenKind::CannotBeGivenBack).collect();
+        if lost.is_empty() {
+            return Ok(());
+        }
+        let named: Vec<_> = lost.iter().take(MAX_NAMED_PARTS).map(ToString::to_string).collect();
+        let rest = lost.len() - named.len();
+        let named = named.join(", ");
+        Err(if rest == 0 {
+            stored_form_error(format_args!("a save cannot give back {named}"))
+        } else {
+            stored_form_error(format_args!("a save cannot give back {named} and {rest} more parts"))
+        })
+    }
+
+    /// End a read as stored where the file does not supply a section whole
+    /// that the reader takes something from. The one place that decides so,
+    /// by [`Self::supplies_whole_section`]. The bytes of the large sections,
+    /// by which that answers, are kept for the reading.
+    fn check_supplied_sections(
+        &mut self,
+        info: &DwgFileHeaderInfo,
+        version: crate::types::DxfVersion,
+    ) -> Result<(), DxfError> {
+        for name in READ_SECTIONS {
+            let named = info.section_locators.contains_key(name)
+                || Self::find_section(info, name).is_some();
+            // Nothing is read from this section in the older formats.
+            let unread =
+                name == names::AUX_HEADER && version < crate::types::DxfVersion::AC1015;
+            // The reader takes the preview from the place that the head gives.
+            if name == names::PREVIEW && !self.holds_preview(info.preview_address, named)? {
+                return Err(self.unsupplied(name));
+            }
+            if !named || unread {
+                continue;
+            }
+            let taken_once = matches!(
+                name,
+                names::CLASSES
+                    | names::HEADER
+                    | names::HANDLES
+                    | names::ACDB_OBJECTS
+                    | names::ACDS_PROTOTYPE
+            );
+            let whole = if taken_once {
+                // The reading that supplies the bytes: what is said of them is
+                // said here.
+                self.read_whole_section_reporting(name, info)
+                    .map(|(bytes, _)| self.checked_sections.insert(name, bytes))
+                    .is_some()
+            } else {
+                // A list of referenced files is only carried from its first
+                // page on.
+                self.supplies_whole_section(name, info)
+                    && (name != names::XREF_MANIFEST || Self::lists_pages_in_a_row(name, info))
+            };
+            if !whole {
+                return Err(self.unsupplied(name));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the pages that the AC18 container lists for a section follow
+    /// one another from its first byte. Those of AC1021 always do in a section
+    /// that is supplied whole.
+    fn lists_pages_in_a_row(name: &str, info: &DwgFileHeaderInfo) -> bool {
+        let Some(section) = Self::find_section(info, name).filter(|_| info.is_ac18_format) else {
+            return true;
+        };
+        let mut offsets: Vec<_> = section.pages.iter().map(|page| page.offset).collect();
+        offsets.sort_unstable();
+        (0u64..).zip(offsets).all(|(index, offset)| offset == index * section.decompressed_size)
+    }
+
+    /// Whether the file holds a preview to its stated end at the place that
+    /// its head gives, or gives none there and names no such section.
+    fn holds_preview(&mut self, address: i32, named: bool) -> Result<bool, DxfError> {
+        let Ok(address) = u64::try_from(address) else {
+            return Ok(false);
+        };
+        if address == 0 {
+            return Ok(!named);
+        }
+        self.stream.seek(SeekFrom::Start(address))?;
+        let mut head = [0u8; 20];
+        if read_supplied_page(&mut self.stream, &mut head)? < head.len() {
+            return Ok(false);
+        }
+        let Some(size) = preview::overall_size(&head).filter(|size| *size < preview::BODY_LIMIT) else {
+            return Ok(false);
+        };
+        let end = address + preview::container_len(size) as u64;
+        Ok(end <= self.stream.seek(SeekFrom::End(0))?)
+    }
+
+    /// The error for a section that the file names and does not supply whole.
+    fn unsupplied(&self, name: &str) -> DxfError {
+        let cause = match &self.budget_refusal {
+            Some(refusal) => refusal.as_str(),
+            None if self.map_checksum_failed => {
+                "a checksum fails that covers the file's list of its parts"
+            }
+            None => "a part of its bytes is missing or fails its check",
+        };
+        stored_form_error(format_args!("the file does not supply {name} whole: {cause}"))
+    }
+
     /// Read AC15 (R13/R14/R2000) file header with section locator records.
     ///
     /// The AC15 file header is 0x61 (97) bytes:
@@ -3144,8 +3627,6 @@ impl<R: Read + Seek> DwgReader<R> {
     /// Handles section start (see the calculation below for why the
     /// AuxHeader position is only used as a legacy fallback).
     fn read_file_header_ac15(&mut self, info: &mut DwgFileHeaderInfo) -> Result<(), DxfError> {
-        use crate::io::dwg::file_headers::section_definition::names;
-
         // Seek past the version string (6 bytes already read)
         self.stream.seek(SeekFrom::Start(6))?;
 
@@ -3170,7 +3651,7 @@ impl<R: Read + Seek> DwgReader<R> {
 
         // 0x19: Read locator records
         // Each record: number(1) + seeker(4) + size(4) = 9 bytes
-        let section_name_for = |n: u8| -> &str {
+        let section_name_for = |n: u8| -> &'static str {
             match n {
                 0 => names::HEADER,
                 1 => names::CLASSES,
@@ -3186,7 +3667,8 @@ impl<R: Read + Seek> DwgReader<R> {
         let mut aux_header_end: i64 = 0;
         let mut classes_end: i64 = 0;
 
-        for _ in 0..record_count.min(6) {
+        self.list_locators(record_count, section_name_for)?;
+        for _ in 0..record_count.min(READ_LOCATORS as i32) {
             let number = self.stream.read_u8()?;
             let seeker = self.stream.read_i32::<LittleEndian>()? as i64;
             let size = self.stream.read_i32::<LittleEndian>()? as i64;
@@ -3536,7 +4018,7 @@ impl<R: Read + Seek> DwgReader<R> {
             let max_decomp_page_size = cursor.read_i32::<LittleEndian>()?;
             let _unknown = cursor.read_i32::<LittleEndian>()?;
             let compressed_code = cursor.read_i32::<LittleEndian>()?;
-            let _section_id = cursor.read_i32::<LittleEndian>()?;
+            let section_id = cursor.read_i32::<LittleEndian>()?;
             let encrypted = cursor.read_i32::<LittleEndian>()?;
 
             // Section name (64-byte field, null-terminated). Some writers leave
@@ -3547,6 +4029,15 @@ impl<R: Read + Seek> DwgReader<R> {
             let mut name_buf = [0u8; 64];
             cursor.read_exact(&mut name_buf)?;
             let name = section_name_from_field(&name_buf);
+            self.listed_parts.entries.push(ListedPart {
+                id: if name.is_empty() {
+                    DwgPartId::Number(section_id)
+                } else {
+                    DwgPartId::Name(name.clone())
+                },
+                length: data_size,
+                page_count: page_count as u64,
+            });
 
             // Per-page entries: pageNumber(4), compressedSize(4), offset(8)
             let mut pages = Vec::new();
@@ -3829,7 +4320,13 @@ impl<R: Read + Seek> DwgReader<R> {
             // Read section name (UTF-16LE)
             let name = if section_name_length > 0 {
                 let byte_len = section_name_length as usize;
-                if cursor.position() as usize + byte_len > section_buffer.len() {
+                if byte_len > section_buffer.len() - cursor.position() as usize {
+                    let place = self.listed_parts.entries.len() + 1;
+                    let id = DwgPartId::Place(place);
+                    let length = compressed_size;
+                    self.listed_parts.entries.push(ListedPart { id, length, page_count });
+                    self.listed_parts.cut =
+                        Some(format!("the name of entry {place} runs past the end of the list"));
                     break;
                 }
                 let mut name_bytes = vec![0u8; byte_len];
@@ -3845,6 +4342,17 @@ impl<R: Read + Seek> DwgReader<R> {
             } else {
                 String::new()
             };
+
+            let place = self.listed_parts.entries.len() + 1;
+            self.listed_parts.entries.push(ListedPart {
+                id: if name.is_empty() {
+                    DwgPartId::Place(place)
+                } else {
+                    DwgPartId::Name(name.clone())
+                },
+                length: compressed_size,
+                page_count,
+            });
 
             // Read per-page CRC information
             let mut pages = Vec::new();
@@ -3991,6 +4499,9 @@ impl<R: Read + Seek> DwgReader<R> {
         section_name: &str,
         info: &DwgFileHeaderInfo,
     ) -> Result<Vec<u8>, DxfError> {
+        if let Some(bytes) = self.checked_sections.remove(section_name) {
+            return Ok(bytes);
+        }
         if info.is_ac18_format {
             if let Some(section) = Self::find_section(info, section_name)
                 .filter(|section| section.page_count == 0 && section.compressed_size != 0)
@@ -4060,8 +4571,11 @@ impl<R: Read + Seek> DwgReader<R> {
             // The section's number moves with the next free handle, so that one
             // must not come from a damaged header. Before AC1018 and in AC1021
             // the reader compares no checksum over the header's bytes: there
-            // a changed bit of them is not told.
-            let header = header.filter(|_| self.supplies_whole_section("AcDb:Header", info))?;
+            // a changed bit of them is not told. A read as stored has found it
+            // whole before it began, and needs no room to ask again.
+            let header = header.filter(|_| {
+                self.stored_form || self.supplies_whole_section("AcDb:Header", info)
+            })?;
             let restated = (header.updated, header.handle_seed);
             Some(DwgSourcePart { section: Some(section), restated })
         });
@@ -4279,23 +4793,24 @@ impl<R: Read + Seek> DwgReader<R> {
         Some((values, whole.then_some(buf)))
     }
 
-    fn read_xref_manifest(
-        &mut self,
+    /// The entry of the XrefManifest section, if the file names one that a save
+    /// gives back, or why a save cannot. The one place that tells the two
+    /// apart, by the entry and its list of pages. Whether the bytes are there,
+    /// and all pages that the entry states, is not asked here.
+    fn carried_xref_manifest(
         info: &DwgFileHeaderInfo,
         version: crate::types::DxfVersion,
-    ) -> Option<DwgXrefManifest> {
+    ) -> Result<Option<&DwgSectionInfo>, &'static str> {
         use super::file_headers::section_definition::{
             ac21_section_info, names::XREF_MANIFEST, AC18_XREF_MANIFEST_PAGE_SIZE,
         };
 
         let mut matching = info.section_descriptors.iter().filter(|s| s.name == XREF_MANIFEST);
-        let section = matching.next()?;
-        if matching.next().is_some()
-            || section.encrypted != 0
-            || section.pages.is_empty()
-            || section.page_count != section.pages.len() as u64
-        {
-            return None;
+        let Some(section) = matching.next() else {
+            return Ok(None);
+        };
+        if matching.next().is_some() {
+            return Err("a list of referenced files, which the file names more than once");
         }
         let supported = if info.is_ac18_format {
             section.encoding == 2
@@ -4306,14 +4821,43 @@ impl<R: Read + Seek> DwgReader<R> {
                 && Some(section.decompressed_size) == ac21_section_info::page_size(XREF_MANIFEST)
                 && Some(section.hash_code) == ac21_section_info::hash_code(XREF_MANIFEST).map(u64::from)
         };
-        if !supported {
-            return None;
+        if !supported || section.encrypted != 0 || section.compressed_size == 0 {
+            return Err("a list of referenced files that is stored in a way this library does not write");
         }
+        let complete = section.page_count == section.pages.len() as u64;
+        if info.is_ac18_format && complete && Self::leaves_out_more_than_its_end(section) {
+            return Err("a list of referenced files without its pages of zeros, a layout this library does not write");
+        }
+        Ok(Some(section))
+    }
 
-        let size = usize::try_from(section.compressed_size).ok()?;
-        if size == 0 {
+    /// Whether the list of pages of an AC18 section has none for zeros other
+    /// than those of its last page, the only one that is part of a page. A list
+    /// with as many pages as the section needs leaves none out, whatever places
+    /// it gives them: where the pages lie is for the reading of them.
+    fn leaves_out_more_than_its_end(section: &DwgSectionInfo) -> bool {
+        let count = section.pages.len() as u64;
+        let page_size = section.decompressed_size;
+        count < section.compressed_size.div_ceil(page_size)
+            && (count == 0
+                || count != section.compressed_size / page_size
+                || section.pages.iter().zip(0u64..).any(|(page, index)| page.offset != index * page_size))
+    }
+
+    fn read_xref_manifest(
+        &mut self,
+        info: &DwgFileHeaderInfo,
+        version: crate::types::DxfVersion,
+    ) -> Option<DwgXrefManifest> {
+        use super::file_headers::section_definition::{
+            names::XREF_MANIFEST, AC18_XREF_MANIFEST_PAGE_SIZE,
+        };
+
+        let section = Self::carried_xref_manifest(info, version).ok()??;
+        if section.pages.is_empty() || section.page_count != section.pages.len() as u64 {
             return None;
         }
+        let size = usize::try_from(section.compressed_size).ok()?;
 
         // The AC18 writer omits an all-zero final partial page. Recognize
         // that layout only after a contiguous run of full page descriptors;

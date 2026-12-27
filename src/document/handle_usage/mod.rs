@@ -115,6 +115,9 @@ pub(super) fn census(d: &CadDocument) -> Result<u64> {
         // searched (docs/handle-reservation-fields.md).
         dwg_source_aux_header: _,
         dwg_source_parts,
+        // Records as the file held them, which are the document's own or were
+        // (docs/handle-reservation-fields.md).
+        dwg_read: _,
         source_hatch_links: _,
         preview: _,
         source_preview: _,

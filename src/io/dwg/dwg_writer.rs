@@ -24,7 +24,8 @@ use std::io::{BufWriter, Cursor, Seek, Write};
 use std::path::Path;
 
 use crate::document::{
-    CadDocument, DwgSourcePart, DwgSourceParts, DwgStoredSection, HeaderVariables, SummaryInfo,
+    CadDocument, DwgSourcePart, DwgSourceParts, DwgStoredSection, HeaderVariables, HeldRecords,
+    SummaryInfo,
 };
 use crate::error::{DxfError, Result};
 use crate::types::{DxfVersion, Handle};
@@ -70,72 +71,11 @@ impl DwgWriter {
             output.write_all(&bytes)?;
             return Ok(());
         }
-        let mut prepared = crate::io::loft_parameters::prepared(document);
-        prepare_multiline_attributes(&mut prepared);
-        prepare_surface_classes(&mut prepared);
-        prepare_map_image_class(&mut prepared);
-        prepare_unique_seqends(&mut prepared);
-        prepare_references(
-            &mut prepared,
-            document.dwg_source_version == Some(document.version),
-        );
-        prepare_xdata_apps(&mut prepared);
-        prepare_table_keys(&mut prepared);
-        prepare_active_viewport_elevation(&mut prepared);
-        prepare_overall_viewports(&mut prepared);
-        prepare_roundtrip_records(&mut prepared);
-        solid_history::fold(&mut prepared);
-        prepare_plot_style_name_dictionary(&mut prepared);
-        // R2010+ style records own their starting table; older ones keep it
-        // in the extension dictionary.
-        let in_dictionary = prepared.version < DxfVersion::AC1024;
-        crate::objects::prepare_table_style_templates(&mut prepared, in_dictionary);
-        prepare_book_colors(&mut prepared)?;
-        let document = prepared.as_ref();
         let perf = std::env::var_os("PERF").is_some();
         let started = web_time::Instant::now();
-        validate_version(document.version)?;
+        let prepared = prepared_for_save(document)?;
+        let document = prepared.as_ref();
         let version = document.version;
-
-        // Programmatically added table entries may carry NULL handles
-        // (Layer::new + layers.add never assigns one). DWG table records
-        // must each carry a real handle - a record written under handle 0
-        // is dropped by the handle map and disappears from the re-opened
-        // drawing. Assign fresh handles on a cloned document up front so
-        // the controls, entries and handle map all agree (issue #51/#64
-        // class of bug).
-        let mut owned;
-        let document: &CadDocument = if document.has_null_table_entries()
-            || document.version < DxfVersion::AC1027
-            || has_missing_classes(document)
-        {
-            owned = document.clone();
-            if owned.has_null_table_entries() {
-                owned.assign_table_entry_handles();
-            }
-            if owned.version < DxfVersion::AC1027 {
-                // A table read from a file of this version is already valid
-                // for it, and the verbatim records copied from that file
-                // carry its class numbers: leave it as it is.
-                if owned.dwg_source_version != Some(owned.version) {
-                    prepare_legacy_classes(&mut owned);
-                }
-            }
-            // Entities and objects added after reading (a MULTILEADER drawn
-            // or pasted in, an evaluated dynamic block's
-            // AcDbBlockRepresentationData, a drawing variable) need their
-            // class whatever the version; the verbatim table only gains
-            // entries at its end, so the numbers it carries stay valid.
-            add_missing_classes(&mut owned);
-            if owned.version < DxfVersion::AC1027 {
-                prepare_legacy_document(&mut owned);
-                crate::objects::store_table_style_roundtrip(&mut owned);
-                crate::objects::store_visual_style_roundtrip(&mut owned);
-            }
-            &owned
-        } else {
-            document
-        };
 
         validate_xdata_sizes(document)?;
         let result = if uses_ac21_format(version) {
@@ -176,8 +116,9 @@ impl DwgWriter {
     ) -> Result<()> {
         validate_unknown_records(document)?;
         validate_version(document.version)?;
+        let held = HeldRecords::of(document);
         let mut prepared = crate::io::loft_parameters::prepared(document);
-        prepare_multiline_attributes(&mut prepared);
+        prepare_multiline_attributes(&mut prepared, &held);
         prepare_surface_classes(&mut prepared);
         prepare_map_image_class(&mut prepared);
         prepare_unique_seqends(&mut prepared);
@@ -188,14 +129,14 @@ impl DwgWriter {
         prepare_xdata_apps(&mut prepared);
         prepare_table_keys(&mut prepared);
         prepare_active_viewport_elevation(&mut prepared);
-        prepare_overall_viewports(&mut prepared);
-        prepare_roundtrip_records(&mut prepared);
+        prepare_overall_viewports(&mut prepared, &held);
+        prepare_roundtrip_records(&mut prepared, &held);
         solid_history::fold(&mut prepared);
-        prepare_plot_style_name_dictionary(&mut prepared);
+        prepare_plot_style_name_dictionary(&mut prepared, &held);
         // R2010+ style records own their starting table; older ones keep it
         // in the extension dictionary.
         let in_dictionary = prepared.version < DxfVersion::AC1024;
-        crate::objects::prepare_table_style_templates(&mut prepared, in_dictionary);
+        held.prepare_table_style_templates(&mut prepared, in_dictionary);
         prepare_book_colors(&mut prepared)?;
         write_ac21_impl(&mut output, prepared.as_ref(), document.version, true)
     }
@@ -261,6 +202,196 @@ impl DwgWriter {
                 ),
             })
             .collect()
+    }
+}
+
+/// The drawing as a DWG save writes it: a copy of `document` where a step of
+/// the save has to complete, repair or take out something.
+fn prepared_for_save(document: &CadDocument) -> Result<std::borrow::Cow<'_, CadDocument>> {
+    let held = HeldRecords::of(document);
+    let mut prepared = crate::io::loft_parameters::prepared(document);
+    prepare_multiline_attributes(&mut prepared, &held);
+    prepare_surface_classes(&mut prepared);
+    prepare_map_image_class(&mut prepared);
+    prepare_unique_seqends(&mut prepared);
+    prepare_references(
+        &mut prepared,
+        document.dwg_source_version == Some(document.version),
+    );
+    prepare_xdata_apps(&mut prepared);
+    prepare_table_keys(&mut prepared);
+    prepare_active_viewport_elevation(&mut prepared);
+    prepare_overall_viewports(&mut prepared, &held);
+    prepare_roundtrip_records(&mut prepared, &held);
+    solid_history::fold(&mut prepared);
+    prepare_plot_style_name_dictionary(&mut prepared, &held);
+    // R2010+ style records own their starting table; older ones keep it
+    // in the extension dictionary.
+    let in_dictionary = prepared.version < DxfVersion::AC1024;
+    held.prepare_table_style_templates(&mut prepared, in_dictionary);
+    prepare_book_colors(&mut prepared)?;
+    validate_version(prepared.version)?;
+
+    // Programmatically added table entries may carry NULL handles
+    // (Layer::new + layers.add never assigns one). DWG table records
+    // must each carry a real handle - a record written under handle 0
+    // is dropped by the handle map and disappears from the re-opened
+    // drawing. Assign fresh handles on a cloned document up front so
+    // the controls, entries and handle map all agree (issue #51/#64
+    // class of bug).
+    if !prepared.has_null_table_entries()
+        && prepared.version >= DxfVersion::AC1027
+        && !has_missing_classes(&prepared)
+    {
+        return Ok(prepared);
+    }
+    let mut owned = prepared.as_ref().clone();
+    if owned.has_null_table_entries() {
+        owned.assign_table_entry_handles();
+    }
+    if owned.version < DxfVersion::AC1027 {
+        // A table read from a file of this version is already valid
+        // for it, and the verbatim records copied from that file
+        // carry its class numbers: leave it as it is.
+        if owned.dwg_source_version != Some(owned.version) {
+            prepare_legacy_classes(&mut owned);
+        }
+    }
+    // Entities and objects added after reading (a MULTILEADER drawn
+    // or pasted in, an evaluated dynamic block's
+    // AcDbBlockRepresentationData, a drawing variable) need their
+    // class whatever the version; the verbatim table only gains
+    // entries at its end, so the numbers it carries stay valid.
+    add_missing_classes(&mut owned);
+    if owned.version < DxfVersion::AC1027 {
+        prepare_legacy_document(&mut owned, &held);
+        crate::objects::store_table_style_roundtrip(&mut owned);
+        crate::objects::store_visual_style_roundtrip(&mut owned);
+    }
+    Ok(std::borrow::Cow::Owned(owned))
+}
+
+/// Where a save of `document` writes other records than the file it was read
+/// from holds, in words. `stored` gives each handle of the file's index with
+/// the type code of its record.
+///
+/// The save itself is asked: it prepares the drawing and encodes its records
+/// as ever, and what comes out is held against the file, handle for handle and
+/// kind for kind, each kind by the classes of the file that the record stands
+/// in: a class that the save adds can take the number of a record that it
+/// copies. `document` stays as it is, and no handle of it is given out. What
+/// every save leaves out by design is no difference: a record of a spatial or
+/// a layer index, the association of a dimension that is gone, and the record
+/// that a solid's history is folded out of.
+pub(crate) fn records_changed_by_a_save(
+    document: &CadDocument,
+    mut stored: Vec<(u64, i16)>,
+) -> Result<Vec<String>> {
+    use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
+
+    validate_unknown_records(document)?;
+    let prepared = prepared_for_save(document)?;
+    validate_xdata_sizes(&prepared)?;
+    let (output, places, ..) = DwgObjectWriter::new(&prepared)?.write_with_class_metadata();
+    let output = DwgObjectReader::new(output, prepared.version, Default::default())?;
+    let mut written = Vec::with_capacity(places.len());
+    for (handle, place) in places {
+        written.push((handle, output.type_code_at(place as usize)?));
+    }
+    written.sort_unstable();
+    stored.sort_unstable();
+
+    let mut stored_kinds = RecordKinds::new(document);
+    let mut written_kinds = RecordKinds::new(&prepared);
+    let mut changes = Vec::new();
+    let mut folded = None;
+    // An added record, and the first record up its line of owners that the file
+    // holds: that one is known to a user, the added one is not.
+    let owner = |handle: Handle| {
+        let entity = || Some(prepared.get_entity(handle)?.common().owner_handle);
+        prepared.object_owner(handle).or_else(entity)
+    };
+    let addition = |added: u64, kind: &str, stored_kinds: &mut RecordKinds<'_>| {
+        const LONGEST_LINE: usize = 64;
+        let text = format!("a save would add the {kind} record {added:#X}, which the file does not hold");
+        let holder = std::iter::successors(owner(Handle::new(added)), |&handle| owner(handle))
+            .take(LONGEST_LINE)
+            .find_map(|handle| stored.binary_search_by_key(&handle.value(), |&(held, _)| held).ok());
+        match holder.map(|index| stored[index]) {
+            Some((holder, code)) => {
+                format!("{text}, for the {} record {holder:#X}", stored_kinds.name(code))
+            }
+            None => text,
+        }
+    };
+    let mut written = written.into_iter().peekable();
+    for &(handle, code) in &stored {
+        while let Some((added, code)) = written.next_if(|&(other, _)| other < handle) {
+            changes.push(addition(added, written_kinds.name(code), &mut stored_kinds));
+        }
+        if let Some((_, new_code)) = written.next_if(|&(other, _)| other == handle) {
+            let (kind, new_kind) = (stored_kinds.name(code), written_kinds.name(new_code));
+            if kind != new_kind {
+                changes.push(format!(
+                    "{handle:#X} is a record of the kind {kind} in the file and would be written as {new_kind}"
+                ));
+            }
+            continue;
+        }
+        let by_design = document
+            .objects
+            .get(&Handle::new(handle))
+            .is_some_and(|object| document.is_unwritten_object(object))
+            || folded
+                .get_or_insert_with(|| solid_history::folded_records(document))
+                .contains(&Handle::new(handle));
+        if !by_design {
+            changes.push(format!(
+                "a save would leave out the {} record {handle:#X}",
+                stored_kinds.name(code)
+            ));
+        }
+    }
+    changes.extend(
+        written.map(|(added, code)| addition(added, written_kinds.name(code), &mut stored_kinds)),
+    );
+    Ok(changes)
+}
+
+/// The kinds of records that the type codes of a drawing stand for.
+struct RecordKinds<'a> {
+    document: &'a CadDocument,
+    names: std::collections::HashMap<i16, String>,
+}
+
+impl<'a> RecordKinds<'a> {
+    fn new(document: &'a CadDocument) -> Self {
+        Self { document, names: Default::default() }
+    }
+
+    /// The type's own name or, for a class, its two names as the drawing's own
+    /// classes give them. Older files state some kinds by a class that have a
+    /// type code of their own as well: that is one kind.
+    fn name(&mut self, code: i16) -> &str {
+        use crate::io::dwg::dwg_stream_readers::object_reader::common::fixed_type_name;
+
+        let document = self.document;
+        self.names.entry(code).or_insert_with(|| {
+            // Of a number that is declared twice the reader takes the last class.
+            match document.classes.iter().filter(|class| class.class_number == code).last() {
+                Some(class)
+                    if (0..500).any(|code| fixed_type_name(code) == Some(class.dxf_name.as_str())) =>
+                {
+                    class.dxf_name.clone()
+                }
+                Some(class) => format!("{}/{}", class.dxf_name, class.cpp_class_name),
+                // Two codes that the format does not define, which the reader
+                // takes for these two classes.
+                None if code == 0x78 => "ACDBDICTIONARYWDFLT/AcDbDictionaryWithDefault".into(),
+                None if code == 0x7B => "MLEADERSTYLE/AcDbMLeaderStyle".into(),
+                None => fixed_type_name(code).map_or_else(|| format!("type {code}"), str::to_owned),
+            }
+        })
     }
 }
 
@@ -332,7 +463,13 @@ pub(crate) fn prepare_active_viewport_elevation(document: &mut std::borrow::Cow<
 /// holds the authored viewports would hand that role to the first of them,
 /// and its view would be lost. AutoCAD adds the overall viewport when it
 /// loads such a DXF; this does the same before the DWG is written (#1644).
-fn prepare_overall_viewports(document: &mut std::borrow::Cow<'_, CadDocument>) {
+///
+/// A layout that the file of a drawing read as it is stored held, with the
+/// viewports it has now, is written without a viewport the file does not hold.
+fn prepare_overall_viewports(
+    document: &mut std::borrow::Cow<'_, CadDocument>,
+    held: &HeldRecords,
+) {
     use crate::entities::{EntityType, Viewport, ViewportStatusFlags};
     use crate::objects::ObjectType;
     use crate::types::Vector3;
@@ -348,7 +485,7 @@ fn prepare_overall_viewports(document: &mut std::borrow::Cow<'_, CadDocument>) {
             .collect();
         // Only explicit IDs tell: an ID of 0 is unnumbered and may well be
         // the overall viewport.
-        if ids.is_empty() || ids.iter().any(|id| *id <= 1) {
+        if ids.is_empty() || ids.iter().any(|id| *id <= 1) || held.paper(block.handle) {
             continue;
         }
         let layout = document.objects.iter().find_map(|(handle, object)| match object {
@@ -1079,13 +1216,16 @@ fn prepare_map_image_class(document: &mut std::borrow::Cow<'_, CadDocument>) {
 /// it: one attribute per line plus an `ACAD_MLATT` record. The reader merges
 /// those back (#1525), so the writer must split them again. What the reader
 /// kept for that and no line took back is left out.
-fn prepare_multiline_attributes(document: &mut std::borrow::Cow<'_, CadDocument>) {
+fn prepare_multiline_attributes(
+    document: &mut std::borrow::Cow<'_, CadDocument>,
+    held: &HeldRecords,
+) {
     if document.version < DxfVersion::AC1032
         && crate::io::dxf::multiline_attributes::has_multiline_attributes(document)
     {
-        crate::io::dxf::multiline_attributes::split(document.to_mut());
+        crate::io::dxf::multiline_attributes::split_holding(document.to_mut(), held);
     }
-    crate::io::dxf::multiline_attributes::drop_line_dictionaries(document);
+    crate::io::dxf::multiline_attributes::drop_line_dictionaries_but(document, held);
 }
 
 /// An INSERT's SEQEND is written under a handle no other record of the drawing has.
@@ -1196,16 +1336,20 @@ fn prepare_unique_seqends(document: &mut std::borrow::Cow<'_, CadDocument>) {
 /// AcDbDictionaryWithDefault"). DXF files of other programs carry it as a plain
 /// DICTIONARY: promote it on the output copy, with `Normal` as the default
 /// entry, else the first one. Its reactors and extension dictionary go to the
-/// side channels the writer reads them from for this record.
-fn prepare_plot_style_name_dictionary(document: &mut std::borrow::Cow<'_, CadDocument>) {
+/// side channels the writer reads them from for this record. A plain one that
+/// the file of a drawing read as it is stored held, and that is still the same,
+/// stays plain.
+fn prepare_plot_style_name_dictionary(
+    document: &mut std::borrow::Cow<'_, CadDocument>,
+    held: &HeldRecords,
+) {
     use crate::objects::{DictionaryWithDefault, ObjectType};
-    // R13/R14 have no plot style dictionary: the writer leaves it out.
+    // R13/R14 have no plot style dictionary: the writer leaves it out, but for
+    // a drawing that was read in the same format, which keeps it as it is.
     if document.version < DxfVersion::AC1015 {
         return;
     }
-    let Some(handle) = document
-        .named_objects_dictionary()
-        .and_then(|root| root.get("ACAD_PLOTSTYLENAME"))
+    let Some(handle) = document.plain_plot_style_dictionary().filter(|handle| !held.record(*handle))
     else {
         return;
     };
@@ -1266,7 +1410,13 @@ pub(crate) fn prepare_table_keys(document: &mut std::borrow::Cow<'_, CadDocument
     document.to_mut().resync_table_keys();
 }
 
-fn prepare_roundtrip_records(document: &mut std::borrow::Cow<'_, CadDocument>) {
+/// The records that a style's own values stand in for from R2010 on go. A
+/// style that the file of a drawing read as it is stored held, and that is
+/// still the same, keeps them.
+fn prepare_roundtrip_records(
+    document: &mut std::borrow::Cow<'_, CadDocument>,
+    held: &HeldRecords,
+) {
     use crate::objects::{ObjectType, XRecordValue};
     if document.version < DxfVersion::AC1024 {
         return;
@@ -1284,7 +1434,7 @@ fn prepare_roundtrip_records(document: &mut std::borrow::Cow<'_, CadDocument>) {
             ObjectType::TableStyle(style) => !style.modern_overrides.is_empty(),
             _ => false,
         };
-        if !roundtrip_owner {
+        if !roundtrip_owner || held.record(*handle) {
             continue;
         }
         let Some(dictionary) = document.extension_dictionary_handle(*handle) else {
@@ -1604,7 +1754,7 @@ mod solid_history;
 ///
 /// R14 and older expect a VxTable record per viewport. Style dictionaries are
 /// removed on down-conversion before the version that introduced their objects.
-fn prepare_legacy_document(document: &mut CadDocument) {
+fn prepare_legacy_document(document: &mut CadDocument, held: &HeldRecords) {
     if document.version <= DxfVersion::AC1014 {
         let missing: Vec<_> = document
             .entities()
@@ -1678,7 +1828,7 @@ fn prepare_legacy_document(document: &mut CadDocument) {
             }
         }
     }
-    removed.extend(down_level::drop_suns(document));
+    removed.extend(down_level::drop_suns(document, held));
     down_level::drop_owned(document, removed);
 
     // A pre-R2010 MLEADERSTYLE names its record version in ACAD_MLEADERVER
@@ -1686,27 +1836,26 @@ fn prepare_legacy_document(document: &mut CadDocument) {
     // R2004 style without it as an invalid dictionary entry, and AUDIT then
     // clears CMLEADERSTYLE.
     if document.version < DxfVersion::AC1024 {
-        add_mleader_version_xdata(document);
+        add_mleader_version_xdata(document, held);
     }
 }
 
 /// Application name of the MLEADERSTYLE record version xdata.
-const MLEADER_VERSION_APP: &str = "ACAD_MLEADERVER";
+pub(crate) const MLEADER_VERSION_APP: &str = "ACAD_MLEADERVER";
 
-fn add_mleader_version_xdata(document: &mut CadDocument) {
+fn add_mleader_version_xdata(document: &mut CadDocument, held: &HeldRecords) {
     use crate::xdata::{ExtendedDataRecord, XDataValue};
+    // A style that the file of a drawing read as it is stored held without it,
+    // and that is still the same, gets none.
     let styles: Vec<Handle> = document
         .objects
         .iter()
-        .filter(|(_, object)| matches!(object, crate::objects::ObjectType::MultiLeaderStyle(_)))
-        .map(|(handle, _)| *handle)
-        .filter(|handle| {
-            document
-                .object_xdata
-                .get(handle)
-                .and_then(|data| data.get_record(MLEADER_VERSION_APP))
-                .is_none()
+        .filter(|(handle, object)| {
+            matches!(object, crate::objects::ObjectType::MultiLeaderStyle(_))
+                && !held.record(**handle)
         })
+        .map(|(handle, _)| *handle)
+        .filter(|handle| !document.names_mleader_version(*handle))
         .collect();
     if styles.is_empty() {
         return;
@@ -3649,6 +3798,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_save_that_leaves_a_record_out_or_fails_is_told() {
+        use crate::entities::{EntityType, Line};
+        use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
+
+        let mut document = CadDocument::with_version(DxfVersion::AC1015);
+        let prepared = prepared_for_save(&document).unwrap();
+        let (output, places, ..) =
+            DwgObjectWriter::new(&prepared).unwrap().write_with_class_metadata();
+        let output = DwgObjectReader::new(output, prepared.version, Default::default()).unwrap();
+        let mut stored: Vec<_> = places
+            .into_iter()
+            .map(|(handle, place)| (handle, output.type_code_at(place as usize).unwrap()))
+            .collect();
+        let changes = records_changed_by_a_save(&document, stored.clone()).unwrap();
+        assert_eq!(changes, [""; 0]);
+        stored.push((0x61000, 19));
+        let changes = records_changed_by_a_save(&document, stored.clone()).unwrap();
+        assert_eq!(changes, ["a save would leave out the LINE record 0x61000"]);
+
+        let mut line = Line::new();
+        line.common.color_name = Some("RAL 3020".into());
+        document.add_entity(EntityType::Line(line)).unwrap();
+        let error = records_changed_by_a_save(&document, stored).unwrap_err().to_string();
+        assert!(error.contains("Named color on entity"), "{error}");
+    }
+
+    #[test]
     fn unchanged_history_keeps_source_bytes_without_hiding_edits() {
         use crate::objects::{
             DynamicBlockData, DynamicBlockObject, ObjectType, SolidHistoryOperation,
@@ -5028,7 +5204,7 @@ mod tests {
         assert!(properties.len() >= 58);
         let (doc, _, record) = visual_style_with_roundtrip_record(properties);
         let mut prepared = std::borrow::Cow::Borrowed(&doc);
-        prepare_roundtrip_records(&mut prepared);
+        prepare_roundtrip_records(&mut prepared, &HeldRecords::default());
         assert!(
             prepared.objects.contains_key(&record),
             "the round-trip record was dropped"
@@ -5050,7 +5226,7 @@ mod tests {
             other => panic!("no visual style: {other:?}"),
         }
         let mut prepared = std::borrow::Cow::Borrowed(&doc);
-        prepare_roundtrip_records(&mut prepared);
+        prepare_roundtrip_records(&mut prepared, &HeldRecords::default());
         assert!(
             !prepared.objects.contains_key(&record),
             "the round-trip record was kept"

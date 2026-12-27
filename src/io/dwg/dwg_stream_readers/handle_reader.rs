@@ -109,6 +109,44 @@ pub(crate) fn read_checked_handle_map(data: &[u8]) -> Result<(HandleMap, bool)> 
     Ok((handle_map, whole))
 }
 
+/// The number of pairs in a map whose framing loses nothing, or `None`: no
+/// chunk is cut by the end of the data and no pair by the end of its chunk,
+/// each sum fits, and nothing but padding follows the chunk that ends the map.
+/// [`read_checked_handle_map`] is more lenient. Where it holds fewer entries
+/// than this counts, a handle was given twice.
+pub(crate) fn count_framed_pairs(mut data: &[u8]) -> Option<usize> {
+    let mut pairs = 0;
+    loop {
+        let size = usize::from(u16::from_be_bytes([*data.first()?, *data.get(1)?]));
+        let padding = match size {
+            0 => data,
+            2 => data.get(4..)?,
+            3..=2048 => {
+                // The size counts itself and not the checksum behind the pairs.
+                let mut chunk = data.get(2..size)?;
+                data = data.get(size + 2..)?;
+                let (mut handle, mut offset) = (0u64, 0i64);
+                while !chunk.is_empty() {
+                    handle = handle.checked_add(read_mc(framed_char(&mut chunk)?).ok()?.0)?;
+                    offset = offset.checked_add(read_smc(framed_char(&mut chunk)?).ok()?.0)?;
+                    pairs += 1;
+                }
+                continue;
+            }
+            _ => return None,
+        };
+        return (pairs != 0 && padding.iter().all(|&byte| byte == 0)).then_some(pairs);
+    }
+}
+
+/// Take the bytes of one modular char, if the last of them is there.
+fn framed_char<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let last = data.iter().position(|byte| byte & 0x80 == 0)?;
+    let (value, rest) = data.split_at(last + 1);
+    *data = rest;
+    Some(value)
+}
+
 /// Read unsigned Modular Char (MC) from byte slice.
 /// Returns (value, bytes_consumed).
 ///
@@ -276,6 +314,32 @@ mod tests {
             // From 6 only an offset is lost, from 7 the zeros were there.
             assert!(read.is_err() || matches!(start, 6 | 7) || read.is_ok_and(|(_, whole)| !whole), "zeros at {start}");
         }
+    }
+
+    #[test]
+    fn a_map_that_loses_a_pair_is_not_framed() {
+        let end = [0x00, 0x02, 0x00, 0x00];
+        assert_eq!(count_framed_pairs(&[&TWO_HANDLES[..], &TWO_HANDLES, &end, &[0; 9]].concat()), Some(4));
+        assert_eq!(count_framed_pairs(&[&TWO_HANDLES[..], &[0; 6]].concat()), Some(2));
+        for (what, map) in [
+            ("nothing", Vec::new()),
+            ("no pair", end.to_vec()),
+            ("no end", TWO_HANDLES.to_vec()),
+            ("a chunk behind the end", [&TWO_HANDLES[..], &end, &TWO_HANDLES].concat()),
+            ("a chunk cut by the end of the data", TWO_HANDLES[..6].to_vec()),
+            ("a pair without its offset", [&[0, 6, 5, 0xE4, 0, 3, 0, 0][..], &end].concat()),
+            ("a number cut short", [&[0, 7, 5, 0xE4, 0, 3, 0xB2, 0, 0][..], &end].concat()),
+            ("a size over the limit", [&[8, 1][..], &[0; 9]].concat()),
+        ] {
+            assert_eq!(count_framed_pairs(&map), None, "{what}");
+        }
+        let mut wraps = vec![0, 16];
+        wraps.extend([0xFF; 9]);
+        wraps.extend([1, 0, 1, 1, 0, 0]);
+        assert_eq!(count_framed_pairs(&[&wraps[..], &end].concat()), None, "a handle that wraps");
+        // The lenient reading keeps one entry of a handle that is given twice.
+        let twice = [&TWO_HANDLES[..], &TWO_HANDLES, &end].concat();
+        assert_ne!(count_framed_pairs(&twice), Some(read_handles(&twice).unwrap().len()));
     }
 
     #[test]

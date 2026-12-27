@@ -10,6 +10,7 @@
 //! owner does not name it.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use crate::document::CadDocument;
 use crate::entities::EntityType;
@@ -71,6 +72,25 @@ pub(super) fn fold(document: &mut Cow<'_, CadDocument>) {
             }
         }
     }
+}
+
+/// The records that [`fold`] takes out of a save of `document`.
+pub(super) fn folded_records(document: &CadDocument) -> HashSet<Handle> {
+    if document.version < HISTORY_HANDLE_FROM {
+        return HashSet::new();
+    }
+    let mut records = HashSet::new();
+    for fold in document.entities().filter_map(|entity| fold_of(document, entity)) {
+        records.insert(fold.record);
+        if let Some(ObjectType::Dictionary(entries)) = document.objects.get(&fold.dictionary) {
+            if entries.entries.iter().all(|(name, handle)| {
+                name.eq_ignore_ascii_case(ROUNDTRIP) && *handle == fold.record
+            }) {
+                records.insert(fold.dictionary);
+            }
+        }
+    }
+    records
 }
 
 /// A solid whose history its round-trip record names: the solid, its

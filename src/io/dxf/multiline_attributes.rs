@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 
-use crate::document::{objects_owned_by, CadDocument};
+use crate::document::{objects_owned_by, CadDocument, HeldRecords};
 use crate::entities::attribute_definition::MTextFlag;
 use crate::entities::attribute_entity::multiline_attribute_placement;
 use crate::entities::mtext::{AttachmentPoint, DrawingDirection};
@@ -92,6 +92,66 @@ fn add_record(doc: &mut CadDocument, dictionary: Handle, key: &str, entries: Vec
     }
 }
 
+/// Whether `record` belongs to another object than `dictionary`, or a
+/// dictionary or an XRECORD names it.
+fn has_other_holder(doc: &CadDocument, record: Handle, dictionary: Handle) -> bool {
+    doc.object_owner(record).is_some_and(|owner| owner != dictionary)
+        || doc.objects.iter().any(|(handle, object)| match object {
+            _ if *handle == record => false,
+            ObjectType::Dictionary(d) => d.entries.iter().any(|(_, entry)| *entry == record),
+            ObjectType::DictionaryWithDefault(d) => {
+                d.default_handle == record || d.entries.iter().any(|(_, entry)| *entry == record)
+            }
+            ObjectType::XRecord(x) => {
+                x.entries.iter().any(|entry| entry.value.as_handle() == Some(record))
+                    || x.object_references.iter().any(|reference| reference.handle == record)
+            }
+            _ => false,
+        })
+}
+
+/// Whether a record other than `owner` names `dictionary` as its extension
+/// dictionary.
+fn is_dictionary_of_another(doc: &CadDocument, owner: Handle, dictionary: Handle) -> bool {
+    let names = |common: &EntityCommon| {
+        common.handle != owner && common.xdictionary_handle == Some(dictionary)
+    };
+    doc.entities().any(|entity| {
+        names(entity.common())
+            || matches!(entity, EntityType::Insert(insert)
+                if insert.attributes.iter().any(|attribute| names(&attribute.common)))
+    }) || doc.xdic_by_handle.iter().any(|(named, other)| *named != owner && *other == dictionary)
+}
+
+/// An extension dictionary for `owner` with the entries of `shared`, but for
+/// what belongs to the lines of the attribute that keeps it. The round-trip
+/// record, which the split adds to, is a copy as well.
+fn copy_dictionary(doc: &mut CadDocument, owner: Handle, shared: Handle) -> Handle {
+    let entries = match doc.objects.get(&shared) {
+        Some(ObjectType::Dictionary(shared)) => shared.entries.clone(),
+        _ => Vec::new(),
+    };
+    let copy = new_dictionary(doc, owner);
+    for (key, handle) in entries {
+        if key == MLATT || key.starts_with(LINE_DICTIONARY) {
+            continue;
+        }
+        match doc.objects.get(&handle) {
+            Some(ObjectType::XRecord(record)) if key == ROUNDTRIP => {
+                let entries = record.entries.clone();
+                add_record(doc, copy, ROUNDTRIP, entries);
+            }
+            _ => {
+                if let Some(ObjectType::Dictionary(copy)) = doc.objects.get_mut(&copy) {
+                    copy.add_entry(&key, handle);
+                    copy.hard_owner = false;
+                }
+            }
+        }
+    }
+    copy
+}
+
 /// Give the first line its records; the other lines get an empty dictionary.
 fn add_records(
     doc: &mut CadDocument,
@@ -100,6 +160,7 @@ fn add_records(
     kind: i16,
     l: &Lines,
     existing: Option<Handle>,
+    held: &HeldRecords,
 ) -> Handle {
     let m = &l.mtext;
     let mut entries = vec![
@@ -154,9 +215,29 @@ fn add_records(
         entries.push(XRecordEntry::int32(441, m.background_transparency));
     }
     // An attribute that already has an extension dictionary keeps it.
+    // In a drawing read as it is stored it can be that of another record too,
+    // which keeps it: then this one gets its own.
     let dictionary = existing
         .filter(|h| matches!(doc.objects.get(h), Some(ObjectType::Dictionary(_))))
+        .map(|h| {
+            if held.stored && is_dictionary_of_another(doc, first, h) {
+                copy_dictionary(doc, first, h)
+            } else {
+                h
+            }
+        })
         .unwrap_or_else(|| new_dictionary(doc, first));
+    // A drawing read as it is stored keeps the record a first line had in the
+    // file. Made multiline again, the line has the new record in its place.
+    if held.stored {
+        let former = match doc.objects.get_mut(&dictionary) {
+            Some(ObjectType::Dictionary(d)) => d.remove(MLATT),
+            _ => None,
+        };
+        if let Some(former) = former.filter(|former| !has_other_holder(doc, *former, dictionary)) {
+            doc.objects.remove(&former);
+        }
+    }
     add_record(doc, dictionary, MLATT, entries);
     let height = [
         XRecordEntry::string(102, HEIGHT_TAG),
@@ -197,7 +278,11 @@ fn strip_height(entries: &mut Vec<XRecordEntry>) {
     }
 }
 
-fn split_attrib(doc: &mut CadDocument, a: &AttributeEntity) -> Vec<AttributeEntity> {
+fn split_attrib(
+    doc: &mut CadDocument,
+    a: &AttributeEntity,
+    held: &HeldRecords,
+) -> Vec<AttributeEntity> {
     let l = lines(
         &a.tag,
         &a.value,
@@ -233,6 +318,7 @@ fn split_attrib(doc: &mut CadDocument, a: &AttributeEntity) -> Vec<AttributeEnti
         2,
         &l,
         a.common.xdictionary_handle,
+        held,
     ));
     let main = out[0].common.xdictionary_handle;
     for (n, line) in out.iter_mut().enumerate().skip(1) {
@@ -244,7 +330,11 @@ fn split_attrib(doc: &mut CadDocument, a: &AttributeEntity) -> Vec<AttributeEnti
     out
 }
 
-fn split_attdef(doc: &mut CadDocument, a: &AttributeDefinition) -> Vec<AttributeDefinition> {
+fn split_attdef(
+    doc: &mut CadDocument,
+    a: &AttributeDefinition,
+    held: &HeldRecords,
+) -> Vec<AttributeDefinition> {
     let l = lines(
         &a.tag,
         &a.default_value,
@@ -279,6 +369,7 @@ fn split_attdef(doc: &mut CadDocument, a: &AttributeDefinition) -> Vec<Attribute
         4,
         &l,
         a.common.xdictionary_handle,
+        held,
     ));
     let main = out[0].common.xdictionary_handle;
     for (n, line) in out.iter_mut().enumerate().skip(1) {
@@ -295,7 +386,7 @@ fn line_key(n: usize) -> String {
     format!("{LINE_DICTIONARY}{n}")
 }
 
-const LINE_DICTIONARY: &str = "ACAD_MLATT_LINE_";
+pub(crate) const LINE_DICTIONARY: &str = "ACAD_MLATT_LINE_";
 
 /// Write side: the dictionary a later line had when the file was read (its field, for one) goes back to that line.
 fn take_line_dictionary(
@@ -367,6 +458,12 @@ pub(crate) fn has_multiline_attributes(doc: &CadDocument) -> bool {
 
 /// Write side: replace every multiline attribute by AutoCAD's pre-R2018 lines.
 pub(crate) fn split(doc: &mut CadDocument) {
+    split_holding(doc, &HeldRecords::default());
+}
+
+/// [`split`] for a DWG save, with what it holds of a drawing read as it is
+/// stored.
+pub(crate) fn split_holding(doc: &mut CadDocument, held: &HeldRecords) {
     let mut inserts = Vec::new();
     let mut attdefs = Vec::new();
     for e in doc.entities() {
@@ -393,7 +490,7 @@ pub(crate) fn split(doc: &mut CadDocument) {
         let mut attributes = Vec::new();
         for a in &insert.attributes {
             if is_multiline(a.is_multiline, a.embedded_mtext.as_deref()) {
-                attributes.extend(split_attrib(doc, a));
+                attributes.extend(split_attrib(doc, a, held));
             } else {
                 attributes.push(a.clone());
             }
@@ -404,7 +501,7 @@ pub(crate) fn split(doc: &mut CadDocument) {
     }
     for a in attdefs {
         let owner = a.common.owner_handle;
-        let mut lines = split_attdef(doc, &a).into_iter();
+        let mut lines = split_attdef(doc, &a, held).into_iter();
         let first = lines.next().expect("one line at least");
         if let Some(EntityType::AttributeDefinition(e)) = doc.get_entity_mut(a.common.handle) {
             *e = first;
@@ -433,11 +530,18 @@ pub(crate) fn split(doc: &mut CadDocument) {
 /// attribute that is one line now) are of no use to the file, so they go, with what they own. Call it on the writer's copy: a
 /// later save before R2018 needs the caller's.
 pub(crate) fn drop_line_dictionaries(document: &mut Cow<'_, CadDocument>) {
-    let is_line = |key: &str| key.starts_with(LINE_DICTIONARY);
+    drop_line_dictionaries_but(document, &HeldRecords::default());
+}
+
+/// [`drop_line_dictionaries`] for a DWG save, which leaves the entries that are held.
+pub(crate) fn drop_line_dictionaries_but(document: &mut Cow<'_, CadDocument>, held: &HeldRecords) {
+    let is_line = |holder: Handle, entry: &(String, Handle)| {
+        entry.0.starts_with(LINE_DICTIONARY) && !held.line(holder, entry)
+    };
     let holders: Vec<Handle> = document
         .objects
         .iter()
-        .filter(|(_, o)| matches!(o, ObjectType::Dictionary(d) if d.entries.iter().any(|(k, _)| is_line(k))))
+        .filter(|(h, o)| matches!(o, ObjectType::Dictionary(d) if d.entries.iter().any(|entry| is_line(**h, entry))))
         .map(|(h, _)| *h)
         .collect();
     if holders.is_empty() {
@@ -451,10 +555,10 @@ pub(crate) fn drop_line_dictionaries(document: &mut Cow<'_, CadDocument>) {
             lines.extend(
                 d.entries
                     .iter()
-                    .filter(|(k, _)| is_line(k))
+                    .filter(|entry| is_line(holder, entry))
                     .map(|(_, h)| *h),
             );
-            d.entries.retain(|(k, _)| !is_line(k));
+            d.entries.retain(|entry| !is_line(holder, entry));
             // As `merge`: a dictionary with nothing left in it is not kept.
             if d.entries.is_empty() {
                 empty.push(holder);

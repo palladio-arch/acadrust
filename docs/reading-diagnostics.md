@@ -183,6 +183,19 @@ and `record_handle`, plus the record's `record_type`. The list is bounded:
 entry whose code is `diagnostic-limit-reached`, and a message longer than 2000
 characters is truncated.
 
+`part-not-written-back` is given once for each part of a DWG file that a file
+written from the drawing does not hold and that the library cannot give back: a
+macro project, a signature, a part under a name or a number that the library
+does not know, a part that the file names more than once, for each entry that
+the reader does not take, or a list of referenced files that is named more than
+once or stored in a way that the library does not write. `section` is the part's name,
+or its number, or its place in the file's list where it has neither; the
+message gives its length as well. The read goes on.
+
+`CadDocument::dwg_unwritten_parts()` lists the same parts, whole however many
+there are. It also holds the parts that the library leaves out on purpose, each
+with the reason; those get no diagnostic.
+
 ## Failsafe mode
 
 Strict reading (the default) returns an error for a malformed file. Failsafe
@@ -201,3 +214,56 @@ Failsafe does not make an unsupported record supported: a record whose framing
 or metadata is readable but whose payload is not modelled is preserved as a raw
 object with a diagnostic even in strict mode. Failsafe only decides whether a
 failure aborts the read or is recorded and stepped over.
+
+## Reading a drawing as it is stored
+
+The DWG reader rebuilds some of what a file stores: it puts the copies of an
+annotative object together, turns hatches of release 14 into hatches, merges the
+lines of a multiline attribute, restores styles from round-trip records and
+makes records that the file lacks. To write a drawing back with the objects its
+file holds, ask for the stored form:
+
+```rust
+use acadrust::DwgReader;
+
+let document = DwgReader::from_file("drawing.dwg")?.with_stored_form().read()?;
+assert!(document.is_read_as_stored());
+```
+
+The reader then adds no object, takes none out and gives none another handle or
+kind. Values may still be set right. A drawing that cannot be read so ends the
+read with an error that names what was found: a part that the file does not
+supply whole, a record that the document has no place for, a record that a save
+would write as another kind or leave out, one that it would add, or a part for
+which the ordinary read gives `part-not-written-back`. The failsafe mode, `recover()`
+and the formats before AC1012 do not offer it. Stop on every error of such a
+read. The text of an error is for a reader's eyes and not for a program.
+
+A save of the drawing as DWG in the same format holds back six preparations for
+the records that the file held and that nobody changed since:
+
+- the dictionaries kept for the lines of a multiline attribute are not dropped;
+- the round-trip records of visual and table styles are not folded into them;
+- a layout that was never opened gets no viewport;
+- a multileader style without a version mark gets none;
+- a plain dictionary of plot style names stays plain;
+- a sun in a format before R2007 is not taken out, nor what it owns.
+
+What was added or changed is prepared as in any save, and so is every record in
+a save as DXF or in another format. This is no promise of equal bytes: records
+are encoded anew, and what every save leaves out, such as spatial and layer
+indexes, is left out here too.
+
+To see what a save would write, such a read prepares one at its end and encodes
+every record once. That takes time, and the encoded records are held beside the
+drawing while it lasts: no limit on unpacked bytes bounds them. A drawing that
+cannot be saved at all is refused with the reason. The read also holds each part of the file against what the file states before it reads
+the drawing. A caller who limits the unpacked bytes with
+`with_max_decompressed_bytes` has to allow for each part once, for the small
+parts that are written back as they were read a second time, for eight bytes for
+each page that the file lists, and for the size of the preview beside what the
+file's maps took.
+
+After an ordinary read `CadDocument::dwg_rebuildings()` names the rebuildings of
+annotative objects, hatches of release 14, visual styles and table styles that
+found something in the file and changed it.

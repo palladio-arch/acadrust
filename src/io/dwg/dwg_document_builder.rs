@@ -557,10 +557,77 @@ struct PendingPolylines {
     vertices: HashMap<u64, Vec<PendingVertex>>,
     /// SEQEND records keyed by their owner's handle.
     seqends: HashMap<u64, PendingSeqend>,
+    /// Owners with a second SEQEND record, with the two handles; `seqends`
+    /// keeps the last.
+    second_seqends: Vec<(u64, [Handle; 2])>,
     /// Owned vertex handles, in list order, keyed by owner (parent polyline) handle.
     vertex_order: HashMap<u64, Vec<u64>>,
     /// Polyline entities awaiting vertex assembly, keyed by their handle.
     polylines: Vec<(u64, EntityType)>,
+}
+
+impl PendingPolylines {
+    fn insert_seqend(&mut self, owner: u64, end: PendingSeqend) {
+        let handle = end.handle;
+        if let Some(former) = self.seqends.insert(owner, end) {
+            self.second_seqends.push((owner, [former.handle, handle]));
+        }
+    }
+
+    /// The first vertex, attribute or SEQEND record for which the document has
+    /// no place, in words: its parent is not in the file or does not take a
+    /// record of its kind, or has two SEQEND records. `kind_of` gives the type
+    /// code of a record of the file.
+    fn misplaced_record(
+        &self,
+        attributes: &HashMap<u64, Vec<AttributeEntity>>,
+        kind_of: impl Fn(u64) -> Option<i16>,
+    ) -> Option<String> {
+        let vertices = self.vertices.iter().flat_map(|(owner, vertices)| {
+            vertices.iter().map(|vertex| (vertex.handle_value(), *owner))
+        });
+        let seqends = self.seqends.iter().map(|(owner, end)| (end.handle.value(), *owner));
+        let attributes = attributes.iter().flat_map(|(owner, attributes)| {
+            attributes.iter().map(|attribute| (attribute.common.handle.value(), *owner))
+        });
+        let misplaced = vertices
+            .chain(seqends)
+            .chain(attributes)
+            .filter(|&(record, owner)| {
+                let owners: &[i16] = match kind_of(record) {
+                    Some(OBJ_VERTEX_2D) => &[OBJ_POLYLINE_2D],
+                    Some(OBJ_VERTEX_3D) => &[OBJ_POLYLINE_3D],
+                    Some(OBJ_VERTEX_MESH) => &[OBJ_POLYLINE_MESH],
+                    Some(OBJ_VERTEX_PFACE | OBJ_VERTEX_PFACE_FACE) => &[OBJ_POLYLINE_PFACE],
+                    Some(OBJ_ATTRIB) => &[OBJ_INSERT, OBJ_MINSERT],
+                    _ => &[
+                        OBJ_POLYLINE_2D,
+                        OBJ_POLYLINE_3D,
+                        OBJ_POLYLINE_MESH,
+                        OBJ_POLYLINE_PFACE,
+                        OBJ_INSERT,
+                        OBJ_MINSERT,
+                    ],
+                };
+                !kind_of(owner).is_some_and(|kind| owners.contains(&kind))
+            })
+            .min();
+        if let Some((record, owner)) = misplaced {
+            let name = kind_of(record).and_then(fixed_type_name).unwrap_or("record");
+            let cause = if kind_of(owner).is_some() {
+                "does not take a record of this kind"
+            } else {
+                "is not in the file"
+            };
+            return Some(format!("{name} {record:#X} names the parent {owner:#X}, which {cause}"));
+        }
+        let (owner, [first, second]) = self.second_seqends.iter().min()?;
+        Some(format!(
+            "{owner:#X} has two end records, SEQEND {:#X} and {:#X}",
+            first.value(),
+            second.value()
+        ))
+    }
 }
 
 struct Pass2Header {
@@ -587,6 +654,9 @@ struct Pass2Output {
     view_rep_refs: HashMap<Handle, Vec<Handle>>,
     section_view_reps: Vec<Handle>,
     section_view_style: Option<SectionViewStyle>,
+    /// Block references that say that attributes follow them, for a read as
+    /// stored.
+    insert_sequences: Vec<Handle>,
     warnings: Vec<(u64, String)>,
 }
 
@@ -619,6 +689,7 @@ impl Pass2Output {
             view_rep_refs: HashMap::new(),
             section_view_reps: Vec::new(),
             section_view_style: None,
+            insert_sequences: Vec::new(),
             warnings: Vec::new(),
         }
     }
@@ -644,6 +715,7 @@ impl Pass2Output {
         self.dgn_ls_components.remove(&handle);
         self.view_rep_refs.remove(&handle);
         self.section_view_reps.retain(|h| *h != handle);
+        self.insert_sequences.retain(|h| *h != handle);
     }
 }
 
@@ -740,6 +812,197 @@ pub struct DwgBuildOutcome {
     /// Records of unused object types, ignored by design.
     pub ignored_records: usize,
     pub diagnostics: Vec<ReadDiagnostic>,
+}
+
+/// Whether a record is read as an entity. For class-based types (≥500) that
+/// weren't resolved via the class map, check the class's is_an_entity flag.
+/// This prevents misreading object data as entity data (different binary
+/// layout).
+fn is_entity_code(type_code: i16, entity_class_numbers: &std::collections::HashSet<i16>) -> bool {
+    if type_code >= 500 {
+        entity_class_numbers.contains(&type_code)
+    } else {
+        is_entity_type(type_code)
+    }
+}
+
+/// Where a save writes a record from, and so of which kind it is there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordPlace {
+    /// A place for records of one type alone, by its code: the control of a
+    /// table, a record of a table, a mark of a block or a part of an entity.
+    Own(i16),
+    Entity,
+    Object,
+}
+
+impl std::fmt::Display for RecordPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Own(code) => fixed_type_name(*code).unwrap_or("record"),
+            Self::Entity => "entity",
+            Self::Object => "object",
+        })
+    }
+}
+
+/// The faults of a read's records as one text, which names a few of many.
+pub(crate) fn joined_faults(mut faults: Vec<String>) -> Option<String> {
+    const NAMED: usize = 20;
+    if faults.is_empty() {
+        return None;
+    }
+    let rest = faults.len().saturating_sub(NAMED);
+    faults.truncate(NAMED);
+    if rest > 0 {
+        faults.push(format!("and {rest} more"));
+    }
+    Some(faults.join("; "))
+}
+
+/// The records of a file's index that no place of the document has taken yet.
+struct UnplacedRecords {
+    records: HashMap<u64, RecordPlace>,
+    /// The block references that say that attributes follow them.
+    sequences: HashSet<Handle>,
+    /// Where a place and the index do not agree.
+    faults: Vec<String>,
+}
+
+impl UnplacedRecords {
+    /// The document holds a record at `place` that a save writes as `handle`.
+    fn take(&mut self, handle: Handle, place: RecordPlace) {
+        let handle = handle.value();
+        let found = self.records.remove(&handle);
+        if found == Some(place) {
+            return;
+        }
+        self.faults.push(match found {
+            Some(kind) => format!("{handle:#X} is a record of the kind {kind} in the file and would be written as {place}"),
+            None => format!(
+                "a save would write {place} {handle:#X}, which the file's index does not give, or gives to another record"
+            ),
+        });
+    }
+
+    fn take_table<T: crate::tables::TableEntry>(
+        &mut self,
+        table: &crate::tables::Table<T>,
+        control: i16,
+        record: i16,
+    ) {
+        self.take(table.handle(), RecordPlace::Own(control));
+        for entry in table.iter() {
+            self.take(entry.handle(), RecordPlace::Own(record));
+        }
+    }
+
+    /// An entity with what it owns.
+    fn take_entity(&mut self, entity: &EntityType, document: &CadDocument) {
+        let handle = entity.common().handle;
+        self.take(handle, RecordPlace::Entity);
+        let mut parts = |code, handles: &mut dyn Iterator<Item = Handle>| {
+            for part in handles {
+                self.take(part, RecordPlace::Own(code));
+            }
+        };
+        let (end, needed) = match entity {
+            EntityType::Polyline2D(e) => {
+                parts(OBJ_VERTEX_2D, &mut e.vertices.iter().map(|v| v.handle));
+                (e.seqend_handle, true)
+            }
+            EntityType::Polyline3D(e) => {
+                parts(OBJ_VERTEX_3D, &mut e.vertices.iter().map(|v| v.handle));
+                (e.seqend_handle, true)
+            }
+            EntityType::PolygonMesh(e) => {
+                parts(OBJ_VERTEX_MESH, &mut e.vertices.iter().map(|v| v.common.handle));
+                (e.seqend_handle, true)
+            }
+            EntityType::PolyfaceMesh(e) => {
+                parts(OBJ_VERTEX_PFACE, &mut e.vertices.iter().map(|v| v.common.handle));
+                parts(OBJ_VERTEX_PFACE_FACE, &mut e.faces.iter().map(|f| f.common.handle));
+                (e.seqend_handle, true)
+            }
+            EntityType::Insert(e) => {
+                parts(OBJ_ATTRIB, &mut e.attributes.iter().map(|a| a.common.handle));
+                (e.seqend_handle, e.has_attribute_sequence() || self.sequences.contains(&handle))
+            }
+            _ => (None, false),
+        };
+        if let EntityType::Table(table) = entity {
+            let block = table.block_record_handle.filter(|block| !block.is_null());
+            if !block.is_some_and(|block| document.block_records.iter().any(|record| record.handle == block)) {
+                self.faults.push(format!(
+                    "the table {:#X} names no block that is in the file, and a save would make one",
+                    handle.value()
+                ));
+            }
+        }
+        match end.filter(|end| !end.is_null()) {
+            Some(end) => self.take(end, RecordPlace::Own(OBJ_SEQEND)),
+            None if needed => self.faults.push(format!(
+                "{:#X} has no end record, SEQEND, of its own, which it has to have",
+                handle.value()
+            )),
+            None => {}
+        }
+    }
+
+    /// Hold the records against each place of `document` that a save writes
+    /// from. Gives the faults in words.
+    fn fault_of(mut self, document: &CadDocument) -> Option<String> {
+        self.take_table(&document.block_records, OBJ_BLOCK_CONTROL, OBJ_BLOCK_HEADER);
+        self.take_table(&document.layers, OBJ_LAYER_CONTROL, OBJ_LAYER);
+        self.take_table(&document.text_styles, OBJ_STYLE_CONTROL, OBJ_STYLE);
+        self.take_table(&document.line_types, OBJ_LTYPE_CONTROL, OBJ_LTYPE);
+        self.take_table(&document.views, OBJ_VIEW_CONTROL, OBJ_VIEW);
+        self.take_table(&document.ucss, OBJ_UCS_CONTROL, OBJ_UCS);
+        self.take_table(&document.vports, OBJ_VPORT_CONTROL, OBJ_VPORT);
+        self.take_table(&document.app_ids, OBJ_APPID_CONTROL, OBJ_APPID);
+        self.take_table(&document.dim_styles, OBJ_DIMSTYLE_CONTROL, OBJ_DIMSTYLE);
+        // The table of the older formats' viewports, which the others lack.
+        if document.version < crate::types::DxfVersion::AC1018 {
+            self.take_table(&document.vx_table, OBJ_VPENT_HDR_CONTROL, OBJ_VPENT_HDR);
+        }
+        for record in document.block_records.iter() {
+            self.take(record.block_entity_handle, RecordPlace::Own(OBJ_BLOCK));
+            self.take(record.block_end_handle, RecordPlace::Own(OBJ_ENDBLK));
+        }
+        // The entities that blocks list, and those that are kept beside them.
+        let mut listed = HashSet::new();
+        for record in document.block_records.iter() {
+            // The contents of a referenced file are not written.
+            if record.flags.is_xref || record.flags.is_xref_overlay {
+                continue;
+            }
+            for entity in &record.entity_handles {
+                match document.get_entity(*entity) {
+                    None | Some(EntityType::Block(_) | EntityType::BlockEnd(_)) => {}
+                    Some(found) => {
+                        listed.insert(*entity);
+                        self.take_entity(found, document);
+                    }
+                }
+            }
+        }
+        let unlisted =
+            crate::io::dwg::dwg_stream_writers::object_writer::UnlistedEntities::of(document);
+        for entity in document.entities() {
+            if !listed.contains(&entity.common().handle) && unlisted.keep(entity) {
+                self.take_entity(entity, document);
+            }
+        }
+        for (handle, _) in crate::document::in_key_order(&document.objects) {
+            self.take(*handle, RecordPlace::Object);
+        }
+        let mut unheld: Vec<_> = self.records.into_iter().collect();
+        unheld.sort_unstable_by_key(|(handle, _)| *handle);
+        self.faults.extend(unheld.into_iter().map(|(handle, kind)| {
+            format!("nothing in the drawing holds the {kind} record {handle:#X} for a save")
+        }));
+        joined_faults(self.faults)
+    }
 }
 
 /// Handle-to-name resolution maps built from table entries.
@@ -863,6 +1126,10 @@ pub struct DwgDocumentBuilder {
     failsafe: bool,
     /// See [`crate::DwgReadOptions::skip_roundtrip_data`].
     skip_roundtrip_data: bool,
+    /// See [`crate::DwgReader::with_stored_form`].
+    stored_form: bool,
+    /// Whether the document is to hold every record of the file.
+    whole_drawing: bool,
     /// Notifications collected during building.
     notifications: NotificationCollection,
     /// Shared with `DwgReader`; reports the object-build portion of the
@@ -898,6 +1165,8 @@ impl DwgDocumentBuilder {
             obj_reader,
             failsafe: false,
             skip_roundtrip_data: false,
+            stored_form: false,
+            whole_drawing: false,
             notifications: NotificationCollection::new(),
             progress: None,
         }
@@ -917,6 +1186,15 @@ impl DwgDocumentBuilder {
         self.skip_roundtrip_data = skip;
     }
 
+    /// Keep the records as they are stored: make none, drop none, and hold
+    /// each at its handle and as the kind it is
+    /// (see [`crate::DwgReader::with_stored_form`]). `whole_drawing` tells a
+    /// read of every record, with no visitor, from the read of a part.
+    pub(crate) fn set_stored_form(&mut self, stored: bool, whole_drawing: bool) {
+        self.stored_form = stored;
+        self.whole_drawing = whole_drawing;
+    }
+
     pub fn set_progress_callback(&mut self, progress: std::sync::Arc<dyn Fn(u16) + Send + Sync>) {
         self.progress = Some(progress);
     }
@@ -925,6 +1203,20 @@ impl DwgDocumentBuilder {
     fn report_progress(&self, value: u16) {
         if let Some(progress) = &self.progress {
             progress(value.min(1000));
+        }
+    }
+
+    /// Add a record after those of its table. Of two records with one name the
+    /// table keeps the later, and both where the stored form is asked for.
+    fn add_table_record<T: crate::tables::TableEntry>(
+        &self,
+        table: &mut crate::tables::Table<T>,
+        record: T,
+    ) {
+        if self.stored_form {
+            table.add_allow_duplicate(record);
+        } else {
+            table.add_last(record);
         }
     }
 
@@ -1077,11 +1369,12 @@ impl DwgDocumentBuilder {
         F: FnMut(&CadDocument, EntityType) -> Option<EntityType>,
     {
         self.build_with_optional_visitor(document, Some(visit))
+            .0
             .notifications
     }
 
     pub fn build_with_stats(self, document: &mut CadDocument) -> DwgBuildOutcome {
-        self.build_with_optional_visitor(document, None)
+        self.build_with_optional_visitor(document, None).0
     }
 
     pub fn build_with_visitor_stats(
@@ -1089,14 +1382,17 @@ impl DwgDocumentBuilder {
         document: &mut CadDocument,
         visit: &mut dyn FnMut(&CadDocument, EntityType) -> Option<EntityType>,
     ) -> DwgBuildOutcome {
-        self.build_with_optional_visitor(document, Some(visit))
+        self.build_with_optional_visitor(document, Some(visit)).0
     }
 
-    fn build_with_optional_visitor(
+    /// The outcome, with the handle and the type code of each record of the
+    /// file, or why the document cannot hold the records as they are stored.
+    /// Both are only given for a read that asks for the stored form.
+    pub(crate) fn build_with_optional_visitor(
         mut self,
         document: &mut CadDocument,
         mut visit: Option<&mut dyn FnMut(&CadDocument, EntityType) -> Option<EntityType>>,
-    ) -> DwgBuildOutcome {
+    ) -> (DwgBuildOutcome, Result<Vec<(u64, i16)>, String>) {
         let perf = std::env::var_os("PERF").is_some();
         let build_started = web_time::Instant::now();
         document
@@ -1115,6 +1411,7 @@ impl DwgDocumentBuilder {
         let mut consumed_records = 0usize;
         let mut diagnostics = Vec::new();
         let mut leader_diagnostics = Vec::new();
+        let mut misstated = Vec::new();
         let mut preserved_diagnostics = Vec::new();
         let total_handles = handles.len();
         self.report_progress(55);
@@ -1211,7 +1508,9 @@ impl DwgDocumentBuilder {
         let mut unused_records = 0usize;
         for result in catalog_results {
             match result {
-                Ok((handle, _, raw_type_code, type_code)) if is_unused_type(type_code) => {
+                Ok((handle, _, raw_type_code, type_code))
+                    if is_unused_type(type_code) && !self.stored_form =>
+                {
                     unused_records += 1;
                     if unused_records == 1 {
                         let mut diagnostic = ReadDiagnostic::new(
@@ -1379,6 +1678,12 @@ impl DwgDocumentBuilder {
                             continue;
                         }
                     };
+                if self.stored_form && obj_handle != handle {
+                    let name = Self::record_type_name(&class_names, raw_type_code);
+                    misstated.push(format!(
+                        "the index gives {handle:#X} to the {name} record that states the handle {obj_handle:#X}"
+                    ));
+                }
                 // Table<T> starts with synthetic low control handles. Replace
                 // them with the actual control-object handles from this DWG
                 // before writing the document back. Otherwise a real record
@@ -1876,6 +2181,15 @@ impl DwgDocumentBuilder {
         }
         let eed_is_wide = self.obj_reader.version().r2007_plus();
         let mut cleared_default_vports = false;
+        if self.stored_form {
+            // The records a new document starts with are none of the file's.
+            document.layers.clear();
+            document.text_styles.clear();
+            document.line_types.clear();
+            document.dim_styles.clear();
+            document.vports.clear();
+            document.app_ids.clear();
+        }
         if parsed_entries
             .iter()
             .any(|entry| matches!(entry, ParsedEntry::Layer(..)))
@@ -2029,7 +2343,7 @@ impl DwgDocumentBuilder {
                     // and a host records each xref's shape fonts as `SHAPE|REF`.
                     // Keep them all; other named styles use add_or_replace to
                     // avoid duplicates (e.g. "Standard").
-                    if data.name.is_empty() || data.is_shape_file {
+                    if data.name.is_empty() || data.is_shape_file || self.stored_form {
                         document.text_styles.add_allow_duplicate(style);
                     } else {
                         document.text_styles.add_or_replace(style);
@@ -2078,7 +2392,7 @@ impl DwgDocumentBuilder {
                             }
                         })
                         .collect();
-                    document.line_types.add_last(lt);
+                    self.add_table_record(&mut document.line_types, lt);
                 }
                 ParsedEntry::DimStyle(h, data) => {
                     let mut ds = crate::tables::DimStyle::new(&data.name);
@@ -2200,7 +2514,7 @@ impl DwgDocumentBuilder {
                     if data.dimltex2_handle != 0 {
                         ds.dimltex2_handle = Handle::from(data.dimltex2_handle);
                     }
-                    document.dim_styles.add_last(ds);
+                    self.add_table_record(&mut document.dim_styles, ds);
                 }
                 ParsedEntry::View(h, data) => {
                     let mut view = crate::tables::View::new(&data.name);
@@ -2243,7 +2557,7 @@ impl DwgDocumentBuilder {
                     view.sun_handle = Handle::from(data.sun_handle);
                     view.named_ucs_handle = Handle::from(data.named_ucs_handle);
                     view.base_ucs_handle = Handle::from(data.base_ucs_handle);
-                    document.views.add_last(view);
+                    self.add_table_record(&mut document.views, view);
                 }
                 ParsedEntry::Ucs(h, data) => {
                     let mut ucs = crate::tables::Ucs::new(&data.name);
@@ -2260,7 +2574,7 @@ impl DwgDocumentBuilder {
                     ucs.xref_resolved = data.xref_resolved;
                     ucs.xref_dependent = data.xref_dependent;
                     ucs.xref_handle = Handle::from(data.xref_handle);
-                    document.ucss.add_last(ucs);
+                    self.add_table_record(&mut document.ucss, ucs);
                 }
                 ParsedEntry::VPort(h, data) => {
                     if !cleared_default_vports {
@@ -2331,7 +2645,7 @@ impl DwgDocumentBuilder {
                 ParsedEntry::AppId(h, data) => {
                     let mut app = crate::tables::AppId::new(&data.name);
                     app.handle = Handle::from(*h);
-                    document.app_ids.add_last(app);
+                    self.add_table_record(&mut document.app_ids, app);
                 }
                 ParsedEntry::Vx(h, data) => {
                     let mut record = crate::tables::VxTableRecord::new(&data.name);
@@ -2442,6 +2756,7 @@ impl DwgDocumentBuilder {
         // Pending attribute entities keyed by owner (INSERT) handle.
         let mut pending_attributes: HashMap<u64, Vec<AttributeEntity>> = HashMap::new();
         let mut entity_next_handles = HashMap::new();
+        let mut insert_sequences = HashSet::new();
         let pass2_records: Vec<(u64, usize, i16, i16)> = record_catalog
             .iter()
             .copied()
@@ -2696,7 +3011,49 @@ impl DwgDocumentBuilder {
                         && chunk.output.objects.len() == object_start
                         && chunk.pending.polylines.len() == polyline_start
                     {
-                        chunk.consumed += 1;
+                        let part_of_another = matches!(
+                            type_code,
+                            OBJ_ATTRIB
+                                | OBJ_SEQEND
+                                | OBJ_VERTEX_2D
+                                | OBJ_VERTEX_3D
+                                | OBJ_VERTEX_MESH
+                                | OBJ_VERTEX_PFACE
+                                | OBJ_VERTEX_PFACE_FACE
+                        );
+                        if part_of_another || !self.stored_form {
+                            chunk.consumed += 1;
+                        } else {
+                            // A decoder that gives nothing leaves the record
+                            // out. Its common data is in the output already.
+                            match self.recover_auxiliary_object(
+                                handle,
+                                raw_type_code,
+                                type_code,
+                                offset,
+                                &class_names,
+                            ) {
+                                Some((mut object, ..)) => {
+                                    if let crate::objects::ObjectType::Unknown { type_name, .. } =
+                                        &mut object
+                                    {
+                                        *type_name =
+                                            Self::record_type_name(&class_names, raw_type_code);
+                                    }
+                                    chunk.output.objects.insert(Handle::from(handle), object);
+                                }
+                                None => chunk.failures.push(RecordFailure {
+                                    code: "record-decode-failed",
+                                    handle,
+                                    offset,
+                                    raw_type_code,
+                                    recoverable: false,
+                                    message: format!(
+                                        "Record at handle {handle:#X}, type_code={type_code}, cannot be kept as it is stored"
+                                    ),
+                                }),
+                            }
+                        }
                     }
                 }
                 chunk
@@ -2776,6 +3133,7 @@ impl DwgDocumentBuilder {
                 document
                     .view_rep_refs
                     .extend(chunk.output.view_rep_refs.drain());
+                insert_sequences.extend(chunk.output.insert_sequences.drain(..));
                 for view_rep in chunk.output.section_view_reps.drain(..) {
                     if !document.section_view_reps.contains(&view_rep) {
                         document.section_view_reps.push(view_rep);
@@ -2799,7 +3157,11 @@ impl DwgDocumentBuilder {
                         .or_default()
                         .append(&mut vertices);
                 }
-                pending.seqends.extend(chunk.pending.seqends.drain());
+                pending.second_seqends.append(&mut chunk.pending.second_seqends);
+                #[expect(clippy::iter_over_hash_type, reason = "each owner has its own entry")]
+                for (owner, end) in chunk.pending.seqends.drain() {
+                    pending.insert_seqend(owner, end);
+                }
                 pending
                     .vertex_order
                     .extend(chunk.pending.vertex_order.drain());
@@ -2870,6 +3232,16 @@ impl DwgDocumentBuilder {
         drop(pass2_records);
         let post_started = web_time::Instant::now();
         self.report_progress(875);
+
+        // The type code of a record of the file; the catalog is in handle order.
+        let kind_of = |handle: u64| {
+            let at = record_catalog.binary_search_by_key(&handle, |record| record.0).ok()?;
+            Some(record_catalog[at].3)
+        };
+        let mut refusal = joined_faults(misstated);
+        if self.stored_form {
+            refusal = refusal.or_else(|| pending.misplaced_record(&pending_attributes, kind_of));
+        }
 
         // ── Post-pass: Assemble polyline vertices and add to document ──
         for (poly_handle, mut entity) in pending.polylines {
@@ -3275,7 +3647,14 @@ impl DwgDocumentBuilder {
                 .get(&document.header.named_objects_dict_handle),
             Some(crate::objects::ObjectType::Dictionary(_))
         );
-        if !root_is_dictionary {
+        if !root_is_dictionary && self.stored_form {
+            refusal.get_or_insert_with(|| {
+                format!(
+                    "the header names {:#X} as the root dictionary, which is no dictionary of the file",
+                    document.header.named_objects_dict_handle.value()
+                )
+            });
+        } else if !root_is_dictionary {
             let header_root = document.header.named_objects_dict_handle;
             let mut invalid_root_votes: HashMap<Handle, usize> = HashMap::new();
             #[expect(clippy::iter_over_hash_type, reason = "counts votes")]
@@ -3767,8 +4146,9 @@ impl DwgDocumentBuilder {
         // reference ambiguous and a strict reader rejects the owning object
         // ("improperly read"). Re-home any dim-style entry whose handle also
         // belongs to a block record, following the header references so the
-        // Standard style stays reachable.
-        {
+        // Standard style stays reachable. A document of the stored form holds
+        // no default, and two records of the file at one handle refuse it.
+        if !self.stored_form {
             use std::collections::HashSet;
 
             // Retained defaults that were not present in the source must not
@@ -3966,7 +4346,7 @@ impl DwgDocumentBuilder {
             }
         }
 
-        {
+        if !self.stored_form {
             use std::collections::HashSet;
             let block_handles: HashSet<u64> = document
                 .block_records
@@ -3998,6 +4378,10 @@ impl DwgDocumentBuilder {
                     document.header.dim_text_style_handle = new_h;
                 }
             }
+        }
+
+        if self.stored_form {
+            refusal = refusal.or_else(|| Self::unsound_block_marker(document, kind_of));
         }
 
         // Runs after the handle-collision repair: a default entry seeded at a
@@ -4168,6 +4552,13 @@ impl DwgDocumentBuilder {
                 if h.is_null() || document.block_records.iter().any(|br| br.handle == h) {
                     continue;
                 }
+                if self.stored_form {
+                    refusal.get_or_insert_with(|| {
+                        let space = if is_model { "model" } else { "paper" };
+                        format!("the block record {:#X} of {space} space is not in the file", h.value())
+                    });
+                    continue;
+                }
                 let mut br = if is_model {
                     crate::tables::BlockRecord::model_space()
                 } else {
@@ -4261,10 +4652,42 @@ impl DwgDocumentBuilder {
         Self::number_paper_space_viewports(document);
         // Before R2018 a multiline attribute is stored as one attribute per
         // line plus an ACAD_MLATT record, as in DXF.
-        if document.version < crate::types::DxfVersion::AC1032 {
+        if document.version < crate::types::DxfVersion::AC1032 && !self.stored_form {
             crate::io::dxf::multiline_attributes::merge(document, true);
         }
-        document.ensure_model_layout();
+        if !self.stored_form {
+            document.ensure_model_layout();
+        }
+
+        if self.stored_form && self.whole_drawing && refusal.is_none() {
+            let records = record_catalog
+                .iter()
+                .map(|&(handle, _, _, type_code)| {
+                    let place = if is_table_type(type_code)
+                        || matches!(
+                            type_code,
+                            OBJ_BLOCK
+                                | OBJ_ENDBLK
+                                | OBJ_SEQEND
+                                | OBJ_ATTRIB
+                                | OBJ_VERTEX_2D
+                                | OBJ_VERTEX_3D
+                                | OBJ_VERTEX_MESH
+                                | OBJ_VERTEX_PFACE
+                                | OBJ_VERTEX_PFACE_FACE
+                        ) {
+                        RecordPlace::Own(type_code)
+                    } else if is_entity_code(type_code, &entity_class_numbers) {
+                        RecordPlace::Entity
+                    } else {
+                        RecordPlace::Object
+                    };
+                    (handle, place)
+                })
+                .collect();
+            refusal = UnplacedRecords { records, sequences: insert_sequences, faults: Vec::new() }
+                .fault_of(document);
+        }
 
         document.original_objects = document
             .objects
@@ -4293,7 +4716,7 @@ impl DwgDocumentBuilder {
             crate::io::leader_codes::report(&mut self.notifications, &mut diagnostics, warning);
         }
 
-        DwgBuildOutcome {
+        let outcome = DwgBuildOutcome {
             notifications: self.notifications,
             decoded_records: parsed_entries.len().saturating_add(decoded_pass2),
             skipped_records: skipped_catalog
@@ -4302,7 +4725,45 @@ impl DwgDocumentBuilder {
             consumed_records,
             ignored_records: unused_records,
             diagnostics,
-        }
+        };
+        let records = match refusal {
+            Some(refusal) => Err(refusal),
+            None if self.stored_form && self.whole_drawing => {
+                Ok(record_catalog.iter().map(|&(handle, _, raw_type_code, _)| (handle, raw_type_code)).collect())
+            }
+            None => Ok(Vec::new()),
+        };
+        (outcome, records)
+    }
+
+    /// The first block record whose BLOCK or ENDBLK record the document cannot
+    /// hold as the file has it, in words: the record has no handle, is not in
+    /// the file, is of another kind or belongs to another block as well.
+    fn unsound_block_marker(
+        document: &CadDocument,
+        kind_of: impl Fn(u64) -> Option<i16>,
+    ) -> Option<String> {
+        let mut markers = HashSet::new();
+        document.block_records.iter().find_map(|record| {
+            [
+                ("begin", OBJ_BLOCK, record.block_entity_handle),
+                ("end", OBJ_ENDBLK, record.block_end_handle),
+            ]
+            .into_iter()
+            .find_map(|(side, code, marker)| {
+                let block = record.handle.value();
+                if marker.is_null() {
+                    return Some(format!("block {block:#X} has no {side} record: the handle is null"));
+                }
+                let cause = match kind_of(marker.value()) {
+                    None => "which is not in the file",
+                    Some(kind) if kind != code => "which is a record of another kind",
+                    Some(_) if !markers.insert(marker) => "which is that of another block",
+                    Some(_) => return None,
+                };
+                Some(format!("block {block:#X} names {:#X} as its {side} record, {cause}", marker.value()))
+            })
+        })
     }
 
     /// Populate the header's current annotation scale (CANNOSCALE) from the
@@ -4459,15 +4920,7 @@ impl DwgDocumentBuilder {
         class_names: &ClassNames,
         photometric_lighting: bool,
     ) {
-        // For class-based types (≥500) that weren't resolved via the class
-        // map, check the class's is_an_entity flag.  This prevents misreading
-        // object data as entity data (different binary layout).
-        let is_entity = if type_code >= 500 {
-            entity_class_numbers.contains(&type_code)
-        } else {
-            is_entity_type(type_code)
-        };
-        if is_entity {
+        if is_entity_code(type_code, entity_class_numbers) {
             let entity_data = self
                 .obj_reader
                 .read_common_entity_data(&mut reader, type_code);
@@ -4724,6 +5177,9 @@ impl DwgDocumentBuilder {
                     e.rotation = data.rotation;
                     e.normal = data.normal;
                     e.view_rep_handle = view_rep_handle;
+                    if self.stored_form && data.has_attribs {
+                        document.insert_sequences.push(e.common.handle);
+                    }
                     document.push_entity(EntityType::Insert(e));
                 }
                 OBJ_MINSERT => {
@@ -4743,6 +5199,9 @@ impl DwgDocumentBuilder {
                     e.column_spacing = data.column_spacing;
                     e.row_spacing = data.row_spacing;
                     e.mark_as_minsert();
+                    if self.stored_form && data.insert.has_attribs {
+                        document.insert_sequences.push(e.common.handle);
+                    }
                     document.push_entity(EntityType::Insert(e));
                 }
                 OBJ_TABLE => {
@@ -5757,9 +6216,7 @@ impl DwgDocumentBuilder {
                     entities::read_seqend(&mut reader);
                     let handle = entity_common.handle;
                     let (_, data) = split_subentity_common(entity_common);
-                    pending
-                        .seqends
-                        .insert(entity_data.owner_handle, PendingSeqend { handle, data });
+                    pending.insert_seqend(entity_data.owner_handle, PendingSeqend { handle, data });
                 }
 
                 // ── Vertex child entities ──────────────────────────
@@ -6177,6 +6634,13 @@ impl DwgDocumentBuilder {
                                         data: ExtendedEntityData::DynamicBlock(data),
                                     }),
                                 ));
+                            } else if self.stored_form {
+                                document.push_entity(self.undecoded_entity(
+                                    "BLOCKANGULARCONSTRAINTPARAMETERENTITY".to_string(),
+                                    type_code,
+                                    entity_common,
+                                    reader,
+                                ));
                             }
                         }
                         name @ (
@@ -6233,7 +6697,15 @@ impl DwgDocumentBuilder {
                                 .get(&type_code)
                                 .cloned()
                                 .unwrap_or_else(|| name.to_string());
-                            if let Some(data) =
+                            if self.stored_form {
+                                // The body is not decoded.
+                                document.push_entity(self.undecoded_entity(
+                                    dxf_name,
+                                    type_code,
+                                    entity_common,
+                                    reader,
+                                ));
+                            } else if let Some(data) =
                                 crate::objects::DynamicBlockData::empty_entity_from_dxf_name(
                                     &dxf_name,
                                 )
@@ -6251,10 +6723,19 @@ impl DwgDocumentBuilder {
                         // the class-specific data (common entity data already
                         // consumed), so the geometry reads cleanly from here.
                         "AcDbSectionSymbol" => {
-                            let mut e = decode_section_symbol(&mut reader)
-                                .unwrap_or_else(SectionSymbol::new);
-                            e.common = entity_common;
-                            document.push_entity(EntityType::SectionSymbol(e));
+                            let decoded = decode_section_symbol(&mut reader);
+                            if decoded.is_none() && self.stored_form {
+                                document.push_entity(self.undecoded_entity(
+                                    "SECTIONLINE".to_string(),
+                                    type_code,
+                                    entity_common,
+                                    reader,
+                                ));
+                            } else {
+                                let mut e = decoded.unwrap_or_else(SectionSymbol::new);
+                                e.common = entity_common;
+                                document.push_entity(EntityType::SectionSymbol(e));
+                            }
                         }
                         // AcDbViewBorder ("DRAWINGVIEW"): the view's paper
                         // rectangle / scale, and — as the first object-specific
@@ -6313,8 +6794,11 @@ impl DwgDocumentBuilder {
                                 #[cfg(feature = "arch")]
                                 data.decode_fields();
                                 #[cfg(feature = "raster")]
-                                let image =
-                                    crate::classes::raster::embedded_image(&data, &entity_common);
+                                let image = if self.stored_form {
+                                    None
+                                } else {
+                                    crate::classes::raster::embedded_image(&data, &entity_common)
+                                };
                                 #[cfg(not(feature = "raster"))]
                                 let image: Option<RasterImage> = None;
                                 if let Some(image) = image {
@@ -6343,13 +6827,12 @@ impl DwgDocumentBuilder {
                                     }
                                 }
                             } else {
-                                let mut e = UnknownEntity::new(name);
-                                e.common = entity_common;
-                                e.dwg_type_code = type_code;
-                                e.dwg_handle_bits = reader.get_handle_bits();
-                                e.raw_dwg_data = Some(reader.raw_merged_data());
-                                e.dwg_source_version = Some(document.version);
-                                document.push_entity(EntityType::Unknown(e));
+                                document.push_entity(self.undecoded_entity(
+                                    name,
+                                    type_code,
+                                    entity_common,
+                                    reader,
+                                ));
                             }
                         }
                     }
@@ -8590,6 +9073,23 @@ impl DwgDocumentBuilder {
             }
         }
         // Table types already processed in Pass 1
+    }
+
+    /// An entity kept with its bytes, under the DXF name of its class.
+    fn undecoded_entity(
+        &self,
+        name: String,
+        type_code: i16,
+        common: EntityCommon,
+        reader: &DwgMergedReader,
+    ) -> EntityType {
+        let mut entity = UnknownEntity::new(name);
+        entity.common = common;
+        entity.dwg_type_code = type_code;
+        entity.dwg_handle_bits = reader.get_handle_bits();
+        entity.raw_dwg_data = Some(reader.raw_merged_data());
+        entity.dwg_source_version = Some(self.obj_reader.dxf_version());
+        EntityType::Unknown(entity)
     }
 
     /// Build a class_number → internal OBJ_* type code mapping.

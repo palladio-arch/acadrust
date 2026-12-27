@@ -1125,6 +1125,26 @@ pub(crate) fn prepare_table_style_templates(
     document: &mut std::borrow::Cow<'_, crate::document::CadDocument>,
     in_dictionary: bool,
 ) {
+    place_templates(document, in_dictionary, &Default::default());
+}
+
+impl crate::document::HeldRecords {
+    /// [`prepare_table_style_templates`] for a DWG save, which leaves the
+    /// styles that are held.
+    pub(crate) fn prepare_table_style_templates(
+        &self,
+        document: &mut std::borrow::Cow<'_, crate::document::CadDocument>,
+        in_dictionary: bool,
+    ) {
+        place_templates(document, in_dictionary, self);
+    }
+}
+
+fn place_templates(
+    document: &mut std::borrow::Cow<'_, crate::document::CadDocument>,
+    in_dictionary: bool,
+    held: &crate::document::HeldRecords,
+) {
     use crate::objects::ObjectType;
     let mut changes = Vec::new();
     #[expect(clippy::iter_over_hash_type, reason = "the changes are sorted below")]
@@ -1135,6 +1155,10 @@ pub(crate) fn prepare_table_style_templates(
         let Some(template) = style.template() else {
             continue;
         };
+        // A style of the older formats names no starting table as it is stored.
+        if !in_dictionary && held.record(*handle) {
+            continue;
+        }
         let Some(ObjectType::TableTemplate(table)) = document.objects.get(&template) else {
             continue;
         };
@@ -1200,7 +1224,8 @@ fn legacy_rows_mut(style: &mut TableStyle) -> [&mut RowCellStyle; 3] {
     ]
 }
 
-pub(crate) fn restore_table_style_roundtrip(document: &mut crate::document::CadDocument) {
+/// Returns whether anything of any style was restored.
+pub(crate) fn restore_table_style_roundtrip(document: &mut crate::document::CadDocument) -> bool {
     use crate::objects::{DataObjectData, ObjectType, XRecordValue};
     // A starting table kept in the extension dictionary (DXF, pre-R2010).
     let templates: Vec<(Handle, Handle)> = document
@@ -1220,6 +1245,7 @@ pub(crate) fn restore_table_style_roundtrip(document: &mut crate::document::CadD
             _ => None,
         })
         .collect();
+    let mut restored = !templates.is_empty();
     for (style, template) in templates {
         if let Some(ObjectType::TableStyle(style)) = document.objects.get_mut(&style) {
             style.modern_cell_style_handle = template;
@@ -1282,17 +1308,21 @@ pub(crate) fn restore_table_style_roundtrip(document: &mut crate::document::CadD
             continue;
         };
         if let Some(cells) = cells {
+            restored |= !cells.is_empty();
             style.modern_overrides = cells.into_iter().map(|cell| (cell.id, cell)).collect();
             fill_row_borders_from_cell_styles(style);
         }
         for (row, types) in legacy_rows_mut(style).into_iter().zip(row_types) {
             if let Some((data_type, unit_type, format)) = types {
+                restored |= (row.data_type, row.unit_type) != (data_type, unit_type)
+                    || row.format_string != format;
                 row.data_type = data_type;
                 row.unit_type = unit_type;
                 row.format_string = format;
             }
         }
     }
+    restored
 }
 
 /// The DXF row record has no field for a border's double-line spacing or

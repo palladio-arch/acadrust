@@ -578,7 +578,8 @@ pub(crate) fn store_visual_style_roundtrip(document: &mut crate::document::CadDo
     }
 }
 
-pub(crate) fn restore_visual_style_roundtrip(document: &mut crate::document::CadDocument) {
+/// Returns whether the properties of any style were restored.
+pub(crate) fn restore_visual_style_roundtrip(document: &mut crate::document::CadDocument) -> bool {
     use crate::objects::ObjectType;
     let records: Vec<_> = document
         .objects
@@ -605,11 +606,13 @@ pub(crate) fn restore_visual_style_roundtrip(document: &mut crate::document::Cad
             Some((*handle, record.entries.clone()))
         })
         .collect();
+    let mut restored = false;
     for (handle, entries) in records {
         if let Some(ObjectType::VisualStyle(style)) = document.objects.get_mut(&handle) {
-            style.restore_post_2010_properties(&entries);
+            restored |= style.restore_post_2010_properties(&entries);
         }
     }
+    restored
 }
 
 impl Default for VisualStyle {

@@ -12,6 +12,7 @@ pub mod names {
     pub const ACDB_OBJECTS: &str = "AcDb:AcDbObjects";
     pub const ACDS_PROTOTYPE: &str = "AcDb:AcDsPrototype_1b";
     pub const APP_INFO: &str = "AcDb:AppInfo";
+    pub(crate) const APP_INFO_HISTORY: &str = "AcDb:AppInfoHistory";
     pub const AUX_HEADER: &str = "AcDb:AuxHeader";
     pub const HEADER: &str = "AcDb:Header";
     pub const CLASSES: &str = "AcDb:Classes";
@@ -29,6 +30,41 @@ pub mod names {
 }
 
 pub(crate) const AC18_XREF_MANIFEST_PAGE_SIZE: usize = 0x7400;
+
+/// The sections that a DWG save writes: made from the document, or carried as
+/// they were read. The one place that says so; a section that a save comes to
+/// write is named here.
+///
+/// `XREF_MANIFEST` is carried only as far as the reader takes its entry.
+pub(crate) const WRITTEN_SECTIONS: [&str; 14] = [
+    names::HEADER,
+    names::CLASSES,
+    names::HANDLES,
+    names::ACDB_OBJECTS,
+    names::OBJ_FREE_SPACE,
+    names::TEMPLATE,
+    names::AUX_HEADER,
+    names::REV_HISTORY,
+    names::SUMMARY_INFO,
+    names::PREVIEW,
+    names::APP_INFO,
+    names::FILE_DEP_LIST,
+    names::ACDS_PROTOTYPE,
+    names::XREF_MANIFEST,
+];
+
+/// The sections that a DWG save leaves out on purpose, each with the reason.
+/// The drawing loses nothing by it, so a read does not report them.
+pub(crate) const LEFT_OUT_SECTIONS: [(&str, &str); 2] = [
+    (
+        names::APP_INFO_HISTORY,
+        "a list of the programs that saved the file earlier; it says nothing of the drawing",
+    ),
+    (
+        names::SECURITY,
+        "the key to the file's encryption; a file is written without encryption and needs none",
+    ),
+];
 
 /// Start sentinels for sections (16 bytes each).
 ///

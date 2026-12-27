@@ -72,13 +72,14 @@ struct Copy {
 /// Rebuild every annotative object the drawing lists in
 /// `ACDB_RECOMPOSE_DATA`. An object whose copies are not all described by
 /// their layers' scale records, or of a kind without an annotation context
-/// here, is left as stored.
+/// here, is left as stored. Returns whether an object was rebuilt or a layer
+/// of the copies dropped.
 pub(crate) fn recompose_annotative_objects(
     document: &mut CadDocument,
     shard_copies: &[(u64, u64)],
-) {
+) -> bool {
     let Some((record, listed)) = recompose_list(document) else {
-        return;
+        return false;
     };
     let owned = document.owned_dictionaries();
     // ACDB_RECOMPOSE_DATA also lists non-annotation objects such as tables.
@@ -89,7 +90,7 @@ pub(crate) fn recompose_annotative_objects(
         .iter()
         .any(|layer| scale_info(document, &owned, layer.handle).is_some())
     {
-        return;
+        return false;
     }
     // One handle per listed object, kept before anything is rebuilt: an object
     // stored in place frees none for its context, and every shard of a
@@ -121,7 +122,7 @@ pub(crate) fn recompose_annotative_objects(
     // The general and viewport-specific layers of one representation
     // share the same scale and original layer, including views with no copy.
     if consumed.is_empty() {
-        return;
+        return !rebuilt.is_empty();
     }
     let split_views: HashSet<_> = consumed
         .iter()
@@ -138,7 +139,8 @@ pub(crate) fn recompose_annotative_objects(
             }
         }
     }
-    drop_unused_layers(document, &consumed);
+    let dropped = drop_unused_layers(document, &consumed);
+    dropped || !rebuilt.is_empty()
 }
 
 /// The recompose record and the handles it lists (its 330 entries).
@@ -765,8 +767,8 @@ fn unlist(document: &mut CadDocument, record: Handle, rebuilt: &HashSet<Handle>)
 }
 
 /// Drop the copies' layers that nothing is on any more, with their scale
-/// records and the viewport freezes that named them.
-fn drop_unused_layers(document: &mut CadDocument, layers: &HashSet<Handle>) {
+/// records and the viewport freezes that named them. Returns whether any went.
+fn drop_unused_layers(document: &mut CadDocument, layers: &HashSet<Handle>) -> bool {
     let used: HashSet<String> = document
         .entities()
         .map(|entity| entity.common().layer.to_ascii_lowercase())
@@ -788,7 +790,7 @@ fn drop_unused_layers(document: &mut CadDocument, layers: &HashSet<Handle>) {
         .map(|layer| layer.handle)
         .collect();
     if unused.is_empty() {
-        return;
+        return false;
     }
     let owned: Vec<Handle> = document
         .objects
@@ -817,6 +819,7 @@ fn drop_unused_layers(document: &mut CadDocument, layers: &HashSet<Handle>) {
             viewport.frozen_layers.retain(|layer| !unused.contains(layer));
         }
     }
+    true
 }
 
 #[cfg(test)]

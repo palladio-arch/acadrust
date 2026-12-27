@@ -433,6 +433,27 @@ fn source_parts_are_not_refused_and_do_not_raise_the_floor() {
 }
 
 #[test]
+fn a_reading_record_is_not_refused_and_does_not_raise_the_floor() {
+    use crate::document::{DwgReadRecord, DwgStoredForm};
+    use crate::objects::{ObjectType, VisualStyle};
+
+    let mut d = CadDocument::new();
+    let before = census(&d).unwrap();
+    assert!(HIGH > before);
+    // The file held a style, which the caller has removed since.
+    let mut read = d.clone();
+    let mut style = VisualStyle::new();
+    style.handle = Handle::new(HIGH);
+    read.objects.insert(style.handle, ObjectType::VisualStyle(style));
+    d.dwg_read = Some(std::sync::Arc::new(DwgReadRecord {
+        stored: Some(DwgStoredForm::of(&read)),
+        ..Default::default()
+    }));
+    assert_eq!(census(&d).unwrap(), before);
+    assert_eq!(d.try_reserve_handles(1).unwrap().len(), 1);
+}
+
+#[test]
 fn raw_sources_refuse_without_mutation() {
     let mut d = CadDocument::new();
     let next = d.next_handle;

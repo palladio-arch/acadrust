@@ -1526,6 +1526,329 @@ fn forget_read_form(entity: &mut EntityType) {
     }
 }
 
+/// A rebuilding by which a DWG read puts another form in the place of what the
+/// file stores. A read asked for with
+/// [`DwgReader::with_stored_form`](crate::DwgReader::with_stored_form) runs none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DwgRebuilding {
+    /// The copies of an annotative object, one for each scale, put together
+    /// into one object with a record for each scale.
+    AnnotativeObjects,
+    /// A block reference that carries a hatch definition of release 14 turned
+    /// into a hatch.
+    LegacyHatches,
+    /// Properties of a visual style restored from its round-trip record.
+    VisualStyles,
+    /// Cell styles, row types or the starting table of a table style restored
+    /// from its round-trip records.
+    TableStyles,
+}
+
+/// How a DWG file tells one of its parts from the others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DwgPartId {
+    /// The part's name.
+    Name(String),
+    /// The number the file gives a part that has no name.
+    Number(i32),
+    /// The place in the file's list, from 1, of a part that has neither a name
+    /// nor a number.
+    Place(usize),
+}
+
+impl std::fmt::Display for DwgPartId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Name(name) => f.write_str(name),
+            Self::Number(number) => write!(f, "number {number}"),
+            Self::Place(place) => write!(f, "place {place} of the list"),
+        }
+    }
+}
+
+/// Why a part of a DWG file is not in a file written from its drawing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DwgUnwrittenKind {
+    /// The library leaves it out on purpose; the drawing loses nothing by it.
+    LeftOutByDesign,
+    /// The library cannot give it back.
+    CannotBeGivenBack,
+}
+
+/// A part that a DWG file lists and that a file written from the drawing does
+/// not hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DwgUnwrittenPart {
+    pub id: DwgPartId,
+    /// The length the file's list states for the part, in bytes.
+    pub length: u64,
+    pub kind: DwgUnwrittenKind,
+    /// The reason in words.
+    pub reason: &'static str,
+}
+
+impl std::fmt::Display for DwgUnwrittenPart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "part {} of {} bytes ({})", self.id, self.length, self.reason)
+    }
+}
+
+/// What a DWG read says of itself, set by the reader alone.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct DwgReadRecord {
+    /// Set where the document is a whole drawing read as it is stored.
+    pub stored: Option<DwgStoredForm>,
+    pub rebuildings: Vec<DwgRebuilding>,
+    pub unwritten_parts: Vec<DwgUnwrittenPart>,
+}
+
+/// What the file held of the records that a DWG save completes or folds into
+/// others, for a drawing read as it is stored. A save in the same format
+/// leaves those that are still the same as they are ([`HeldRecords`]), and
+/// prepares the others.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DwgStoredForm {
+    /// The exact format of the file.
+    version: DxfVersion,
+    /// Visual styles, table styles, the multileader styles that do not name
+    /// the version of their record, a plain dictionary of plot style names,
+    /// and the suns of a format that has none.
+    records: HashMap<Handle, Vec<StoredRecord>>,
+    /// What is on the paper, by the block record of the paper space.
+    papers: HashMap<Handle, StoredPaper>,
+    /// Entries of dictionaries under the name that the reader and the writer
+    /// use between them for the dictionary of a later line of an attribute.
+    lines: HashMap<LineEntry, Vec<StoredRecord>>,
+}
+
+/// An entry of a dictionary: the dictionary, the key and the record.
+type LineEntry = (Handle, String, Handle);
+
+/// A record with what a file holds of it beside its own fields.
+#[derive(Debug, Clone, PartialEq)]
+struct StoredRecord {
+    handle: Handle,
+    /// `None` for a handle that names no object.
+    object: Option<ObjectType>,
+    xdata: Option<crate::xdata::ExtendedData>,
+    eed: Option<Vec<(u64, Vec<u8>)>>,
+    dictionary: Option<Handle>,
+    reactors: Option<Vec<Handle>>,
+}
+
+impl StoredRecord {
+    /// `root` and the records under it: its extension dictionary, the starting
+    /// table of a table style, the entries of each dictionary there, and what
+    /// is under those that it owns.
+    fn tree(document: &CadDocument, root: Handle, owned: &HashMap<Handle, Handle>) -> Vec<Self> {
+        let mut tree = Vec::new();
+        let mut seen = HashSet::from([root]);
+        // Each with whether what is under it belongs to `root`.
+        let mut open = vec![(root, true)];
+        while let Some((handle, belongs)) = open.pop() {
+            let dictionary = document.extension_dictionary_handle_in(handle, owned);
+            let object = document.objects.get(&handle).cloned();
+            if belongs {
+                let entries = match &object {
+                    Some(ObjectType::Dictionary(entries)) => &entries.entries[..],
+                    _ => &[],
+                };
+                let template = match &object {
+                    Some(ObjectType::TableStyle(style)) => style.template(),
+                    _ => None,
+                };
+                let children = entries
+                    .iter()
+                    .map(|(_, child)| (*child, document.object_owner(*child) == Some(handle)));
+                let own = dictionary.into_iter().chain(template).map(|child| (child, true));
+                for (child, belongs) in children.chain(own) {
+                    if seen.insert(child) {
+                        open.push((child, belongs));
+                    }
+                }
+            }
+            tree.push(Self {
+                handle,
+                object,
+                xdata: document.object_xdata.get(&handle).cloned(),
+                eed: document.eed_by_handle.get(&handle).cloned(),
+                dictionary,
+                reactors: document.reactors_by_handle.get(&handle).cloned(),
+            });
+        }
+        tree
+    }
+}
+
+/// The layouts of a paper space and its viewports, in their order.
+#[derive(Debug, Clone, PartialEq)]
+struct StoredPaper {
+    layouts: Vec<Vec<StoredRecord>>,
+    /// Copies, which leave out the bytes that a record was read from: a caller
+    /// who asks for an entity to change it loses those at once.
+    viewports: Vec<EntityType>,
+}
+
+impl StoredPaper {
+    fn of(document: &CadDocument, record: &BlockRecord, owned: &HashMap<Handle, Handle>) -> Self {
+        let mut layouts: Vec<_> = document
+            .objects
+            .iter()
+            .filter(|(_, object)| {
+                matches!(object, ObjectType::Layout(layout) if layout.block_record == record.handle)
+            })
+            .map(|(handle, _)| *handle)
+            .collect();
+        layouts.sort_unstable();
+        let viewports = record
+            .entity_handles
+            .iter()
+            .filter_map(|handle| document.get_entity(*handle))
+            .filter(|entity| matches!(entity, EntityType::Viewport(_)))
+            .cloned()
+            .collect();
+        let layouts =
+            layouts.into_iter().map(|layout| StoredRecord::tree(document, layout, owned)).collect();
+        Self { layouts, viewports }
+    }
+}
+
+/// Whether nothing of a record changed. A number that is no number is not
+/// equal to itself, and reads the same all the same.
+fn is_unchanged<T: PartialEq + std::fmt::Debug>(stored: &T, now: &T) -> bool {
+    stored == now || format!("{stored:?}") == format!("{now:?}")
+}
+
+impl DwgStoredForm {
+    pub(crate) fn of(document: &CadDocument) -> Self {
+        let owned = document.owned_dictionaries();
+        let tree = |handle| StoredRecord::tree(document, handle, &owned);
+        let mut records = HashMap::new();
+        let mut lines = HashMap::new();
+        #[expect(clippy::iter_over_hash_type, reason = "each record goes under its own key")]
+        for (&handle, object) in &document.objects {
+            match object {
+                ObjectType::VisualStyle(_) | ObjectType::TableStyle(_) => {
+                    records.insert(handle, tree(handle));
+                }
+                ObjectType::MultiLeaderStyle(_) if !document.names_mleader_version(handle) => {
+                    records.insert(handle, tree(handle));
+                }
+                ObjectType::ClassObject(object)
+                    if document.version < DxfVersion::AC1021
+                        && matches!(object.data, crate::objects::ClassObjectData::Sun(_)) =>
+                {
+                    records.insert(handle, tree(handle));
+                }
+                ObjectType::Dictionary(dictionary) => {
+                    for (key, line) in &dictionary.entries {
+                        if key.starts_with(crate::io::dxf::multiline_attributes::LINE_DICTIONARY) {
+                            lines.insert((handle, key.clone(), *line), tree(*line));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(plot_styles) = document.plain_plot_style_dictionary() {
+            records.insert(plot_styles, tree(plot_styles));
+        }
+        let papers = document
+            .block_records
+            .iter()
+            .filter(|record| record.is_paper_space())
+            .map(|record| (record.handle, StoredPaper::of(document, record, &owned)))
+            .collect();
+        Self { version: document.version, records, papers, lines }
+    }
+
+    /// Follow a new tab number that the library gave to a layout of the paper
+    /// space `record`, where the file's layout had the former number as well.
+    fn renumber_tab(&mut self, layout: Handle, record: Handle, former: i16, tab: i16) {
+        let layouts = self.papers.get_mut(&record).into_iter().flat_map(|paper| &mut paper.layouts);
+        for stored in layouts.flatten().filter(|stored| stored.handle == layout) {
+            if let Some(ObjectType::Layout(layout)) = &mut stored.object {
+                if layout.tab_order == former {
+                    layout.tab_order = tab;
+                }
+            }
+        }
+    }
+}
+
+/// The records of a drawing read as it is stored that are still as its file
+/// held them, taken before a DWG save in the file's format prepares anything.
+/// Empty for every other document and for a save in another format, and never
+/// taken by a save as DXF.
+#[derive(Debug, Default)]
+pub(crate) struct HeldRecords {
+    records: HashSet<Handle>,
+    papers: HashSet<Handle>,
+    lines: HashSet<LineEntry>,
+    /// Whether there is a stored form at all.
+    pub stored: bool,
+}
+
+impl HeldRecords {
+    pub(crate) fn of(document: &CadDocument) -> Self {
+        let read = document.dwg_read.as_ref();
+        let Some(stored) =
+            read.and_then(|read| read.stored.as_ref()).filter(|stored| stored.version == document.version)
+        else {
+            return Self::default();
+        };
+        let owned = document.owned_dictionaries();
+        let unchanged = |handle: Handle, tree: &Vec<StoredRecord>| {
+            is_unchanged(tree, &StoredRecord::tree(document, handle, &owned))
+        };
+        let records = stored
+            .records
+            .iter()
+            .filter(|(handle, tree)| unchanged(**handle, tree))
+            .map(|(handle, _)| *handle)
+            .collect();
+        let lines = stored
+            .lines
+            .iter()
+            .filter(|((_, _, line), tree)| unchanged(*line, tree))
+            .map(|(entry, _)| entry.clone())
+            .collect();
+        let papers = document
+            .block_records
+            .iter()
+            .filter(|record| {
+                stored.papers.get(&record.handle).is_some_and(|paper| {
+                    is_unchanged(paper, &StoredPaper::of(document, record, &owned))
+                })
+            })
+            .map(|record| record.handle)
+            .collect();
+        Self { records, papers, lines, stored: true }
+    }
+
+    /// Whether the file held this style, this dictionary of plot style names,
+    /// or this sun, as it is now.
+    pub(crate) fn record(&self, handle: Handle) -> bool {
+        self.records.contains(&handle)
+    }
+
+    /// Whether the file held the paper space of this block record with the
+    /// layout and the viewports that it has now.
+    pub(crate) fn paper(&self, block_record: Handle) -> bool {
+        self.papers.contains(&block_record)
+    }
+
+    /// Whether the file held this entry of a dictionary, and the record that
+    /// it names as it is now.
+    pub(crate) fn line(&self, dictionary: Handle, entry: &(String, Handle)) -> bool {
+        !self.lines.is_empty() && self.lines.contains(&(dictionary, entry.0.clone(), entry.1))
+    }
+}
+
 /// A CAD document containing all drawing data
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1731,6 +2054,11 @@ pub struct CadDocument {
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) dwg_source_parts: Option<Arc<DwgSourceParts>>,
 
+    /// How the DWG reader read the drawing, set by that reader alone. Not
+    /// serialized: a deserialized document says nothing of its reading.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) dwg_read: Option<Arc<DwgReadRecord>>,
+
     /// Source associations with an empty source list or missing reverse links.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) source_hatch_links: SeededMap<Handle, SourceHatchLinks>,
@@ -1848,6 +2176,46 @@ impl CadDocument {
     pub(crate) fn dwg_xref_manifest_for(&self, version: DxfVersion) -> Option<&[u8]> {
         let manifest = self.dwg_xref_manifest.as_deref()?;
         (manifest.source_version == version).then_some(manifest.bytes.as_slice())
+    }
+
+    /// Whether this is a whole DWG drawing read as it is stored, with
+    /// [`DwgReader::with_stored_form`](crate::DwgReader::with_stored_form): the
+    /// reader added no object, took none out and gave none another handle or
+    /// kind. A shard, and a drawing whose entities were handed to a visitor,
+    /// does not say so. A clone says what the document says; a document made
+    /// from nothing, read from DXF or taken through `serde` does not say so.
+    pub fn is_read_as_stored(&self) -> bool {
+        self.dwg_read.as_ref().is_some_and(|read| read.stored.is_some())
+    }
+
+    /// The rebuildings that found something in the DWG file this document was
+    /// read from and changed it, each named once. Empty for a drawing read as
+    /// it is stored, and for a document that was not read from DWG or was
+    /// taken through `serde`: [`Self::is_read_as_stored`] tells these apart.
+    pub fn dwg_rebuildings(&self) -> &[DwgRebuilding] {
+        self.dwg_read.as_ref().map_or(&[], |read| &read.rebuildings)
+    }
+
+    /// The parts that the DWG file this document was read from lists and that
+    /// a file written from the document does not hold, in the order of the
+    /// file's list. It is whole however many there are, unlike the read's
+    /// diagnostics. Empty for a document that was not read from DWG or was
+    /// taken through `serde`.
+    pub fn dwg_unwritten_parts(&self) -> &[DwgUnwrittenPart] {
+        self.dwg_read.as_ref().map_or(&[], |read| &read.unwritten_parts)
+    }
+
+    /// Whether a multileader style names the version of its record in XDATA.
+    pub(crate) fn names_mleader_version(&self, style: Handle) -> bool {
+        self.object_xdata
+            .get(&style)
+            .is_some_and(|data| data.get_record(crate::io::dwg::dwg_writer::MLEADER_VERSION_APP).is_some())
+    }
+
+    /// The dictionary of plot style names, where it is a plain dictionary.
+    pub(crate) fn plain_plot_style_dictionary(&self) -> Option<Handle> {
+        let handle = self.named_objects_dictionary()?.get("ACAD_PLOTSTYLENAME")?;
+        matches!(self.objects.get(&handle), Some(ObjectType::Dictionary(_))).then_some(handle)
     }
 
     /// Source layer handles removed while rebuilding annotation copies, in
@@ -2012,6 +2380,7 @@ impl CadDocument {
             dwg_aux_header: DwgAuxHeaderValues::default(),
             dwg_source_aux_header: None,
             dwg_source_parts: None,
+            dwg_read: None,
             source_hatch_links: SeededMap::default(),
             preview: None,
             source_preview: None,
@@ -4840,9 +5209,23 @@ impl CadDocument {
                 }
             }
         }
-        for (n, (_, handle, _)) in rest.iter().enumerate() {
+        let mut renumbered = Vec::new();
+        for (n, (_, handle, record)) in rest.iter().enumerate() {
             if let Some(ObjectType::Layout(layout)) = self.objects.get_mut(handle) {
-                layout.tab_order = (n + 1) as i16;
+                let tab = (n + 1) as i16;
+                if layout.tab_order != tab {
+                    renumbered.push((*handle, *record, layout.tab_order, tab));
+                    layout.tab_order = tab;
+                }
+            }
+        }
+        // That is no change to a layout that the file of the drawing held.
+        let read = self.dwg_read.as_mut().filter(|read| read.stored.is_some());
+        if let Some(read) = read.filter(|_| !renumbered.is_empty()) {
+            if let Some(stored) = &mut Arc::make_mut(read).stored {
+                for (layout, record, former, tab) in renumbered {
+                    stored.renumber_tab(layout, record, former, tab);
+                }
             }
         }
         Ok(removed)

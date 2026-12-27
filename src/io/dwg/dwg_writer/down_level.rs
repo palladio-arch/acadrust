@@ -10,24 +10,26 @@
 
 use std::collections::HashSet;
 
-use crate::document::CadDocument;
+use crate::document::{CadDocument, HeldRecords};
 use crate::objects::{ClassObjectData, ObjectType};
 use crate::types::{DxfVersion, Handle};
 
 /// Removes every SUN object when `document.version` names no viewport's sun
-/// (before R2007), and returns their handles.
-pub(super) fn drop_suns(document: &mut CadDocument) -> Vec<Handle> {
+/// (before R2007), and returns their handles. A sun that the file of a drawing
+/// read as it is stored held all the same, and that is still the same, stays
+/// with what it owns.
+pub(super) fn drop_suns(document: &mut CadDocument, held: &HeldRecords) -> Vec<Handle> {
     if document.version >= DxfVersion::AC1021 {
         return Vec::new();
     }
     let suns: Vec<Handle> = document
         .objects
         .iter()
-        .filter(|(_, object)| {
+        .filter(|(handle, object)| {
             matches!(
                 object,
                 ObjectType::ClassObject(value) if matches!(value.data, ClassObjectData::Sun(_))
-            )
+            ) && !held.record(**handle)
         })
         .map(|(handle, _)| *handle)
         .collect();

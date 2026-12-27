@@ -167,6 +167,41 @@ impl StoredHeader {
     }
 }
 
+/// Which of the entities that no block lists a save writes all the same: those
+/// that the reader kept with an owner that is not in the drawing, and from
+/// R2004 on those of a definition that does not list them.
+pub(crate) struct UnlistedEntities<'a> {
+    document: &'a CadDocument,
+    excluded_owners: foldhash::HashSet<Handle>,
+}
+
+impl<'a> UnlistedEntities<'a> {
+    pub(crate) fn of(document: &'a CadDocument) -> Self {
+        let excluded_owners = document
+            .block_records
+            .iter()
+            .filter(|record| {
+                !(document.version >= DxfVersion::AC1018
+                    && crate::io::dwg::explicit_definition(document.dwg_source_version, record)
+                    && document.block_entity_handles.contains_key(&record.handle))
+            })
+            .map(|record| record.handle)
+            .collect();
+        Self { document, excluded_owners }
+    }
+
+    pub(crate) fn keep(&self, entity: &EntityType) -> bool {
+        let owner = entity.common().owner_handle;
+        !matches!(
+            entity,
+            EntityType::AttributeEntity(_) | EntityType::Block(_) | EntityType::BlockEnd(_)
+        ) && !owner.is_null()
+            && !self.excluded_owners.contains(&owner)
+            && !self.document.entity_index.contains_key(&owner)
+            && !self.document.objects.contains_key(&owner)
+    }
+}
+
 /// Writes all DWG object records (entities + table entries + objects)
 /// into a contiguous byte stream, tracking handle→offset pairs for
 /// the handle section.
@@ -2516,17 +2551,7 @@ impl<'a> DwgObjectWriter<'a> {
     /// R2004+ definitions can also have unlisted records with a valid
     /// owner. Keep those records outside the header on modern rewrites.
     fn write_retained_orphans(&mut self) {
-        let excluded_owners: foldhash::HashSet<Handle> = self
-            .document
-            .block_records
-            .iter()
-            .filter(|record| {
-                !(self.version.r2004_plus()
-                    && crate::io::dwg::explicit_definition(self.document.dwg_source_version, record)
-                    && self.document.block_entity_handles.contains_key(&record.handle))
-            })
-            .map(|record| record.handle)
-            .collect();
+        let unlisted = UnlistedEntities::of(self.document);
         let written: foldhash::HashSet<u64> =
             self.handle_map.iter().map(|(handle, _)| *handle).collect();
         let orphans: Vec<usize> = self
@@ -2535,16 +2560,7 @@ impl<'a> DwgObjectWriter<'a> {
             .iter()
             .enumerate()
             .filter(|(_, entity)| {
-                let common = entity.common();
-                let owner = common.owner_handle;
-                !matches!(
-                    entity.as_ref(),
-                    EntityType::AttributeEntity(_) | EntityType::Block(_) | EntityType::BlockEnd(_)
-                ) && !owner.is_null()
-                    && !excluded_owners.contains(&owner)
-                    && !self.document.entity_index.contains_key(&owner)
-                    && !self.document.objects.contains_key(&owner)
-                    && !written.contains(&common.handle.value())
+                unlisted.keep(entity) && !written.contains(&entity.common().handle.value())
             })
             .map(|(index, _)| index)
             .collect();

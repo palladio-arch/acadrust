@@ -165,3 +165,11 @@ separate document record: its non-null common handle and every common reference
 are protected, and its text uses the same field-expression refusal as ordinary
 MTEXT. Missing/inconsistent multiline backing, raw common data and field-bearing
 text (including single_line_value) remain refusals before allocator mutation.
+
+`CadDocument.dwg_read` says how a DWG drawing was read, and does not refuse a
+document. It names the rebuildings that changed something and the parts of the
+file that a save leaves out. For a drawing read as it is stored it also keeps
+what the file held of its visual, table and multileader styles, of its
+paper-space layouts and their viewports, and of some dictionaries. A save only compares the document's
+own records with these and writes none of them, so the handles in them are not
+counted: a record that is still in the document is counted there.

@@ -44,7 +44,8 @@ const MARKER: &str = "R14_HATCH_DATA";
 const DROPPED_APPS: [&str; 2] = ["ACAD", "AcDbBlockRepETag"];
 
 /// Rebuild every model- or paper-space INSERT that carries an R14 hatch.
-pub(crate) fn convert_r14_hatches(document: &mut CadDocument) {
+/// Returns whether any was rebuilt.
+pub(crate) fn convert_r14_hatches(document: &mut CadDocument) -> bool {
     let candidates: Vec<Handle> = document
         .entities()
         .filter_map(|entity| match entity {
@@ -63,7 +64,7 @@ pub(crate) fn convert_r14_hatches(document: &mut CadDocument) {
         })
         .collect();
     if candidates.is_empty() {
-        return;
+        return false;
     }
     let mut references: HashMap<String, usize> = HashMap::new();
     for entity in document.entities() {
@@ -76,6 +77,7 @@ pub(crate) fn convert_r14_hatches(document: &mut CadDocument) {
         .iter()
         .filter_map(|name| document.app_ids.get(name).map(|app| app.handle.value()))
         .collect();
+    let mut rebuilt = false;
     for handle in candidates {
         let Some(EntityType::Insert(insert)) = document.get_entity(handle) else {
             continue;
@@ -85,6 +87,7 @@ pub(crate) fn convert_r14_hatches(document: &mut CadDocument) {
         };
         let block_name = insert.block_name.clone();
         document.replace_entity_arc(handle, Arc::new(EntityType::Hatch(Box::new(hatch))));
+        rebuilt = true;
         // The block goes once nothing else draws it.
         let key = block_name.to_ascii_uppercase();
         let left = references.get_mut(&key).map(|count| {
@@ -99,6 +102,7 @@ pub(crate) fn convert_r14_hatches(document: &mut CadDocument) {
             document.block_records.remove(&block_name);
         }
     }
+    rebuilt
 }
 
 /// The HATCH an R14 hatch INSERT stands for, in world placement.
