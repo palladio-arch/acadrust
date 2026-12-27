@@ -125,6 +125,7 @@ fn mtext(v: &MText, u: &mut HandleUsage) -> Result<()> {
         background_color: _,
         background_transparency: _,
         frame_fill_properties: _,
+        dwg_frame_form: _,
         is_annotative: _,
         column_data: _,
         extents_width: _,

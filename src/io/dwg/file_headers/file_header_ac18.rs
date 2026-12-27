@@ -32,6 +32,7 @@ use crate::io::dwg::checksum::{
 };
 use crate::io::dwg::compression::DwgLZ77AC18Compressor;
 use crate::io::dwg::crc;
+use crate::io::dwg::dwg_stream_writers::aux_header_writer::dwg_maintenance_version;
 use crate::types::DxfVersion;
 
 /// File header/metadata size in bytes for AC18 format.
@@ -51,8 +52,10 @@ const INNER_HEADER_ID: &[u8; 12] = b"AcFssFcAJMB\0";
 pub struct DwgFileHeaderWriterAC18 {
     /// DXF version being written.
     version: DxfVersion,
-    /// ACAD maintenance release version (preserved from source file).
+    /// The file's maintenance release version, at 0x0B.
     maintenance_version: u8,
+    /// The same as a long word of its own, at 0x3C.
+    maintenance_word: u32,
     /// Compact DWG code-page index.
     code_page: u16,
     /// Section descriptors, keyed by section name.
@@ -102,6 +105,7 @@ impl DwgFileHeaderWriterAC18 {
         Ok(Self {
             version,
             maintenance_version,
+            maintenance_word: 0,
             code_page: 30,
             descriptors: IndexMap::new(),
             local_section_maps: Vec::new(),
@@ -123,6 +127,11 @@ impl DwgFileHeaderWriterAC18 {
 
     pub fn set_code_page(&mut self, code_page: u16) {
         self.code_page = code_page;
+    }
+
+    /// Set the long word at 0x3C, which is zero otherwise.
+    pub fn set_maintenance_word(&mut self, maintenance_word: u32) {
+        self.maintenance_word = maintenance_word;
     }
 
     /// Get the file offset where the AcDbObjects section starts.
@@ -522,11 +531,11 @@ impl DwgFileHeaderWriterAC18 {
         // 0x11: DWG version byte (0x21 for AC1021, 0x21 for AC1024+)
         // The ODA spec shows different values per version, but many real-world
         // files (including our reference General.dwg) use 0x21 for AC1024.
-        // We preserve the original file's value via maintenance_version context.
         output.write_all(&[33u8])?;
 
-        // 0x12: Maintenance release version (app)
-        output.write_all(&[self.maintenance_version])?;
+        // 0x12: Maintenance release of the program that saved last: this
+        // library's own, whatever the file states at 0x0B
+        output.write_all(&[dwg_maintenance_version(self.version) as u8])?;
 
         // 0x13: Codepage (2 bytes)
         output.write_u16::<LittleEndian>(self.code_page)?;
@@ -562,8 +571,15 @@ impl DwgFileHeaderWriterAC18 {
             .map_or(0u32, |s| (s.seeker as u32) + 0x20);
         output.write_u32::<LittleEndian>(app_info_addr)?;
 
-        // 0x30: 0x50 (80) zero bytes
-        output.write_all(&[0u8; 80])?;
+        // 0x30: 12 zero bytes
+        output.write_all(&[0u8; 12])?;
+
+        // 0x3C: Maintenance release version (4 bytes)
+        output.write_u32::<LittleEndian>(self.maintenance_word)?;
+
+        // 0x40: Maintenance release of the program that saved last (4 bytes),
+        // zero for this library, and 60 zero bytes
+        output.write_all(&[0u8; 64])?;
 
         // 0x80: Inner file header copy (0x6C bytes + the rest up to 0x100)
         output.write_all(&inner_header)?;

@@ -31,9 +31,9 @@ pub(crate) fn dwg_internal_version(version: DxfVersion) -> i16 {
     }
 }
 
-/// Map DxfVersion to the maintenance release version used in AuxHeader.
-///
-/// Must match the file header metadata maintenance byte (0x0B, 0x12).
+/// Map DxfVersion to the maintenance release version this library writes of
+/// its own: at 0x12 of every file from AC1018 on, and at 0x0B and in AuxHeader
+/// where `written_maintenance_version` keeps no other.
 pub fn dwg_maintenance_version(version: DxfVersion) -> i16 {
     match version {
         DxfVersion::AC1021 => 25, // 0x19
@@ -47,6 +47,23 @@ pub fn dwg_maintenance_version(version: DxfVersion) -> i16 {
         // the application's own value is the safe one.
         DxfVersion::AC1032 => 0,
         _ => 0,
+    }
+}
+
+/// The maintenance release version a file from AC1018 on states at 0x0B, by
+/// which its sections are laid out and which an AuxHeader made anew repeats.
+///
+/// It is the document's own where `version` is the exact format the document
+/// was read from, zero included. In AC1024 and AC1027 a value of 3 or less
+/// means another layout of Header and Classes, which the writer does not
+/// choose: it writes its own number there.
+pub(crate) fn written_maintenance_version(document: &CadDocument, version: DxfVersion) -> u8 {
+    let read = document.maintenance_version;
+    let other_layout = matches!(version, DxfVersion::AC1024 | DxfVersion::AC1027) && read <= 3;
+    if document.dwg_source_version == Some(version) && !other_layout {
+        read
+    } else {
+        dwg_maintenance_version(version) as u8
     }
 }
 

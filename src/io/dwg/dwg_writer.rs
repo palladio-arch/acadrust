@@ -2401,14 +2401,10 @@ fn write_ac18<W: Write + Seek>(
     document: &CadDocument,
     version: DxfVersion,
 ) -> Result<()> {
-    // The maintenance-release version must match the value the AuxHeader
-    // writes AND the file-header metadata byte, because readers gate the
-    // R2010+ per-section "extra RL" (which locates the header/classes string
-    // stream) on `maintenance_version > 3`. A fresh document defaults to 0,
-    // which for R2013 (AC1027) omits that RL and makes the header string
-    // stream unreadable in ACAD/TrueView. Use the canonical per-version
-    // value so R2013 files are always well-formed.
-    let maint = aux_header_writer::dwg_maintenance_version(version) as u8;
+    // One value for the byte at 0x0B, for the layout of Header and Classes,
+    // which a reader takes from that byte (the R2010+ per-section "extra RL"
+    // is there for `maintenance_version > 3`), and for an AuxHeader made anew.
+    let maint = aux_header_writer::written_maintenance_version(document, version);
 
     // AC18 writer reserves 0x100 bytes at file start for metadata
     let mut fhw = DwgFileHeaderWriterAC18::new(version, maint, output)?;
@@ -2424,6 +2420,7 @@ fn write_ac18<W: Write + Seek>(
     // ── Phase 1: Compute objects FIRST to get handle map ──
     let objects_started = web_time::Instant::now();
     let obj_writer = DwgObjectWriter::new(document)?;
+    fhw.set_maintenance_word(obj_writer.maintenance_word());
     let (
         obj_data,
         handle_map_u32,
@@ -2620,16 +2617,15 @@ fn write_ac21_impl<W: Write + Seek>(
     let mut fhw = DwgFileHeaderWriterAC21::new(version, output)?;
     // Readers use the AC1021 maintenance release to infer defaults such as
     // MSLTSCALE when no explicit dictionary variable exists. Zero is valid.
-    if document.dwg_source_version == Some(version) {
-        fhw.maintenance_version = document.maintenance_version;
-    }
-    let maint = fhw.maintenance_version;
+    let maint = aux_header_writer::written_maintenance_version(document, version);
+    fhw.maintenance_version = maint;
     fhw.code_page = crate::io::dxf::code_page::dwg_code_page_index(&document.header.code_page);
     fhw.skip_lz77 = skip_lz77;
 
     // ── Phase 1: Compute objects FIRST to get handle map ──
     let objects_started = web_time::Instant::now();
     let obj_writer = DwgObjectWriter::new(document)?;
+    fhw.maintenance_word = obj_writer.maintenance_word();
     let (
         obj_data,
         handle_map_u32,

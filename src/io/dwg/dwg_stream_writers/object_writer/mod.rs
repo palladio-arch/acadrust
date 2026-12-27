@@ -139,6 +139,10 @@ pub struct DwgObjectWriter<'a> {
     pub(super) paper_space_block_handle: Handle,
     /// Reference to the CAD document being written
     pub(super) document: &'a CadDocument,
+    /// The long word the file's head states at 0x3C, where the document brings
+    /// it: it was read from a file of the format written. `None` where this
+    /// library gives the file its number, which is zero.
+    pub(super) source_maintenance_word: Option<u32>,
     /// Per-object scratch writer (main + text + handle streams)
     pub(super) writer: DwgMergedWriter,
     /// Accumulated output bytes (all object records)
@@ -345,6 +349,9 @@ impl<'a> DwgObjectWriter<'a> {
             dxf_version,
             paper_space_block_handle: paper_space_block_handle(document),
             document,
+            source_maintenance_word: document
+                .dwg_source_maintenance_word
+                .filter(|_| document.dwg_source_version == Some(dxf_version)),
             writer,
             output: Vec::with_capacity(64 * 1024),
             handle_map: Vec::with_capacity(1024),
@@ -379,6 +386,12 @@ impl<'a> DwgObjectWriter<'a> {
                     .collect(),
             ),
         })
+    }
+
+    /// The long word for 0x3C of the file's head. The records are written by
+    /// the same value, so the file takes it from here.
+    pub(crate) fn maintenance_word(&self) -> u32 {
+        self.source_maintenance_word.unwrap_or(0)
     }
 
     fn build_block_users(document: &CadDocument) -> HashMap<Handle, Vec<Handle>> {
@@ -2318,6 +2331,7 @@ impl<'a> DwgObjectWriter<'a> {
             dxf_version: self.dxf_version,
             paper_space_block_handle: self.paper_space_block_handle,
             document: self.document,
+            source_maintenance_word: self.source_maintenance_word,
             writer: DwgMergedWriter::with_encoding(self.version, self.dxf_version, encoding),
             output: Vec::with_capacity(handles.len().saturating_mul(64)),
             handle_map: Vec::with_capacity(handles.len()),

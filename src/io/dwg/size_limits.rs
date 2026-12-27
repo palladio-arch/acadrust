@@ -137,6 +137,7 @@ mod tests {
             version_string: version_string.to_owned(),
             version,
             acad_maintenance_version: 0,
+            maintenance_word: None,
             preview_address: 0,
             dwg_version: 0,
             app_release_version: 0,

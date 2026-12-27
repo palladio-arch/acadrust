@@ -1061,6 +1061,9 @@ pub struct DwgFileHeaderInfo {
     pub version: DwgVersion,
     /// ACAD maintenance version
     pub acad_maintenance_version: u8,
+    /// The long word at 0x3C, which states the file's maintenance version once
+    /// more. `None` in the formats before AC1018, whose head has no such word.
+    pub maintenance_word: Option<u32>,
     /// Preview image address
     pub preview_address: i32,
     /// DWG internal version byte
@@ -2402,6 +2405,7 @@ impl<R: Read + Seek> DwgReader<R> {
         self.report_progress(20);
         let mut document = crate::document::CadDocument::with_version(dxf_version);
         document.maintenance_version = info.acad_maintenance_version;
+        document.dwg_source_maintenance_word = info.maintenance_word;
         document.dwg_source_version = Some(dxf_version);
         // Drop only the fresh document's optional defaults, before importing
         // any source registrations (which may be unused or own dictionaries).
@@ -3000,6 +3004,7 @@ impl<R: Read + Seek> DwgReader<R> {
             version_string,
             version,
             acad_maintenance_version: 0,
+            maintenance_word: None,
             preview_address: 0,
             dwg_version: 0,
             app_release_version: 0,
@@ -3103,9 +3108,15 @@ impl<R: Read + Seek> DwgReader<R> {
         self.stream.read_i32::<LittleEndian>()?;
         self.stream.read_i32::<LittleEndian>()?;
 
-        // Skip 80 bytes of padding/unknown data
-        let mut pad = [0u8; 80];
-        self.stream.read_exact(&mut pad)?;
+        // 0x30: skip 12 unknown bytes
+        self.stream.read_exact(&mut [0u8; 12])?;
+
+        // 0x3C: the file's maintenance version as a long word
+        info.maintenance_word = Some(self.stream.read_u32::<LittleEndian>()?);
+
+        // 0x40: skip the maintenance version of the program that saved last
+        // (4 bytes) and 60 bytes of padding/unknown data
+        self.stream.read_exact(&mut [0u8; 64])?;
 
         Ok(())
     }
@@ -6406,6 +6417,7 @@ mod section_recovery_tests {
             version_string: "AC1015".to_owned(),
             version: DwgVersion::AC15,
             acad_maintenance_version: 0,
+            maintenance_word: None,
             preview_address: 0,
             dwg_version: 0,
             app_release_version: 0,
@@ -6430,6 +6442,7 @@ mod section_recovery_tests {
             version_string: "AC1018".to_owned(),
             version: DwgVersion::AC18,
             acad_maintenance_version: 0,
+            maintenance_word: None,
             preview_address: 0,
             dwg_version: 0,
             app_release_version: 0,

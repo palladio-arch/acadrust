@@ -203,6 +203,7 @@ impl<'a> SemanticInventoryV1<'a> {
             reactors_by_handle,
             block_entity_handles: _,
             dwg_source_version,
+            dwg_source_maintenance_word: _,
             dwg_aux_header: _,
             dwg_source_aux_header: _,
             dwg_source_parts: _,

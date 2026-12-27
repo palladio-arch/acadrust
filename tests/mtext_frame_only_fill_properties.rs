@@ -1,10 +1,14 @@
 //! A frame-only MTEXT (background flags 0x10: the text frame, no fill) has two
-//! layouts in an R2018 DWG: AutoCAD's, with no fill properties after the flags,
-//! and one with the scale, colour and transparency (some BricsCAD records, which
-//! BricsCAD refuses to open without them).
+//! layouts in an R2018 DWG: a shorter one, with no fill properties after the
+//! flags, and a longer one with the scale, colour and transparency there.
 //!
-//! A new frame-only MTEXT is written in AutoCAD's layout (the #142 case: AutoCAD
-//! rejects the other); one read in the other layout is written back in it.
+//! In a drawing written in the format it was read from, an MTEXT that was read
+//! as frame-only keeps the layout it was read in, and any other goes by the
+//! maintenance version the file states at 0x3C: the longer layout from 2 on. In
+//! a document made from nothing, as here, or written in another format than it
+//! was read from, the library gives the file that number, zero, and every
+//! frame-only MTEXT is written in the shorter layout (#142), also one that
+//! brings fill properties.
 
 use acadrust::entities::{EntityType, MText};
 use acadrust::types::{Color, DxfVersion, Vector3};
@@ -43,16 +47,17 @@ fn a_new_frame_only_mtext_has_no_fill_properties() {
 }
 
 #[test]
-fn a_frame_only_mtext_read_with_fill_properties_keeps_them() {
+fn a_new_document_writes_a_frame_only_mtext_without_its_fill_properties() {
     let first = after_dwg_save(frame_only(true));
     assert_eq!(first.background_fill_flags, 0x10);
-    assert!(first.frame_fill_properties, "the reader took the payload layout");
-    assert_eq!(first.background_scale, 2.0);
-    assert_eq!(first.background_color, Color::Index(4));
-    // and again: it stays in that layout
+    assert!(!first.frame_fill_properties, "the shorter layout");
+    assert_eq!(first.background_scale, 1.5, "the default comes back");
+    assert_eq!(first.background_color, Color::ByLayer);
+    // and again, for a text read from that file and put into another new document
     let second = after_dwg_save(first);
-    assert!(second.frame_fill_properties);
-    assert_eq!(second.background_scale, 2.0);
+    assert_eq!(second.background_fill_flags, 0x10);
+    assert!(!second.frame_fill_properties);
+    assert_eq!(second.background_scale, 1.5);
 }
 
 #[test]

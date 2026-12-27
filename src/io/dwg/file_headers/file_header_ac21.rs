@@ -35,6 +35,7 @@ use crate::io::dwg::crc::{
     dwg_ac21_page_checksum,
 };
 use crate::io::dwg::dwg21_metadata::{Dwg21CompressedMetadata, METADATA_SIZE};
+use crate::io::dwg::dwg_stream_writers::aux_header_writer::dwg_maintenance_version;
 use crate::io::dwg::reed_solomon::{
     reed_solomon_encode, RS_DATA_K, RS_DATA_PRIM_POLY, RS_N, RS_SYSTEM_K, RS_SYSTEM_PRIM_POLY,
 };
@@ -447,8 +448,10 @@ fn rs_encode_data_page_interleaved(data: &[u8], _encoding: u64) -> Vec<u8> {
 pub struct DwgFileHeaderWriterAC21 {
     /// DXF version being written.
     version: DxfVersion,
-    /// Maintenance release used by this file and its auxiliary header.
+    /// Maintenance release used by this file, at 0x0B, and its auxiliary header.
     pub(crate) maintenance_version: u8,
+    /// The file's maintenance release as a long word of its own, at 0x3C.
+    pub(crate) maintenance_word: u32,
     /// Declared DWG code page, independent of the UTF-16 string encoding.
     pub(crate) code_page: u16,
     /// Section info records, keyed by section name.
@@ -479,10 +482,8 @@ impl DwgFileHeaderWriterAC21 {
 
         Ok(Self {
             version,
-            maintenance_version:
-                crate::io::dwg::dwg_stream_writers::aux_header_writer::dwg_maintenance_version(
-                    version,
-                ) as u8,
+            maintenance_version: dwg_maintenance_version(version) as u8,
+            maintenance_word: 0,
             code_page: crate::io::dxf::code_page::dwg_code_page_index("ANSI_1252"),
             sections: Vec::new(),
             page_records: Vec::new(),
@@ -1290,8 +1291,9 @@ impl DwgFileHeaderWriterAC21 {
             // 0x11: DWG version byte (writer application version)
             cursor.write_all(&[0x1Bu8])?;
 
-            // 0x12: Maintenance release version (app)
-            cursor.write_all(&[self.maintenance_version])?;
+            // 0x12: Maintenance release of the program that saved last: this
+            // library's own, whatever the file states at 0x0B
+            cursor.write_all(&[dwg_maintenance_version(self.version) as u8])?;
 
             // 0x13: Codepage (2 bytes)
             cursor.write_u16::<LittleEndian>(self.code_page)?;
@@ -1320,7 +1322,13 @@ impl DwgFileHeaderWriterAC21 {
             let app_info_addr = self.find_section_page_offset(names::APP_INFO);
             cursor.write_u32::<LittleEndian>(app_info_addr)?;
 
-            // 0x30..0x80: remaining zeros (already zeroed)
+            // 0x3C: Maintenance release version (4 bytes)
+            cursor.seek(SeekFrom::Start(0x3C))?;
+            cursor.write_u32::<LittleEndian>(self.maintenance_word)?;
+
+            // 0x30..0x3C and 0x40..0x80: zeros (already zeroed). The long word
+            // at 0x40 is the maintenance release of the program that saved
+            // last, zero for this library.
         }
 
         output.write_all(&buf)?;

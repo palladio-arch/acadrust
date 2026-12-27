@@ -9,7 +9,7 @@ fn check_release(source: Option<DxfVersion>, release: u8, expected: u8) {
     let decoded = DwgReader::from_stream(Cursor::new(&bytes)).read().unwrap();
     assert_eq!(decoded.maintenance_version, expected);
     assert_eq!(bytes[0x0b], expected);
-    assert_eq!(bytes[0x12], expected);
+    assert_eq!(bytes[0x12], 25);
 }
 
 #[test]

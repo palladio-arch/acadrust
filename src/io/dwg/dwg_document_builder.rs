@@ -16,6 +16,7 @@
 use crate::document::CadDocument;
 use crate::entities::*;
 use crate::entities::attribute_entity::multiline_attribute_placement;
+use crate::entities::mtext::ReadFrameForm;
 use crate::io::dwg::dwg_stream_readers::merged_reader::DwgMergedReader;
 use crate::io::dwg::dwg_stream_readers::object_reader::common::*;
 use crate::io::dwg::dwg_stream_readers::object_reader::entities;
@@ -4940,7 +4941,13 @@ impl DwgDocumentBuilder {
                         self.obj_reader.version(),
                         self.obj_reader.dxf_version(),
                     );
-                    let e = mtext_from_data(data, entity_common, &maps);
+                    let fill_properties = data.frame_fill_properties;
+                    let mut e = mtext_from_data(data, entity_common, &maps);
+                    if self.obj_reader.version().r2018_plus(self.obj_reader.dxf_version())
+                        && e.has_frame_alone()
+                    {
+                        e.dwg_frame_form = ReadFrameForm::of_record(fill_properties);
+                    }
                     document.push_entity(EntityType::MText(Box::new(e)));
                 }
                 OBJ_LEADER => {

@@ -109,6 +109,7 @@ pub(super) fn census(d: &CadDocument) -> Result<u64> {
         reactors_by_handle: _,
         block_entity_handles: _,
         dwg_source_version: _,
+        dwg_source_maintenance_word: _,
         dwg_aux_header: _,
         // Holds no object reference by its layout; its other bytes are not
         // searched (docs/handle-reservation-fields.md).

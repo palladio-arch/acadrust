@@ -1518,6 +1518,14 @@ pub(crate) struct DwgSourceParts {
     pub free_space: Option<DwgSourcePart<((i32, i32), u64)>>,
 }
 
+/// An entity that is added to a document is a new one there, also where it is
+/// a copy of one that was read or was read itself and taken out.
+fn forget_read_form(entity: &mut EntityType) {
+    if let EntityType::MText(text) = entity {
+        text.dwg_frame_form = Default::default();
+    }
+}
+
 /// A CAD document containing all drawing data
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1529,7 +1537,8 @@ pub struct CadDocument {
     ///
     /// Used to determine encoding variations within a major DWG version.
     /// For AC1024 (R2010), maintenance > 3 triggers an extra 4-byte RL field
-    /// in the Classes and Header sections.  Preserved during roundtrip.
+    /// in the Classes and Header sections.  A DWG written in the format it was
+    /// read from keeps it, but for a value of 3 or less in AC1024 and AC1027.
     pub maintenance_version: u8,
 
     /// Header variables containing drawing settings
@@ -1694,6 +1703,13 @@ pub struct CadDocument {
     /// corruption; the writer drops them on an incompatible cross-version save.
     /// `None` when not loaded from DWG (new/DXF).
     pub dwg_source_version: Option<DxfVersion>,
+
+    /// The long word at 0x3C of the head of the DWG file read, from AC1018 on:
+    /// the file's maintenance version once more, as a value of its own. A zero
+    /// that was read is `Some(0)`. A drawing written in the format it was read
+    /// from keeps it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) dwg_source_maintenance_word: Option<u32>,
 
     /// DWG save counts and educational mark, retained across DWG versions.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -1992,6 +2008,7 @@ impl CadDocument {
             reactors_by_handle: SeededMap::default(),
             block_entity_handles: SeededMap::default(),
             dwg_source_version: None,
+            dwg_source_maintenance_word: None,
             dwg_aux_header: DwgAuxHeaderValues::default(),
             dwg_source_aux_header: None,
             dwg_source_parts: None,
@@ -4006,6 +4023,7 @@ impl CadDocument {
 
     /// [`add_entity`](Self::add_entity), without the `Result` it never fails with.
     pub(crate) fn push_entity(&mut self, mut entity: EntityType) -> Handle {
+        forget_read_form(&mut entity);
         entity.common_mut().raw_record = None; // (re)placed in the document: owner/handle may differ from the source bytes
                                                // Allocate a handle if the entity doesn't have one
         let handle = if entity.common().handle.is_null() {
@@ -4179,6 +4197,12 @@ impl CadDocument {
 
     /// Replace an existing entity with a shared image, preserving its storage
     /// slot and block-record membership.
+    ///
+    /// The image is meant to be one of the same entity of the same drawing, as
+    /// an undo puts back, and nothing is taken away from it: an MTEXT keeps the
+    /// form it was read in (`MText::dwg_frame_form`). Add an entity that comes
+    /// from another drawing with [`add_entity`](Self::add_entity) or another of
+    /// the ways of adding one, or set that field of a text to its default first.
     pub fn replace_entity_arc(
         &mut self,
         handle: Handle,
@@ -4200,6 +4224,12 @@ impl CadDocument {
     /// would require an O(all block members) cleanup pass. This method restores
     /// only the flat entity storage/index and therefore keeps the exact existing
     /// owner membership.
+    ///
+    /// The image is meant to be one of the same entity of the same drawing, as
+    /// an undo puts back, and nothing is taken away from it: an MTEXT keeps the
+    /// form it was read in (`MText::dwg_frame_form`). Add an entity that comes
+    /// from another drawing with [`add_entity`](Self::add_entity) or another of
+    /// the ways of adding one, or set that field of a text to its default first.
     pub fn restore_entity_arc(&mut self, entity: Arc<EntityType>) -> Option<Handle> {
         let handle = entity.common().handle;
         if handle.is_null() || self.entity_index.contains_key(&handle) {
@@ -4393,6 +4423,7 @@ impl CadDocument {
     /// [`add_paper_space_entity`](Self::add_paper_space_entity), and
     /// [`add_entity_to_layout`](Self::add_entity_to_layout).
     fn add_entity_to_block(&mut self, mut entity: EntityType, block_name: &str) -> Result<Handle> {
+        forget_read_form(&mut entity);
         entity.common_mut().raw_record = None;
         // Allocate a handle if the entity doesn't have one
         let handle = if entity.common().handle.is_null() {

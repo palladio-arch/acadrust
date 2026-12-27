@@ -1655,3 +1655,103 @@ fn read_frames_with_background_flags_changed_and_restored_keep_their_form() {
     }
     sweep.finish("frame flags changed and restored sweep");
 }
+
+use acadrust::document::HeaderVariables;
+use acadrust::io::dwg::dwg_stream_readers::header_reader::read_header;
+
+/// AC1032 widens each of the three maintenance numbers of AcDb:AuxHeader by
+/// two bytes; otherwise the section has one layout from AC1018 on.
+fn second_header(bytes: &[u8], version: DxfVersion) -> Vec<u8> {
+    check_version(bytes, version);
+    let mut reader = DwgReader::from_stream(Cursor::new(bytes));
+    let info = reader.read_file_header().unwrap();
+    reader.get_section_buffer("AcDb:AuxHeader", &info).unwrap()
+}
+
+fn second_header_releases(section: &[u8], version: DxfVersion) -> [u32; 3] {
+    let extra = if version == AC1032 { 2 } else { 0 };
+    [5, 25 + extra, 29 + 2 * extra].map(|at| {
+        let mut number = [0; 4];
+        number[..2 + extra].copy_from_slice(&section[at..at + 2 + extra]);
+        u32::from_le_bytes(number)
+    })
+}
+
+fn main_header(bytes: &[u8], version: DxfVersion) -> HeaderVariables {
+    let mut reader = DwgReader::from_stream(Cursor::new(bytes));
+    let info = reader.read_file_header().unwrap();
+    let section = reader.get_section_buffer("AcDb:Header", &info).unwrap();
+    read_header(&section, version, info.acad_maintenance_version).unwrap()
+}
+
+#[test]
+fn control_carried_second_header_does_not_follow_the_maintenance_byte() {
+    for (drawing, version, input) in [
+        (INLINE_GROUP, AC1024, head(4, 82, 0x0003_1234, 0x0345_6789)),
+        (DIMASSOC, AC1027, head(4, 84, 0x0004_1234, 0x0456_789a)),
+    ] {
+        let source = patched_head(drawing, input);
+        let written = rewrite(&source, version);
+        let mut expected = second_header(&source, version);
+        assert_eq!(expected.len(), 123, "{version:?} source: second header length");
+        assert!(
+            !second_header_releases(&expected, version).contains(&u32::from(input.at_0b)),
+            "{version:?} source: the second header must say another release than the first bytes"
+        );
+        // The section repeats two dates and the next free handle of
+        // AcDb:Header. Only the handle may change in an unedited rewrite.
+        let (before, after) = (main_header(&source, version), main_header(&written, version));
+        assert_eq!(
+            (before.universal_create_date_julian, before.universal_update_date_julian),
+            (after.universal_create_date_julian, after.universal_update_date_julian),
+            "{version:?}: dates in AcDb:Header"
+        );
+        if after.handle_seed != before.handle_seed {
+            let seed = i32::try_from(after.handle_seed).unwrap();
+            expected[79..83].copy_from_slice(&seed.to_le_bytes());
+        }
+        println!(
+            "{version:?}: {} at 0x0B in the source, {} written; second header {:?}",
+            input.at_0b,
+            stored_head(&written).at_0b,
+            second_header_releases(&expected, version),
+        );
+        assert_eq!(second_header(&written, version), expected, "{version:?}: second header");
+    }
+}
+
+#[test]
+fn control_new_second_header_repeats_the_written_maintenance_byte() {
+    let mut sweep = Sweep::default();
+    for version in FORMATS {
+        for release in BYTE_CASES {
+            // This source never had a second header, so the writer makes one.
+            let written = write(&declared_source(version, release));
+            let byte = u32::from(stored_head(&written).at_0b);
+            sweep.check(
+                format_args!("{version:?} declared release {release}, {byte} at 0x0B; second header"),
+                second_header_releases(&second_header(&written, version), version),
+                [byte; 3],
+            );
+        }
+    }
+    sweep.finish("second headers made anew");
+}
+
+#[test]
+fn subentities_ac1032_keeps_original_release_in_a_new_second_header() {
+    let source = include_bytes!("fixtures/subentity-data/subentities-AC1032.dwg");
+    let input = stored_head(source);
+    assert_eq!((input.at_0b, input.at_12), (228, 228));
+    let original = second_header(source, AC1032);
+    // The section is longer than its layout of 129 bytes, so it is not
+    // written back as read: the writer makes a new one.
+    assert_eq!(original.len(), 135);
+    assert_eq!(second_header_releases(&original, AC1032), [228; 3]);
+
+    let written = rewrite(source, AC1032);
+    assert_head(&written, head(228, 0, input.at_3c, 0));
+    let section = second_header(&written, AC1032);
+    assert_eq!(section.len(), 129);
+    assert_eq!(second_header_releases(&section, AC1032), [228; 3]);
+}

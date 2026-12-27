@@ -214,8 +214,7 @@ impl<'a> DwgObjectWriter<'a> {
                     | EntityType::PolygonMesh(_)
             ) || matches!(entity, EntityType::Insert(i)
                 if i.seqend_handle.is_some() || Self::insert_has_dwg_sequence(i));
-            // Native frame-only records may contain the optional fill payload.
-            // Normalize them to the R2018 layout when rewriting the drawing.
+            // A frame-only record has two forms, and `write_mtext` decides which.
             let frame_only_mtext = self.version.r2018_plus(self.dxf_version)
                 && matches!(entity, EntityType::MText(text) if text.background_fill_flags & 0x11 == 0x10);
             let stale_paper_owner = entity.common().entity_mode == Some(1)
@@ -1026,6 +1025,18 @@ impl<'a> DwgObjectWriter<'a> {
 
     // â”€â”€ MText â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
+    /// Whether an R2018 record of a text with a frame and no fill holds the
+    /// fill properties.
+    ///
+    /// Where the document brings the file's maintenance version, a text read
+    /// as such a text keeps the form it was read in, whatever that number is.
+    /// Any other goes by the number: from 2 on the properties are stored.
+    /// Where this library gives the file its number, zero, they never are.
+    fn frame_takes_fill_properties(&self, e: &MText) -> bool {
+        self.source_maintenance_word
+            .is_some_and(|word| e.dwg_frame_form.fill_properties().unwrap_or(word >= 2))
+    }
+
     fn write_mtext(&mut self, e: &MText) {
         // R2007 to R2013 have no column fields in the MTEXT record; AutoCAD
         // keeps the columns in ACAD extended data (as in DXF). A drawing read
@@ -1107,18 +1118,13 @@ impl<'a> DwgObjectWriter<'a> {
             // Background flags BL 90 (0 = no background)
             self.writer.write_bit_long(e.background_fill_flags);
 
-            // A frame alone (0x10) has two layouts in R2018 DWGs. AutoCAD's has no
-            // fill properties after the flags (including them shifts the
-            // annotative and column fields, and AutoCAD rejects the entity); some
-            // BricsCAD records carry scale, color and transparency there and
-            // BricsCAD refuses the drawing without them. The reader notes which one
-            // it took in `frame_fill_properties`; a frame read in the payload layout
-            // is written in it, a new one gets AutoCAD's. Fill (0x01) and window
-            // color (0x02) always carry the properties.
+            // Fill (0x01) and window color (0x02) always carry the fill
+            // properties in R2018 DWGs; a frame alone (0x10) has a form with
+            // them and one without.
             // Pre-R2018 layouts carry fill properties only on bit 0x01.
             let fill_present = if self.version.r2018_plus(self.dxf_version) {
                 (e.background_fill_flags & 0x03) != 0
-                    || (e.background_fill_flags & 0x10 != 0 && e.frame_fill_properties)
+                    || (e.has_frame_alone() && self.frame_takes_fill_properties(e))
             } else {
                 (e.background_fill_flags & 0x01) != 0
             };

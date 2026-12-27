@@ -207,6 +207,40 @@ impl Default for MTextColumnData {
     }
 }
 
+/// In which of its two forms an R2018 DWG stored an MTEXT with a frame and no
+/// fill, for a text read as one: with the fill properties after the flags, or
+/// without.
+///
+/// Set by the DWG reader alone. It stays with the text, and with its shared
+/// images and copies, whatever is changed in them; adding an entity to a
+/// document takes it away, so a copy that is added, or a text that is taken
+/// out and added again, is a new text. It says how a text was stored and not
+/// what the text is, so it has no part in comparing two texts.
+#[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ReadFrameForm {
+    fill_properties: Option<bool>,
+}
+
+impl ReadFrameForm {
+    /// The form of a record read with or without the fill properties.
+    pub(crate) fn of_record(fill_properties: bool) -> Self {
+        Self { fill_properties: Some(fill_properties) }
+    }
+
+    /// Whether the record had the fill properties; `None` for a text that was
+    /// not read as a frame without a fill.
+    pub(crate) fn fill_properties(self) -> Option<bool> {
+        self.fill_properties
+    }
+}
+
+impl PartialEq for ReadFrameForm {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 /// A multi-line text entity
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -252,10 +286,19 @@ pub struct MText {
     /// Background fill transparency (BL 441).
     pub background_transparency: i32,
     /// Set when this MTEXT was read from an R2018 DWG whose frame-only record (background
-    /// flags 0x10) carries the fill properties (scale, color, transparency). Such a record
-    /// is written back in the same layout; a new frame-only MTEXT keeps the AutoCAD layout,
-    /// which has no fill properties for a frame alone. Not a DXF property.
+    /// flags 0x10) carries the fill properties (scale, color, transparency). It says so to
+    /// the caller; the DWG writer does not ask it. Not a DXF property.
     pub frame_fill_properties: bool,
+    /// The form a frame-only record of an R2018 DWG had when this MTEXT was read from it.
+    /// A drawing written in the format it was read from keeps that form.
+    ///
+    /// A text put in the place of another, or restored, keeps the form it was read in,
+    /// also when it comes from another drawing. To have it written by the maintenance
+    /// version the file states, as a new text is, set this field to its default, or add
+    /// the text with `CadDocument::add_entity` or another of the ways of adding an
+    /// entity, which take the form away.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub dwg_frame_form: ReadFrameForm,
     /// Whether this MTEXT is annotative (R2018+). When `false`, the DWG stores
     /// a block of redundant fields followed by column data.
     pub is_annotative: bool,
@@ -294,6 +337,7 @@ impl MText {
             background_color: Color::ByLayer,
             background_transparency: 0,
             frame_fill_properties: false,
+            dwg_frame_form: ReadFrameForm::default(),
             // Non-annotative by default. Real annotativeness is carried by the
             // annotation context / text style (and, from R2018 DWG on, an inline
             // entity bit the reader sets explicitly) — not by every fresh MTEXT.
@@ -313,6 +357,12 @@ impl MText {
             insertion_point: position,
             ..Self::new()
         }
+    }
+
+    /// Whether the text has a frame and neither a fill nor the drawing window's
+    /// colour. Only such a text has two forms in an R2018 DWG.
+    pub(crate) fn has_frame_alone(&self) -> bool {
+        self.background_fill_flags & 0x13 == 0x10
     }
 
     /// Set the text height
