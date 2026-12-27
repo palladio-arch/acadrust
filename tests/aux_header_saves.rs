@@ -503,7 +503,7 @@ fn unavailable_aux_header_defaults_when_the_locator_is_unreadable() {
         change_aux_locator(|record| record[1..5].copy_from_slice(&outside_file.to_le_bytes()));
     let mut reader = DwgReader::from_stream(Cursor::new(&source));
     let info = reader.read_file_header().expect("read DWG file header");
-    assert!(reader.get_section_buffer(AUX_HEADER, &info).is_err());
+    reader.get_section_buffer(AUX_HEADER, &info).unwrap_err();
     assert_unavailable_aux_writes_defaults(&source);
 }
 

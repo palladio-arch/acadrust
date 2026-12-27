@@ -395,7 +395,7 @@ mod aux_header_supply_sweep {
                         Storage::Ac18Stored | Storage::Ac21Stored => 1,
                         Storage::Ac18Packed => 2,
                         Storage::Ac21Packed => 4,
-                        Storage::Linear => unreachable!(),
+                        Storage::Linear => panic!("linear storage takes the branch above"),
                     },
                     page_count: 1,
                     pages: vec![page.clone()],
@@ -410,7 +410,7 @@ mod aux_header_supply_sweep {
                 match field {
                     Word::Start => locator.0 = i64::from(value as i32),
                     Word::Stored => locator.1 = i64::from(value as i32),
-                    _ => unreachable!(),
+                    _ => panic!("the tests change only the start and stored size of a linear section, not {field:?}"),
                 }
                 return;
             }
@@ -565,7 +565,7 @@ mod aux_header_supply_sweep {
                     }
                     Storage::Ac21Stored => limit >= required as usize,
                     Storage::Ac21Packed => limit >= trial.page.compressed_size as usize,
-                    Storage::Linear => unreachable!(),
+                    Storage::Linear => panic!("`damage_records` leaves {word:?} out for linear storage"),
                 };
                 has_prefix(enough)
             }

@@ -346,7 +346,7 @@ fn read_manifest_source(version: DxfVersion) -> CadDocument {
         AC1024 => source_with_ac1024_manifest().0,
         AC1027 => BLOCK_2013.read().0,
         AC1032 => BLOCK_2018.read().0,
-        _ => unreachable!("no manifest source for {version}"),
+        _ => panic!("the tests ask for the five versions above only: no manifest source for {version}"),
     }
 }
 

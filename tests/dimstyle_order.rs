@@ -50,6 +50,7 @@ fn file_objects(bytes: &[u8]) -> (DxfVersion, i64, DwgObjectReader) {
     let version = DxfVersion::from_version_string(&header.version_string);
     let mut handles =
         read_handles(&reader.get_section_buffer("AcDb:Handles", &header).unwrap()).unwrap();
+    #[expect(clippy::iter_over_hash_type, reason = "each value is changed on its own")]
     for offset in handles.values_mut() {
         *offset -= header.objects_base_offset;
     }

@@ -2746,6 +2746,7 @@ impl DwgDocumentBuilder {
                     .saturating_add(chunk.output.entities.len())
                     .saturating_add(chunk.output.objects.len());
                 consumed_records = consumed_records.saturating_add(chunk.consumed);
+                #[expect(clippy::iter_over_hash_type, reason = "each object's data goes under its own handle")]
                 for (handle, blocks) in chunk.output.eed_by_handle.drain() {
                     document.set_read_object_eed(handle, blocks);
                 }
