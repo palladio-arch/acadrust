@@ -27,11 +27,15 @@ use crate::io::dwg::dwg_stream_readers::object_reader::tables;
 ///
 /// These records use `<base layer> @ <decimal viewport handle>` names but
 /// resolve as the base layer in ACAD's public layer table.
-fn viewport_override_base_layer(name: &str) -> Option<&str> {
+pub(crate) fn viewport_override_base_layer(name: &str) -> Option<&str> {
     let (base, viewport) = name.rsplit_once(" @ ")?;
     (!base.is_empty() && !viewport.is_empty() && viewport.bytes().all(|byte| byte.is_ascii_digit()))
         .then_some(base)
 }
+
+/// A layer whose record has extended data under this application is no such
+/// override, whatever its name.
+pub(crate) const DECOMPOSITION_APP: &str = "AcadAnnotativeDecomposition";
 use crate::io::dwg::dwg_stream_readers::object_reader::{DwgObjectReader, EntityCommonData};
 
 /// Report relationships the file itself leaves inconsistent, which the reader
@@ -1142,7 +1146,11 @@ fn accept_loaded_entity(
     visit: &mut dyn FnMut(&CadDocument, EntityType) -> Option<EntityType>,
     entity: EntityType,
 ) {
+    let handed = entity.is_kept_as_stored_bytes().then(|| entity.clone());
     if let Some(entity) = visit(document, entity) {
+        if let Some(handed) = handed {
+            document.keep_visited(&handed, &entity);
+        }
         document.add_loaded_entity(entity);
     }
 }
@@ -2160,7 +2168,7 @@ impl DwgDocumentBuilder {
         // that reference them stay on them (#677).
         let decomposition_app_handle = parsed_entries.iter().find_map(|entry| match entry {
             ParsedEntry::AppId(handle, data)
-                if data.name.eq_ignore_ascii_case("AcadAnnotativeDecomposition") =>
+                if data.name.eq_ignore_ascii_case(DECOMPOSITION_APP) =>
             {
                 Some(*handle)
             }
@@ -4695,6 +4703,7 @@ impl DwgDocumentBuilder {
             .filter(|(handle, _)| document.raw_records.contains_key(&handle.value()))
             .map(|(handle, object)| (*handle, object.clone()))
             .collect();
+        document.keep_as_read();
         if perf {
             diagnostic!(
                 "[perf] dwg-build repair={:.1}ms",

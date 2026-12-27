@@ -56,28 +56,49 @@ impl DwgWriter {
     /// - The version is `Unknown`
     /// - An I/O error occurs
     /// - The document contains invalid data
+    /// - The file would not hold a change made to the extended data of an
+    ///   object, or to an entity kept as stored bytes (see
+    ///   [`CadDocument::set_object_xdata_record`] and
+    ///   [`EntityType::is_kept_as_stored_bytes`](crate::entities::EntityType::is_kept_as_stored_bytes)).
+    ///   The error names the handle, and a file at the path stays as it was
     pub fn write_to_file<P: AsRef<Path>>(path: P, document: &CadDocument) -> Result<()> {
-        validate_unknown_records(document)?;
-        let file = File::create(path)?;
-        let writer = BufWriter::new(file);
-        Self::write_to_writer(writer, document)
+        Self::write_checked(document, || Ok(BufWriter::new(File::create(path)?)))
     }
 
     /// Write a DWG file to any `Write + Seek` output.
-    pub fn write_to_writer<W: Write + Seek>(mut output: W, document: &CadDocument) -> Result<()> {
+    ///
+    /// # Errors
+    /// As [`Self::write_to_file`]; a change the file would not hold is refused
+    /// before the first byte.
+    pub fn write_to_writer<W: Write + Seek>(output: W, document: &CadDocument) -> Result<()> {
+        Self::write_checked(document, || Ok(output))
+    }
+
+    /// Write to what `open` gives, which is asked for once the document is
+    /// prepared and nothing of it is refused.
+    fn write_checked<W: Write + Seek>(
+        document: &CadDocument,
+        open: impl FnOnce() -> Result<W>,
+    ) -> Result<()> {
         validate_unknown_records(document)?;
+        let depends_on_marks = records::validate_stored_entities(document)?;
         if document.version == DxfVersion::AC1009 {
+            records::validate_r12_xdata(document)?;
             let bytes = crate::io::dwg::r12::write_document(document)?;
-            output.write_all(&bytes)?;
+            open()?.write_all(&bytes)?;
             return Ok(());
         }
         let perf = std::env::var_os("PERF").is_some();
         let started = web_time::Instant::now();
         let prepared = prepared_for_save(document)?;
+        if depends_on_marks {
+            records::validate_stored_entities_with(document, &prepared)?;
+        }
+        validate_xdata_sizes(&prepared)?;
+        records::validate_object_xdata(document, &prepared)?;
         let document = prepared.as_ref();
         let version = document.version;
-
-        validate_xdata_sizes(document)?;
+        let mut output = open()?;
         let result = if uses_ac21_format(version) {
             write_ac21(&mut output, document, version)
         } else if uses_paged_format(version) {
@@ -102,19 +123,32 @@ impl DwgWriter {
     /// Pages are still RS-encoded but LZ77 is bypassed, storing raw data.
     /// Useful for isolating whether a read error is caused by compression
     /// or by the object data itself.
+    ///
+    /// # Errors
+    /// As [`Self::write_to_file`].
     pub fn write_to_file_no_lz77<P: AsRef<Path>>(path: P, document: &CadDocument) -> Result<()> {
-        validate_unknown_records(document)?;
-        let file = File::create(path)?;
-        let writer = BufWriter::new(file);
-        Self::write_to_writer_no_lz77(writer, document)
+        Self::write_checked_no_lz77(document, || Ok(BufWriter::new(File::create(path)?)))
     }
 
     /// Write an AC21 DWG without LZ77 to any `Write + Seek` output.
+    ///
+    /// # Errors
+    /// As [`Self::write_to_writer`].
     pub fn write_to_writer_no_lz77<W: Write + Seek>(
-        mut output: W,
+        output: W,
         document: &CadDocument,
     ) -> Result<()> {
+        Self::write_checked_no_lz77(document, || Ok(output))
+    }
+
+    /// [`Self::write_checked`] for the writers without LZ77, which do not
+    /// make the preparations for the older formats.
+    fn write_checked_no_lz77<W: Write + Seek>(
+        document: &CadDocument,
+        open: impl FnOnce() -> Result<W>,
+    ) -> Result<()> {
         validate_unknown_records(document)?;
+        let depends_on_marks = records::validate_stored_entities(document)?;
         validate_version(document.version)?;
         let held = HeldRecords::of(document);
         let mut prepared = crate::io::loft_parameters::prepared(document);
@@ -138,7 +172,12 @@ impl DwgWriter {
         let in_dictionary = prepared.version < DxfVersion::AC1024;
         held.prepare_table_style_templates(&mut prepared, in_dictionary);
         prepare_book_colors(&mut prepared)?;
-        write_ac21_impl(&mut output, prepared.as_ref(), document.version, true)
+        if depends_on_marks {
+            records::validate_stored_entities_with(document, &prepared)?;
+        }
+        validate_xdata_sizes(&prepared)?;
+        records::validate_object_xdata(document, &prepared)?;
+        write_ac21_impl(&mut open()?, prepared.as_ref(), document.version, true)
     }
 
     /// Write a DWG file to a byte vector (useful for testing).
@@ -554,30 +593,7 @@ fn paper_area(layout: &crate::objects::Layout) -> ((f64, f64), (f64, f64)) {
 /// record on one entity holds at most 32,767 bytes. Refuse the save rather
 /// than drop a larger record from the file (#842).
 fn validate_xdata_sizes(document: &CadDocument) -> Result<()> {
-    let wide = document.version >= DxfVersion::AC1021;
-    let code_page = crate::io::dxf::code_page::dwg_code_page_index(&document.header.code_page);
-    let encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(code_page);
-    let check = |handle: Handle, xdata: &crate::xdata::ExtendedData| -> Result<()> {
-        for record in xdata.records() {
-            let bytes = crate::io::dwg::eed_codec::encode_values_with_encoding(
-                wide,
-                &record.values,
-                encoding,
-                code_page,
-                |_| 0,
-            );
-            if bytes.len() > i16::MAX as usize {
-                return Err(DxfError::Encoding(format!(
-                    "XDATA of {} on {} encodes to {} bytes; a DWG XDATA block holds at most {}",
-                    record.application_name,
-                    handle,
-                    bytes.len(),
-                    i16::MAX
-                )));
-            }
-        }
-        Ok(())
-    };
+    let check = xdata_size_check(document);
     for entity in document.entities() {
         let common = entity.common();
         check(common.handle, &common.extended_data)?;
@@ -597,6 +613,36 @@ fn validate_xdata_sizes(document: &CadDocument) -> Result<()> {
         check(*handle, xdata)?;
     }
     Ok(())
+}
+
+/// The check of [`validate_xdata_sizes`] for the data under one handle.
+fn xdata_size_check(
+    document: &CadDocument,
+) -> impl Fn(Handle, &crate::xdata::ExtendedData) -> Result<()> {
+    let wide = document.version >= DxfVersion::AC1021;
+    let code_page = crate::io::dxf::code_page::dwg_code_page_index(&document.header.code_page);
+    let encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(code_page);
+    move |handle, xdata| {
+        for record in xdata.records() {
+            let bytes = crate::io::dwg::eed_codec::encode_values_with_encoding(
+                wide,
+                &record.values,
+                encoding,
+                code_page,
+                |_| 0,
+            );
+            if bytes.len() > i16::MAX as usize {
+                return Err(DxfError::Encoding(format!(
+                    "XDATA of {} on {} encodes to {} bytes; a DWG XDATA block holds at most {}",
+                    record.application_name,
+                    handle,
+                    bytes.len(),
+                    i16::MAX
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn validate_unknown_records(document: &CadDocument) -> Result<()> {

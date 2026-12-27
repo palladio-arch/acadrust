@@ -157,15 +157,19 @@ impl DwgObjectWriter<'_> {
         let type_code = self.toolset_type_code(&object.dxf_name, &object.cpp_class_name, body.type_code);
         // A record whose header and class number are still the ones its bytes
         // store, with no XDATA of the document's own, is written as stored.
+        // The reader keeps the blocks of a record that has any, so XDATA
+        // without blocks was set by a caller.
         let header = (
             object.handle.value(),
             object.owner.value(),
             object.reactors.iter().map(|reactor| reactor.value()).collect::<Vec<_>>(),
             object.xdictionary_handle.map(|handle| handle.value()),
         );
+        let xdata = self.document.object_xdata(object.handle);
         if type_code == body.type_code
             && header == body.header
             && !self.document.eed_by_handle.contains_key(&object.handle)
+            && xdata.is_none_or(|xdata| xdata.is_empty())
             && self.raw_passthrough_compatible(object.raw_dwg_version)
         {
             if let Some(raw) = object.raw_dwg_data.as_deref() {
@@ -176,7 +180,15 @@ impl DwgObjectWriter<'_> {
         let source_eed = if self.document.eed_by_handle.contains_key(&object.handle) {
             Vec::new()
         } else {
-            body.eed
+            // A record of the document stands for the stored block of its
+            // application.
+            let set = |app: u64| {
+                let name = self.document.app_ids.iter().find(|entry| entry.handle.value() == app);
+                name.is_some_and(|entry| {
+                    xdata.is_some_and(|xdata| xdata.get_record(&entry.name).is_some())
+                })
+            };
+            body.eed.into_iter().filter(|(app, _)| !set(*app)).collect()
         };
         self.write_complete_non_entity_data(
             type_code,

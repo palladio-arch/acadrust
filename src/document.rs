@@ -21,6 +21,9 @@ use crate::classes::DxfClassCollection;
 use crate::entities::{
     Dimension, EntityCommon, EntityType, SubentityData, Vertex2D, Vertex3DPolyline,
 };
+use crate::io::dwg::dwg_document_builder::{viewport_override_base_layer, DECOMPOSITION_APP};
+use crate::io::dwg::dwg_stream_writers::object_writer::are_same_items;
+use crate::io::dwg::dwg_stream_writers::DwgObjectWriter;
 use crate::objects::{
     AssociativeData, BlockEvaluationEdge, BlockEvaluationGraph, BlockEvaluationNode,
     DataObjectData, DynamicBlockData, DynamicBlockObject, MaterialColor, MaterialTexture,
@@ -1974,6 +1977,255 @@ impl HeldRecords {
     }
 }
 
+/// A call of [`CadDocument::set_object_xdata_record`].
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct XDataNote {
+    /// The application's name in upper case, as names are compared.
+    application: String,
+    /// Whether the handle named an object, a table or a table's record then.
+    had_owner: bool,
+}
+
+/// The records that were set through [`CadDocument::set_object_xdata_record`]
+/// and not removed through its counterpart, by the handle they were set under.
+/// The DWG writer refuses to save a drawing without one of them.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+pub(crate) struct XDataNotes(Arc<SeededMap<Handle, Vec<XDataNote>>>);
+
+impl XDataNotes {
+    #[cfg(feature = "serde")]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn set(&mut self, handle: Handle, app: &str, had_owner: bool) {
+        let application: String = app.chars().map(upper_case).collect();
+        let notes = Arc::make_mut(&mut self.0).entry(handle).or_default();
+        notes.retain(|note| note.application != application);
+        notes.push(XDataNote { application, had_owner });
+    }
+
+    fn remove(&mut self, handle: Handle, app: &str) {
+        if !self.0.contains_key(&handle) {
+            return;
+        }
+        let map = Arc::make_mut(&mut self.0);
+        if let Some(notes) = map.get_mut(&handle) {
+            notes.retain(|note| !note.application.chars().eq(app.chars().map(upper_case)));
+            if notes.is_empty() {
+                map.remove(&handle);
+            }
+        }
+    }
+
+    fn rename(&mut self, old: Handle, new: Handle) {
+        if self.0.contains_key(&old) {
+            let map = Arc::make_mut(&mut self.0);
+            if let Some(notes) = map.remove(&old) {
+                map.insert(new, notes);
+            }
+        }
+    }
+}
+
+/// An object's extended data, as values and as the bytes of the file.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ObjectXData {
+    values: crate::xdata::ExtendedData,
+    blocks: Vec<(u64, Vec<u8>)>,
+}
+
+/// Where the document holds an entity.
+#[derive(Debug, Clone, PartialEq)]
+struct EntityPlace {
+    /// The block records whose lists hold it.
+    blocks: Vec<Handle>,
+    extension_dictionary: Option<Handle>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct EntityAsRead {
+    entity: Arc<EntityType>,
+    place: EntityPlace,
+    /// The layer that the entity's layer name stood for.
+    layer: Option<Handle>,
+}
+
+/// What a DWG read left of the records that the DWG writer writes from their
+/// stored bytes, so that it can tell whether a caller changed one since.
+/// Written by the reader alone.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct AsRead {
+    /// Extended data of objects. An object that had none is not listed.
+    object_xdata: SeededMap<Handle, ObjectXData>,
+    /// The entities kept as stored bytes.
+    entities: Vec<EntityAsRead>,
+    /// What a reading's visitor changed on such an entity, by the stored
+    /// bytes of the entity it gave back.
+    visited: HashMap<Vec<u8>, VisitedEntity>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct VisitedEntity {
+    changes: String,
+    /// The format of the stored bytes, as the visitor was handed them.
+    version: Option<DxfVersion>,
+}
+
+fn same_xdata(a: &crate::xdata::ExtendedData, b: &crate::xdata::ExtendedData) -> bool {
+    a.raw_dwg_eed == b.raw_dwg_eed
+        && a.len() == b.len()
+        && a.records().iter().zip(b.records()).all(|(a, b)| {
+            a.application_name == b.application_name && are_same_items(&a.values, &b.values)
+        })
+}
+
+/// What of an entity kept as stored bytes differs, bit for bit, from what was
+/// read. `same_layer` says whether the layer's name does, for which the names
+/// alone are not enough. The cache of an ordinary entity's record is no part
+/// of it.
+fn stored_entity_changes(
+    read: &EntityType,
+    now: &EntityType,
+    same_layer: bool,
+) -> Vec<&'static str> {
+    let EntityCommon {
+        handle,
+        layer: _,
+        layer_handle,
+        color,
+        line_weight,
+        linetype,
+        linetype_handle,
+        linetype_scale,
+        transparency,
+        color_name,
+        invisible,
+        extended_data,
+        graphic_data,
+        reactors,
+        xdictionary_handle,
+        owner_handle,
+        color_book_handle,
+        full_visual_style_handle,
+        face_visual_style_handle,
+        edge_visual_style_handle,
+        material_flags,
+        material_handle,
+        shadow_flags,
+        plotstyle_flags,
+        plotstyle_handle,
+        entity_mode,
+        r12_metadata,
+        has_ds_data,
+        raw_record: _,
+    } = read.common();
+    let common = now.common();
+    let mut changes = Vec::new();
+    let mut hold = |same: bool, what: &'static str| {
+        if !same {
+            changes.push(what);
+        }
+    };
+    hold(*handle == common.handle, "handle");
+    hold(same_layer && *layer_handle == common.layer_handle, "layer");
+    hold(*color == common.color && *color_name == common.color_name, "color");
+    hold(*color_book_handle == common.color_book_handle, "color book handle");
+    hold(*linetype == common.linetype && *linetype_handle == common.linetype_handle, "linetype");
+    hold(linetype_scale.to_bits() == common.linetype_scale.to_bits(), "linetype scale");
+    hold(*line_weight == common.line_weight, "lineweight");
+    hold(*transparency == common.transparency, "transparency");
+    hold(*invisible == common.invisible, "visibility");
+    hold(same_xdata(extended_data, &common.extended_data), "extended data");
+    hold(*graphic_data == common.graphic_data, "stored graphics");
+    hold(*reactors == common.reactors, "list of reactors");
+    hold(*xdictionary_handle == common.xdictionary_handle, "extension dictionary");
+    hold(*owner_handle == common.owner_handle, "owner");
+    hold(*entity_mode == common.entity_mode, "entity mode");
+    hold(
+        *full_visual_style_handle == common.full_visual_style_handle
+            && *face_visual_style_handle == common.face_visual_style_handle
+            && *edge_visual_style_handle == common.edge_visual_style_handle,
+        "visual style",
+    );
+    hold(
+        *material_flags == common.material_flags && *material_handle == common.material_handle,
+        "material",
+    );
+    hold(*shadow_flags == common.shadow_flags, "shadow setting");
+    hold(
+        *plotstyle_flags == common.plotstyle_flags && *plotstyle_handle == common.plotstyle_handle,
+        "plot style",
+    );
+    hold(*r12_metadata == common.r12_metadata, "R12 data");
+    hold(*has_ds_data == common.has_ds_data, "data store mark");
+
+    use crate::entities::ExtendedEntityData as Data;
+    match (read, now) {
+        (EntityType::Unknown(read), EntityType::Unknown(now)) => {
+            let crate::entities::UnknownEntity {
+                common: _,
+                dxf_name,
+                dwg_type_code,
+                raw_dwg_data,
+                dwg_handle_bits,
+                raw_dxf_codes,
+                dwg_source_version,
+            } = read;
+            hold(
+                *dxf_name == now.dxf_name
+                    && *dwg_type_code == now.dwg_type_code
+                    && *raw_dxf_codes == now.raw_dxf_codes,
+                "kind",
+            );
+            hold(
+                *raw_dwg_data == now.raw_dwg_data
+                    && *dwg_handle_bits == now.dwg_handle_bits
+                    && *dwg_source_version == now.dwg_source_version,
+                "stored record",
+            );
+        }
+        (EntityType::Extended(read), EntityType::Extended(now)) => match (&read.data, &now.data) {
+            (Data::Format(read), Data::Format(now)) => hold(read == now, "stored record"),
+            (Data::LayoutPrintConfig(read), Data::LayoutPrintConfig(now)) => {
+                let crate::entities::LayoutPrintConfigData {
+                    class_version,
+                    flag,
+                    raw_dwg_data,
+                    raw_dwg_handle_bits,
+                    raw_dwg_version,
+                } = read;
+                hold(*class_version == now.class_version, "class version");
+                hold(*flag == now.flag, "flag");
+                hold(
+                    *raw_dwg_data == now.raw_dwg_data
+                        && *raw_dwg_handle_bits == now.raw_dwg_handle_bits
+                        && *raw_dwg_version == now.raw_dwg_version,
+                    "stored record",
+                );
+            }
+            _ => hold(false, "kind"),
+        },
+        _ => hold(false, "kind"),
+    }
+    changes
+}
+
+/// The changes of an entity that was read under the handle `read`, in words.
+fn describe_changes(changes: &[&str], read: Handle) -> String {
+    let words: Vec<String> = changes
+        .iter()
+        .map(|change| match *change {
+            "handle" => format!("its handle was changed (the original handle is {read})"),
+            what => format!("its {what} was changed"),
+        })
+        .collect();
+    words.join(", ")
+}
+
 /// A CAD document containing all drawing data
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -2133,6 +2385,17 @@ pub struct CadDocument {
     /// Structured XDATA for objects and symbol-table records, keyed by handle.
     /// Entity XDATA lives in `EntityCommon::extended_data`.
     pub object_xdata: HashMap<Handle, crate::xdata::ExtendedData>,
+
+    /// The records of `object_xdata` that were set through
+    /// [`set_object_xdata_record`](Self::set_object_xdata_record). A document
+    /// without one is serialized as if there were no such field.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "XDataNotes::is_empty"))]
+    pub(crate) xdata_notes: XDataNotes,
+
+    /// What the DWG writer holds a caller's changes against. It is not
+    /// serialized, as most stored records are not.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) as_read: Arc<AsRead>,
 
     /// Non-entity object xdictionary handles — populated during DWG read, consumed during DWG write.
     pub(crate) xdic_by_handle: SeededMap<Handle, Handle>,
@@ -2497,6 +2760,8 @@ impl CadDocument {
             eed_by_handle: SeededMap::default(),
             read_dwg_eed: HashSet::default(),
             object_xdata: HashMap::new(),
+            xdata_notes: XDataNotes::default(),
+            as_read: Arc::default(),
             xdic_by_handle: SeededMap::default(),
             reactors_by_handle: SeededMap::default(),
             block_entity_handles: SeededMap::default(),
@@ -5965,11 +6230,27 @@ impl CadDocument {
     /// Store `record` as object `handle`'s XDATA for its application. An
     /// earlier record and any verbatim DWG EED of that application go, so the
     /// new values are the ones written.
+    ///
+    /// The handle is not checked here. While the document keeps the record, a
+    /// DWG save that could not write it returns an error that names the handle
+    /// and the application, before anything is written: a record under a
+    /// handle that names no object and no table's record, as an entity's does
+    /// not (an entity's extended data is its own, in
+    /// [`EntityCommon::extended_data`]), one for an application the drawing
+    /// does not register, one that holds no value, one whose application would
+    /// have more data there than a block can hold, one with a text longer than
+    /// the 255 bytes a format before AC1021 can hold, or one where the read left
+    /// bytes of that application that cannot be decoded. An object or a table's
+    /// record that is taken out of the document afterwards takes its records
+    /// with it. A value the writer makes from the object itself, such as a
+    /// layer's transparency, is written as the object has it.
     pub fn set_object_xdata_record(
         &mut self,
         handle: Handle,
         record: crate::xdata::ExtendedDataRecord,
     ) {
+        let had_owner = self.names_object_or_table_record(handle);
+        self.xdata_notes.set(handle, &record.application_name, had_owner);
         self.drop_object_raw_eed(handle, &record.application_name);
         self.object_xdata
             .entry(handle)
@@ -5980,6 +6261,7 @@ impl CadDocument {
     /// Remove object `handle`'s XDATA for application `app`, verbatim DWG EED
     /// included. True when there was any.
     pub fn remove_object_xdata_record(&mut self, handle: Handle, app: &str) -> bool {
+        self.xdata_notes.remove(handle, app);
         let raw = self.drop_object_raw_eed(handle, app);
         let record = self
             .object_xdata
@@ -5994,6 +6276,276 @@ impl CadDocument {
             self.object_xdata.remove(&handle);
         }
         raw || record
+    }
+
+    /// Whether `handle` names an object, a table or a table's record: what the
+    /// DWG writer writes the data of `object_xdata` on.
+    fn names_object_or_table_record(&self, handle: Handle) -> bool {
+        fn names<T: TableEntry>(table: &Table<T>, handle: Handle) -> bool {
+            table.handle() == handle || table.iter().any(|entry| entry.handle() == handle)
+        }
+        !handle.is_null()
+            && (self.objects.contains_key(&handle)
+                || names(&self.layers, handle)
+                || names(&self.block_records, handle)
+                || names(&self.text_styles, handle)
+                || names(&self.dim_styles, handle)
+                || names(&self.line_types, handle)
+                || names(&self.app_ids, handle)
+                || names(&self.views, handle)
+                || names(&self.vports, handle)
+                || names(&self.ucss, handle)
+                || names(&self.vx_table, handle))
+    }
+
+    /// The records set through [`Self::set_object_xdata_record`] that the
+    /// document still keeps, each with its handle.
+    pub(crate) fn noted_xdata(
+        &self,
+    ) -> impl Iterator<Item = (Handle, &XDataNote, &crate::xdata::ExtendedDataRecord)> {
+        self.xdata_notes
+            .0
+            .iter()
+            .filter_map(|(handle, notes)| Some((*handle, notes, self.object_xdata.get(handle)?)))
+            .flat_map(|(handle, notes, data)| {
+                notes
+                    .iter()
+                    .filter_map(move |note| Some((handle, note, data.get_record(&note.application)?)))
+            })
+    }
+
+    /// Whether what a record was set on has been taken out of the document
+    /// since.
+    pub(crate) fn lost_xdata_owner(&self, handle: Handle, note: &XDataNote) -> bool {
+        note.had_owner && !self.names_object_or_table_record(handle)
+    }
+
+    /// Keep what the DWG writer holds a caller's changes against: the last
+    /// step of every way of reading a DWG. A repair does not renew it, since
+    /// what a repair changes the stored bytes do not hold either.
+    pub(crate) fn keep_as_read(&mut self) {
+        let object_xdata = self
+            .objects
+            .iter()
+            .filter(|(_, object)| match object {
+                ObjectType::DynamicBlock(_)
+                | ObjectType::Associative(_)
+                | ObjectType::ClassObject(_)
+                | ObjectType::RegisteredClass(_)
+                | ObjectType::Unknown { .. } => true,
+                ObjectType::XRecord(record) => !record.entries_complete,
+                _ => false,
+            })
+            .filter_map(|(handle, _)| {
+                let values = self.object_xdata.get(handle);
+                let blocks = self.eed_by_handle.get(handle);
+                (values.is_some() || blocks.is_some()).then(|| {
+                    let data = ObjectXData {
+                        values: values.cloned().unwrap_or_default(),
+                        blocks: blocks.cloned().unwrap_or_default(),
+                    };
+                    (*handle, data)
+                })
+            })
+            .collect();
+        let stored: Vec<Arc<EntityType>> = self
+            .entities
+            .iter()
+            .filter(|entity| entity.is_kept_as_stored_bytes())
+            .map(Arc::clone)
+            .collect();
+        let places = self.entity_places(&stored.iter().map(Arc::as_ref).collect::<Vec<_>>());
+        let entities = stored
+            .into_iter()
+            .zip(places)
+            .map(|(entity, place)| {
+                let layer = self.layers.get(&entity.common().layer).map(|layer| layer.handle);
+                EntityAsRead { entity, place, layer }
+            })
+            .collect();
+        let as_read = Arc::make_mut(&mut self.as_read);
+        as_read.object_xdata = object_xdata;
+        as_read.entities = entities;
+    }
+
+    /// Hold the entity a reading's visitor gave back against the one it was
+    /// handed. What it changed on an entity kept as stored bytes is the
+    /// caller's change, whatever the read leaves of the entity.
+    pub(crate) fn keep_visited(&mut self, handed: &EntityType, returned: &EntityType) {
+        let Some(bytes) = returned.stored_bytes() else {
+            return;
+        };
+        // The document has no layers yet to hold the names against.
+        let same_layer = handed.common().layer == returned.common().layer;
+        let changes = stored_entity_changes(handed, returned, same_layer);
+        if !changes.is_empty() {
+            let visited = VisitedEntity {
+                changes: describe_changes(&changes, handed.common().handle),
+                version: handed.stored_version(),
+            };
+            Arc::make_mut(&mut self.as_read).visited.insert(bytes.to_vec(), visited);
+        }
+    }
+
+    /// Whether either form of an object's extended data, the values or the
+    /// bytes of the file, is no longer what the DWG read left. For an object
+    /// the document was not read with, whether it has any.
+    pub(crate) fn object_xdata_changed(&self, handle: Handle) -> bool {
+        let none = ObjectXData::default();
+        let read = self.as_read.object_xdata.get(&handle).unwrap_or(&none);
+        let values = self.object_xdata.get(&handle).unwrap_or(&none.values);
+        let blocks = self.eed_by_handle.get(&handle).unwrap_or(&none.blocks);
+        read.blocks != *blocks || !same_xdata(&read.values, values)
+    }
+
+    /// Whether the document was read with extended data under this handle, on
+    /// an object that is written from its stored bytes.
+    pub(crate) fn was_read_with_xdata(&self, handle: Handle) -> bool {
+        self.as_read.object_xdata.contains_key(&handle)
+    }
+
+    /// The layers with a name like that of a layer's settings in one viewport
+    /// on whose records the writer writes extended data under the application
+    /// of an annotative decomposition.
+    pub(crate) fn decomposition_layers(&self) -> HashSet<Handle> {
+        let Some(app) = self.app_ids.get(DECOMPOSITION_APP) else {
+            return HashSet::new();
+        };
+        let Ok(writer) = DwgObjectWriter::new(self) else {
+            return HashSet::new();
+        };
+        let layers = self
+            .layers
+            .iter()
+            .filter(|layer| viewport_override_base_layer(&layer.name).is_some())
+            .map(|layer| layer.handle)
+            .collect();
+        let is_mark = |(owner, bytes): &(u64, Vec<u8>)| *owner == app.handle.value() && !bytes.is_empty();
+        writer
+            .written_xdata(&layers)
+            .into_iter()
+            .filter(|(_, blocks)| blocks.iter().any(is_mark))
+            .map(|(layer, _)| layer)
+            .collect()
+    }
+
+    fn entity_places(&self, entities: &[&EntityType]) -> Vec<EntityPlace> {
+        if entities.is_empty() {
+            return Vec::new();
+        }
+        let mut blocks: HashMap<Handle, Vec<Handle>> = entities
+            .iter()
+            .map(|entity| (entity.common().handle, Vec::new()))
+            .collect();
+        for record in self.block_records.iter() {
+            for handle in &record.entity_handles {
+                if let Some(blocks) = blocks.get_mut(handle) {
+                    blocks.push(record.handle);
+                }
+            }
+        }
+        let owned = self.owned_dictionaries();
+        entities
+            .iter()
+            .map(|entity| {
+                let common = entity.common();
+                let mut blocks = blocks.get(&common.handle).cloned().unwrap_or_default();
+                blocks.sort_unstable();
+                let extension_dictionary = common
+                    .xdictionary_handle
+                    .or_else(|| self.extension_dictionary_handle_in(common.handle, &owned));
+                EntityPlace { blocks, extension_dictionary }
+            })
+            .collect()
+    }
+
+    /// The entities kept as stored bytes that are no longer as the document
+    /// was read, each with what was changed, for a save in the format of those
+    /// bytes. The format is asked of the entity as it was read: a document that
+    /// a caller built with the DWG document builder does not say what it was
+    /// read from, and the entity now says what a caller wrote on it.
+    ///
+    /// An entity is found by its stored bytes, whatever handle it has now and
+    /// wherever it stands. Entities with the same bytes are held each against
+    /// one that was read so, and one more than were read is a change. An
+    /// entity with bytes the document was not read with is the caller's own.
+    ///
+    /// The stored bytes name the entity's layer by its handle, so another name
+    /// than the one read is no change where it stands for that layer. For a
+    /// layer whose name is like that of a layer's settings in one viewport
+    /// `is_decomposed` says whether it is one of an annotative decomposition.
+    /// The file says that, so it is a question to the copy a save has finished
+    /// ([`Self::decomposition_layers`]).
+    pub(crate) fn changed_stored_entities(
+        &self,
+        is_decomposed: impl Fn(Handle) -> bool,
+    ) -> Vec<(Handle, String)> {
+        let AsRead { object_xdata: _, entities, visited } = &*self.as_read;
+        if entities.is_empty() && visited.is_empty() {
+            return Vec::new();
+        }
+        // Each entity as read, and whether one in the document is still it.
+        let is_saved_as_read =
+            |version: Option<DxfVersion>| version.is_none_or(|version| version == self.version);
+        let mut read: HashMap<&[u8], Vec<(&EntityAsRead, bool)>> = HashMap::new();
+        for entity in entities {
+            if let Some(bytes) = entity.entity.stored_bytes() {
+                // What a visitor gave back can state another format than the
+                // bytes have.
+                let visited = visited.get(bytes).map(|visited| visited.version);
+                if is_saved_as_read(visited.unwrap_or_else(|| entity.entity.stored_version())) {
+                    read.entry(bytes).or_default().push((entity, false));
+                }
+            }
+        }
+        let (stored, bytes): (Vec<&EntityType>, Vec<&[u8]>) = self
+            .entities()
+            .filter_map(|entity| Some((entity, entity.stored_bytes()?)))
+            .filter(|(_, bytes)| {
+                read.contains_key(bytes)
+                    || visited.get(*bytes).is_some_and(|visited| is_saved_as_read(visited.version))
+            })
+            .unzip();
+        let places = self.entity_places(&stored);
+        let mut changed = Vec::new();
+        let mut unmatched = Vec::new();
+        for ((entity, bytes), place) in stored.into_iter().zip(bytes).zip(&places) {
+            if let Some(visited) = visited.get(bytes) {
+                changed.push((entity.common().handle, visited.changes.clone()));
+                continue;
+            }
+            let same = read
+                .get_mut(bytes)
+                .and_then(|read| {
+                    read.iter_mut()
+                        .find(|(read, found)| {
+                            !found && read.changes(entity, place, &self.layers, &is_decomposed).is_empty()
+                        })
+                });
+            match same {
+                Some((_, found)) => *found = true,
+                None => unmatched.push((entity, bytes, place)),
+            }
+        }
+        for (entity, bytes, place) in unmatched {
+            // Named by the closest that is not matched, or for a copy by the
+            // closest of all.
+            let closest = read
+                .get(bytes)
+                .into_iter()
+                .flatten()
+                .map(|(read, found)| {
+                    let changes = read.changes(entity, place, &self.layers, &is_decomposed);
+                    (*found, changes, read.entity.common().handle)
+                })
+                .min_by_key(|(found, changes, _)| (*found, changes.len()));
+            let changes = match closest {
+                Some((_, changes, handle)) if !changes.is_empty() => describe_changes(&changes, handle),
+                _ => "it was added a second time".to_owned(),
+            };
+            changed.push((entity.common().handle, changes));
+        }
+        changed
     }
 
     pub(crate) fn set_read_object_eed(&mut self, handle: Handle, blocks: Vec<(u64, Vec<u8>)>) {
@@ -6017,6 +6569,13 @@ impl CadDocument {
 
     pub(crate) fn move_object_eed(&mut self, old: Handle, new: Handle) {
         if old != new {
+            self.xdata_notes.rename(old, new);
+            if self.as_read.object_xdata.contains_key(&old) {
+                let read = &mut Arc::make_mut(&mut self.as_read).object_xdata;
+                if let Some(data) = read.remove(&old) {
+                    read.insert(new, data);
+                }
+            }
             if let Some(blocks) = self.eed_by_handle.remove(&old) {
                 self.eed_by_handle.insert(new, blocks);
                 if self.read_dwg_eed.remove(&old) {
@@ -8796,6 +9355,64 @@ impl CadDocument {
                 }
             }
         }
+    }
+}
+
+impl EntityAsRead {
+    /// Whether the layer that the stored bytes name by its handle is still the
+    /// one `entity` says, given the document's `layers` and which of them are
+    /// layers of an annotative decomposition.
+    ///
+    /// Under the name read it is, unless another layer has that name since. A
+    /// layer that lost the name in the table alone, or was taken out of it, is
+    /// no change of the entity. Under another name it is only where that name
+    /// stands for the handle in the bytes, a layer that was renamed, and the
+    /// entity is read back under it. The reader gives an entity on the hidden
+    /// record of a layer's settings in one viewport the name of that layer, so
+    /// the name read can have stood for another record than the handle does,
+    /// and a layer can be renamed to a name that is read as another's.
+    fn has_same_layer(
+        &self,
+        entity: &EntityType,
+        layers: &Table<Layer>,
+        is_decomposed: impl Fn(Handle) -> bool,
+    ) -> bool {
+        let read = self.entity.common();
+        let name = &entity.common().layer;
+        match layers.get(name) {
+            Some(layer) if *name == read.layer => self.layer == Some(layer.handle),
+            Some(layer) => {
+                read.layer_handle == Some(layer.handle)
+                    && (viewport_override_base_layer(&layer.name).is_none()
+                        || is_decomposed(layer.handle))
+            }
+            None => *name == read.layer,
+        }
+    }
+
+    /// What differs on `entity`, which stands at `place`, from what was read.
+    fn changes(
+        &self,
+        entity: &EntityType,
+        place: &EntityPlace,
+        layers: &Table<Layer>,
+        is_decomposed: impl Fn(Handle) -> bool,
+    ) -> Vec<&'static str> {
+        let same_layer = self.has_same_layer(entity, layers, is_decomposed);
+        let mut changes = if same_layer && std::ptr::eq(&*self.entity, entity) {
+            Vec::new()
+        } else {
+            stored_entity_changes(&self.entity, entity, same_layer)
+        };
+        if self.place.blocks != place.blocks {
+            changes.push("place in the lists of the blocks");
+        }
+        if self.place.extension_dictionary != place.extension_dictionary
+            && !changes.contains(&"extension dictionary")
+        {
+            changes.push("extension dictionary");
+        }
+        changes
     }
 }
 

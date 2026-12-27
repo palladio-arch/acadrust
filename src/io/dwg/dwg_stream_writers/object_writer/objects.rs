@@ -343,6 +343,31 @@ pub(crate) fn object_class_names(object: &ObjectType) -> Vec<std::borrow::Cow<'_
     vec![Cow::Borrowed(name)]
 }
 
+/// Whether an object takes its type code from its class alone.
+pub(crate) fn has_no_fixed_code(object: &ObjectType) -> bool {
+    matches!(
+        object,
+        ObjectType::ObjectContextData(_)
+            | ObjectType::DynamicBlock(_)
+            | ObjectType::Associative(_)
+            | ObjectType::DgnLineStyle(_)
+            | ObjectType::Field(_)
+            | ObjectType::FieldList(_)
+            | ObjectType::ClassObject(_)
+            | ObjectType::DataObject(_)
+            | ObjectType::RegisteredClass(_)
+    )
+}
+
+/// Whether an object has a class and `document` does not declare it.
+pub(crate) fn has_undeclared_class(
+    document: &crate::document::CadDocument,
+    object: &ObjectType,
+) -> bool {
+    let names = object_class_names(object);
+    !names.is_empty() && !names.iter().any(|name| document.classes.contains(name))
+}
+
 impl DwgObjectWriter<'_> {
     // ── Object dispatch ─────────────────────────────────────────────
 
@@ -357,24 +382,7 @@ impl DwgObjectWriter<'_> {
         if self.document.dwg_source_version == Some(self.dxf_version) {
             return false;
         }
-        let class_only = matches!(
-            object,
-            ObjectType::ObjectContextData(_)
-                | ObjectType::DynamicBlock(_)
-                | ObjectType::Associative(_)
-                | ObjectType::DgnLineStyle(_)
-                | ObjectType::Field(_)
-                | ObjectType::FieldList(_)
-                | ObjectType::ClassObject(_)
-                | ObjectType::DataObject(_)
-                | ObjectType::RegisteredClass(_)
-        );
-        let names = object_class_names(object);
-        class_only
-            && !names.is_empty()
-            && !names
-                .iter()
-                .any(|name| self.document.classes.contains(name))
+        has_no_fixed_code(object) && has_undeclared_class(self.document, object)
     }
 
     /// Write a single non-graphical object record.
@@ -394,6 +402,7 @@ impl DwgObjectWriter<'_> {
             });
             if self.document.original_objects.get(&handle) == Some(obj)
                 && effective_dictionary == source_dictionary
+                && !self.document.object_xdata_changed(handle)
             {
                 if let Some((_, raw)) = self.document.raw_records.get(&handle.value()) {
                     if raw.version == self.dxf_version {

@@ -199,6 +199,8 @@ impl<'a> SemanticInventoryV1<'a> {
             eed_by_handle,
             read_dwg_eed: _,
             object_xdata,
+            xdata_notes: _,
+            as_read: _,
             xdic_by_handle,
             reactors_by_handle,
             block_entity_handles: _,

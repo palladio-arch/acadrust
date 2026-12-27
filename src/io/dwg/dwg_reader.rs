@@ -2366,6 +2366,7 @@ impl<R: Read + Seek> DwgReader<R> {
             Ok(result) => result.map(|mut outcome| {
                 current_style_names(&mut outcome.document);
                 current_ucs_names(&mut outcome.document);
+                outcome.document.keep_as_read();
                 outcome
             }),
             Err(payload) => Err(DxfError::Parse(format!(

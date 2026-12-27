@@ -2507,17 +2507,9 @@ mod stored_entities {
     #[derive(Clone, Copy, Debug)]
     enum Kind { Unknown, Format, PrintConfig, #[cfg(feature = "arch")] Wall }
 
-    // Inspect the variant's stored body; the ordinary entity cache is not this property.
+    // The library's own answer; the ordinary entity cache is not this property.
     fn stored_only(entity: &EntityType) -> bool {
-        match entity {
-            EntityType::Unknown(x) => x.raw_dwg_data.is_some(),
-            EntityType::Extended(x) => match &x.data {
-                ExtendedEntityData::Format(x) => x.raw_dwg_data.is_some(),
-                ExtendedEntityData::LayoutPrintConfig(x) => x.raw_dwg_data.is_some(),
-                _ => false,
-            },
-            _ => false,
-        }
+        entity.is_kept_as_stored_bytes()
     }
 
     impl Kind {
@@ -3398,5 +3390,1094 @@ mod stored_entities {
         }).unwrap();
         assert!(count > 1, "exercise more than one shard");
         assert_eq!(found, 1);
+    }
+}
+
+/// The one outcome of each place where the tests above take either a write that
+/// holds the change or a refusal.
+mod settled_outcomes {
+    use super::*;
+
+    const EDITS: [(Change, Way); 6] = [
+        (Change::New, Way::Api), (Change::New, Way::Field), (Change::Item, Way::Api),
+        (Change::Item, Way::Field), (Change::Remove, Way::Api), (Change::ValuesOnly, Way::Field),
+    ];
+
+    fn always_refused(kind: Opaque) {
+        for (change, way) in EDITS {
+            let (source, sibling) = opaque_source(kind, true);
+            let (mut doc, h) = (source.doc, source.handle);
+            change.apply(&mut doc, h, way);
+            println!("{kind:?} {change:?}/{way:?}");
+            refused_before_output(&doc, |_| {}, |error| check_refusal(error, h));
+            let records = DwgWriter::encode_records(&doc, [h, sibling]).unwrap();
+            assert!(!records.contains_key(&h), "single record of a refused object");
+            assert!(records.contains_key(&sibling));
+        }
+    }
+
+    #[test] fn incomplete_xrecord_is_refused() { always_refused(Opaque::IncompleteXRecord); }
+    #[test] fn document_options_are_refused() { always_refused(Opaque::Csac); }
+    #[test] fn registered_class_is_refused() { always_refused(Opaque::Registered); }
+    #[test] fn unknown_object_is_refused() { always_refused(Opaque::Unknown); }
+
+    #[cfg(feature = "arch")]
+    #[test]
+    fn toolset_object_is_written() {
+        for seeded in [false, true] {
+            for way in [Way::Api, Way::Field] {
+                let (source, _) = opaque_source(Opaque::Toolset, seeded);
+                let h = source.handle;
+                let mut doc = source.doc.clone();
+                let (name, expected) = Change::New.apply(&mut doc, h, way);
+                for route in [Route::File, Route::Single] {
+                    let (raw, reread) = source.write(&doc, route);
+                    check_values(&raw, reread.as_ref().unwrap_or(&doc), h, name, expected.as_deref(), route);
+                    assert_eq!(opaque_body(&raw), opaque_body(&source.raw));
+                }
+            }
+        }
+    }
+
+    // A record a caller brings along may hold data the document has not read.
+    #[cfg(feature = "arch")]
+    #[test]
+    fn toolset_object_gives_way_to_the_callers_record() {
+        let (source, sibling) = opaque_source(Opaque::Toolset, false);
+        let mut doc = source.doc;
+        let (h, extension) = (doc.allocate_handle(), doc.allocate_handle());
+        add_dictionary(&mut doc, extension, h);
+        let ObjectType::Arch(mut object) = doc.objects[&source.handle].clone() else {
+            panic!("toolset object");
+        };
+        let code = doc.classes.get_by_name(&object.dxf_name).unwrap().class_number;
+        let raw = class_record(&doc, code, h, extension, sibling, true, |w| w.write_bytes(PAYLOAD));
+        object.handle = h;
+        object.xdictionary_handle = Some(extension);
+        object.raw_dwg_data = Some(raw.data.clone());
+        object.raw_dwg_handle_bits = raw.handle_bits;
+        doc.objects.insert(h, ObjectType::Arch(object));
+        doc.named_objects_dictionary_mut().unwrap().add_entry("Added toolset object", h);
+        check_verbatim(&file_record(&file_objects(&save(&doc)), h), &raw, h, Route::File);
+        put(&mut doc, h, ORIGINAL, &ADDED, Way::Api);
+        let out = Source::read(&save(&doc), h);
+        check_values(&out.raw, &out.doc, h, ORIGINAL, Some(&ADDED), Route::File);
+        assert_eq!(opaque_body(&out.raw), opaque_body(&raw));
+    }
+
+    // An object brought along with the data its own bytes hold loses nothing.
+    #[test]
+    fn added_unknown_object_with_its_own_data_is_written() {
+        let (source, sibling) = opaque_source(Opaque::Unknown, false);
+        let mut doc = source.doc;
+        let (h, extension) = (doc.allocate_handle(), doc.allocate_handle());
+        add_dictionary(&mut doc, extension, h);
+        let name = "TEST_OPAQUE_OBJECT";
+        let code = doc.classes.get_by_name(name).unwrap().class_number;
+        let raw = class_record(&doc, code, h, extension, sibling, true, |w| w.write_bytes(PAYLOAD));
+        opaque_carrier(&mut doc, h, name, &raw);
+        doc.named_objects_dictionary_mut().unwrap().add_entry("Added object", h);
+        for way in [Way::Field, Way::Api] {
+            put(&mut doc, h, ORIGINAL, &OLD, way);
+            check_verbatim(&file_record(&file_objects(&save(&doc)), h), &raw, h, Route::File);
+            let single = DwgWriter::encode_records(&doc, [h]).unwrap().remove(&h).unwrap();
+            check_verbatim(&single, &raw, h, Route::Single);
+        }
+        put(&mut doc, h, ORIGINAL, &ADDED, Way::Field);
+        refused_before_output(&doc, |_| {}, |error| check_refusal(error, h));
+    }
+
+    fn drawing(version: DxfVersion, name: &str) -> (CadDocument, Handle) {
+        let mut doc = CadDocument::with_version(version);
+        let h = doc.allocate_handle();
+        let root = doc.header.named_objects_dict_handle;
+        add_dictionary(&mut doc, h, root);
+        doc.named_objects_dictionary_mut().unwrap().add_entry("Test dictionary", h);
+        if doc.app_ids.get(name).is_none() {
+            register(&mut doc, name);
+        }
+        (doc, h)
+    }
+
+    fn names_both(error: &str, h: Handle, name: &str) {
+        assert!(identifies_handle(error, h) && error.contains(name), "handle and application: {error}");
+    }
+
+    fn no_single_record(doc: &CadDocument, h: Handle) {
+        assert!(!DwgWriter::encode_records(doc, [h]).unwrap().contains_key(&h));
+    }
+
+    // The bytes name a handle that no application had when the record was set,
+    // so setting it did not drop them.
+    #[test]
+    fn undecodable_bytes_before_the_record_are_refused() {
+        let kind = Compared::Dynamic;
+        let (bytes, h) = kind.fixture();
+        let mut doc = read(bytes);
+        let id = doc.allocate_handle();
+        let raw = inject_blocks(&file_record(&file_objects(bytes), h), &[(id, BAD_EED)]);
+        opaque_carrier(&mut doc, h, kind.name(), &raw);
+        let mut doc = read(&save(&doc));
+        kind.check_kind(&doc, h);
+        put(&mut doc, h, ORIGINAL, &ADDED, Way::Api);
+        register_at(&mut doc, ORIGINAL, id);
+        refused_before_output(&doc, |output| {
+            let out = Source::read(output, h);
+            check_values(&out.raw, &out.doc, h, ORIGINAL, Some(&ADDED), Route::File);
+        }, |error| {
+            names_both(error, h, ORIGINAL);
+            assert!(error.contains("cannot decode"), "{error}");
+        });
+        no_single_record(&doc, h);
+        // Set again now that the application is registered, it is saved.
+        put(&mut doc, h, ORIGINAL, &ADDED, Way::Api);
+        let out = Source::read(&save(&doc), h);
+        check_values(&out.raw, &out.doc, h, ORIGINAL, Some(&ADDED), Route::File);
+    }
+
+    #[test]
+    fn record_too_long_with_the_writers_own_value_is_refused() {
+        const NAME: &str = "AcAecLayerStandard";
+        let (mut doc, _) = drawing(DxfVersion::AC1032, NAME);
+        let h = doc.layers.get("0").unwrap().handle;
+        put(&mut doc, h, NAME, &[XDataValue::BinaryData(vec![0x5A; 32_000])], Way::Api);
+        save(&doc);
+        doc.layers.get_mut("0").unwrap().description = "d".repeat(400);
+        no_single_record(&doc, h);
+        refused_before_output(&doc, |output| {
+            let out = Source::read(output, h);
+            assert!(!blocks(&out.raw, h).is_empty(), "the record was left out");
+        }, |error| {
+            names_both(error, h, NAME);
+            assert!(error.contains("writes no such record there"), "{error}");
+        });
+    }
+
+    // The layer's number goes to the head of this data. With the record behind
+    // it the data is too long, and the number alone would be a silent loss.
+    #[test]
+    fn record_too_long_with_a_layers_transparency_is_refused() {
+        const NAME: &str = "AcCmTransparency";
+        let (mut doc, _) = drawing(DxfVersion::AC1032, NAME);
+        let h = doc.layers.get("0").unwrap().handle;
+        let values = [XDataValue::BinaryData(vec![0x5A; 127 * 255 + 126])];
+        put(&mut doc, h, NAME, &values, Way::Api);
+        let out = Source::read(&save(&doc), h);
+        assert_eq!(blocks(&out.raw, h).iter().map(|(_, bytes)| bytes.len()).max(), Some(32_767));
+        doc.layers.get_mut("0").unwrap().transparency = acadrust::types::Transparency::T_50;
+        refused_before_output(&doc, |output| {
+            let out = Source::read(output, h);
+            let longest = blocks(&out.raw, h).iter().map(|(_, bytes)| bytes.len()).max();
+            assert!(longest > Some(32_000), "the record was left out: {longest:?}");
+        }, |error| {
+            names_both(error, h, NAME);
+            assert!(error.contains("writes no such record there"), "{error}");
+        });
+        no_single_record(&doc, h);
+    }
+
+    #[test]
+    fn record_too_long_by_itself_is_refused_without_packing_too() {
+        // 127 items of 255 bytes and one of 127, each behind a code and a
+        // length: 32,768 bytes, one more than a file can hold.
+        let longest = 127 * 255 + 126;
+        let (mut doc, h) = drawing(DxfVersion::AC1021, ORIGINAL);
+        put(&mut doc, h, ORIGINAL, &[XDataValue::BinaryData(vec![0x5A; longest])], Way::Api);
+        let mut output = Cursor::new(Vec::new());
+        DwgWriter::write_to_writer_no_lz77(&mut output, &doc).expect("the longest record");
+        let out = Source::read(output.get_ref(), h);
+        assert_eq!(blocks(&out.raw, h)[0].1.len(), 32_767);
+        put(&mut doc, h, ORIGINAL, &[XDataValue::BinaryData(vec![0x5A; longest + 1])], Way::Api);
+        refused_before_output(&doc, |_| {}, |error| names_both(error, h, ORIGINAL));
+        no_single_record(&doc, h);
+    }
+
+    // Data that nobody set through the function: the writer without packing
+    // refuses what the ordinary one does, and no longer leaves it out.
+    #[test]
+    fn data_too_long_is_refused_without_packing_wherever_it_stands() {
+        let longest = 127 * 255 + 126;
+        for on_entity in [false, true] {
+            let (mut doc, mut h) = drawing(DxfVersion::AC1021, ORIGINAL);
+            if on_entity {
+                h = sample_line(&mut doc);
+            }
+            let set = |doc: &mut CadDocument, length| {
+                let values = [XDataValue::BinaryData(vec![0x5A; length])];
+                if on_entity {
+                    let common = doc.get_entity_mut(h).unwrap().common_mut();
+                    common.extended_data.upsert_record(record(ORIGINAL, &values));
+                } else {
+                    put(doc, h, ORIGINAL, &values, Way::Field);
+                }
+            };
+            set(&mut doc, longest);
+            let mut output = Cursor::new(Vec::new());
+            DwgWriter::write_to_writer_no_lz77(&mut output, &doc).unwrap();
+            assert_eq!(blocks(&file_record(&file_objects(output.get_ref()), h), h)[0].1.len(), 32_767);
+            set(&mut doc, longest + 1);
+            refused_before_output(&doc, |_| {}, |error| names_both(error, h, ORIGINAL));
+        }
+    }
+
+    // Before AC1021 a text's length is one byte, and counts the bytes written
+    // and not the letters. A longer text would leave data that is malformed.
+    #[test]
+    fn text_too_long_for_an_older_format_is_refused() {
+        let layer_app = "AcCmTransparency";
+        // A letter that code page 1252 does not hold takes seven bytes.
+        let fits = ["t".repeat(255), "\u{15F}".repeat(36)];
+        let too_long = ["t".repeat(256), "\u{15F}".repeat(40)];
+        let values = |text: &String| vec![XDataValue::Integer16(3), XDataValue::String(text.clone())];
+        let held = |doc: &CadDocument, h, name| {
+            read(&save(doc)).object_xdata(h).unwrap().get_record(name).unwrap().values.clone()
+        };
+        for (name, on_layer) in [(ORIGINAL, false), (layer_app, true)] {
+            let (mut doc, mut h) = drawing(DxfVersion::AC1018, name);
+            if on_layer {
+                h = doc.layers.get("0").unwrap().handle;
+            }
+            for text in &fits {
+                put(&mut doc, h, name, &values(text), Way::Api);
+                assert_eq!(held(&doc, h, name), values(text));
+            }
+            for text in &too_long {
+                doc.version = DxfVersion::AC1018;
+                put(&mut doc, h, name, &values(text), Way::Api);
+                refused_before_output(&doc, |_| {}, |error| {
+                    names_both(error, h, name);
+                    assert!(error.contains("a text in extended data is longer than the 255 bytes"), "{error}");
+                });
+                no_single_record(&doc, h);
+                doc.version = DxfVersion::AC1021;
+                assert_eq!(held(&doc, h, name), values(text));
+            }
+        }
+    }
+
+    // A layer's description takes the place of the second text there. What it
+    // replaces is not written, so its length refuses nothing.
+    #[test]
+    fn long_text_under_a_layers_description_is_refused_only_if_it_is_written() {
+        const NAME: &str = "AcAecLayerStandard";
+        for long in ["t".repeat(256), "\u{15F}".repeat(40)] {
+            let (mut doc, _) = drawing(DxfVersion::AC1018, NAME);
+            let layer = doc.layers.get_mut("0").unwrap();
+            layer.description = "short".into();
+            let h = layer.handle;
+            let text = |text: &str| XDataValue::String(text.into());
+            put(&mut doc, h, NAME, &[text(""), text(&long), text("third")], Way::Api);
+            let out = read(&save(&doc));
+            assert_eq!(out.object_xdata(h).unwrap().get_record(NAME).unwrap().values, [
+                text(""), text("short"), text("third"),
+            ]);
+            put(&mut doc, h, NAME, &[text(""), text("second"), text(&long)], Way::Api);
+            refused_before_output(&doc, |_| {}, |error| {
+                names_both(error, h, NAME);
+                assert!(error.contains("a text in extended data is longer than the 255 bytes"), "{error}");
+            });
+            no_single_record(&doc, h);
+        }
+    }
+
+    // The file gives the application a handle, on the copy it is written from.
+    // A single record could only name one that the document does not hold.
+    #[test]
+    fn single_record_waits_for_the_applications_handle() {
+        for added_without_handle in [false, true] {
+            for way in [Way::Api, Way::Field] {
+                let (mut doc, h) = drawing(DxfVersion::AC1032, ORIGINAL);
+                let line = sample_line(&mut doc);
+                put(&mut doc, h, NEW, &ADDED, way);
+                if added_without_handle {
+                    doc.app_ids.add(AppId::new(NEW)).unwrap();
+                } else {
+                    let common = doc.get_entity_mut(line).unwrap().common_mut();
+                    common.extended_data.upsert_record(record(NEW, &GUARD));
+                }
+                let out = Source::read(&save(&doc), h);
+                check_values(&out.raw, &out.doc, h, NEW, Some(&ADDED), Route::File);
+                let records = DwgWriter::encode_records(&doc, [h, line]).unwrap();
+                assert!(!records.contains_key(&h), "a record without its data or with a strange handle");
+                assert!(records.contains_key(&line));
+                if added_without_handle {
+                    let handle = doc.allocate_handle();
+                    doc.app_ids.get_mut(NEW).unwrap().handle = handle;
+                } else {
+                    register(&mut doc, NEW);
+                }
+                let single = DwgWriter::encode_records(&doc, [h]).unwrap().remove(&h).unwrap();
+                check_values(&single, &doc, h, NEW, Some(&ADDED), Route::Single);
+            }
+        }
+    }
+
+    #[test]
+    fn record_on_a_table_itself_is_saved() {
+        let (mut doc, _) = drawing(DxfVersion::AC1032, ORIGINAL);
+        let h = doc.layers.handle();
+        put(&mut doc, h, ORIGINAL, &ADDED, Way::Api);
+        let output = save(&doc);
+        check_values(&file_record(&file_objects(&output), h), &doc, h, ORIGINAL, Some(&ADDED), Route::File);
+    }
+
+    // The writer gives a handle to one record, and entities come first.
+    #[test]
+    fn object_whose_handle_an_entity_has_is_refused() {
+        let (mut doc, h) = drawing(DxfVersion::AC1032, ORIGINAL);
+        let mut line = Line::from_coords(0.0, 0.0, 0.0, 1.0, 1.0, 0.0);
+        line.common.handle = h;
+        // The drawing takes no entity under a handle that an object holds.
+        let dictionary = doc.objects.remove(&h).unwrap();
+        doc.add_entity(EntityType::Line(line)).unwrap();
+        doc.objects.insert(h, dictionary);
+        assert!(doc.get_entity(h).is_some() && doc.objects.contains_key(&h));
+        put(&mut doc, h, ORIGINAL, &ADDED, Way::Api);
+        refused_before_output(&doc, |_| {}, |error| names_both(error, h, ORIGINAL));
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn document_without_a_set_record_is_stored_as_before() {
+        let (mut doc, h) = drawing(DxfVersion::AC1032, ORIGINAL);
+        let noted = |doc: &CadDocument| {
+            serde_json::to_value(doc).unwrap().as_object().unwrap().contains_key("xdata_notes")
+        };
+        assert!(!noted(&doc));
+        put(&mut doc, h, ORIGINAL, &ADDED, Way::Field);
+        assert!(!noted(&doc));
+        put(&mut doc, h, ORIGINAL, &ADDED, Way::Api);
+        assert!(noted(&doc));
+        remove(&mut doc, h, ORIGINAL, Way::Api);
+        assert!(!noted(&doc));
+    }
+
+    // An object that cannot be written has no single record, whatever was set
+    // on it, and the others asked for beside it are answered.
+    #[cfg(feature = "arch")]
+    #[test]
+    fn single_records_leave_out_a_toolset_object_that_cannot_be_written() {
+        for bytes_are_gone in [true, false] {
+            for way in [Way::Api, Way::Field] {
+                let (source, line) = opaque_source(Opaque::Toolset, false);
+                let (mut doc, h) = (source.doc, source.handle);
+                put(&mut doc, h, ORIGINAL, &ADDED, way);
+                if bytes_are_gone {
+                    let Some(ObjectType::Arch(object)) = doc.objects.get_mut(&h) else {
+                        panic!("toolset object");
+                    };
+                    object.raw_dwg_data = None;
+                } else {
+                    doc.version = DxfVersion::AC1018;
+                }
+                let records = DwgWriter::encode_records(&doc, [h, line]).unwrap();
+                assert!(!records.contains_key(&h) && records.contains_key(&line));
+            }
+        }
+    }
+
+    // Any text a caller sets is a text. These are the ones that stand for a
+    // text that is too long while the writer is asked what it would write.
+    #[test]
+    fn short_control_characters_are_saved_as_text() {
+        for version in [DxfVersion::AC1018, DxfVersion::AC1032] {
+            let (mut doc, h) = drawing(version, ORIGINAL);
+            let values = ["\u{1}too long\u{1}", "\u{1}", "\u{2}"].map(|text| XDataValue::String(text.into()));
+            put(&mut doc, h, ORIGINAL, &values, Way::Api);
+            let out = Source::read(&save(&doc), h);
+            check_values(&out.raw, &out.doc, h, ORIGINAL, Some(&values), Route::File);
+            let single = DwgWriter::encode_records(&doc, [h]).unwrap().remove(&h).unwrap();
+            check_values(&single, &doc, h, ORIGINAL, Some(&values), Route::Single);
+        }
+        // Beside a text that a layer's description replaces, too.
+        const NAME: &str = "AcAecLayerStandard";
+        let (mut doc, _) = drawing(DxfVersion::AC1018, NAME);
+        let layer = doc.layers.get_mut("0").unwrap();
+        layer.description = "\u{1}".into();
+        let h = layer.handle;
+        let values = ["", &"t".repeat(256), "\u{1}", "\u{2}"].map(|text| XDataValue::String(text.into()));
+        put(&mut doc, h, NAME, &values, Way::Api);
+        let out = read(&save(&doc));
+        let written = out.object_xdata(h).unwrap().get_record(NAME).unwrap();
+        assert_eq!(written.values, ["", "\u{1}", "\u{1}", "\u{2}"].map(|text| XDataValue::String(text.into())));
+    }
+
+    // The writers without packing give an application no handle.
+    #[test]
+    fn application_without_a_handle_is_refused_without_packing() {
+        let (mut doc, h) = drawing(DxfVersion::AC1021, ORIGINAL);
+        doc.app_ids.add(AppId::new(NEW)).unwrap();
+        put(&mut doc, h, NEW, &ADDED, Way::Api);
+        let out = Source::read(&save(&doc), h);
+        assert!(!app(&out.doc, NEW).is_null());
+        check_values(&out.raw, &out.doc, h, NEW, Some(&ADDED), Route::File);
+        let path = ExistingFile::new();
+        let mut stream = Cursor::new(Vec::new());
+        for result in [
+            DwgWriter::write_to_file_no_lz77(&path.0, &doc),
+            DwgWriter::write_to_writer_no_lz77(&mut stream, &doc),
+        ] {
+            let error = result.unwrap_err().to_string();
+            names_both(&error, h, NEW);
+            assert!(error.contains("without a handle"), "{error}");
+        }
+        assert_eq!(path.bytes(), ExistingFile::CONTENT);
+        assert!(stream.get_ref().is_empty());
+        let handle = doc.allocate_handle();
+        doc.app_ids.get_mut(NEW).unwrap().handle = handle;
+        DwgWriter::write_to_writer_no_lz77(&mut stream, &doc).unwrap();
+        let raw = file_record(&file_objects(stream.get_ref()), h);
+        check_values(&raw, &doc, h, NEW, Some(&ADDED), Route::File);
+    }
+
+    // The writer stores a layer as its handle, and none for a name no layer
+    // has: the value would come back empty.
+    #[test]
+    fn value_that_names_a_missing_layer_is_refused() {
+        const LAYER: &str = "Test named layer";
+        let (mut doc, h) = drawing(DxfVersion::AC1021, ORIGINAL);
+        let unpacked = |doc: &CadDocument| {
+            let mut stream = Cursor::new(Vec::new());
+            let result = DwgWriter::write_to_writer_no_lz77(&mut stream, doc);
+            result.map(|()| stream.into_inner())
+        };
+        let line = sample_line(&mut doc);
+        let values = [XDataValue::Integer16(4), XDataValue::LayerName(LAYER.into())];
+        put(&mut doc, h, ORIGINAL, &values, Way::Api);
+        refused_before_output(&doc, |_| {}, |error| {
+            names_both(error, h, ORIGINAL);
+            assert!(error.contains(LAYER), "{error}");
+        });
+        let records = DwgWriter::encode_records(&doc, [h, line]).unwrap();
+        assert!(!records.contains_key(&h) && records.contains_key(&line));
+        // The ordinary writer gives a layer its handle. The one without packing
+        // does not, and the document has none for a single record to name.
+        doc.layers.add(acadrust::tables::Layer::new(LAYER)).unwrap();
+        let out = Source::read(&save(&doc), h);
+        check_values(&out.raw, &out.doc, h, ORIGINAL, Some(&values), Route::File);
+        no_single_record(&doc, h);
+        let error = unpacked(&doc).unwrap_err().to_string();
+        names_both(&error, h, ORIGINAL);
+        assert!(error.contains(LAYER), "{error}");
+        let handle = doc.allocate_handle();
+        doc.layers.get_mut(LAYER).unwrap().handle = handle;
+        // An empty name is no layer's and comes back as it is.
+        for values in [&values[..], &[XDataValue::LayerName(String::new())]] {
+            put(&mut doc, h, ORIGINAL, values, Way::Api);
+            let out = read(&save(&doc));
+            assert_eq!(decoded(&out, h, ORIGINAL), Some(values));
+            let raw = file_record(&file_objects(&unpacked(&doc).unwrap()), h);
+            let single = DwgWriter::encode_records(&doc, [h]).unwrap().remove(&h).unwrap();
+            assert_eq!(blocks(&raw, h), blocks(&single, h));
+            let layer = if values.len() == 1 { Handle::NULL } else { handle };
+            assert!(blocks(&single, h)[0].1.ends_with(&layer.value().to_be_bytes()));
+        }
+        // Data nobody set through the function is written as it was.
+        doc.remove_object_xdata_record(h, ORIGINAL);
+        put(&mut doc, h, ORIGINAL, &[XDataValue::LayerName("No such layer".into())], Way::Field);
+        let out = read(&save(&doc));
+        assert_eq!(decoded(&out, h, ORIGINAL), Some(&[XDataValue::LayerName(String::new())][..]));
+    }
+
+    // Its own bytes stand for an object that was brought along only where they
+    // hold the document's data: all of it, in its order, and no more.
+    #[test]
+    fn added_unknown_object_with_other_data_in_its_bytes_is_refused() {
+        for documents in [&[ORIGINAL, OTHER][..], &[ORIGINAL], &[OTHER], &[OTHER, ORIGINAL]] {
+            let (source, sibling) = opaque_source(Opaque::Unknown, false);
+            let mut doc = source.doc;
+            let other = register(&mut doc, OTHER);
+            let (h, extension) = (doc.allocate_handle(), doc.allocate_handle());
+            add_dictionary(&mut doc, extension, h);
+            let name = "TEST_OPAQUE_OBJECT";
+            let code = doc.classes.get_by_name(name).unwrap().class_number;
+            let raw = class_record(&doc, code, h, extension, sibling, true, |w| w.write_bytes(PAYLOAD));
+            let raw = inject_blocks(&raw, &[(other, OLD_EED)]);
+            assert_eq!(blocks(&raw, h).iter().map(|(app, _)| *app).collect::<Vec<_>>(), [
+                app(&doc, ORIGINAL).value(), other.value(),
+            ]);
+            opaque_carrier(&mut doc, h, name, &raw);
+            doc.named_objects_dictionary_mut().unwrap().add_entry("Added object", h);
+            // The bytes alone.
+            check_verbatim(&file_record(&file_objects(&save(&doc)), h), &raw, h, Route::File);
+            for name in documents {
+                put(&mut doc, h, name, &OLD, Way::Field);
+            }
+            if documents == [ORIGINAL, OTHER] {
+                check_verbatim(&file_record(&file_objects(&save(&doc)), h), &raw, h, Route::File);
+                let single = DwgWriter::encode_records(&doc, [h]).unwrap().remove(&h).unwrap();
+                check_verbatim(&single, &raw, h, Route::Single);
+            } else {
+                refused_before_output(&doc, |_| {}, |error| check_refusal(error, h));
+                no_single_record(&doc, h);
+            }
+        }
+    }
+
+    /// A drawing with an object of an unknown kind that was brought along, with
+    /// the data `OLD` in its own bytes under `application`, where there is one.
+    fn imported(version: DxfVersion, application: Option<Handle>) -> (CadDocument, Handle, RawRecord) {
+        let (mut doc, reference) = drawing(version, ORIGINAL);
+        let (h, extension) = (doc.allocate_handle(), doc.allocate_handle());
+        add_dictionary(&mut doc, extension, h);
+        let name = "TEST_OPAQUE_OBJECT";
+        let code = register_class(&mut doc, name, "TestOpaqueObject");
+        // The record's data goes under the handle that this application has.
+        let own = app(&doc, ORIGINAL);
+        doc.app_ids.get_mut(ORIGINAL).unwrap().handle = application.unwrap_or(own);
+        let has_data = application.is_some();
+        let raw = class_record(&doc, code, h, extension, reference, has_data, |w| w.write_bytes(PAYLOAD));
+        doc.app_ids.get_mut(ORIGINAL).unwrap().handle = own;
+        opaque_carrier(&mut doc, h, name, &raw);
+        doc.named_objects_dictionary_mut().unwrap().add_entry("Added object", h);
+        (doc, h, raw)
+    }
+
+    // The document can keep an object's data as bytes in its field as well.
+    #[test]
+    fn added_unknown_object_with_bytes_in_the_field_is_held_against_them() {
+        let id = app(&drawing(DxfVersion::AC1032, ORIGINAL).0, ORIGINAL);
+        for is_in_record in [false, true] {
+            let (mut doc, h, raw) = imported(DxfVersion::AC1032, is_in_record.then_some(id));
+            assert_eq!(app(&doc, ORIGINAL), id);
+            check_verbatim(&file_record(&file_objects(&save(&doc)), h), &raw, h, Route::File);
+            doc.object_xdata.entry(h).or_default().raw_dwg_eed.push((id.value(), OLD_EED.to_vec()));
+            if is_in_record {
+                // The one block answers for the bytes, and for the same as values.
+                for with_values in [false, true] {
+                    if with_values {
+                        put(&mut doc, h, ORIGINAL, &OLD, Way::Field);
+                    }
+                    check_verbatim(&file_record(&file_objects(&save(&doc)), h), &raw, h, Route::File);
+                    let single = DwgWriter::encode_records(&doc, [h]).unwrap().remove(&h).unwrap();
+                    check_verbatim(&single, &raw, h, Route::Single);
+                }
+            } else {
+                refused_before_output(&doc, |_| {}, |error| check_refusal(error, h));
+                no_single_record(&doc, h);
+            }
+        }
+    }
+
+    // Data in an object's own bytes that names no application is under none,
+    // though an application without a handle has the same number.
+    #[test]
+    fn imported_data_under_no_application_is_refused() {
+        for way in [Way::Field, Way::Api] {
+            let (mut doc, h, _) = imported(DxfVersion::AC1021, Some(Handle::NULL));
+            doc.app_ids.add(AppId::new(NEW)).unwrap();
+            put(&mut doc, h, NEW, &OLD, way);
+            refused_before_output(&doc, |_| {}, |error| {
+                names_both(error, h, NEW);
+                assert!(error.contains("without a handle"), "{error}");
+            });
+            no_single_record(&doc, h);
+
+            let id = app(&doc, ORIGINAL);
+            let (mut doc, h, _) = imported(DxfVersion::AC1021, Some(id));
+            assert_eq!(app(&doc, ORIGINAL), id);
+            // As it is written from its bytes alone.
+            let raw = file_record(&file_objects(&save(&doc)), h);
+            assert_eq!(blocks(&raw, h), [(id.value(), OLD_EED.to_vec())]);
+            put(&mut doc, h, ORIGINAL, &OLD, way);
+            check_verbatim(&file_record(&file_objects(&save(&doc)), h), &raw, h, Route::File);
+            let mut stream = Cursor::new(Vec::new());
+            DwgWriter::write_to_writer_no_lz77(&mut stream, &doc).unwrap();
+            check_verbatim(&file_record(&file_objects(stream.get_ref()), h), &raw, h, Route::File);
+        }
+    }
+
+    // The style's own group takes the place of the record's, and an item more
+    // in that has none. The record is short, so its length is not the reason.
+    #[test]
+    fn record_that_a_style_mark_replaces_is_refused_for_what_it_is() {
+        const NAME: &str = "AcadAnnotative";
+        let (mut doc, _) = drawing(DxfVersion::AC1032, NAME);
+        let style = doc.text_styles.get_mut("Standard").unwrap();
+        style.annotative = true;
+        let h = style.handle;
+        let group = |numbers: &[i16]| {
+            let mut values = vec![XDataValue::String("AnnotativeData".into()), XDataValue::ControlString("{".into())];
+            values.extend(numbers.iter().map(|number| XDataValue::Integer16(*number)));
+            values.push(XDataValue::ControlString("}".into()));
+            values
+        };
+        put(&mut doc, h, NAME, &group(&[1, 1, 7]), Way::Api);
+        refused_before_output(&doc, |_| {}, |error| {
+            names_both(error, h, NAME);
+            assert!(error.contains("its own value") && !error.contains("32,767"), "{error}");
+        });
+        put(&mut doc, h, NAME, &group(&[1, 1]), Way::Api);
+        save(&doc);
+    }
+
+    // A file declares the class. A single record would state a class that the
+    // document does not have. One of an object nobody changed is what it was.
+    #[test]
+    fn single_record_waits_for_the_objects_class() {
+        const CLASS: &str = "TEST_REGISTERED_OBJECT";
+        for is_read in [false, true] {
+            for way in [Way::Api, Way::Field] {
+                let (mut doc, _) = drawing(DxfVersion::AC1032, ORIGINAL);
+                if is_read {
+                    doc = read(&save(&doc));
+                }
+                let (line, h) = (sample_line(&mut doc), doc.allocate_handle());
+                doc.objects.insert(h, ObjectType::RegisteredClass(Box::new(RegisteredClassObject {
+                    handle: h,
+                    owner: doc.header.named_objects_dict_handle,
+                    dxf_name: CLASS.into(),
+                    cpp_class_name: "TestRegisteredObject".into(),
+                    properties: vec![acadrust::objects::SemanticProperty {
+                        subclass: "TestRegisteredObject".into(),
+                        code: 70,
+                        value: acadrust::objects::SemanticPropertyValue::Int16(5),
+                    }],
+                    ..Default::default()
+                })));
+                doc.named_objects_dictionary_mut().unwrap().add_entry("Registered object", h);
+                let class_of = |raw: &RawRecord| {
+                    let (reader, code, mut body) = record_reader(raw);
+                    reader.read_common_non_entity_data(&mut body, code);
+                    body.read_bit_long()
+                };
+                let unchanged = DwgWriter::encode_records(&doc, [h]).unwrap();
+                assert_eq!(unchanged.get(&h).map(class_of), is_read.then_some(0));
+                put(&mut doc, h, ORIGINAL, &ADDED, way);
+                assert!(doc.classes.get_by_name(CLASS).is_none());
+                let out = Source::read(&save(&doc), h);
+                check_values(&out.raw, &out.doc, h, ORIGINAL, Some(&ADDED), Route::File);
+                let records = DwgWriter::encode_records(&doc, [h, line]).unwrap();
+                assert!(!records.contains_key(&h) && records.contains_key(&line));
+                let class = register_class(&mut doc, CLASS, "TestRegisteredObject");
+                let single = DwgWriter::encode_records(&doc, [h]).unwrap().remove(&h).unwrap();
+                assert_eq!(class_of(&single), i32::from(class));
+                check_values(&single, &doc, h, ORIGINAL, Some(&ADDED), Route::Single);
+            }
+        }
+    }
+
+    // An annotative context is not held against the read, so a change of its
+    // data cannot be told. With data it waits for its class, without any it is
+    // answered as ever.
+    #[test]
+    fn copied_context_with_data_waits_for_its_class() {
+        use acadrust::objects::{ObjectContextData, ObjectContextKind};
+
+        let (doc, _) = drawing(DxfVersion::AC1032, ORIGINAL);
+        let mut doc = read(&save(&doc));
+        let (line, h) = (sample_line(&mut doc), doc.allocate_handle());
+        let context = ObjectContextData {
+            handle: h,
+            owner_handle: doc.header.named_objects_dict_handle,
+            reactors: Vec::new(),
+            xdictionary_handle: None,
+            class_version: 4,
+            has_file_to_extension_dictionary: true,
+            uses_legacy_mleader_context_base: false,
+            is_default: false,
+            scale: Handle::NULL,
+            kind: ObjectContextKind::AnnotScale,
+        };
+        let name = context.class_name();
+        let others: Vec<DxfClass> =
+            doc.classes.iter().filter(|class| class.dxf_name != name).cloned().collect();
+        doc.classes.clear();
+        for class in others {
+            doc.classes.push_preserving(class);
+        }
+        assert!(doc.classes.get_by_name(name).is_none());
+        doc.objects.insert(h, ObjectType::ObjectContextData(Box::new(context)));
+        doc.named_objects_dictionary_mut().unwrap().add_entry("Copied context", h);
+        let class_of = |raw: &RawRecord| record_reader(raw).1;
+
+        let without_data = DwgWriter::encode_records(&doc, [h]).unwrap();
+        assert_eq!(without_data.get(&h).map(class_of), Some(0));
+        put(&mut doc, h, ORIGINAL, &ADDED, Way::Field);
+        let out = Source::read(&save(&doc), h);
+        check_values(&out.raw, &out.doc, h, ORIGINAL, Some(&ADDED), Route::File);
+        let records = DwgWriter::encode_records(&doc, [h, line]).unwrap();
+        assert!(!records.contains_key(&h) && records.contains_key(&line));
+        let class = register_class(&mut doc, name, "AcDbAnnotScaleObjectContextData");
+        let single = DwgWriter::encode_records(&doc, [h]).unwrap().remove(&h).unwrap();
+        assert_eq!(class_of(&single), class);
+        check_values(&single, &doc, h, ORIGINAL, Some(&ADDED), Route::Single);
+
+        // One that was read with its data and that nobody touched waits as well.
+        let mut doc = read(&save(&doc));
+        assert!(matches!(doc.objects.get(&h), Some(ObjectType::ObjectContextData(_))));
+        assert!(DwgWriter::encode_records(&doc, [h]).unwrap().contains_key(&h));
+        doc.classes.clear();
+        no_single_record(&doc, h);
+    }
+
+    // A file holds no entity of an external reference's block, so such an
+    // entity takes no object's handle.
+    #[test]
+    fn entity_of_an_external_reference_takes_no_handle() {
+        for is_xref in [false, true] {
+            let (mut doc, h) = drawing(DxfVersion::AC1032, ORIGINAL);
+            let mut block = acadrust::tables::BlockRecord::new("Test block");
+            block.handle = doc.allocate_handle();
+            block.block_entity_handle = doc.allocate_handle();
+            block.block_end_handle = doc.allocate_handle();
+            block.flags.is_xref = is_xref;
+            if is_xref {
+                block.xref_path = "reference.dwg".into();
+            }
+            let owner = block.handle;
+            doc.block_records.add(block).unwrap();
+            let mut line = Line::from_coords(0.0, 0.0, 0.0, 1.0, 1.0, 0.0);
+            line.common.handle = h;
+            line.common.owner_handle = owner;
+            // The drawing takes no entity under a handle that an object holds.
+            let dictionary = doc.objects.remove(&h).unwrap();
+            doc.add_entity(EntityType::Line(line)).unwrap();
+            doc.objects.insert(h, dictionary);
+            assert_eq!(doc.block_records.get("Test block").unwrap().entity_handles, [h]);
+            assert!(doc.objects.contains_key(&h));
+            put(&mut doc, h, ORIGINAL, &ADDED, Way::Api);
+            if is_xref {
+                let out = Source::read(&save(&doc), h);
+                assert!(matches!(out.doc.objects.get(&h), Some(ObjectType::Dictionary(_))));
+                check_values(&out.raw, &out.doc, h, ORIGINAL, Some(&ADDED), Route::File);
+            } else {
+                refused_before_output(&doc, |_| {}, |error| names_both(error, h, ORIGINAL));
+            }
+        }
+    }
+}
+
+/// An entity kept as stored bytes, on a layer that is renamed or replaced: the
+/// bytes name the layer by its handle.
+mod kept_entities {
+    use super::*;
+    use acadrust::entities::{
+        EntityCommon, ExtendedEntity, ExtendedEntityData, FormatData, LayoutPrintConfigData, UnknownEntity,
+    };
+    use acadrust::tables::Layer;
+    use acadrust::types::{Color, Transparency};
+
+    const LAYER: &str = "Test entity layer";
+    const RENAMED: &str = "Test renamed layer";
+
+    #[derive(Clone, Copy, Debug)]
+    enum Kind { Unknown, Format, PrintConfig }
+
+    const KINDS: [Kind; 3] = [Kind::Unknown, Kind::Format, Kind::PrintConfig];
+
+    /// What the entity's bytes name: `LAYER`, the hidden record of its settings
+    /// in one viewport, or a handle that is no layer's.
+    #[derive(Clone, Copy, Debug)]
+    enum Named { Layer, Hidden, Nothing }
+
+    /// A drawing as read with one such entity.
+    fn source(kind: Kind, named: Named) -> Source {
+        let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+        let hidden = format!("{LAYER} @ 48");
+        add_layer(&mut doc, LAYER);
+        add_layer(&mut doc, &hidden);
+        let layer = match named {
+            Named::Layer => doc.layers.get(LAYER).unwrap().handle,
+            Named::Hidden => doc.layers.get(&hidden).unwrap().handle,
+            Named::Nothing => doc.allocate_handle(),
+        };
+        let (name, cpp) = match kind {
+            Kind::Unknown => ("TEST_OPAQUE_ENTITY", "TestOpaqueEntity"),
+            Kind::Format => ("Format", "mcsDbObjectFormat"),
+            Kind::PrintConfig => ("LAYOUTPRINTCONFIG", "CAcLayoutPrintConfig"),
+        };
+        if doc.classes.get_by_name(name).is_none() {
+            doc.classes.add_or_update(DxfClass::new_entity(name, cpp));
+        }
+        let code = doc.classes.get_by_name(name).unwrap().class_number;
+        let h = doc.allocate_handle();
+        let mut writer = DwgMergedWriter::new(DwgVersion::AC24, doc.version);
+        writer.write_object_type(code);
+        writer.main_mut().write_handle_undefined(h.value());
+        writer.write_bit_short(0);
+        writer.write_bit(false); // no graphics
+        writer.write_2bits(2); // in the model space
+        writer.write_bit_long(0); // no reactors
+        writer.write_bit(true); // no dictionary
+        writer.write_bit(false); // no data store
+        writer.write_en_color(&Color::ByLayer, &Transparency::ByLayer);
+        writer.write_bit_double(1.0);
+        writer.write_handle(DwgReferenceType::HardPointer, layer.value());
+        writer.write_2bits(0); // linetype by layer
+        writer.write_2bits(0); // material by layer
+        writer.write_byte(0); // shadow
+        writer.write_2bits(0); // plot style by layer
+        for _ in 0..3 { writer.write_bit(false); } // visual styles
+        writer.write_bit_short(0); // visible
+        writer.write_byte(29); // lineweight by layer
+        if matches!(kind, Kind::PrintConfig) {
+            writer.write_bit_short(17);
+            writer.write_bit_short(29);
+        }
+        writer.write_bytes(PAYLOAD);
+        let data = writer.merge();
+        let handle_bits = data.len() as i64 * 8 - writer.handle_start_bits();
+        let raw = RawRecord { data, handle_bits, version: doc.version };
+        let common = EntityCommon {
+            handle: h, owner_handle: doc.header.model_space_block_handle, ..Default::default()
+        };
+        let extended = |common, data| EntityType::Extended(Box::new(ExtendedEntity { common, data }));
+        doc.add_entity(match kind {
+            Kind::Unknown => {
+                let mut entity = UnknownEntity::new(name);
+                entity.common = common;
+                entity.dwg_type_code = code;
+                entity.raw_dwg_data = Some(raw.data.clone());
+                entity.dwg_handle_bits = raw.handle_bits;
+                entity.dwg_source_version = Some(raw.version);
+                EntityType::Unknown(entity)
+            }
+            Kind::Format => extended(common, ExtendedEntityData::Format(FormatData {
+                raw_dwg_data: Some(raw.data.clone()),
+                raw_dwg_handle_bits: raw.handle_bits,
+                raw_dwg_version: Some(raw.version),
+                ..Default::default()
+            })),
+            Kind::PrintConfig => extended(common, ExtendedEntityData::LayoutPrintConfig(LayoutPrintConfigData {
+                class_version: 17,
+                flag: 29,
+                raw_dwg_data: Some(raw.data.clone()),
+                raw_dwg_handle_bits: raw.handle_bits,
+                raw_dwg_version: Some(raw.version),
+            })),
+        }).unwrap();
+        let source = Source::read(&save(&doc), h);
+        check_verbatim(&source.raw, &raw, h, Route::File);
+        let entity = source.doc.get_entity(h).unwrap();
+        assert!(entity.is_kept_as_stored_bytes());
+        assert_eq!(entity.common().layer_handle, Some(layer));
+        if !matches!(named, Named::Nothing) {
+            assert_eq!(entity.common().layer, LAYER);
+        }
+        source
+    }
+
+    fn layer_of(doc: &CadDocument, h: Handle) -> &str {
+        &doc.get_entity(h).unwrap().common().layer
+    }
+
+    fn set_layer(doc: &mut CadDocument, h: Handle, name: &str) {
+        doc.get_entity_mut(h).unwrap().common_mut().layer = name.into();
+    }
+
+    fn add_layer(doc: &mut CadDocument, name: &str) {
+        let mut layer = Layer::new(name);
+        layer.handle = doc.allocate_handle();
+        doc.layers.add(layer).unwrap();
+    }
+
+    fn saved(source: &Source, doc: &CadDocument) -> CadDocument {
+        let h = source.handle;
+        let out = Source::read(&save(doc), h);
+        check_verbatim(&out.raw, &source.raw, h, Route::File);
+        let single = DwgWriter::encode_records(doc, [h]).unwrap().remove(&h).unwrap();
+        check_verbatim(&single, &source.raw, h, Route::Single);
+        out.doc
+    }
+
+    fn refused(doc: &CadDocument, h: Handle, what: &str) {
+        refused_before_output(doc, |_| {}, |error| {
+            assert!(identifies_handle(error, h) && error.contains(what), "{what}: {error}");
+        });
+        assert!(!DwgWriter::encode_records(doc, [h]).unwrap().contains_key(&h));
+    }
+
+    const CHANGED: &str = "its layer was changed";
+
+    #[test]
+    fn renamed_layer_is_no_change() {
+        for kind in KINDS {
+            let source = source(kind, Named::Layer);
+            let mut doc = source.doc.clone();
+            doc.rename_layer(LAYER, RENAMED).unwrap();
+            assert_eq!(layer_of(&doc, source.handle), RENAMED);
+            assert_eq!(layer_of(&saved(&source, &doc), source.handle), RENAMED);
+        }
+    }
+
+    #[test]
+    fn another_layer_is_refused() {
+        for kind in KINDS {
+            for name in ["0", "No such layer"] {
+                let source = source(kind, Named::Layer);
+                let mut doc = source.doc;
+                set_layer(&mut doc, source.handle, name);
+                refused(&doc, source.handle, CHANGED);
+            }
+        }
+    }
+
+    // Every field is as it was read, and the name stands for another layer.
+    #[test]
+    fn new_layer_under_the_old_name_is_refused() {
+        for kind in KINDS {
+            let source = source(kind, Named::Layer);
+            let mut doc = source.doc.clone();
+            doc.rename_layer(LAYER, RENAMED).unwrap();
+            add_layer(&mut doc, LAYER);
+            saved(&source, &doc);
+            set_layer(&mut doc, source.handle, LAYER);
+            assert_eq!(doc.get_entity(source.handle), source.doc.get_entity(source.handle));
+            refused(&doc, source.handle, CHANGED);
+        }
+    }
+
+    // Nobody touched the entity, whose name stands for no layer now. A new layer
+    // under that name is what the entity then says it is on.
+    #[test]
+    fn layer_renamed_in_the_table_alone_is_no_change() {
+        for kind in KINDS {
+            let source = source(kind, Named::Layer);
+            let mut doc = source.doc.clone();
+            doc.layers.rename(LAYER, RENAMED).unwrap();
+            assert_eq!(layer_of(&doc, source.handle), LAYER);
+            assert_eq!(layer_of(&saved(&source, &doc), source.handle), RENAMED);
+            add_layer(&mut doc, LAYER);
+            refused(&doc, source.handle, CHANGED);
+        }
+    }
+
+    // The reader gives a viewport's hidden record the name of its layer. That
+    // record keeps its name where the layer is renamed, and the entity would
+    // come back under the old one.
+    #[test]
+    fn renamed_layer_of_a_viewports_record_is_refused() {
+        for kind in KINDS {
+            let source = source(kind, Named::Hidden);
+            let mut doc = source.doc.clone();
+            saved(&source, &doc);
+            doc.rename_layer(LAYER, RENAMED).unwrap();
+            assert_eq!(layer_of(&doc, source.handle), RENAMED);
+            refused(&doc, source.handle, CHANGED);
+        }
+    }
+
+    // Beside the layer `RENAMED` the reader takes this name for that layer's
+    // settings in one viewport, and the entity would come back on it. A layer
+    // of an annotative decomposition keeps its whole name.
+    #[test]
+    fn layer_renamed_to_a_viewports_record_is_refused() {
+        const DECOMPOSITION: &str = "AcadAnnotativeDecomposition";
+        for kind in KINDS {
+            let source = source(kind, Named::Layer);
+            let mut doc = source.doc.clone();
+            add_layer(&mut doc, RENAMED);
+            let name = format!("{RENAMED} @ 8");
+            let layer = doc.rename_layer(LAYER, &name).unwrap();
+            assert_eq!(layer_of(&doc, source.handle), name);
+            refused(&doc, source.handle, CHANGED);
+            if doc.app_ids.get(DECOMPOSITION).is_none() {
+                register(&mut doc, DECOMPOSITION);
+            }
+            // Written as no bytes, so the reader does not meet it.
+            put(&mut doc, layer, DECOMPOSITION, &[XDataValue::BinaryData(Vec::new())], Way::Field);
+            refused(&doc, source.handle, CHANGED);
+            put(&mut doc, layer, DECOMPOSITION, &[XDataValue::Integer16(1)], Way::Api);
+            assert_eq!(layer_of(&saved(&source, &doc), source.handle), name);
+        }
+    }
+
+    // The file registers the mark's application because an entity uses it. The
+    // drawing itself does not, and the mark is written all the same.
+    #[test]
+    fn mark_of_an_application_that_a_file_registers_counts() {
+        const DECOMPOSITION: &str = "AcadAnnotativeDecomposition";
+        for kind in KINDS {
+            let source = source(kind, Named::Layer);
+            let mut doc = source.doc.clone();
+            add_layer(&mut doc, RENAMED);
+            let name = format!("{RENAMED} @ 8");
+            let layer = doc.rename_layer(LAYER, &name).unwrap();
+            doc.app_ids.remove(DECOMPOSITION);
+            let line = sample_line(&mut doc);
+            let common = doc.get_entity_mut(line).unwrap().common_mut();
+            common.extended_data.upsert_record(record(DECOMPOSITION, &GUARD));
+            for (value, is_written) in [(XDataValue::BinaryData(Vec::new()), false), (XDataValue::Integer16(1), true)] {
+                put(&mut doc, layer, DECOMPOSITION, &[value], Way::Field);
+                assert!(doc.app_ids.get(DECOMPOSITION).is_none());
+                if is_written {
+                    assert_eq!(layer_of(&saved(&source, &doc), source.handle), name);
+                } else {
+                    refused(&doc, source.handle, CHANGED);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn layer_that_never_was_is_no_change() {
+        for kind in KINDS {
+            let source = source(kind, Named::Nothing);
+            saved(&source, &source.doc);
+        }
+    }
+
+    // The stored bytes are of the format they were read in, whatever a caller
+    // writes on the entity about it.
+    #[test]
+    fn changed_format_of_the_stored_bytes_is_refused() {
+        for kind in KINDS {
+            let source = source(kind, Named::Layer);
+            let mut doc = source.doc;
+            state_format(doc.get_entity_mut(source.handle).unwrap(), DxfVersion::AC1027);
+            refused(&doc, source.handle, "");
+        }
+    }
+
+    fn state_format(entity: &mut EntityType, version: DxfVersion) {
+        let stated = match entity {
+            EntityType::Unknown(entity) => &mut entity.dwg_source_version,
+            EntityType::Extended(entity) => match &mut entity.data {
+                ExtendedEntityData::Format(data) => &mut data.raw_dwg_version,
+                ExtendedEntityData::LayoutPrintConfig(data) => &mut data.raw_dwg_version,
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+        *stated = Some(version);
+    }
+
+    // Nor does a visitor make another format the one that was read: a save in
+    // that format does what it does for an entity changed after the read.
+    #[test]
+    fn format_changed_by_a_visitor_is_refused_in_the_format_read_alone() {
+        for kind in KINDS {
+            let source = source(kind, Named::Layer);
+            let h = source.handle;
+            let bytes = save(&source.doc);
+            let mut visited = DwgReader::from_stream(Cursor::new(bytes.as_slice()))
+                .read_visiting(|_, mut entity| {
+                    if entity.common().handle == h {
+                        state_format(&mut entity, DxfVersion::AC1027);
+                    }
+                    Some(entity)
+                })
+                .unwrap();
+            refused(&visited, h, "");
+            let mut changed = source.doc;
+            state_format(changed.get_entity_mut(h).unwrap(), DxfVersion::AC1027);
+            for version in [DxfVersion::AC1027, DxfVersion::AC1024] {
+                visited.version = version;
+                changed.version = version;
+                let outcome = |doc: &CadDocument| {
+                    let file = DwgWriter::write_to_vec(doc);
+                    let single = DwgWriter::encode_records(doc, [h]).unwrap().remove(&h);
+                    let index = |file: Vec<u8>| {
+                        let objects = file_objects(&file);
+                        objects.offset_for(h.value()).map(|_| file_record(&objects, h))
+                    };
+                    (file.map(index).map_err(|error| error.to_string()), single)
+                };
+                let (file, single) = outcome(&visited);
+                assert!(version != DxfVersion::AC1027 || file.is_ok(), "{kind:?}: {file:?}");
+                assert_eq!((file, single), outcome(&changed), "{kind:?} in {version:?}");
+            }
+        }
     }
 }

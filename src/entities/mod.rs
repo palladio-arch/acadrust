@@ -916,6 +916,54 @@ impl EntityType {
         }
     }
 
+    /// Whether the library keeps this entity as the bytes of its DWG record
+    /// and so cannot write a change of it: an entity of a kind it does not
+    /// know, `Format` and `LayoutPrintConfig`, where they hold such bytes.
+    ///
+    /// A DWG save in the format of those bytes writes them as they are. If the
+    /// document was read with such an entity and it is no longer as it was
+    /// read, in a common field, its extended data, its handle or the block it
+    /// stands in, that save returns an error that names it; it can be erased.
+    /// Its layer can be renamed with
+    /// [`rename_layer`](crate::document::CadDocument::rename_layer), since the
+    /// bytes name the layer by its handle; not where its extended data names
+    /// that layer, or where the bytes name a viewport's own settings of it.
+    /// An entity with stored bytes that the document was not read with, which
+    /// a caller built or brought from another drawing, is held against
+    /// nothing: its bytes are written whatever its fields say.
+    ///
+    /// This is not [`EntityCommon::raw_record`], the bytes an ordinary entity
+    /// was read from, which give way when the entity is changed.
+    pub fn is_kept_as_stored_bytes(&self) -> bool {
+        self.stored_bytes().is_some()
+    }
+
+    pub(crate) fn stored_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Unknown(entity) => entity.raw_dwg_data.as_deref(),
+            Self::Extended(entity) => match &entity.data {
+                ExtendedEntityData::Format(data) => data.raw_dwg_data.as_deref(),
+                ExtendedEntityData::LayoutPrintConfig(data) => data.raw_dwg_data.as_deref(),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The format of [`Self::stored_bytes`], where the entity says it. A DWG
+    /// save writes them in that format alone, and in any where it does not.
+    pub(crate) fn stored_version(&self) -> Option<crate::types::DxfVersion> {
+        match self {
+            Self::Unknown(entity) => entity.dwg_source_version,
+            Self::Extended(entity) => match &entity.data {
+                ExtendedEntityData::Format(data) => data.raw_dwg_version,
+                ExtendedEntityData::LayoutPrintConfig(data) => data.raw_dwg_version,
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Get a reference to the entity trait object
     pub fn as_entity(&self) -> &dyn Entity {
         self

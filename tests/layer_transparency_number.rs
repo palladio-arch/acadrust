@@ -433,6 +433,27 @@ fn new_document(version: DxfVersion, cases: &[Case]) -> CadDocument {
 
 type SourceLayer = (String, Vec<(&'static str, Vec<u8>)>);
 
+/// As [`new_document`] of one layer, whose data stands in the document's field
+/// and was not set through its function. The library refuses to save a record
+/// set through the function that it would have to cut.
+fn new_document_by_field(version: DxfVersion, case: &Case) -> CadDocument {
+    let mut document = new_document(version, &[Case { holds: Vec::new(), ..case.clone() }]);
+    let layer = document.layers.get(&layer_name(0)).unwrap().handle;
+    let mut record = ExtendedDataRecord::new(APP);
+    record.values = case.holds.clone();
+    document.object_xdata.entry(layer).or_default().upsert_record(record);
+    document
+}
+
+/// The save of a record set through the function is refused by name.
+fn assert_refused(document: &CadDocument, reason: &str) {
+    let layer = document.layers.get(&layer_name(0)).unwrap().handle;
+    let error = DwgWriter::write_to_vec(document).unwrap_err().to_string();
+    for part in [layer.to_string().as_str(), APP, reason] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+}
+
 fn bit(data: &[u8], index: usize) -> bool {
     data[index / 8] & (0x80 >> (index % 8)) != 0
 }
@@ -1807,7 +1828,11 @@ fn a_text_too_long_for_the_written_format_ends_the_data() {
         for (long, fits_before_2007) in [(letters(), false), (ascii.clone(), false), (fits.clone(), true)] {
             let holds = [number(0x0300_00DF), XDataValue::Integer16(5), long, behind.clone()];
             let items = if fits_before_2007 || to >= AC1021 { &holds[..] } else { &holds[..2] };
-            let mut document = new_document(to, &[Case::kept(holds.to_vec(), T_32)]);
+            let case = Case::kept(holds.to_vec(), T_32);
+            if items.len() < holds.len() {
+                assert_refused(&new_document(to, &[case.clone()]), "longer than the 255 bytes");
+            }
+            let mut document = new_document_by_field(to, &case);
             let (_, reopened) = written_first_layer(&document);
             assert_layer(&reopened, &layer_name(0), T_32, items, "new");
             set_transparency(&mut document, &layer_name(0), T_33);
@@ -1837,7 +1862,9 @@ fn data_that_would_grow_too_large_is_written_well_formed() {
     holds.push(XDataValue::BinaryData(vec![7; 126]));
     for version in VERSIONS {
         assert_eq!(stored(version, &holds).len(), 0x7FFF);
-        let mut document = new_document(version, &[Case::kept(holds.clone(), T_33)]);
+        let case = Case::kept(holds.clone(), T_33);
+        assert_refused(&new_document(version, &[case.clone()]), "writes no such record there");
+        let mut document = new_document_by_field(version, &case);
         document.layers.get_mut(&layer_name(0)).unwrap().description = "x".repeat(300);
         let (data, reopened) = written_first_layer(&document);
         assert_eq!(data, [stored(version, &[number(own(T_33))])], "{version:?}");
@@ -1934,7 +1961,9 @@ fn a_text_too_long_at_the_head_leaves_no_data() {
     for long in [text(&"x".repeat(300)), letters()] {
         for items in [vec![long.clone(), number(0x0300_00DF)], vec![long.clone()]] {
             for version in before_2007() {
-                let mut document = new_document(version, &[Case::kept(items.clone(), OPAQUE)]);
+                let case = Case::kept(items.clone(), OPAQUE);
+                assert_refused(&new_document(version, &[case.clone()]), "longer than the 255 bytes");
+                let mut document = new_document_by_field(version, &case);
                 let (data, reopened) = written_first_layer(&document);
                 assert_eq!(data, Vec::<Vec<u8>>::new(), "new {version:?}");
                 assert_eq!(transparency_of_first(&reopened), OPAQUE);

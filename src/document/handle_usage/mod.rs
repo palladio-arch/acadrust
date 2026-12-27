@@ -105,6 +105,10 @@ pub(super) fn census(d: &CadDocument) -> Result<u64> {
         eed_by_handle: _,
         read_dwg_eed: _,
         object_xdata: _,
+        // Handles of `object_xdata` again, and what a read left; neither is
+        // a reference of the drawing.
+        xdata_notes: _,
+        as_read: _,
         xdic_by_handle: _,
         reactors_by_handle: _,
         block_entity_handles: _,

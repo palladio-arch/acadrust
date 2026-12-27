@@ -1486,6 +1486,9 @@ impl DwgObjectWriter<'_> {
                 source.restore_order(self.document, &mut blocks);
             }
         }
+        if let Some(kept) = &mut self.kept_xdata {
+            kept.extend(blocks.iter().map(|(app, bytes)| (*app, bytes.to_vec())));
+        }
         for (app_handle, raw_bytes) in &blocks {
             // An empty stored block only held a place in the order.
             if raw_bytes.is_empty() {

@@ -28,7 +28,7 @@ pub(crate) mod native_architecture;
 pub mod objects;
 
 use crate::io::dwg::dwg_reference_type::HandleRefForm;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::document::CadDocument;
 use crate::entities::{EntityCommon, EntityType};
@@ -106,7 +106,7 @@ fn control_order(document: &CadDocument, active: Handle) -> impl Iterator<Item =
 
 /// Whether two lists of items are the same to the last bit: a real of minus
 /// zero is not one of zero, and one that is no number is itself.
-fn are_same_items(a: &[crate::xdata::XDataValue], b: &[crate::xdata::XDataValue]) -> bool {
+pub(crate) fn are_same_items(a: &[crate::xdata::XDataValue], b: &[crate::xdata::XDataValue]) -> bool {
     use crate::xdata::XDataValue::{
         Direction3D, Displacement3D, Distance, Point3D, Position3D, Real, ScaleFactor,
     };
@@ -290,7 +290,14 @@ pub struct DwgObjectWriter<'a> {
     /// its DIMSTYLE's reactors (and a deleted VIEWPORT in its layout's), and
     /// readers report "Object handle not found" / "Object was erased".
     pub(super) live_handles: std::sync::Arc<HashSet<u64>>,
+    /// The extended data written, by application, while
+    /// [`Self::written_xdata`] asks for it; a save does not keep it.
+    pub(super) kept_xdata: Option<Vec<(u64, Vec<u8>)>>,
 }
+
+/// What [`DwgObjectWriter::written_xdata`] finds: the blocks of each record,
+/// each with the handle of its application.
+pub(crate) type WrittenXData = HashMap<Handle, Vec<(u64, Vec<u8>)>>;
 
 struct ParallelEntityBatch {
     output: Vec<u8>,
@@ -460,6 +467,7 @@ impl<'a> DwgObjectWriter<'a> {
                     .map(|(ordinal, record)| (record.handle, ordinal))
                     .collect(),
             ),
+            kept_xdata: None,
         })
     }
 
@@ -523,29 +531,34 @@ impl<'a> DwgObjectWriter<'a> {
         out
     }
 
+    /// Add the handles of an entity and of the records it owns.
+    fn add_entity_handles(e: &EntityType, s: &mut HashSet<u64>) {
+        s.insert(e.common().handle.value());
+        if let EntityType::Insert(i) = e {
+            for a in &i.attributes { s.insert(a.common.handle.value()); }
+            if let Some(h) = i.seqend_handle { s.insert(h.value()); }
+        }
+        if let EntityType::Polyline3D(p) = e {
+            s.extend(p.vertices.iter().map(|v| v.handle.value()));
+            if let Some(h) = p.seqend_handle { s.insert(h.value()); }
+        }
+        if let EntityType::PolygonMesh(mesh) = e {
+            s.extend(mesh.child_handles().map(|h| h.value()));
+        }
+        if let EntityType::PolyfaceMesh(mesh) = e {
+            s.extend(mesh.seqend_handle.filter(|h| !h.is_null()).map(|h| h.value()));
+        }
+        if let EntityType::Polyline2D(p) = e {
+            s.extend(p.vertices.iter().map(|v| v.handle.value()));
+            if let Some(h) = p.seqend_handle { s.insert(h.value()); }
+        }
+    }
+
     /// Index the fallback ownership lookup used by `extension_dictionary_handle`.
     fn build_live_handles(document: &CadDocument) -> HashSet<u64> {
         let mut s: HashSet<u64> = HashSet::new();
         for e in document.entities() {
-            s.insert(e.common().handle.value());
-            if let EntityType::Insert(i) = e {
-                for a in &i.attributes { s.insert(a.common.handle.value()); }
-                if let Some(h) = i.seqend_handle { s.insert(h.value()); }
-            }
-            if let EntityType::Polyline3D(p) = e {
-                s.extend(p.vertices.iter().map(|v| v.handle.value()));
-                if let Some(h) = p.seqend_handle { s.insert(h.value()); }
-            }
-            if let EntityType::PolygonMesh(mesh) = e {
-                s.extend(mesh.child_handles().map(|h| h.value()));
-            }
-            if let EntityType::PolyfaceMesh(mesh) = e {
-                s.extend(mesh.seqend_handle.filter(|h| !h.is_null()).map(|h| h.value()));
-            }
-            if let EntityType::Polyline2D(p) = e {
-                s.extend(p.vertices.iter().map(|v| v.handle.value()));
-                if let Some(h) = p.seqend_handle { s.insert(h.value()); }
-            }
+            Self::add_entity_handles(e, &mut s);
         }
         #[expect(clippy::iter_over_hash_type, reason = "fills a set")]
         for (h, object) in &document.objects {
@@ -2385,6 +2398,29 @@ impl<'a> DwgObjectWriter<'a> {
 
     // ── Block entity writing ────────────────────────────────────────
 
+    /// The entities a file holds of those that `record` lists: none of an
+    /// external reference's, and else the live ones.
+    ///
+    /// An xref block record references an external drawing: its contents
+    /// live in that file, not here. Some hosts merge the resolved xref
+    /// geometry into the block record for display; serializing those as
+    /// owned entities would bind/explode the xref into the host file on
+    /// the next open. Its header is written with an empty owned list,
+    /// leaving only the BLOCK/ENDBLK markers. This matches the reader, which
+    /// writes/reads no owned-object count for an xref block (see the
+    /// `is_xref` guards in the header).
+    fn listed_entities(&self, record: &BlockRecord) -> Vec<Handle> {
+        if record.flags.is_xref || record.flags.is_xref_overlay {
+            return Vec::new();
+        }
+        record
+            .entity_handles
+            .iter()
+            .copied()
+            .filter(|h| self.document.entity_index.contains_key(h))
+            .collect()
+    }
+
     /// Write block begin/entities/end for every block record.
     fn write_block_entities(&mut self) {
         use crate::io::dwg::parallel::{map_chunks, worker_count};
@@ -2397,24 +2433,8 @@ impl<'a> DwgObjectWriter<'a> {
             .collect();
 
         for br in &block_records {
-            // An xref block record references an external drawing: its contents
-            // live in that file, not here. Some hosts merge the resolved xref
-            // geometry into the block record for display; serializing those as
-            // owned entities would bind/explode the xref into the host file on
-            // the next open. Write the header with an empty owned list and skip
-            // the entity loop entirely, leaving only the BLOCK/ENDBLK markers.
-            // This matches the reader, which writes/reads no owned-object count
-            // for an xref block (see the `is_xref` guards in the header).
-            let is_xref = br.flags.is_xref || br.flags.is_xref_overlay;
-
-            // Keep only live entities directly owned by the block header.
-            let live_handles: Vec<Handle> = br
-                .entity_handles
-                .iter()
-                .copied()
-                .filter(|h| self.document.entity_index.contains_key(h))
-                .collect();
-            let entity_handles_for_header = if is_xref {
+            let live_handles = self.listed_entities(br);
+            let entity_handles_for_header = if live_handles.is_empty() {
                 Vec::new()
             } else {
                 // Preserve the original order when it still matches the live set.
@@ -2438,7 +2458,7 @@ impl<'a> DwgObjectWriter<'a> {
             self.write_block_header_with_handles(br, &entity_handles_for_header);
             self.write_block_begin(br);
 
-            if !is_xref {
+            if !live_handles.is_empty() {
                 // Look up entities by handle from the document. Iterate the
                 // dangling-filtered list so the pre-R2004 prev/next links
                 // never point at a handle that is not in the stream.
@@ -2551,24 +2571,29 @@ impl<'a> DwgObjectWriter<'a> {
     /// R2004+ definitions can also have unlisted records with a valid
     /// owner. Keep those records outside the header on modern rewrites.
     fn write_retained_orphans(&mut self) {
-        let unlisted = UnlistedEntities::of(self.document);
         let written: foldhash::HashSet<u64> =
             self.handle_map.iter().map(|(handle, _)| *handle).collect();
-        let orphans: Vec<usize> = self
-            .document
-            .entities
-            .iter()
-            .enumerate()
-            .filter(|(_, entity)| {
-                unlisted.keep(entity) && !written.contains(&entity.common().handle.value())
-            })
-            .map(|(index, _)| index)
-            .collect();
+        let orphans = self.retained_orphans(|handle| written.contains(&handle.value()));
         self.prev_handle = None;
         self.next_handle = None;
         for index in orphans {
             self.write_entity(&self.document.entities[index]);
         }
+    }
+
+    /// The places, among the document's entities, of those that
+    /// [`Self::write_retained_orphans`] writes, given what `is_written` before.
+    fn retained_orphans(&self, is_written: impl Fn(Handle) -> bool) -> Vec<usize> {
+        let unlisted = UnlistedEntities::of(self.document);
+        self.document
+            .entities
+            .iter()
+            .enumerate()
+            .filter(|(_, entity)| {
+                unlisted.keep(entity) && !is_written(entity.common().handle)
+            })
+            .map(|(index, _)| index)
+            .collect()
     }
 
     fn parallel_entity_safe(entity: &EntityType) -> bool {
@@ -2628,6 +2653,7 @@ impl<'a> DwgObjectWriter<'a> {
             owner_overrides: HashMap::new(),
             linetype_handles: HashMap::new(),
             entity_layer_handles: foldhash::HashMap::default(),
+            kept_xdata: None,
         };
         for handle in handles {
             if let Some(&idx) = worker.document.entity_index.get(handle) {
@@ -3161,6 +3187,99 @@ impl<'a> DwgObjectWriter<'a> {
                 }
             }
         }
+    }
+
+    // ── Extended data of single records ─────────────────────────────
+
+    /// The extended data, by application, that a save writes on the table, the
+    /// table's record or the object at each of `handles`. A handle under which
+    /// it writes none of these is not in the result.
+    ///
+    /// Each record asked for is encoded and dropped. So the answer is what the
+    /// writer does, and no list is kept beside it of what it leaves out.
+    pub(crate) fn written_xdata(mut self, handles: &BTreeSet<Handle>) -> WrittenXData {
+        let document = self.document;
+        let mut written = WrittenXData::new();
+        self.kept_xdata = Some(Vec::new());
+        // The writer of a table's record, with each table of the document.
+        macro_rules! table {
+            ($table:expr, $code:expr, $write:expr) => {
+                if handles.contains(&$table.handle()) {
+                    self.write_table_control($table.handle(), $code, &[]);
+                    self.take_written_xdata($table.handle(), &mut written);
+                }
+                for entry in $table.iter().filter(|entry| handles.contains(&entry.handle())) {
+                    $write(&mut self, entry);
+                    self.take_written_xdata(entry.handle(), &mut written);
+                }
+            };
+        }
+        table!(document.layers, common::OBJ_LAYER_CONTROL, Self::write_layer);
+        table!(document.text_styles, common::OBJ_STYLE_CONTROL, |writer: &mut Self, style| {
+            writer.write_text_style(style, false);
+        });
+        table!(document.line_types, common::OBJ_LTYPE_CONTROL, Self::write_line_type);
+        table!(document.views, common::OBJ_VIEW_CONTROL, Self::write_view);
+        table!(document.ucss, common::OBJ_UCS_CONTROL, Self::write_ucs);
+        table!(document.vports, common::OBJ_VPORT_CONTROL, Self::write_vport);
+        table!(document.app_ids, common::OBJ_APPID_CONTROL, Self::write_appid);
+        table!(document.dim_styles, common::OBJ_DIMSTYLE_CONTROL, Self::write_dimstyle);
+        table!(document.block_records, common::OBJ_BLOCK_CONTROL, |writer: &mut Self, record| {
+            writer.write_block_header_with_handles(record, &[]);
+        });
+        if self.version.r13_15_only() {
+            table!(document.vx_table, common::OBJ_VPENT_HDR_CONTROL, Self::write_vx_entry);
+        }
+        // Entities are written before objects, and a handle only once.
+        let taken = self.entity_record_handles();
+        for handle in handles {
+            if written.contains_key(handle) || taken.contains(&handle.value()) {
+                continue;
+            }
+            if let Some(object) = document.objects.get(handle) {
+                self.write_object(object);
+                self.take_written_xdata(*handle, &mut written);
+            }
+        }
+        written
+    }
+
+    /// The handles of the records that a save writes for the entities, of
+    /// which some have their own: vertices, attributes, ends of sequences.
+    fn entity_record_handles(&self) -> HashSet<u64> {
+        let document = self.document;
+        let add = |entity: &EntityType, taken: &mut HashSet<u64>| {
+            Self::add_entity_handles(entity, taken);
+            if let EntityType::PolyfaceMesh(mesh) = entity {
+                taken.extend(mesh.vertices.iter().map(|vertex| vertex.common.handle.value()));
+                taken.extend(mesh.faces.iter().map(|face| face.common.handle.value()));
+            }
+        };
+        let mut taken = HashSet::new();
+        for record in document.block_records.iter() {
+            for handle in self.listed_entities(record) {
+                if let Some(&index) = document.entity_index.get(&handle) {
+                    add(&document.entities[index], &mut taken);
+                }
+            }
+            taken.extend([record.block_entity_handle.value(), record.block_end_handle.value()]);
+        }
+        for index in self.retained_orphans(|handle| taken.contains(&handle.value())) {
+            add(&document.entities[index], &mut taken);
+        }
+        taken
+    }
+
+    /// List the extended data of the record just written if it is the one at
+    /// `handle`, and drop the record.
+    fn take_written_xdata(&mut self, handle: Handle, written: &mut WrittenXData) {
+        let blocks = self.kept_xdata.replace(Vec::new()).unwrap_or_default();
+        if self.handle_map.iter().any(|(record, _)| *record == handle.value()) {
+            written.insert(handle, blocks);
+        }
+        self.output.clear();
+        self.handle_map.clear();
+        self.object_queue.clear();
     }
 
     // ── Access helpers ──────────────────────────────────────────────
