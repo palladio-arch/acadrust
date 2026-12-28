@@ -61,6 +61,10 @@ impl DwgWriter {
     ///   [`CadDocument::set_object_xdata_record`] and
     ///   [`EntityType::is_kept_as_stored_bytes`](crate::entities::EntityType::is_kept_as_stored_bytes)).
     ///   The error names the handle, and a file at the path stays as it was
+    /// - A drawing read as it is stored, whose data store holds pictures, is
+    ///   saved in the format it was read in with other shapes of solids,
+    ///   regions, bodies or surfaces, one added, changed, moved or erased: the
+    ///   pictures would be lost. A file at the path stays as it was
     pub fn write_to_file<P: AsRef<Path>>(path: P, document: &CadDocument) -> Result<()> {
         Self::write_checked(document, || Ok(BufWriter::new(File::create(path)?)))
     }
@@ -96,6 +100,7 @@ impl DwgWriter {
         }
         validate_xdata_sizes(&prepared)?;
         records::validate_object_xdata(document, &prepared)?;
+        validate_data_store(&prepared)?;
         let document = prepared.as_ref();
         let version = document.version;
         let mut output = open()?;
@@ -177,6 +182,7 @@ impl DwgWriter {
         }
         validate_xdata_sizes(&prepared)?;
         records::validate_object_xdata(document, &prepared)?;
+        validate_data_store(&prepared)?;
         write_ac21_impl(&mut open()?, prepared.as_ref(), document.version, true)
     }
 
@@ -331,6 +337,7 @@ pub(crate) fn records_changed_by_a_save(
     validate_unknown_records(document)?;
     let prepared = prepared_for_save(document)?;
     validate_xdata_sizes(&prepared)?;
+    validate_data_store(&prepared)?;
     let (output, places, ..) = DwgObjectWriter::new(&prepared)?.write_with_class_metadata();
     let output = DwgObjectReader::new(output, prepared.version, Default::default())?;
     let mut written = Vec::with_capacity(places.len());
@@ -1978,6 +1985,65 @@ fn reconciled_classes(
         .collect()
 }
 
+/// Whether a save of `document` has the data store it was read with for its
+/// bodies: it was read as it is stored and goes into the format it was read
+/// in. Before AC1027 the bodies are in the entities' records.
+fn saves_over_stored_bodies(document: &CadDocument) -> bool {
+    document.raw_acds_data.is_some()
+        && document.version >= DxfVersion::AC1027
+        && document.dwg_source_version == Some(document.version)
+        && document.is_read_as_stored()
+}
+
+/// Whether the bodies that a save of `document` writes are those of the data
+/// store it was read with. They are compared as they stand: the save can encode
+/// a body that this library once wrote otherwise although nobody changed it.
+fn has_bodies_as_read(document: &CadDocument) -> bool {
+    use super::dwg_stream_writers::object_writer::UnlistedEntities;
+    use crate::entities::EntityType;
+
+    // A body that a caller took off its block's list is not written.
+    let written = std::cell::LazyCell::new(|| {
+        let own = document.block_records.iter().filter(|block| !block.flags.is_xref && !block.flags.is_xref_overlay);
+        let listed = own.flat_map(|block| block.entity_handles.iter().copied());
+        (listed.collect::<std::collections::HashSet<_>>(), UnlistedEntities::of(document))
+    });
+    let bodies = document.entities().filter_map(|entity| {
+        let acis = match entity {
+            EntityType::Solid3D(entity) => &entity.acis_data,
+            EntityType::Region(entity) => &entity.acis_data,
+            EntityType::Body(entity) => &entity.acis_data,
+            EntityType::Surface(entity) => &entity.acis_data,
+            _ => return None,
+        };
+        // The form of the body that the object writer takes.
+        let is_binary = acis.is_binary && !acis.sab_data.is_empty();
+        let body = if is_binary { acis.sab_data.as_slice() } else { acis.sat_data.as_bytes() };
+        let handle = entity.common().handle;
+        (!body.is_empty() && (written.0.contains(&handle) || written.1.keep(entity))).then_some((handle, body))
+    });
+    super::sab_fingerprint(bodies) == document.raw_acds_fingerprint
+}
+
+/// Refuse a save that would make the data store anew where it holds more than
+/// bodies: the new one would hold these alone.
+fn validate_data_store(document: &CadDocument) -> Result<()> {
+    if saves_over_stored_bodies(document)
+        && document.raw_acds_data.as_ref().is_some_and(|store| super::dwg_reader::acds_holds_more_than_bodies(store))
+        && !has_bodies_as_read(document)
+    {
+        return Err(DxfError::NotImplemented(
+            "Cannot write the drawing: the shapes of its solids, regions, bodies and surfaces are not those its \
+             data store was read with, so the store would be made anew, and what it holds beside them, such as \
+             pictures, would be lost"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// The data store of a save: the one read while the bodies are the same, else
+/// one of the bodies alone, for which [`validate_data_store`] was asked before.
 fn acds_data<'a>(
     document: &'a CadDocument,
     version: DxfVersion,
@@ -1988,7 +2054,9 @@ fn acds_data<'a>(
             .iter()
             .map(|(handle, bytes)| (*handle, bytes.as_slice())),
     );
-    if document.dwg_source_version == Some(version) && fingerprint == document.raw_acds_fingerprint
+    if document.dwg_source_version == Some(version)
+        && (fingerprint == document.raw_acds_fingerprint
+            || saves_over_stored_bodies(document) && has_bodies_as_read(document))
     {
         if let Some(raw) = document.raw_acds_data.as_deref() {
             return std::borrow::Cow::Borrowed(raw.as_slice());

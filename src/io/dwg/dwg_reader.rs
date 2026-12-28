@@ -1505,6 +1505,23 @@ fn acds_modeler_bodies(buf: &[u8]) -> Vec<(u64, Vec<u8>)> {
         .collect()
 }
 
+/// Whether an AcDs datastore holds a record of another schema than the
+/// modeler's, such as a picture, by the indexes that [`acds_modeler_bodies`]
+/// goes by. A datastore whose indexes do not read counts as holding one.
+pub(super) fn acds_holds_more_than_bodies(buf: &[u8]) -> bool {
+    let other_record = || {
+        let segments = AcdsSegments::read(buf)?;
+        let modeler = segments.schema(le_u32(buf, 36)?, ACDS_MODELER_SCHEMA);
+        let data_index = segments.segment(le_u32(buf, 40)?, b"datidx")?;
+        // Every record that the index declares has to be in it, a free one too.
+        let count = le_u32(data_index, ACDS_SEGMENT_HEADER_LEN)? as usize;
+        let records = data_index.get(ACDS_SEGMENT_HEADER_LEN + 8..)?.get(..count.checked_mul(12)?)?;
+        let is_other = |record: &[u8]| le_u32(record, 0) != Some(0) && le_u32(record, 8) != modeler;
+        Some(records.chunks(12).any(is_other))
+    };
+    !buf.is_empty() && other_record().unwrap_or(true)
+}
+
 /// The owner handle and body of the `_data_` record entry `entry` of segment
 /// `segment` (see [`acds_modeler_bodies`]).
 fn acds_record(segments: &AcdsSegments<'_>, segment: u32, entry: usize) -> Option<(u64, Vec<u8>)> {
