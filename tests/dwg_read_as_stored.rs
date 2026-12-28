@@ -7847,26 +7847,37 @@ mod one_of_two_forms {
     }
 }
 
-// The point that a solid, a region or a body holds beside its shape. From the
-// format of 2013 on the shape itself, the body, lies in the drawing's data
-// store, and the record of the entity holds what shows it: a point, a number
-// of isolines, wires and silhouettes. A drawing that is read as it is stored
-// keeps the point, but only where the record held one with neither wires nor
-// silhouettes, and only while the body is the one that was read.
+// The point, the wires and the silhouettes that a solid, a region, a body or a
+// surface holds beside its shape. From the format of 2013 on the shape itself,
+// the body, lies in the drawing's data store, and the record of the entity
+// holds what shows it: a point, a number of isolines, wires and silhouettes. A
+// drawing that is read as it is stored keeps that part of the record, bit for
+// bit and whole, while the body and the second body behind the part are the
+// ones that were read and nobody changed the number of isolines or the mark of
+// the wires' list. In every other case the record has the short form of the
+// part: the number of isolines and the mark, and no point, wire or silhouette.
+// A solid, a region or a body whose record held a point and neither list has
+// a rule of its own: while its body is the one that was read, the point stands
+// in the short form, whatever a caller makes of the number of isolines, of the
+// mark and of the second body.
 //
-// The library writes no such record with a point, so each source is written by
-// the library and the records are then encoded anew. What a written file
-// holds is read from the bits of its records. The document is no measure of
-// it: where a record has no point, the library's reader puts the middle of the
-// body there.
+// The library writes no such list for an entity of its own, so each source is
+// written by the library and the part is then put into the records, bit by
+// bit. A written record is held against those bits and by its length. The
+// document is no measure of it: where a record has no point, the library's
+// reader puts the middle of the body there, and it gives values, which do not
+// tell in what form a number was stored.
 mod points_beside_bodies {
     use super::*;
 
     use acadrust::entities::acis::primitives::build_box;
-    use acadrust::entities::solid3d::{AcisData, Body, Region, Silhouette, Solid3D, Wire};
-    use acadrust::entities::{Line, Surface, SurfaceKind};
-    use acadrust::io::dwg::dwg_stream_writers::DwgBitWriter;
-    use acadrust::DxfVersion::{AC1018, AC1024, AC1027, AC1032};
+    use acadrust::entities::solid3d::{AcisData, Body, Region, Silhouette, Solid3D, Wire, WireType};
+    use acadrust::entities::{EmbeddedEntity, Line, Surface, SurfaceData, SurfaceKind};
+    use acadrust::io::dwg::dwg_stream_writers::{
+        handle_writer::write_handles, object_writer::DwgObjectWriter, DwgBitWriter,
+    };
+    use acadrust::DxfVersion::{AC1018, AC1021, AC1024, AC1027, AC1032};
+    use acadrust::SabWriter;
 
     const DATA_STORE: &str = "AcDb:AcDsPrototype_1b";
     const VERSIONS: [DxfVersion; 2] = [AC1027, AC1032];
@@ -7883,6 +7894,8 @@ mod points_beside_bodies {
         Region,
         Body,
         Surface,
+        /// A surface whose record holds the profiles of a loft behind the part.
+        Loft,
     }
 
     impl Kind {
@@ -7904,157 +7917,332 @@ mod points_beside_bodies {
 
     const WITH_POINT: Holds = Holds { nothing: false, point: Some(POINT), wire: false, silhouette: false };
 
-    /// That part of a record as its bits state it.
-    #[derive(Clone, Debug, PartialEq)]
-    struct Shown {
-        /// The kind that the record's number or its class states.
-        kind: Kind,
-        /// The first mark: the part is there.
-        present: bool,
-        /// The bits of the three numbers, where the mark says that they follow.
-        point: Option<[u64; 3]>,
-        isolines: i32,
-        /// The mark that a list of wires follows.
-        has_wire_list: bool,
-        wires: i32,
-        silhouettes: i32,
-        /// The mark behind the part: no second body follows.
-        no_second_body: bool,
-    }
-
     fn number_bits(point: Vector3) -> [u64; 3] {
         [point.x, point.y, point.z].map(f64::to_bits)
     }
 
-    fn skip_wire(reader: &mut DwgMergedReader) {
-        reader.read_byte();
-        reader.read_bit_long();
-        reader.read_bit_short();
-        reader.read_bit_long();
-        for _ in 0..reader.read_bit_long() {
-            reader.read_3bit_double();
-        }
-        assert!(!reader.read_bit(), "the wires of the sources have no transform");
+    // The forms in which a record stores its numbers.
+
+    /// Bits as they stand in a record.
+    type Bits = Vec<bool>;
+
+    fn code(text: &str) -> Bits {
+        text.bytes().map(|bit| bit == b'1').collect()
     }
 
-    /// What a source is given, or what it has when it holds no more than it
-    /// was given. No writer has a say in it.
-    fn given(kind: Kind, holds: Holds) -> Shown {
-        let present = !holds.nothing;
-        Shown {
-            kind, present,
-            point: holds.point.map(number_bits),
-            isolines: if present { ISOLINES } else { 0 },
-            has_wire_list: present && (kind.has_wire_list() || holds.wire),
-            wires: i32::from(holds.wire),
-            silhouettes: i32::from(holds.silhouette),
-            no_second_body: true,
+    fn whole(bytes: &[u8]) -> Bits {
+        (0..bytes.len() * 8).map(|at| bits(bytes, at, 1) == 1).collect()
+    }
+
+    /// The long form of a number, which can hold any.
+    fn long_in_full(value: i32) -> Bits {
+        [code("00"), whole(&value.to_le_bytes())].concat()
+    }
+
+    fn short_in_full(value: i16) -> Bits {
+        [code("00"), whole(&value.to_le_bytes())].concat()
+    }
+
+    fn double_in_full(value: f64) -> Bits {
+        [code("00"), whole(&value.to_le_bytes())].concat()
+    }
+
+    /// The shortest form of a number.
+    fn long(value: i32) -> Bits {
+        match value {
+            0 => code("10"),
+            1..=255 => [code("01"), whole(&[value as u8])].concat(),
+            _ => long_in_full(value),
         }
     }
 
-    /// The part and the places of its bits, from the first mark to the one
-    /// behind the silhouettes.
-    fn shown_at(raw: &RawDrawing, handle: u64) -> (Shown, std::ops::Range<usize>, DwgMergedReader) {
-        let (code, mut reader) = raw.record(handle);
-        let common = raw.objects.read_common_entity_data(&mut reader, code);
-        assert!(common.has_ds_data, "{handle:X}: the record says that its body is in the data store");
-        let kind = match (code, raw.classes.get(&code)) {
-            (37, _) => Kind::Region,
-            (38, _) => Kind::Solid,
-            (39, _) => Kind::Body,
-            (_, Some((name, _))) if name == "PLANESURFACE" => Kind::Surface,
-            other => panic!("{handle:X} is of another kind: {other:?}"),
-        };
-        let start = reader.position_in_bits() as usize;
-        let mut shown = Shown {
-            kind, present: reader.read_bit(), point: None, isolines: 0, has_wire_list: false,
-            wires: 0, silhouettes: 0, no_second_body: true,
-        };
-        if shown.present {
-            shown.point = reader.read_bit().then(|| number_bits(reader.read_3bit_double()));
-            shown.isolines = reader.read_bit_long();
-            shown.has_wire_list = reader.read_bit();
-            if shown.has_wire_list {
-                shown.wires = reader.read_bit_long();
-                for _ in 0..shown.wires {
-                    skip_wire(&mut reader);
-                }
+    fn double(value: f64) -> Bits {
+        if value.to_bits() == 0 {
+            code("10")
+        } else if value.to_bits() == 1f64.to_bits() {
+            code("01")
+        } else {
+            double_in_full(value)
+        }
+    }
+
+    fn vector(value: Vector3) -> Bits {
+        [value.x, value.y, value.z].map(double).concat()
+    }
+
+    /// A wire of a list, each number of it in the form it is given.
+    struct WireBits {
+        kind: u8,
+        marker: Bits,
+        colour: Bits,
+        index: Bits,
+        count: Bits,
+        points: Bits,
+        transform: Bits,
+    }
+
+    impl WireBits {
+        /// A visible edge in the colour of its layer, 256, in the narrow form.
+        fn new(marker: i32, index: i32, points: &[Vector3]) -> Self {
+            Self {
+                kind: 2,
+                marker: long(marker),
+                colour: code("11"),
+                index: long(index),
+                count: long(points.len() as i32),
+                points: points.iter().flat_map(|point| vector(*point)).collect(),
+                transform: code("0"),
             }
-            shown.silhouettes = reader.read_bit_long();
-            for _ in 0..shown.silhouettes {
-                reader.read_bit_long_long();
-                for _ in 0..3 {
-                    reader.read_3bit_double();
-                }
-                reader.read_bit();
-                assert!(!reader.read_bit(), "the silhouettes of the sources have no wires");
-            }
-            shown.no_second_body = reader.read_bit();
         }
-        let end = reader.position_in_bits() as usize;
-        reader.check_error().unwrap();
-        (shown, start..end, reader)
+
+        fn bits(&self) -> Bits {
+            [
+                &whole(&[self.kind]), &self.marker, &self.colour, &self.index,
+                &self.count, &self.points, &self.transform,
+            ].into_iter().flatten().copied().collect()
+        }
     }
 
-    fn shown(file: &[u8], handle: Handle) -> Shown {
-        shown_at(&RawDrawing::read(file), handle.value()).0
+    /// A silhouette for the viewport of a number, with or without a list of
+    /// wires of its own.
+    fn silhouette(viewport: u8, wires: Option<&[Bits]>) -> Bits {
+        let vectors = [Vector3::new(7.5, 8.5, 9.5), Vector3::UNIT_Z, Vector3::UNIT_Y].map(vector).concat();
+        let wires = wires.map_or(code("0"), |wires| [code("1"), long(wires.len() as i32), wires.concat()].concat());
+        [code("001"), whole(&[viewport]), vectors, code("0"), wires].concat()
     }
 
-    /// Encode a record anew with `holds` in that part and all else as it was.
-    fn encode(file: &mut Vec<u8>, handle: Handle, holds: Holds) {
+    /// The part of a record from behind its first mark to the end of the
+    /// silhouettes, and what the library's reader has to find in it.
+    #[derive(Clone)]
+    struct Part {
+        bits: Bits,
+        /// The mark that a list of wires follows.
+        marked: bool,
+        wires: usize,
+        silhouettes: usize,
+    }
+
+    fn part(point: Option<Vector3>, wires: Option<&[Bits]>, silhouettes: &[Bits]) -> Part {
+        let bits = [
+            point.map_or(code("0"), |point| [code("1"), vector(point)].concat()),
+            long(ISOLINES),
+            wires.map_or(code("0"), |wires| [code("1"), long(wires.len() as i32), wires.concat()].concat()),
+            long(silhouettes.len() as i32),
+            silhouettes.concat(),
+        ].concat();
+        Part { bits, marked: wires.is_some(), wires: wires.map_or(0, <[Bits]>::len), silhouettes: silhouettes.len() }
+    }
+
+    /// The part with neither point nor wire nor silhouette.
+    fn short(isolines: i32, marked: bool) -> Bits {
+        [code("0"), long(isolines), if marked { [code("1"), long(0)].concat() } else { code("0") }, long(0)].concat()
+    }
+
+    /// The second body, which stands in the record itself behind the part.
+    #[derive(Clone)]
+    enum Second {
+        Binary(Vec<u8>),
+        Text(String),
+    }
+
+    impl Second {
+        fn data(&self) -> AcisData {
+            match self {
+                Self::Binary(body) => AcisData::from_sab(body.clone()),
+                Self::Text(text) => AcisData::from_sat(text),
+            }
+        }
+    }
+
+    /// What stands behind the part: the mark that no second body follows, or
+    /// that body.
+    fn behind(second: Option<&Second>) -> Bits {
+        match second {
+            None => code("1"),
+            Some(Second::Binary(body)) => [code("00"), code("01"), whole(&[2]), whole(body)].concat(),
+            Some(Second::Text(text)) => {
+                let hidden: Vec<_> = AcisData::strip_sat_terminator(text).bytes()
+                    .map(|byte| if byte <= 32 { byte } else { 159u8.wrapping_sub(byte) }).collect();
+                let blocks = hidden.chunks(4096).map(|block| [long(block.len() as i32), whole(block)].concat());
+                [code("00"), code("01"), whole(&[1]), blocks.flatten().collect(), long(0)].concat()
+            }
+        }
+    }
+
+    /// What a record of a source is given.
+    #[derive(Clone)]
+    struct Given {
+        says: String,
+        /// The first mark: the part is there, and what stands behind it.
+        present: bool,
+        part: Part,
+        second: Option<Second>,
+        in_store: bool,
+    }
+
+    impl Given {
+        fn new(says: &str, part: Part) -> Self {
+            Self { says: format!(" with {says}"), present: true, part, second: None, in_store: true }
+        }
+
+        fn kept(&self) -> Expected {
+            if !self.present {
+                return Expected::nothing();
+            }
+            Expected { present: true, part: self.part.bits.clone(), behind: behind(self.second.as_ref()), in_store: self.in_store }
+        }
+
+        /// The short form of what the record was given, with a number of
+        /// isolines and a mark of the wires' list.
+        fn short(&self, isolines: i32, marked: bool) -> Expected {
+            Expected { part: short(isolines, marked), ..self.kept() }
+        }
+
+        /// What the library writes where the part does not go back.
+        fn dropped(&self) -> Expected {
+            if self.present { self.short(ISOLINES, self.part.marked) } else { self.kept() }
+        }
+    }
+
+    fn given(kind: Kind, holds: Holds) -> Given {
+        let edge = [WireBits::new(0, 0, &[Vector3::new(1.5, 2.5, 3.5), Vector3::new(4.5, 5.5, 6.5)]).bits()];
+        let wires: Option<&[Bits]> = match (holds.wire, kind.has_wire_list()) {
+            (true, _) => Some(&edge),
+            (false, true) => Some(&[]),
+            (false, false) => None,
+        };
+        let outline: &[Bits] = &[silhouette(2, None)];
+        let says = [
+            (holds.nothing, "nothing"), (holds.point.is_some(), "a point"),
+            (holds.wire, "a wire"), (holds.silhouette, "a silhouette"),
+        ].into_iter().filter(|(held, _)| *held).map(|(_, what)| what).collect::<Vec<_>>().join(" and ");
+        let part = part(holds.point, wires, if holds.silhouette { outline } else { &[] });
+        Given { present: !holds.nothing, ..Given::new(&says, part) }
+    }
+
+    /// What a written record has to hold.
+    #[derive(Clone)]
+    struct Expected {
+        present: bool,
+        part: Bits,
+        behind: Bits,
+        in_store: bool,
+    }
+
+    impl Expected {
+        /// Neither the part nor anything behind it.
+        fn nothing() -> Self {
+            Self { present: false, part: Vec::new(), behind: Vec::new(), in_store: true }
+        }
+
+        fn length(&self) -> usize {
+            self.part.len() + self.behind.len()
+        }
+    }
+
+    /// A record as its bits state it.
+    struct Record {
+        /// The kind that the record's number or its class states.
+        kind: Kind,
+        /// The record's mark that its body is in the data store.
+        in_store: bool,
+        data: Vec<u8>,
+        /// The place of the first mark.
+        mark: usize,
+        /// The end of the last reference. Bits without a meaning fill the
+        /// record's last byte.
+        end: usize,
+        /// The length that the record states for its references.
+        references: usize,
+    }
+
+    impl Record {
+        fn of(raw: &RawDrawing, handle: Handle) -> Self {
+            let handle = handle.value();
+            let (code, mut reader) = raw.record(handle);
+            let common = raw.objects.read_common_entity_data(&mut reader, code);
+            let kind = match (code, raw.classes.get(&code)) {
+                (37, _) => Kind::Region,
+                (38, _) => Kind::Solid,
+                (39, _) => Kind::Body,
+                (_, Some((name, _))) if name == "PLANESURFACE" => Kind::Surface,
+                (_, Some((name, _))) if name == "LOFTEDSURFACE" => Kind::Loft,
+                other => panic!("{handle:X} is of another kind: {other:?}"),
+            };
+            let mark = reader.position_in_bits() as usize;
+            // No reference is shorter than a byte.
+            while reader.handle_remaining_bits() >= 8 {
+                reader.read_handle();
+            }
+            reader.check_error().unwrap();
+            let data = reader.raw_merged_data();
+            let end = data.len() * 8 - reader.handle_remaining_bits() as usize;
+            let filling = data.len() * 8 - end;
+            let ones = bits(&data, end, filling);
+            assert!(ones == 0 || ones == (1 << filling) - 1, "{handle:X}: only what fills the last byte");
+            Self { kind, in_store: common.has_ds_data, data, mark, end, references: reader.get_handle_bits() as usize }
+        }
+
+        fn bits(&self, place: std::ops::Range<usize>) -> Bits {
+            place.map(|at| bits(&self.data, at, 1) == 1).collect()
+        }
+
+        fn present(&self) -> bool {
+            bits(&self.data, self.mark, 1) == 1
+        }
+
+        /// What of the record is not as expected, by the first bit that
+        /// differs or by the length.
+        fn wrong(&self, kind: Kind, expected: &Expected, length: Option<usize>) -> Option<String> {
+            if (self.kind, self.in_store, self.present()) != (kind, expected.in_store, expected.present) {
+                return Some(format!(
+                    "is a {:?}, body in the store: {}, first mark: {}", self.kind, self.in_store, self.present()
+                ));
+            }
+            let lengths = length.map_or(String::new(), |length| {
+                format!("; the record has {} bits with a meaning, for {length}", self.end)
+            });
+            let found = self.bits(self.mark + 1..self.end);
+            let differs = |wanted: &Bits, from: usize| {
+                (0..wanted.len()).find(|at| found.get(from + at) != wanted.get(*at))
+            };
+            if let Some(at) = differs(&expected.part, 0) {
+                return Some(format!("differs in bit {at} of the part, which has {} bits{lengths}", expected.part.len()));
+            }
+            if let Some(at) = differs(&expected.behind, expected.part.len()) {
+                return Some(format!("has the part, and differs in bit {at} of the {} behind it{lengths}", expected.behind.len()));
+            }
+            length.filter(|length| *length != self.end)
+                .map(|_| format!("has the part and what stands behind it{lengths}"))
+        }
+    }
+
+    /// Put what a record is given into it, and leave all else as it was. The
+    /// library has written the short form of the part.
+    fn encode(file: &mut Vec<u8>, handle: Handle, given: &Given) {
         let raw = RawDrawing::read(file);
-        let (before, place, reader) = shown_at(&raw, handle.value());
-        assert!(before.no_second_body, "nothing of a second body lies behind the part");
-        let shown = given(before.kind, holds);
-        let data = reader.raw_merged_data();
-        let writer = || DwgBitWriter::new(raw.dwg_version(), raw.version);
-        let mut body = writer();
-        let copy = |body: &mut DwgBitWriter, bits_of: std::ops::Range<usize>| {
-            bits_of.for_each(|at| body.write_bit(bits(&data, at, 1) == 1));
+        let record = Record::of(&raw, handle);
+        let was = Expected {
+            present: true, part: short(ISOLINES, record.kind.has_wire_list()),
+            behind: behind(given.second.as_ref()), in_store: given.in_store,
         };
-        copy(&mut body, 0..place.start);
-        body.write_bit(shown.present);
-        if shown.present {
-            body.write_bit(holds.point.is_some());
-            if let Some(point) = holds.point {
-                body.write_3bit_double(point);
-            }
-            body.write_bit_long(shown.isolines);
-            body.write_bit(shown.has_wire_list);
-            if shown.has_wire_list {
-                body.write_bit_long(shown.wires);
-            }
-            if holds.wire {
-                body.write_byte(1);
-                body.write_bit_long(0);
-                body.write_bit_short(256);
-                body.write_bit_long(0);
-                body.write_bit_long(2);
-                body.write_3bit_double(Vector3::new(1.5, 2.5, 3.5));
-                body.write_3bit_double(Vector3::new(4.5, 5.5, 6.5));
-                body.write_bit(false);
-            }
-            body.write_bit_long(shown.silhouettes);
-            if holds.silhouette {
-                body.write_bit_long_long(2);
-                for vector in [Vector3::new(7.5, 8.5, 9.5), Vector3::UNIT_Z, Vector3::UNIT_Y] {
-                    body.write_3bit_double(vector);
-                }
-                body.write_bit(false);
-                body.write_bit(false);
-            }
-            body.write_bit(shown.no_second_body);
+        assert_eq!(record.wrong(record.kind, &was, None), None, "{handle:?}: as the library wrote it");
+        let mut rest = record.mark + 1 + was.part.len();
+        if !given.present {
+            rest += was.behind.len();
         }
-        copy(&mut body, place.end..data.len() * 8);
+        let part = if given.present { given.part.bits.as_slice() } else { &[] };
+        let (before, rest) = (record.bits(0..record.mark), record.bits(rest..record.end));
+        let mut body = [before.as_slice(), &[given.present], part, &rest].concat();
         // The references end with the record's last byte, and their length in
         // bits counts what fills it.
-        let mut references = reader.get_handle_bits() as usize;
-        while body.position_in_bits() % 8 != 0 {
-            body.write_bit(false);
+        let mut references = record.references - (record.data.len() * 8 - record.end);
+        while body.len() % 8 != 0 {
+            body.push(true);
             references += 1;
         }
-        let body = body.into_bytes();
-        let mut record = writer();
+        let body: Vec<_> = body.chunks(8).map(|byte| byte.iter().fold(0, |value, bit| value << 1 | u8::from(*bit))).collect();
+        let mut record = DwgBitWriter::new(raw.dwg_version(), raw.version);
         record.write_modular_short(body.len());
         record.write_modular_char(references);
         record.write_bytes(&body);
@@ -8092,12 +8280,39 @@ mod points_beside_bodies {
                 surface.acis_data = AcisData::from_sat(&body);
                 EntityType::Surface(Box::new(surface))
             }
+            Kind::Loft => {
+                let mut surface = Surface::new(SurfaceKind::Lofted);
+                let SurfaceData::Lofted { cross_section_entities, .. } = &mut surface.surface_data else { panic!("a loft") };
+                cross_section_entities.extend([(0.0, 2.0), (5.0, 4.0)].map(|(height, radius)| {
+                    EmbeddedEntity::Circle(Circle::from_center_radius(Vector3::new(3.0, 0.0, height), radius))
+                }));
+                (surface.u_isolines, surface.v_isolines) = (7, 13);
+                surface.acis_data = AcisData::from_sat(&body);
+                EntityType::Surface(Box::new(surface))
+            }
         };
         let (data, ..) = parts_of(&mut entity);
         data.wireframe_data_present = true;
         data.wireframe_isolines = ISOLINES;
         data.wireframe_isoline_present = kind.has_wire_list();
         entity
+    }
+
+    /// The drawing without what a save lays beside a loft for older readers:
+    /// the profiles are in the loft's own record alone, as a native one has it.
+    fn with_a_native_loft(file: &[u8], loft: Handle) -> Vec<u8> {
+        let mut bare = read_ordinary(file);
+        let dictionary = bare.extension_dictionary_handle(loft).unwrap();
+        let Some(ObjectType::Dictionary(entries)) = bare.objects.remove(&dictionary) else { panic!("the loft's dictionary") };
+        for (_, entry) in &entries.entries {
+            bare.objects.remove(entry).unwrap();
+        }
+        bare.get_entity_mut(loft).unwrap().common_mut().xdictionary_handle = None;
+        let version = bare.version;
+        let (objects, places, ..) = DwgObjectWriter::new(&bare).unwrap().write();
+        let index = write_handles(&places.iter().map(|(handle, place)| (*handle, i64::from(*place))).collect::<Vec<_>>(), 0);
+        let native = repack(file, version, &[], Some((OBJECTS, &objects)));
+        repack(&native, version, &[], Some((HANDLES, &index)))
     }
 
     /// A drawing of these entities, whose records hold what each is given.
@@ -8107,7 +8322,7 @@ mod points_beside_bodies {
         plain: Vec<u8>,
         file: Vec<u8>,
         handles: Vec<Handle>,
-        entities: Vec<(Kind, Holds)>,
+        entities: Vec<(Kind, Given)>,
     }
 
     impl Made {
@@ -8118,42 +8333,67 @@ mod points_beside_bodies {
         /// With so many lines between the first half of the entities and the
         /// second.
         fn with_lines(version: DxfVersion, entities: &[(Kind, Holds)], lines: usize) -> Self {
-            let names: Vec<_> = entities.iter().map(|(kind, holds)| format!(
-                "{kind:?}{}{}{}{}", if holds.nothing { " with nothing" } else { "" },
-                if holds.point.is_some() { " with a point" } else { "" },
-                if holds.wire { " with a wire" } else { "" }, if holds.silhouette { " with a silhouette" } else { "" },
-            )).collect();
+            Self::of(version, entities.iter().map(|(kind, holds)| (*kind, given(*kind, *holds))).collect(), lines)
+        }
+
+        fn of(version: DxfVersion, entities: Vec<(Kind, Given)>, lines: usize) -> Self {
+            let names: Vec<_> = entities.iter().map(|(kind, given)| format!("{kind:?}{}", given.says)).collect();
             let name = format!("{version:?}, {}", names.join(", "));
             let mut doc = CadDocument::with_version(version);
             let mut handles = Vec::new();
-            for (at, (kind, _)) in entities.iter().enumerate() {
+            for (at, (kind, given)) in entities.iter().enumerate() {
                 if at == entities.len() / 2 {
                     for line in 0..lines {
                         let line = Line::from_points(Vector3::ZERO, Vector3::new(1.0, line as f64, 0.0));
                         doc.add_entity(EntityType::Line(line)).unwrap();
                     }
                 }
-                handles.push(doc.add_entity(entity(*kind, at as f64)).unwrap());
+                let mut entity = entity(*kind, at as f64);
+                let (data, ..) = parts_of(&mut entity);
+                if !given.in_store {
+                    data.sat_data.clear();
+                }
+                data.extra_acis_data = given.second.as_ref().map(|second| Box::new(second.data()));
+                handles.push(doc.add_entity(entity).unwrap());
             }
-            let plain = write(&doc);
+            let mut plain = write(&doc);
+            for (handle, _) in handles.iter().zip(&entities).filter(|(_, (kind, _))| *kind == Kind::Loft) {
+                plain = with_a_native_loft(&plain, *handle);
+            }
             let mut file = plain.clone();
-            for (handle, (_, holds)) in handles.iter().zip(entities) {
-                encode(&mut file, *handle, *holds);
+            for (handle, (_, given)) in handles.iter().zip(&entities) {
+                encode(&mut file, *handle, given);
             }
-            let made = Self { name, plain, file, handles, entities: entities.to_vec() };
+            let made = Self { name, plain, file, handles, entities };
             made.show();
             made
         }
 
         /// The records hold what they were given, the bodies are in the data
-        /// store, and the drawing is read as it is stored.
+        /// store, unless it is said that they are not, and the drawing is read
+        /// as it is stored.
         fn show(&self) {
             let store = section_bytes(&self.file, DATA_STORE).unwrap();
+            let raw = RawDrawing::read(&self.file);
             let mut document = self.read();
-            for (handle, (kind, holds)) in self.handles.iter().zip(&self.entities) {
-                assert_eq!(shown(&self.file, *handle), given(*kind, *holds), "{}: record {handle:?}", self.name);
+            for (handle, (kind, given)) in self.handles.iter().zip(&self.entities) {
+                let wrong = Record::of(&raw, *handle).wrong(*kind, &given.kept(), None);
+                assert_eq!(wrong, None, "{}: record {handle:?} of the source", self.name);
                 let (data, _, wires, silhouettes) = parts_of(document.get_entity_mut(*handle).unwrap());
-                assert_eq!((wires.len(), silhouettes.len()), (usize::from(holds.wire), usize::from(holds.silhouette)));
+                assert_eq!(
+                    (wires.len(), silhouettes.len()), (given.part.wires, given.part.silhouettes),
+                    "{}: the lists of {handle:?} are read", self.name
+                );
+                if given.present {
+                    assert_eq!((data.wireframe_isolines, data.wireframe_isoline_present), (ISOLINES, given.part.marked));
+                }
+                let [second, expected] = [data.extra_acis_data.as_deref(), given.second.as_ref().map(Second::data).as_ref()]
+                    .map(|second| second.map(|data| (data.is_binary, data.sab_data.clone(), data.sat_data.clone())));
+                assert!(second == expected, "{}: the second body of {handle:?} is read", self.name);
+                if !given.in_store {
+                    assert!(data.sab_data.is_empty() && data.sat_data.is_empty(), "{}: a body of {handle:?}", self.name);
+                    continue;
+                }
                 assert!(
                     !data.sab_data.is_empty() && store.windows(data.sab_data.len()).any(|bytes| bytes == data.sab_data),
                     "{}: the body of {handle:?} is in the data store", self.name
@@ -8168,11 +8408,28 @@ mod points_beside_bodies {
             document
         }
 
-        /// Every record has the part as it was given, without what is dropped.
-        fn assert_no_points(&self, cause: &str, written: &[u8]) {
-            for (handle, (kind, holds)) in self.handles.iter().zip(&self.entities) {
-                assert_no_point(&format!("{}, {cause}", self.name), written, *handle, *kind, *holds);
+        /// What of a written record is not as expected. All else in it is as
+        /// it was in the source, by its length, while the format is the same.
+        fn wrong(&self, raw: &RawDrawing, handle: Handle, expected: &Expected) -> Option<String> {
+            let at = self.handles.iter().position(|own| *own == handle).unwrap();
+            let (kind, given) = &self.entities[at];
+            let source = RawDrawing::read(&self.file);
+            let length = Record::of(&source, handle).end + expected.length() - given.kept().length();
+            Record::of(raw, handle).wrong(*kind, expected, (raw.version == source.version).then_some(length))
+        }
+
+        /// Every record has what `expected` makes of what it was given.
+        fn assert_each(&self, cause: &str, written: &[u8], expected: impl Fn(&Given) -> Expected) {
+            let raw = RawDrawing::read(written);
+            for (handle, (_, given)) in self.handles.iter().zip(&self.entities) {
+                let wrong = self.wrong(&raw, *handle, &expected(given));
+                assert_eq!(wrong, None, "{}, {cause}: record {:X}", self.name, handle.value());
             }
+        }
+
+        /// Every record has the short form of the part it was given.
+        fn assert_no_points(&self, cause: &str, written: &[u8]) {
+            self.assert_each(cause, written, Given::dropped);
         }
     }
 
@@ -8189,15 +8446,14 @@ mod points_beside_bodies {
         [("to bytes", write(document)), ("to a stream", stream.into_inner()), ("to a file", file)]
     }
 
-    /// Each record holds what the source's record held, point and all.
+    /// Each record holds what the source's record held, bit for bit.
     fn wrong_of_kept(made: &Made, handles: &[Handle], way: &str, written: &[u8]) -> Vec<String> {
-        let [source, written] = [made.file.as_slice(), written].map(RawDrawing::read);
+        let raw = RawDrawing::read(written);
         handles.iter().filter_map(|handle| {
-            let [source, back] = [&source, &written].map(|raw| shown_at(raw, handle.value()).0);
-            assert!(source.point.is_some());
-            (back != source).then(|| format!(
-                "{}, {way}: record {:X} says {}: {back:?} for {source:?}", made.name, handle.value(),
-                if back.point.is_some() { "another thing" } else { "that no point follows" },
+            let at = made.handles.iter().position(|own| own == handle).unwrap();
+            let (kind, given) = &made.entities[at];
+            made.wrong(&raw, *handle, &given.kept()).map(|wrong| format!(
+                "{}, {way}: record {:X}, {kind:?}{}, {wrong}", made.name, handle.value(), given.says
             ))
         }).collect()
     }
@@ -8206,11 +8462,15 @@ mod points_beside_bodies {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// The record is of its kind and has the part that it was given, but
-    /// neither point nor wire nor silhouette. The mark of the wires stays.
+    /// The record is of its kind and has the short form of the part that `was`
+    /// says, whether it was read or is new. The mark of the wires stays.
     fn assert_no_point(name: &str, written: &[u8], handle: Handle, kind: Kind, was: Holds) {
-        let expected = Shown { point: None, wires: 0, silhouettes: 0, ..given(kind, was) };
-        assert_eq!(shown(written, handle), expected, "{name}: record {:X}", handle.value());
+        assert_dropped(name, written, handle, kind, &given(kind, was));
+    }
+
+    fn assert_dropped(name: &str, written: &[u8], handle: Handle, kind: Kind, was: &Given) {
+        let wrong = Record::of(&RawDrawing::read(written), handle).wrong(kind, &was.dropped(), None);
+        assert_eq!(wrong, None, "{name}: record {:X}", handle.value());
     }
 
     #[test]
@@ -8364,8 +8624,6 @@ mod points_beside_bodies {
         assert_none_wrong(wrong);
     }
 
-    // Controls: what is written as before.
-
     const WITH_MORE: [Holds; 3] = [
         Holds { wire: true, ..WITH_POINT },
         Holds { silhouette: true, ..WITH_POINT },
@@ -8373,17 +8631,20 @@ mod points_beside_bodies {
     ];
 
     #[test]
-    fn control_a_record_with_a_wire_or_a_silhouette_is_written_without_a_point() {
+    fn a_record_with_a_wire_or_a_silhouette_keeps_it_and_its_point() {
+        let mut wrong = Vec::new();
         for (version, kind) in VERSIONS.into_iter().flat_map(|version| KINDS.map(|kind| (version, kind))) {
             let made = Made::new(version, &WITH_MORE.map(|holds| (kind, holds)));
-            made.assert_no_points("unchanged", &write(&made.read()));
+            wrong.extend(wrong_of_kept(&made, &made.handles, "unchanged", &write(&made.read())));
         }
+        assert_none_wrong(wrong);
     }
 
     /// What the record held at the read decides, and not what is left of it
     /// in the entity.
     #[test]
-    fn control_wires_and_silhouettes_that_a_caller_clears_do_not_bring_the_point_back() {
+    fn wires_and_silhouettes_that_a_caller_clears_are_kept_as_the_record_held_them() {
+        let mut wrong = Vec::new();
         for (version, kind) in VERSIONS.into_iter().flat_map(|version| KINDS.map(|kind| (version, kind))) {
             let made = Made::new(version, &WITH_MORE.map(|holds| (kind, holds)));
             let mut document = made.read();
@@ -8392,9 +8653,12 @@ mod points_beside_bodies {
                 wires.clear();
                 silhouettes.clear();
             }
-            made.assert_no_points("cleared", &write(&document));
+            wrong.extend(wrong_of_kept(&made, &made.handles, "cleared", &write(&document)));
         }
+        assert_none_wrong(wrong);
     }
+
+    // Controls: what is written as before.
 
     #[test]
     fn control_an_entity_whose_body_a_caller_changes_has_no_point() {
@@ -8532,11 +8796,13 @@ mod points_beside_bodies {
 
     /// A surface has the same part in its record.
     #[test]
-    fn control_a_surface_is_written_without_a_point() {
+    fn a_surface_keeps_the_point_of_its_record() {
+        let mut wrong = Vec::new();
         for version in VERSIONS {
             let made = Made::new(version, &[(Kind::Surface, WITH_POINT)]);
-            made.assert_no_points("unchanged", &write(&made.read()));
+            wrong.extend(wrong_of_kept(&made, &made.handles, "unchanged", &write(&made.read())));
         }
+        assert_none_wrong(wrong);
     }
 
     #[test]
@@ -8589,6 +8855,832 @@ mod points_beside_bodies {
             let [plain, pointed] = [&plain, &made.read()]
                 .map(|document| acadrust::DxfWriter::new(document).write_to_vec().unwrap());
             assert!(plain == pointed, "{}: the DXF tells of the points", made.name);
+        }
+    }
+
+    // The lists as the record held them.
+
+    const ALL: [Kind; 4] = [Kind::Solid, Kind::Region, Kind::Body, Kind::Surface];
+
+    fn point(x: f64, y: f64, z: f64) -> Vector3 {
+        Vector3::new(x, y, z)
+    }
+
+    /// A part with a point and lists, unlike that of any other number.
+    fn lists(number: i32) -> Given {
+        let at = f64::from(number);
+        let wires: Vec<_> = (0..=number % 3)
+            .map(|index| WireBits::new(100 + number, index, &[point(at + 0.5, 1.5, 2.5), point(at, 3.5, 4.5)]).bits()).collect();
+        let outlines: Vec<_> = (0..number % 2).map(|_| silhouette(3, Some(&wires))).collect();
+        let part = part(Some(point(POINT.x + at, POINT.y - at, POINT.z * at)), Some(&wires), &outlines);
+        Given::new(&format!("lists of its own, {number}"), part)
+    }
+
+    /// A point, two wires and a silhouette with two wires.
+    const FULL: i32 = 1;
+
+    fn full(kind: Kind) -> (Kind, Given) {
+        (kind, lists(FULL))
+    }
+
+    /// A point and neither list.
+    fn pointed_surface() -> (Kind, Given) {
+        (Kind::Surface, given(Kind::Surface, WITH_POINT))
+    }
+
+    /// A body unlike that of any entity here.
+    fn another_body() -> Vec<u8> {
+        SabWriter::write(&build_box([500.0, 2.0, 3.0], 5.0, 6.0, 7.0))
+    }
+
+    fn another_text() -> String {
+        build_box([600.0, 2.0, 3.0], 5.0, 6.0, 7.0).to_sat_string()
+    }
+
+    /// What a caller does to an entity.
+    type Change = (&'static str, fn(&mut EntityType));
+
+    /// What a caller does to a drawing, to an entity of it above all.
+    type DrawingChange = (&'static str, fn(&mut CadDocument, Handle));
+
+    /// What a caller does to the second body, and what is then written as it.
+    type SecondChange = (&'static str, fn(&mut AcisData), Option<Second>);
+
+    fn with_second((kind, given): (Kind, Given)) -> (Kind, Given) {
+        let second = SabWriter::write(&build_box([400.0, 2.0, 3.0], 1.5, 2.5, 3.5));
+        (kind, Given { says: format!("{} and a second body", given.says), second: Some(Second::Binary(second)), ..given })
+    }
+
+    /// The records after a caller changed each entity.
+    fn wrong_after(made: &Made, cause: &str, change: impl Fn(&mut CadDocument, Handle)) -> Vec<String> {
+        let mut document = made.read();
+        made.handles.iter().for_each(|handle| change(&mut document, *handle));
+        wrong_of_kept(made, &made.handles, cause, &write(&document))
+    }
+
+    #[test]
+    fn a_solid_a_region_a_body_and_a_surface_keep_their_wires() {
+        let wires = [
+            WireBits::new(0, 0, &[point(1.5, 2.5, 3.5), point(4.5, 5.5, 6.5)]).bits(),
+            WireBits { kind: 1, ..WireBits::new(300, 1, &[point(0.0, 1.0, 7.5)]) }.bits(),
+        ];
+        let mut wrong = Vec::new();
+        for version in VERSIONS {
+            let made = Made::of(version, ALL.map(|kind| {
+                (kind, Given::new("a point and wires", part(Some(POINT), Some(&wires), &[])))
+            }).into(), 0);
+            let document = made.read();
+            for (way, written) in written_each_way(&document) {
+                wrong.extend(wrong_of_kept(&made, &made.handles, way, &written));
+            }
+            let again = rewrite_stored(&write(&document));
+            wrong.extend(wrong_of_kept(&made, &made.handles, "read and saved again", &again));
+        }
+        assert_none_wrong(wrong);
+    }
+
+    #[test]
+    fn silhouettes_are_kept_with_and_without_wires_of_their_own() {
+        let wires = [WireBits::new(7, 2, &[point(1.5, 2.5, 3.5), point(4.5, 5.5, 6.5)]).bits()];
+        let mut wrong = Vec::new();
+        for version in VERSIONS {
+            let made = Made::of(version, ALL.into_iter().flat_map(|kind| [
+                ("a silhouette", part(Some(POINT), None, &[silhouette(2, None)])),
+                ("silhouettes with wires", part(Some(POINT), None, &[silhouette(2, Some(&wires)), silhouette(5, Some(&wires))])),
+                ("a silhouette with an empty list", part(None, Some(&[]), &[silhouette(2, Some(&[]))])),
+            ].map(|(says, part)| (kind, Given::new(says, part)))).collect(), 0);
+            wrong.extend(wrong_of_kept(&made, &made.handles, "unchanged", &write(&made.read())));
+        }
+        assert_none_wrong(wrong);
+    }
+
+    /// The number 1.0 has a short form of two bits, and need not be in it.
+    #[test]
+    fn a_surface_keeps_a_number_of_its_point_in_the_form_it_is_stored_in() {
+        let bits = [code("1"), double(POINT.x), double_in_full(1.0), double(POINT.z), short(ISOLINES, true).split_off(1)].concat();
+        let stored = Part { bits, marked: true, wires: 0, silhouettes: 0 };
+        let mut wrong = Vec::new();
+        for version in VERSIONS {
+            let made = Made::of(version, vec![(Kind::Surface, Given::new("a 1.0 in full", stored.clone()))], 0);
+            let read = *parts_of(made.read().get_entity_mut(made.handles[0]).unwrap()).1;
+            assert_eq!(number_bits(read), number_bits(point(POINT.x, 1.0, POINT.z)));
+            wrong.extend(wrong_of_kept(&made, &made.handles, "unchanged", &write(&made.read())));
+        }
+        assert_none_wrong(wrong);
+    }
+
+    /// Twelve wires without points of their own, which name the edges 0 to 11
+    /// of the second body behind them, with their colour in either width.
+    fn twelve_edges(kind: Kind) -> [(Kind, Given); 2] {
+        let narrow = |index| WireBits::new(0x0102_0304, index, &[]);
+        let wide = |index| WireBits { colour: long_in_full(256), ..WireBits::new(0, index, &[]) };
+        let edges = |wire: &dyn Fn(i32) -> WireBits| (0..12).map(|index| wire(index).bits()).collect::<Vec<_>>();
+        [("narrow", edges(&narrow)), ("wide", edges(&wide))].map(|(width, wires)| {
+            let says = format!("12 wires without points, {width},");
+            with_second((kind, Given::new(&says, part(Some(POINT), Some(&wires), &[]))))
+        })
+    }
+
+    fn wrong_of_twelve_edges(made: &Made) -> Vec<String> {
+        let mut document = made.read();
+        for handle in &made.handles {
+            let (_, _, wires, _) = parts_of(document.get_entity_mut(*handle).unwrap());
+            assert!(wires.iter().zip(0..).all(|(wire, index)| {
+                wire.acis_index == index && wire.points.is_empty() && wire.color == Color::ByLayer
+            }), "{}: {handle:?} is read", made.name);
+        }
+        wrong_of_kept(made, &made.handles, "unchanged", &write(&document))
+    }
+
+    #[test]
+    fn a_surface_keeps_wires_without_points_and_the_second_body_behind_them() {
+        assert_none_wrong(VERSIONS.into_iter().flat_map(|version| {
+            wrong_of_twelve_edges(&Made::of(version, twelve_edges(Kind::Surface).into(), 0))
+        }).collect());
+    }
+
+    /// The record of a loft goes on behind the part and the second body, with
+    /// its profiles and what shapes it.
+    #[test]
+    fn a_lofted_surface_keeps_wires_without_points_and_the_second_body_behind_them() {
+        assert_none_wrong(twelve_edges(Kind::Loft).into_iter().flat_map(|loft| {
+            wrong_of_twelve_edges(&Made::of(AC1032, vec![loft], 0))
+        }).collect());
+    }
+
+    /// A drawing can store the second body as text.
+    #[test]
+    fn lists_are_kept_before_a_second_body_of_text() {
+        let mut wrong = Vec::new();
+        for version in VERSIONS {
+            let made = Made::of(version, ALL.map(|kind| (kind, Given {
+                says: " with lists and a second body of text".into(), second: Some(Second::Text(another_text())), ..lists(FULL)
+            })).into(), 0);
+            wrong.extend(wrong_of_kept(&made, &made.handles, "unchanged", &write(&made.read())));
+        }
+        assert_none_wrong(wrong);
+    }
+
+    /// A body is written from its binary where it says that it is one, and a
+    /// text beside that is no part of it.
+    #[test]
+    fn lists_are_kept_beside_a_text_that_no_save_writes() {
+        let mut wrong = Vec::new();
+        for version in VERSIONS {
+            let made = Made::of(version, ALL.map(|kind| with_second(full(kind))).into(), 0);
+            let texts: [Change; 2] = [
+                ("a text beside the body", |entity| {
+                    let (data, ..) = parts_of(entity);
+                    data.sat_data = another_text();
+                    assert!(data.is_binary && !data.sab_data.is_empty());
+                }),
+                ("a text beside the second body", |entity| {
+                    let second = parts_of(entity).0.extra_acis_data.as_mut().unwrap();
+                    second.sat_data = another_text();
+                    assert!(second.is_binary && !second.sab_data.is_empty());
+                }),
+            ];
+            for (cause, change) in texts {
+                wrong.extend(wrong_after(&made, cause, |document, handle| change(document.get_entity_mut(handle).unwrap())));
+            }
+        }
+        assert_none_wrong(wrong);
+    }
+
+    #[test]
+    fn wires_without_a_point_are_kept_and_get_none() {
+        let wires = [WireBits::new(7, 2, &[point(1.5, 2.5, 3.5), point(4.5, 5.5, 6.5)]).bits()];
+        let mut wrong = Vec::new();
+        for version in VERSIONS {
+            let made = Made::of(version, ALL.map(|kind| {
+                (kind, Given::new("a wire and no point", part(None, Some(&wires), &[])))
+            }).into(), 0);
+            wrong.extend(wrong_of_kept(&made, &made.handles, "unchanged", &write(&made.read())));
+        }
+        assert_none_wrong(wrong);
+    }
+
+    /// Values that a wire of the document does not hold, and forms that a
+    /// value does not tell.
+    #[test]
+    fn a_list_is_kept_in_the_form_it_is_stored_in() {
+        let ends = [point(1.5, 2.5, 3.5), point(4.5, 5.5, 6.5)];
+        let wire = || WireBits::new(7, 2, &ends);
+        let one = |wire: WireBits| part(Some(POINT), Some(&[wire.bits()]), &[]);
+        // The reader tries the narrow colour first, and takes the wide one
+        // where that fails, as it does over these wires.
+        let wide = |colour, index| WireBits { colour: long_in_full(colour), ..WireBits::new(0, index, &ends) }.bits();
+        let in_full = {
+            let numbers = [0.0, 1.0, 2.5, 1.0, 0.0, 3.5].map(double_in_full);
+            let wire = WireBits {
+                marker: long_in_full(5), colour: short_in_full(256), index: long_in_full(3),
+                count: long_in_full(2), points: numbers.concat(), ..wire()
+            };
+            let bits = [
+                code("1"), [0.0, 1.0, 9.5].map(double_in_full).concat(), long_in_full(ISOLINES),
+                code("1"), long_in_full(1), wire.bits(), long_in_full(0),
+            ].concat();
+            Part { bits, marked: true, wires: 1, silhouettes: 0 }
+        };
+        let unused_code = WireBits {
+            marker: code("11"), count: long(1), points: [code("11"), double(2.5), code("11")].concat(), ..wire()
+        };
+        let minus_zero = WireBits { count: long(1), points: [double(-0.0), double(0.0), double(-0.0)].concat(), ..wire() };
+        let placed = WireBits {
+            transform: [
+                code("1"), vector(Vector3::UNIT_Y), vector(Vector3::UNIT_Z), vector(Vector3::UNIT_X),
+                vector(point(10.5, 20.5, 30.5)), double(2.5), code("101"),
+            ].concat(),
+            ..wire()
+        };
+        let forms = [
+            ("a wide colour", part(Some(POINT), Some(&[wide(256, 0), wide(7, 1)]), &[silhouette(2, Some(&[wide(0, 2)]))])),
+            ("a kind above 4", one(WireBits { kind: 7, ..wire() })),
+            ("a colour above 256", one(WireBits { colour: short_in_full(300), ..wire() })),
+            ("a colour below 0", one(WireBits { colour: short_in_full(-2), ..wire() })),
+            ("numbers in full", in_full),
+            ("numbers by an unused code", one(unused_code)),
+            ("a minus zero", one(minus_zero)),
+            ("a minus zero in the point", part(Some(point(-0.0, 2.5, 0.0)), Some(&[wire().bits()]), &[])),
+            ("a transform and a scale", one(placed)),
+        ];
+        let mut wrong = Vec::new();
+        for version in VERSIONS {
+            let made = Made::of(version, forms.iter().flat_map(|(says, part)| {
+                [Kind::Solid, Kind::Surface].map(|kind| (kind, Given::new(says, part.clone())))
+            }).collect(), 0);
+            // The wide colour is read as one, so its list ends where it does.
+            let mut document = made.read();
+            let (_, _, wires, silhouettes) = parts_of(document.get_entity_mut(made.handles[0]).unwrap());
+            assert_eq!([wires[0].color, wires[1].color], [Color::ByLayer, Color::Index(7)], "{version:?}");
+            assert_eq!(wires[1].points, ends, "{version:?}");
+            assert_eq!(silhouettes[0].wires[0].color, Color::ByBlock, "{version:?}");
+            wrong.extend(wrong_of_kept(&made, &made.handles, "unchanged", &write(&document)));
+        }
+        assert_none_wrong(wrong);
+    }
+
+    /// Among records that the reader takes in two parts.
+    #[test]
+    fn each_record_of_a_long_drawing_keeps_its_own_lists() {
+        let mut wrong = Vec::new();
+        for version in VERSIONS {
+            let kinds = ALL.into_iter().chain(ALL.into_iter().rev()).zip(1..);
+            let made = Made::of(version, kinds.map(|(kind, number)| (kind, lists(number))).collect(), LINES);
+            let raw = RawDrawing::read(&made.file);
+            let between = raw.pairs.iter().map(|pair| pair.0)
+                .skip_while(|handle| *handle != made.handles[3].value())
+                .take_while(|handle| *handle != made.handles[4].value())
+                .filter(|handle| raw.record(*handle).0 == 19).count();
+            assert_eq!(between, LINES, "{version:?}: the lines lie between the two halves");
+            wrong.extend(wrong_of_kept(&made, &made.handles, "of a long drawing", &write(&made.read())));
+        }
+        assert_none_wrong(wrong);
+    }
+
+    /// The byte of a body's head that counts its records.
+    const COUNT_OF_RECORDS: usize = 19;
+
+    /// Bodies whose heads count 9 records, where the library writes 0.
+    fn with_counted_records(version: DxfVersion) -> Made {
+        let mut made = Made::of(version, ALL.map(full).into(), 0);
+        let mut document = made.read();
+        let mut store = section_bytes(&made.file, DATA_STORE).unwrap();
+        for handle in &made.handles {
+            let body = &parts_of(document.get_entity_mut(*handle).unwrap()).0.sab_data;
+            let at = store.windows(body.len()).position(|bytes| bytes == body.as_slice()).unwrap();
+            assert_eq!(store[at + COUNT_OF_RECORDS], 0, "{}", made.name);
+            store[at + COUNT_OF_RECORDS] = 9;
+        }
+        set_part(&mut made.file, DATA_STORE, &store);
+        made.show();
+        made
+    }
+
+    /// Where a caller changes the body of one entity, a save makes the store
+    /// anew. It then encodes the others' bodies anew too, if the library itself
+    /// once wrote them: here ones whose heads count records, which the library
+    /// writes as 0. They are the bodies that were read all the same.
+    #[test]
+    fn a_body_that_a_save_encodes_anew_keeps_its_lists() {
+        let mut wrong = Vec::new();
+        for version in VERSIONS {
+            let made = with_counted_records(version);
+            for (changed, kind) in made.handles.iter().zip(ALL) {
+                let mut document = made.read();
+                parts_of(document.get_entity_mut(*changed).unwrap()).0.sab_data = another_body();
+                let others: Vec<_> = made.handles.iter().copied().filter(|handle| handle != changed).collect();
+                for handle in &others {
+                    let body = &parts_of(document.get_entity_mut(*handle).unwrap()).0.sab_data;
+                    assert_eq!(body[COUNT_OF_RECORDS], 9, "{}", made.name);
+                }
+                let written = write(&document);
+                let mut back = read_as_stored(&written, ReadMode::Ordinary).unwrap();
+                for handle in &others {
+                    let body = &parts_of(back.get_entity_mut(*handle).unwrap()).0.sab_data;
+                    assert_eq!(body[COUNT_OF_RECORDS], 0, "{}: the save encodes the body anew", made.name);
+                }
+                let cause = format!("encoded anew beside a changed {kind:?}");
+                assert_dropped(&format!("{}, {cause}", made.name), &written, *changed, kind, &lists(FULL));
+                wrong.extend(wrong_of_kept(&made, &others, &cause, &written));
+            }
+        }
+        assert_none_wrong(wrong);
+    }
+
+    #[test]
+    fn unchanged_entities_keep_their_lists_beside_what_a_caller_changes() {
+        let changes: [DrawingChange; 6] = [
+            ("a solid with the body of an unchanged surface", |document, other| {
+                let body = document.entities().find_map(|entity| match entity {
+                    EntityType::Surface(surface) => Some(surface.acis_data.sab_data.clone()),
+                    _ => None,
+                }).unwrap();
+                parts_of(document.get_entity_mut(other).unwrap()).0.sab_data = body;
+            }),
+            ("a solid moved", |document, other| {
+                document.get_entity_mut(other).unwrap().translate(point(5.0, 0.0, 0.0));
+            }),
+            ("a solid with another body", |document, other| {
+                parts_of(document.get_entity_mut(other).unwrap()).0.sab_data = another_body();
+            }),
+            ("a solid erased", |document, other| {
+                document.remove_entity(other).unwrap();
+            }),
+            ("a solid added", |document, _| {
+                document.add_entity(entity(Kind::Solid, 70.0)).unwrap();
+            }),
+            ("a solid copied", |document, other| {
+                copy_of(document, other);
+            }),
+        ];
+        let mut wrong = Vec::new();
+        for version in VERSIONS {
+            let kinds = [Kind::Solid, Kind::Region, Kind::Body, Kind::Surface, Kind::Solid].into_iter().zip(1..);
+            let made = Made::of(version, kinds.map(|(kind, number)| (kind, lists(number))).collect(), 0);
+            for (cause, change) in changes {
+                let mut document = made.read();
+                change(&mut document, made.handles[4]);
+                wrong.extend(wrong_of_kept(&made, &made.handles[..4], cause, &write(&document)));
+            }
+        }
+        assert_none_wrong(wrong);
+    }
+
+    #[test]
+    fn an_entity_that_an_undo_puts_back_keeps_its_lists() {
+        let mut wrong = Vec::new();
+        for version in VERSIONS {
+            let made = Made::of(version, ALL.map(full).into(), 0);
+            wrong.extend(wrong_after(&made, "taken out and put back", |document, handle| {
+                let image = document.remove_entity_arc(handle).unwrap();
+                assert_eq!(document.restore_entity_arc(image), Some(handle));
+            }));
+            wrong.extend(wrong_after(&made, "replaced by an image of itself", |document, handle| {
+                let image = std::sync::Arc::new(document.get_entity(handle).unwrap().clone());
+                document.replace_entity_arc(handle, image).unwrap();
+            }));
+            wrong.extend(wrong_after(&made, "moved and put back", |document, handle| {
+                let image = std::sync::Arc::new(document.get_entity(handle).unwrap().clone());
+                document.get_entity_mut(handle).unwrap().translate(point(5.0, 6.0, 7.0));
+                document.replace_entity_arc(handle, image).unwrap();
+            }));
+        }
+        assert_none_wrong(wrong);
+    }
+
+    #[test]
+    fn a_clone_is_written_with_the_lists_as_its_document_is() {
+        let mut wrong = Vec::new();
+        for version in VERSIONS {
+            let made = Made::of(version, ALL.map(full).into(), 0);
+            let document = made.read();
+            let copied = write(&document.clone());
+            assert!(copied == write(&document), "{}: the clone is written otherwise", made.name);
+            wrong.extend(wrong_of_kept(&made, &made.handles, "a clone", &copied));
+        }
+        assert_none_wrong(wrong);
+    }
+
+    /// The entity has a point, wires and silhouettes of its own, which a
+    /// caller can set, and they do not reach the file.
+    #[test]
+    fn lists_are_kept_as_they_were_read_and_not_as_a_caller_sets_them() {
+        let changes: [Change; 6] = [
+            ("another point", |entity| *parts_of(entity).1 = point(1.25, 2.25, 3.25)),
+            ("the point's mark taken away", |entity| parts_of(entity).0.wireframe_point_present = false),
+            ("the wires cleared", |entity| parts_of(entity).2.clear()),
+            ("other wires", |entity| {
+                let (_, _, wires, _) = parts_of(entity);
+                wires[0].selection_marker = 77;
+                wires.push(Wire::from_points(vec![point(1.25, 2.25, 3.25)]));
+            }),
+            ("the silhouettes cleared", |entity| parts_of(entity).3.clear()),
+            ("other silhouettes", |entity| {
+                let (_, _, _, silhouettes) = parts_of(entity);
+                silhouettes[0].wires.clear();
+                silhouettes.push(Silhouette::new(9));
+            }),
+        ];
+        let mut wrong = Vec::new();
+        for version in VERSIONS {
+            let made = Made::of(version, ALL.map(full).into(), 0);
+            for (cause, change) in changes {
+                wrong.extend(wrong_after(&made, cause, |document, handle| change(document.get_entity_mut(handle).unwrap())));
+            }
+        }
+        assert_none_wrong(wrong);
+    }
+
+    // Controls: where the lists do not go back, and what never had any.
+
+    /// The number of isolines and the mark of the wires' list are the
+    /// caller's, and a stored list does not stand beside others than its own.
+    #[test]
+    fn control_a_caller_s_isolines_or_mark_leaves_neither_point_nor_list() {
+        for version in VERSIONS {
+            let mut entities = ALL.map(full).to_vec();
+            entities.push(pointed_surface());
+            let made = Made::of(version, entities, 0);
+            for (cause, isolines, marked) in [("isolines 9", 9, true), ("isolines 0", 0, true), ("no mark", ISOLINES, false)] {
+                let mut document = made.read();
+                for handle in &made.handles {
+                    let (data, ..) = parts_of(document.get_entity_mut(*handle).unwrap());
+                    (data.wireframe_isolines, data.wireframe_isoline_present) = (isolines, marked);
+                }
+                made.assert_each(cause, &write(&document), |given| given.short(isolines, marked));
+            }
+            // A mark that a caller sets where the record had none.
+            let outline = part(Some(POINT), None, &[silhouette(2, None)]);
+            let made = Made::of(version, ALL.map(|kind| (kind, Given::new("a silhouette and no mark", outline.clone()))).into(), 0);
+            let mut document = made.read();
+            for handle in &made.handles {
+                parts_of(document.get_entity_mut(*handle).unwrap()).0.wireframe_isoline_present = true;
+            }
+            made.assert_each("a mark set", &write(&document), |given| given.short(ISOLINES, true));
+        }
+    }
+
+    /// A point beside which the record held neither list stands by itself in
+    /// these three kinds. It stays where a caller changes what is around it.
+    #[test]
+    fn control_a_point_without_lists_stands_beside_what_a_caller_changes() {
+        for version in VERSIONS {
+            let made = Made::new(version, &KINDS.map(|kind| (kind, WITH_POINT)));
+            let with_point = |isolines, marked| [code("1"), vector(POINT), short(isolines, marked).split_off(1)].concat();
+            for (cause, isolines, turned, second) in [
+                ("isolines 9", 9, false, None), ("isolines 0", 0, false, None), ("the mark turned", ISOLINES, true, None),
+                ("a second body added", ISOLINES, false, Some(Second::Binary(another_body()))),
+            ] {
+                let mut document = made.read();
+                for handle in &made.handles {
+                    let (data, ..) = parts_of(document.get_entity_mut(*handle).unwrap());
+                    data.wireframe_isolines = isolines;
+                    data.wireframe_isoline_present ^= turned;
+                    data.extra_acis_data = second.as_ref().map(|second| Box::new(second.data()));
+                }
+                made.assert_each(cause, &write(&document), |given| Expected {
+                    part: with_point(isolines, given.part.marked ^ turned), behind: behind(second.as_ref()), ..given.kept()
+                });
+            }
+        }
+    }
+
+    /// These three kinds keep such a point by its value and not by its stored
+    /// bits: a 1.0 that the record holds in full is written in two bits.
+    #[test]
+    fn control_a_point_without_lists_is_written_in_the_short_form_of_its_numbers() {
+        let rest = short(ISOLINES, true).split_off(1);
+        let in_full = [code("1"), double(POINT.x), double_in_full(1.0), double(POINT.z), rest.clone()].concat();
+        let by_value = [code("1"), vector(point(POINT.x, 1.0, POINT.z)), rest].concat();
+        assert_eq!(in_full.len(), by_value.len() + 64);
+        let stored = Part { bits: in_full, marked: true, wires: 0, silhouettes: 0 };
+        for version in VERSIONS {
+            let made = Made::of(version, KINDS.map(|kind| (kind, Given::new("a 1.0 in full", stored.clone()))).into(), 0);
+            made.assert_each("unchanged", &write(&made.read()), |given| Expected { part: by_value.clone(), ..given.kept() });
+        }
+    }
+
+    #[test]
+    fn control_the_mark_of_an_empty_list_of_wires_is_as_in_the_source() {
+        for version in VERSIONS {
+            let made = Made::of(version, ALL.into_iter().flat_map(|kind| {
+                [("an empty list", Some([].as_slice())), ("no list", None)]
+                    .map(|(says, wires)| (kind, Given::new(says, part(None, wires, &[]))))
+            }).collect(), 0);
+            made.assert_each("unchanged", &write(&made.read()), Given::kept);
+        }
+    }
+
+    /// The body is in `sab_data` where `is_binary` says so, else in `sat_data`.
+    #[test]
+    fn control_an_entity_whose_body_a_caller_changes_has_no_lists() {
+        let changes: [Change; 5] = [
+            ("moved", |entity| entity.translate(point(5.0, 6.0, 7.0))),
+            ("turned", |entity| entity.rotate(Vector3::ZERO, 0.5)),
+            ("with another body", |entity| parts_of(entity).0.sab_data = another_body()),
+            ("with a text for a body", |entity| {
+                let (data, ..) = parts_of(entity);
+                (data.is_binary, data.sat_data) = (false, another_text());
+                data.sab_data.clear();
+            }),
+            ("with a text for a body beside the old one", |entity| {
+                let (data, ..) = parts_of(entity);
+                (data.is_binary, data.sat_data) = (false, another_text());
+                assert!(!data.sab_data.is_empty());
+            }),
+        ];
+        for version in VERSIONS {
+            let mut entities = ALL.map(full).to_vec();
+            entities.push(pointed_surface());
+            let made = Made::of(version, entities, 0);
+            for (cause, change) in changes {
+                let mut document = made.read();
+                let before: Vec<_> = made.handles.iter().map(|handle| {
+                    let entity = document.get_entity_mut(*handle).unwrap();
+                    let before = parts_of(entity).0.sab_data.clone();
+                    change(entity);
+                    before
+                }).collect();
+                let written = write(&document);
+                made.assert_no_points(cause, &written);
+                let mut back = read_as_stored(&written, ReadMode::Ordinary).unwrap();
+                for (handle, before) in made.handles.iter().zip(before) {
+                    let body = &parts_of(back.get_entity_mut(*handle).unwrap()).0.sab_data;
+                    assert!(!body.is_empty() && *body != before, "{}, {cause}: the old body is written", made.name);
+                }
+            }
+        }
+    }
+
+    /// The body of a neighbour is in the drawing's store, and is another one
+    /// for the entity that takes it.
+    #[test]
+    fn control_an_entity_that_takes_the_body_of_another_has_no_lists() {
+        for version in VERSIONS {
+            let mut entities = ALL.map(full).to_vec();
+            entities.push(pointed_surface());
+            let made = Made::of(version, entities, 0);
+            let mut document = made.read();
+            let mut bodies: Vec<_> = made.handles.iter().map(|handle| {
+                parts_of(document.get_entity_mut(*handle).unwrap()).0.sab_data.clone()
+            }).collect();
+            bodies.rotate_left(1);
+            // One alone, whose neighbour is unchanged, and then each.
+            parts_of(document.get_entity_mut(made.handles[0]).unwrap()).0.sab_data.clone_from(&bodies[0]);
+            let name = format!("{}, one with the body of the next", made.name);
+            assert_dropped(&name, &write(&document), made.handles[0], Kind::Solid, &lists(FULL));
+            for (handle, body) in made.handles.iter().zip(&bodies) {
+                let own = &mut parts_of(document.get_entity_mut(*handle).unwrap()).0.sab_data;
+                own.clone_from(body);
+            }
+            let written = write(&document);
+            made.assert_no_points("each with the body of the next", &written);
+            let mut back = read_as_stored(&written, ReadMode::Ordinary).unwrap();
+            for (handle, body) in made.handles.iter().zip(&bodies) {
+                let found = &parts_of(back.get_entity_mut(*handle).unwrap()).0.sab_data;
+                assert!(found == body, "{}: the body of the next is written", made.name);
+            }
+        }
+    }
+
+    /// A caller changes the body to the very bytes that a save makes of the
+    /// one that was read. What is written of the body is the same with and
+    /// without the change, and the body is another one than was read.
+    #[test]
+    fn control_a_body_changed_to_what_a_save_makes_of_it_has_no_lists() {
+        for version in VERSIONS {
+            let made = with_counted_records(version);
+            let mut document = made.read();
+            // With one body more a save makes the store anew.
+            document.add_entity(entity(Kind::Solid, 9.0)).unwrap();
+            let unchanged = section_bytes(&write(&document), DATA_STORE).unwrap();
+            for handle in &made.handles {
+                let body = &mut parts_of(document.get_entity_mut(*handle).unwrap()).0.sab_data;
+                assert_eq!(std::mem::take(&mut body[COUNT_OF_RECORDS]), 9);
+                assert!(unchanged.windows(body.len()).any(|bytes| bytes == body.as_slice()), "{}", made.name);
+            }
+            let written = write(&document);
+            assert!(section_bytes(&written, DATA_STORE).unwrap() == unchanged, "{}: the same bodies are written", made.name);
+            made.assert_no_points("with the bytes that a save writes", &written);
+        }
+    }
+
+    /// The wires can name edges of the second body, so they do not stand
+    /// beside another one.
+    #[test]
+    fn control_a_second_body_that_a_caller_changes_leaves_no_lists() {
+        let changes: [SecondChange; 3] = [
+            ("another second body", |data| {
+                data.extra_acis_data = Some(Box::new(AcisData::from_sab(another_body())));
+            }, Some(Second::Binary(another_body()))),
+            ("the second body taken out", |data| data.extra_acis_data = None, None),
+            ("a text for the second body beside the old one", |data| {
+                let second = data.extra_acis_data.as_mut().unwrap();
+                (second.is_binary, second.sat_data) = (false, another_text());
+                assert!(!second.sab_data.is_empty());
+            }, Some(Second::Text(another_text()))),
+        ];
+        for version in VERSIONS {
+            let mut entities = ALL.map(full).to_vec();
+            entities.push(pointed_surface());
+            let made = Made::of(version, entities.into_iter().map(with_second).collect(), 0);
+            for (cause, change, second) in &changes {
+                let mut document = made.read();
+                for handle in &made.handles {
+                    change(parts_of(document.get_entity_mut(*handle).unwrap()).0);
+                }
+                made.assert_each(cause, &write(&document), |given| {
+                    Given { second: second.clone(), ..given.clone() }.dropped()
+                });
+            }
+            // A second body that a caller adds where the record had none.
+            let made = Made::of(version, ALL.map(full).into(), 0);
+            let mut document = made.read();
+            for handle in &made.handles {
+                let (data, ..) = parts_of(document.get_entity_mut(*handle).unwrap());
+                data.extra_acis_data = Some(Box::new(AcisData::from_sab(another_body())));
+            }
+            made.assert_each("a second body added", &write(&document), |given| {
+                Given { second: Some(Second::Binary(another_body())), ..given.clone() }.dropped()
+            });
+        }
+    }
+
+    /// A record can hold lists and say that no body of it is in the store.
+    /// There is then no body that could be the one that was read.
+    #[test]
+    fn control_lists_without_a_body_in_the_store_are_not_kept() {
+        for version in VERSIONS {
+            let mut entities = ALL.map(|kind| (kind, Given {
+                says: " with lists and no body".into(), in_store: false, ..lists(FULL)
+            })).to_vec();
+            entities.push((Kind::Solid, given(Kind::Solid, Holds::default())));
+            let made = Made::of(version, entities, 0);
+            made.assert_no_points("unchanged", &write(&made.read()));
+        }
+    }
+
+    #[test]
+    fn control_an_entity_that_a_caller_adds_or_copies_has_no_lists() {
+        for version in VERSIONS {
+            let made = Made::of(version, ALL.map(full).into(), 0);
+            let mut document = made.read();
+            let mut added = Vec::new();
+            for (handle, kind) in made.handles.iter().zip(ALL) {
+                added.push((copy_of(&mut document, *handle), kind, lists(FULL)));
+                let new = document.add_entity(with_public_lists(kind)).unwrap();
+                added.push((new, kind, given(kind, Holds::default())));
+            }
+            let written = write(&document);
+            for (handle, kind, was) in added {
+                assert_dropped(&made.name, &written, handle, kind, &was);
+            }
+        }
+    }
+
+    /// An entity whose public fields have a point and both lists.
+    fn with_public_lists(kind: Kind) -> EntityType {
+        let mut entity = entity(kind, 7.0);
+        let (data, place, wires, silhouettes) = parts_of(&mut entity);
+        data.wireframe_point_present = true;
+        *place = POINT;
+        wires.push(Wire::from_points(vec![point(1.5, 2.5, 3.5), point(4.5, 5.5, 6.5)]));
+        let mut outline = Silhouette::new(2);
+        outline.add_wire(Wire::from_points(vec![point(1.5, 2.5, 3.5)]));
+        silhouettes.push(outline);
+        entity
+    }
+
+    #[test]
+    fn control_a_new_entity_under_the_handle_of_an_erased_one_has_no_lists() {
+        for (version, kind) in VERSIONS.into_iter().flat_map(|version| ALL.map(|kind| (version, kind))) {
+            let made = Made::of(version, vec![full(kind), full(kind)], 0);
+            let [erased, other] = made.handles[..] else { panic!("two entities") };
+            for body in [
+                "its own", "another's", "the erased one's", "the erased one's, taken out with another",
+                "the erased one's, taken out as for an undo",
+            ] {
+                let mut document = made.read();
+                let removed = if body.ends_with("with another") {
+                    document.remove_entities([erased, other]).swap_remove(0)
+                } else if body.ends_with("for an undo") {
+                    (*document.remove_entity_arc(erased).unwrap()).clone()
+                } else {
+                    document.remove_entity(erased).unwrap()
+                };
+                let (mut new, was) = match body {
+                    "its own" => (with_public_lists(kind), given(kind, Holds::default())),
+                    "another's" => (document.get_entity(other).unwrap().clone(), lists(FULL)),
+                    _ => (removed, lists(FULL)),
+                };
+                new.common_mut().handle = erased;
+                assert_eq!(document.add_entity(new).unwrap(), erased, "{}", made.name);
+                assert_dropped(&format!("{}, the body {body}", made.name), &write(&document), erased, kind, &was);
+            }
+        }
+    }
+
+    #[test]
+    fn control_a_drawing_that_nobody_read_has_no_lists() {
+        for version in VERSIONS {
+            let mut document = CadDocument::with_version(version);
+            let handles = ALL.map(|kind| document.add_entity(with_public_lists(kind)).unwrap());
+            let written = write(&document);
+            for (handle, kind) in handles.into_iter().zip(ALL) {
+                assert_dropped(&format!("{version:?}, made"), &written, handle, kind, &given(kind, Holds::default()));
+            }
+        }
+    }
+
+    #[test]
+    fn control_nothing_stands_behind_a_first_mark_that_a_caller_takes_away() {
+        for version in VERSIONS {
+            let mut entities = ALL.map(full).to_vec();
+            entities.extend([pointed_surface(), with_second(full(Kind::Surface))]);
+            let made = Made::of(version, entities, 0);
+            let mut document = made.read();
+            for handle in &made.handles {
+                parts_of(document.get_entity_mut(*handle).unwrap()).0.wireframe_data_present = false;
+            }
+            made.assert_each("no first mark", &write(&document), |_| Expected::nothing());
+        }
+    }
+
+    /// In the format of 2007 the body stands in the record, which is written
+    /// from its stored bytes: also with a kind of wire that no value tells.
+    #[test]
+    fn control_a_record_of_ac1021_is_the_one_that_was_read() {
+        const MARKER: i32 = 0x1234_5678;
+        for kind in ALL {
+            let mut entity = with_public_lists(kind);
+            parts_of(&mut entity).2[0].selection_marker = MARKER;
+            let mut document = CadDocument::with_version(AC1021);
+            let handle = document.add_entity(entity).unwrap();
+            let mut file = write(&document);
+            edit_record(&mut file, handle.value(), |record| {
+                let edge = [whole(&[2]), long_in_full(MARKER)].concat();
+                let stored = whole(record);
+                let places: Vec<_> = stored.windows(edge.len()).enumerate()
+                    .filter(|(_, bits)| *bits == edge).map(|(at, _)| at).collect();
+                let [place] = places[..] else { panic!("{kind:?}: the wire stands at {places:?}") };
+                set_bits(record, place, 8, 7);
+                close_record(record);
+            });
+            // Who takes an entity to change it takes its stored bytes away.
+            let document = read_as_stored(&file, ReadMode::Ordinary).unwrap();
+            let mut entity = document.get_entity(handle).unwrap().clone();
+            let (_, _, wires, silhouettes) = parts_of(&mut entity);
+            assert_eq!((wires.len(), wires[0].wire_type, silhouettes.len()), (1, WireType::from(7), 1), "{kind:?}");
+            let [source, written] = [&file, &write(&document)].map(|file| record_bytes(file, handle.value()));
+            assert!(source == written, "{kind:?}: the record is another one");
+        }
+    }
+
+    #[test]
+    fn control_the_ordinary_reading_leads_to_no_lists() {
+        for version in VERSIONS {
+            let mut entities = ALL.map(full).to_vec();
+            entities.extend([pointed_surface(), with_second(full(Kind::Surface))]);
+            let made = Made::of(version, entities, 0);
+            made.assert_no_points("read in the ordinary way", &write(&read_ordinary(&made.file)));
+            // A reading that hands out the entities can be asked for as it is
+            // stored, and the document it gives is not one.
+            let visited = read_as_stored(&made.file, ReadMode::Visitor).unwrap();
+            assert!(!visited.is_read_as_stored());
+            made.assert_no_points("read with a visitor", &write(&visited));
+        }
+    }
+
+    /// From one of the two formats to the other no list is written. The
+    /// formats before them hold the point and the lists that the entity has.
+    #[test]
+    fn control_lists_in_another_format_are_as_before() {
+        for (version, others) in [(AC1027, [AC1032, AC1024, AC1018]), (AC1032, [AC1027, AC1024, AC1018])] {
+            let made = Made::of(version, ALL.map(full).into(), 0);
+            for other in others {
+                let mut document = made.read();
+                document.version = other;
+                for handle in &made.handles {
+                    let (_, _, wires, _) = parts_of(document.get_entity_mut(*handle).unwrap());
+                    wires.push(Wire::from_points(vec![point(1.25, 2.25, 3.25)]));
+                }
+                let written = write(&document);
+                assert_eq!(RawDrawing::read(&written).version, other);
+                if other >= AC1027 {
+                    made.assert_no_points(&format!("as {other:?}"), &written);
+                    continue;
+                }
+                let mut back = read_ordinary(&written);
+                for handle in &made.handles {
+                    let [(point, wires, silhouettes), found] = [&mut document, &mut back].map(|document| {
+                        let (_, point, wires, silhouettes) = parts_of(document.get_entity_mut(*handle).unwrap());
+                        (number_bits(*point), wires.clone(), silhouettes.clone())
+                    });
+                    assert_eq!(wires.len(), 3);
+                    assert_eq!(found, (point, wires, silhouettes), "{} as {other:?}: {handle:?}", made.name);
+                }
+            }
         }
     }
 }
