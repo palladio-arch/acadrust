@@ -1859,6 +1859,10 @@ pub(crate) struct DwgStoredForm {
     /// Entries of dictionaries under the name that the reader and the writer
     /// use between them for the dictionary of a later line of an attribute.
     lines: HashMap<LineEntry, Vec<StoredRecord>>,
+    /// The lofted surfaces that the file held with their curves in their own
+    /// record alone, filled by the reader. A surface stays here when it is
+    /// changed.
+    pub lofts: HashSet<Handle>,
 }
 
 /// An entry of a dictionary: the dictionary, the key and the record.
@@ -1999,7 +2003,7 @@ impl DwgStoredForm {
             .filter(|record| record.is_paper_space())
             .map(|record| (record.handle, StoredPaper::of(document, record, &owned)))
             .collect();
-        Self { version: document.version, records, papers, lines }
+        Self { version: document.version, records, papers, lines, lofts: HashSet::new() }
     }
 
     /// Follow a new tab number that the library gave to a layout of the paper
@@ -2814,6 +2818,25 @@ impl CadDocument {
     /// from nothing, read from DXF or taken through `serde` does not say so.
     pub fn is_read_as_stored(&self) -> bool {
         self.dwg_read.as_ref().is_some_and(|read| read.stored.is_some())
+    }
+
+    /// The lofted surfaces whose curves a DWG save leaves to their own record:
+    /// those of [`DwgStoredForm::lofts`], for a save in the format of the file.
+    pub(crate) fn stored_lofts(&self) -> Option<&HashSet<Handle>> {
+        let stored = self.dwg_read.as_ref()?.stored.as_ref()?;
+        (stored.version == self.version).then_some(&stored.lofts)
+    }
+
+    /// Take the entity with this handle, which is removed or new, off
+    /// [`DwgStoredForm::lofts`].
+    fn forget_stored_loft(&mut self, handle: Handle) {
+        let stored = self.dwg_read.as_ref().and_then(|read| read.stored.as_ref());
+        if !stored.is_some_and(|stored| stored.lofts.contains(&handle)) {
+            return;
+        }
+        if let Some(stored) = self.dwg_read.as_mut().and_then(|read| Arc::make_mut(read).stored.as_mut()) {
+            stored.lofts.remove(&handle);
+        }
     }
 
     /// The rebuildings that found something in the DWG file this document was
@@ -5348,6 +5371,7 @@ impl CadDocument {
         self.record_entity_before(handle, None);
         self.forget_solid_point(handle);
         self.dwg_read_notes.forget_before(&entity, &self.entities);
+        self.forget_stored_loft(handle);
 
         let owner = self.owner_or_space(entity.common());
         entity.common_mut().owner_handle = owner;
@@ -5759,6 +5783,7 @@ impl CadDocument {
         self.record_entity_before(handle, None);
         self.forget_solid_point(handle);
         self.dwg_read_notes.forget_before(&entity, &self.entities);
+        self.forget_stored_loft(handle);
 
         // Route entity handle to the block record
         let mut added_to_block = false;
@@ -5878,6 +5903,7 @@ impl CadDocument {
                 continue;
             };
             self.forget_solid_point(handle);
+            self.forget_stored_loft(handle);
             let entity = Arc::try_unwrap(entity).unwrap_or_else(|arc| (*arc).clone());
             self.forget_stated_forms(&entity);
             self.forget_store_marks(&entity, entity.common().owner_handle);

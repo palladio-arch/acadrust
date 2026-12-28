@@ -239,7 +239,7 @@ which the ordinary read gives `part-not-written-back`. The failsafe mode, `recov
 and the formats before AC1012 do not offer it. Stop on every error of such a
 read. The text of an error is for a reader's eyes and not for a program.
 
-A save of the drawing as DWG in the same format holds back six preparations for
+A save of the drawing as DWG in the same format holds back seven preparations for
 the records that the file held and that nobody changed since:
 
 - the dictionaries kept for the lines of a multiline attribute are not dropped;
@@ -247,9 +247,11 @@ the records that the file held and that nobody changed since:
 - a layout that was never opened gets no viewport;
 - a multileader style without a version mark gets none;
 - a plain dictionary of plot style names stays plain;
-- a sun in a format before R2007 is not taken out, nor what it owns.
+- a sun in a format before R2007 is not taken out, nor what it owns;
+- a lofted surface that held its curves in its own record alone gets no second
+  record of them, also after a change to the surface.
 
-What was added or changed is prepared as in any save, and so is every record in
+What else was added or changed is prepared as in any save, and so is every record in
 a save as DXF or in another format. This is no promise of equal bytes: records
 are encoded anew, and what every save leaves out, such as spatial and layer
 indexes, is left out here too.

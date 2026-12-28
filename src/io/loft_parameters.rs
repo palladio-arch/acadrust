@@ -304,6 +304,20 @@ pub(super) fn remove_record(document: &mut CadDocument, dictionary: &mut Diction
 /// Work only on an output copy. Saving must not add history/undo edits to the
 /// live document, and copied history nodes must not share mutable settings.
 pub(crate) fn prepared(document: &CadDocument) -> Cow<'_, CadDocument> {
+    prepared_but(document, None)
+}
+
+/// [`prepared`] for a save as DWG, which makes no second record of the curves
+/// of a lofted surface that the file of the drawing held without one.
+pub(crate) fn prepared_for_dwg(document: &CadDocument) -> Cow<'_, CadDocument> {
+    prepared_but(document, document.stored_lofts())
+}
+
+/// [`prepared`], with the lofted surfaces that get no record of their curves.
+fn prepared_but<'a>(
+    document: &'a CadDocument,
+    stored_lofts: Option<&HashSet<Handle>>,
+) -> Cow<'a, CadDocument> {
     let settings = document
         .objects
         .iter()
@@ -323,7 +337,7 @@ pub(crate) fn prepared(document: &CadDocument) -> Cow<'_, CadDocument> {
     let legacy_histories = document.legacy_solid_history_entities();
     if settings.is_empty()
         && legacy_histories.is_empty()
-        && !super::loft_surface_curves::has_inputs(document)
+        && !super::loft_surface_curves::has_inputs(document, stored_lofts)
         && !super::surface_history::has_references(document)
     {
         return Cow::Borrowed(document);
@@ -374,7 +388,7 @@ pub(crate) fn prepared(document: &CadDocument) -> Cow<'_, CadDocument> {
             .objects
             .insert(dictionary.handle, ObjectType::Dictionary(dictionary));
     }
-    super::loft_surface_curves::store(&mut output);
+    super::loft_surface_curves::store(&mut output, stored_lofts);
     super::surface_history::store(&mut output);
     Cow::Owned(output)
 }

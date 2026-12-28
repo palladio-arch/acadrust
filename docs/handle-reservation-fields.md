@@ -177,7 +177,8 @@ text (including single_line_value) remain refusals before allocator mutation.
 document. It names the rebuildings that changed something and the parts of the
 file that a save leaves out. For a drawing read as it is stored it also keeps
 what the file held of its visual, table and multileader styles, of its
-paper-space layouts and their viewports, and of some dictionaries. A save only compares the document's
+paper-space layouts and their viewports, and of some dictionaries, and the handles of the lofted
+surfaces that held their curves in their own record alone. A save only compares the document's
 own records with these and writes none of them, so the handles in them are not
 counted: a record that is still in the document is counted there.
 

@@ -4,25 +4,66 @@
 use super::dwg::dwg_version::DwgVersion;
 use super::dwg::embedded_entity::{decode_embedded_entity, encode_embedded_entity};
 use super::loft_parameters::{has_record, remove_record, writable_dictionary};
-use crate::entities::{EmbeddedEntity, SurfaceData};
+use crate::entities::{EmbeddedEntity, Surface, SurfaceData};
 use crate::objects::{ObjectType, XRecord, XRecordEntry, XRecordValue};
-use crate::types::DxfVersion;
+use crate::types::{DxfVersion, Handle};
 use crate::{CadDocument, EntityType};
+use std::collections::HashSet;
 
 const KEY: &str = "CADCODEC_LOFT_CURVES_V1";
 const REFERENCE_KEY: &str = "CADCODEC_LOFT_REFERENCES_V1";
 
-pub(crate) fn has_inputs(document: &CadDocument) -> bool {
-    document.entities().any(|entity| matches!(entity, EntityType::Surface(surface)
-        if matches!(&surface.surface_data, SurfaceData::Lofted {
-            cross_section_entities, guide_entities, path_entity, cross_sections, guide_curves, path_curve, ..
-        } if !cross_section_entities.is_empty() || !guide_entities.is_empty() || path_entity.is_some()
-            || !cross_sections.is_empty() || !guide_curves.is_empty() || path_curve.is_some()
-            || has_record(document, surface.common.xdictionary_handle, KEY)
-            || has_record(document, surface.common.xdictionary_handle, REFERENCE_KEY))))
+/// Whether a lofted surface holds curves in its own record.
+fn has_curves(surface: &Surface) -> bool {
+    matches!(&surface.surface_data, SurfaceData::Lofted {
+        cross_section_entities, guide_entities, path_entity, ..
+    } if !cross_section_entities.is_empty() || !guide_entities.is_empty() || path_entity.is_some())
 }
 
-pub(crate) fn store(document: &mut CadDocument) {
+/// The lofted surfaces with their curves in their own record and without a
+/// record of [`KEY`], asked before [`restore`]. One that names a dictionary
+/// which the drawing does not hold is not among them: a save would drop that
+/// name without a word.
+pub(crate) fn with_curves_of_their_own(document: &CadDocument) -> HashSet<Handle> {
+    document
+        .entities()
+        .filter_map(|entity| match entity {
+            EntityType::Surface(surface) if has_curves(surface) => Some(&surface.common),
+            _ => None,
+        })
+        .filter(|common| {
+            common.xdictionary_handle.is_none_or(|handle| match document.objects.get(&handle) {
+                Some(ObjectType::Dictionary(dictionary)) => dictionary.get(KEY).is_none(),
+                Some(ObjectType::DictionaryWithDefault(dictionary)) => dictionary.get(KEY).is_none(),
+                _ => false,
+            })
+        })
+        .map(|common| common.handle)
+        .collect()
+}
+
+/// Whether a save makes, renews or removes the record of a surface's curves:
+/// not for one of `stored`, whose curves stay in its own record alone.
+fn needs_curve_record(
+    document: &CadDocument,
+    surface: &Surface,
+    stored: Option<&HashSet<Handle>>,
+) -> bool {
+    matches!(surface.surface_data, SurfaceData::Lofted { .. })
+        && !stored.is_some_and(|stored| stored.contains(&surface.common.handle))
+        && (has_curves(surface) || has_record(document, surface.common.xdictionary_handle, KEY))
+}
+
+pub(crate) fn has_inputs(document: &CadDocument, stored: Option<&HashSet<Handle>>) -> bool {
+    document.entities().any(|entity| matches!(entity, EntityType::Surface(surface)
+        if needs_curve_record(document, surface, stored)
+            || matches!(&surface.surface_data, SurfaceData::Lofted {
+                cross_sections, guide_curves, path_curve, ..
+            } if !cross_sections.is_empty() || !guide_curves.is_empty() || path_curve.is_some()
+                || has_record(document, surface.common.xdictionary_handle, REFERENCE_KEY))))
+}
+
+pub(crate) fn store(document: &mut CadDocument, stored: Option<&HashSet<Handle>>) {
     store_references(document);
     let inputs = document
         .entities()
@@ -39,11 +80,7 @@ pub(crate) fn store(document: &mut CadDocument) {
             else {
                 return None;
             };
-            if cross_section_entities.is_empty()
-                && guide_entities.is_empty()
-                && path_entity.is_none()
-                && !has_record(document, surface.common.xdictionary_handle, KEY)
-            {
+            if !needs_curve_record(document, surface, stored) {
                 return None;
             }
             Some((
@@ -163,7 +200,7 @@ pub(crate) fn restore(document: &mut CadDocument) {
     }
 }
 
-fn embedded_from_handle(document: &CadDocument, handle: crate::Handle) -> Option<EmbeddedEntity> {
+fn embedded_from_handle(document: &CadDocument, handle: Handle) -> Option<EmbeddedEntity> {
     Some(match document.get_entity(handle)? {
         EntityType::Point(v) => EmbeddedEntity::Point(v.clone()),
         EntityType::Line(v) => EmbeddedEntity::Line(v.clone()),

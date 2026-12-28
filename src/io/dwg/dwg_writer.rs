@@ -151,7 +151,7 @@ impl DwgWriter {
         let depends_on_marks = records::validate_stored_entities(document)?;
         validate_version(document.version)?;
         let held = HeldRecords::of(document);
-        let mut prepared = crate::io::loft_parameters::prepared(document);
+        let mut prepared = crate::io::loft_parameters::prepared_for_dwg(document);
         prepare_multiline_attributes(&mut prepared, &held);
         prepare_surface_classes(&mut prepared);
         prepare_map_image_class(&mut prepared);
@@ -248,7 +248,7 @@ impl DwgWriter {
 /// the save has to complete, repair or take out something.
 fn prepared_for_save(document: &CadDocument) -> Result<std::borrow::Cow<'_, CadDocument>> {
     let held = HeldRecords::of(document);
-    let mut prepared = crate::io::loft_parameters::prepared(document);
+    let mut prepared = crate::io::loft_parameters::prepared_for_dwg(document);
     prepare_multiline_attributes(&mut prepared, &held);
     prepare_surface_classes(&mut prepared);
     prepare_map_image_class(&mut prepared);

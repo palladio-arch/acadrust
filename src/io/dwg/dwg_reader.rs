@@ -2026,13 +2026,15 @@ impl<R: Read + Seek> DwgReader<R> {
     ///
     /// [`CadDocument::is_read_as_stored`](crate::CadDocument::is_read_as_stored)
     /// tells such a document. A save as DWG in the format it was read in holds
-    /// back six preparations for the records that the file held and that
+    /// back seven preparations for the records that the file held and that
     /// nobody changed: it does not drop the dictionaries kept for the lines of
     /// a multiline attribute, does not fold the round-trip records of visual
     /// and table styles into the styles, adds no viewport to a layout that was
     /// never opened and no version mark to a multileader style, leaves a plain
-    /// dictionary of plot style names plain, and does not take out a sun of a
-    /// format before R2007. What was added or changed
+    /// dictionary of plot style names plain, does not take out a sun of a
+    /// format before R2007, and makes no second record of the curves of a
+    /// lofted surface that held them in its own record alone, which goes for
+    /// a surface that was changed too. What else was added or changed
     /// since is prepared as in any save. This is no promise of equal bytes:
     /// records are encoded anew, and what the writer leaves out of every save,
     /// such as spatial and layer indexes, is left out here too.
@@ -3198,7 +3200,11 @@ impl<R: Read + Seek> DwgReader<R> {
             return Err(stored_form_error(cause));
         }
         document.dwg_read = Some(std::sync::Arc::new(DwgReadRecord {
-            stored: (stored && whole_drawing).then(|| DwgStoredForm::of(&document)),
+            stored: (stored && whole_drawing).then(|| {
+                let mut form = DwgStoredForm::of(&document);
+                form.lofts = crate::io::loft_surface_curves::with_curves_of_their_own(&document);
+                form
+            }),
             rebuildings,
             unwritten_parts,
         }));
