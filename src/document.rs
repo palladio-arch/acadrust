@@ -2186,6 +2186,30 @@ pub(crate) struct AsRead {
     /// its shape, where it held neither wires nor silhouettes. Of a drawing
     /// read as it is stored alone.
     pub(crate) solid_points: SeededMap<Handle, Vector3>,
+    /// The same of a record that held a wire or a silhouette, and of a surface
+    /// that held a point as well.
+    pub(crate) solid_lists: SeededMap<Handle, Arc<SolidLists>>,
+}
+
+/// The point, the wires and the silhouettes beside the shape of a solid.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SolidLists {
+    /// The DXF name of the entity that the record held.
+    pub(crate) kind: &'static str,
+    /// Their bits as stored, from the point's mark on, and the count of them.
+    pub(crate) bits: (Vec<u8>, usize),
+    /// The count of isolines and the mark of the wires' list in these bits.
+    pub(crate) isolines: (i32, bool),
+    pub(crate) second_body: Option<(bool, (u64, usize, u64))>,
+}
+
+/// Whether the writer writes a second body as binary, and the sum of what it writes.
+pub(crate) fn second_body_sum(body: &crate::entities::solid3d::AcisData) -> (bool, (u64, usize, u64)) {
+    let sum = |contents: &[u8]| crate::io::dwg::sab_fingerprint([(Handle::NULL, contents)])[0];
+    if body.is_binary && !body.sab_data.is_empty() {
+        return (true, sum(&body.sab_data));
+    }
+    (false, sum(crate::entities::solid3d::AcisData::strip_sat_terminator(&body.sat_data).as_bytes()))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -6745,6 +6769,9 @@ impl CadDocument {
         if self.as_read.solid_points.contains_key(&handle) {
             Arc::make_mut(&mut self.as_read).solid_points.remove(&handle);
         }
+        if self.as_read.solid_lists.contains_key(&handle) {
+            Arc::make_mut(&mut self.as_read).solid_lists.remove(&handle);
+        }
     }
 
     /// Whether either form of an object's extended data, the values or the
@@ -6858,7 +6885,7 @@ impl CadDocument {
         &self,
         is_decomposed: impl Fn(Handle) -> bool,
     ) -> Vec<(Handle, String)> {
-        let AsRead { object_xdata: _, entities, visited, image_reactors: _, solid_points: _ } = &*self.as_read;
+        let AsRead { object_xdata: _, entities, visited, image_reactors: _, solid_points: _, solid_lists: _ } = &*self.as_read;
         if entities.is_empty() && visited.is_empty() {
             return Vec::new();
         }

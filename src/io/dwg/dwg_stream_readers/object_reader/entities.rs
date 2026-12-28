@@ -5911,6 +5911,7 @@ fn read_acis_entity_impl(
         // AutoCAD 2025, as LibreDWG has it from R2004 on). Read it as a BS,
         // and when that runs the wire block off the rails, read it again
         // as a BL from the same point.
+        let lists_from = reader.position_in_bits();
         let start = (*reader).clone();
         let mut frame = read_wireframe(reader, version, start.wires.is_wide);
         reader.wires.end = reader.position_in_bits();
@@ -5924,6 +5925,8 @@ fn read_acis_entity_impl(
                 frame = wide;
             }
         }
+        // The reader stands behind the try that holds.
+        reader.solid_lists = Some((lists_from, reader.position_in_bits()));
         (point_present, point, isolines, isoline_present, wires, silhouettes) = frame;
     }
 

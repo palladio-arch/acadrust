@@ -77,6 +77,8 @@ pub struct DwgMergedReader {
     ref_handle: u64,
     leader_diagnostics: Vec<crate::ReadDiagnostic>,
     pub(crate) wires: WireReading,
+    /// The ends of the main bits with the lists beside a modeler body.
+    pub(crate) solid_lists: Option<(i64, i64)>,
     /// Bit position where the handle stream starts.
     /// For R2007: equals the RL field (total_size_bits).
     /// For R2010+: equals total_data_bits - handle_bits.
@@ -150,6 +152,7 @@ impl DwgMergedReader {
                     ref_handle: 0,
                     leader_diagnostics: Vec::new(),
                     wires: WireReading::default(),
+                    solid_lists: None,
                     handle_start_bit: handle_start_bits,
                     text_start_bit: handle_start_bits,
                 }
@@ -175,6 +178,7 @@ impl DwgMergedReader {
                     ref_handle: 0,
                     leader_diagnostics: Vec::new(),
                     wires: WireReading::default(),
+                    solid_lists: None,
                     handle_start_bit: 0, // set later when RL is known
                     text_start_bit: 0,
                 }
@@ -209,6 +213,7 @@ impl DwgMergedReader {
             ref_handle: 0,
             leader_diagnostics: Vec::new(),
             wires: WireReading::default(),
+            solid_lists: None,
             handle_start_bit: 0,
             text_start_bit: 0,
         }
@@ -323,6 +328,22 @@ impl DwgMergedReader {
 
     pub(crate) fn take_leader_diagnostics(&mut self) -> Vec<crate::ReadDiagnostic> {
         std::mem::take(&mut self.leader_diagnostics)
+    }
+
+    /// The bits of `solid_lists` and their count. The reader stays where it is.
+    pub(crate) fn solid_list_bits(&mut self) -> Option<(Vec<u8>, usize)> {
+        let (from, to) = self.solid_lists.filter(|_| !self.has_error())?;
+        let (position, count) = (self.position_in_bits(), (to - from) as usize);
+        self.set_position_in_bits(from);
+        let mut bits = vec![0; count.div_ceil(8)];
+        for byte in &mut bits[..count / 8] {
+            *byte = self.read_byte();
+        }
+        for bit in count / 8 * 8..count {
+            bits[bit / 8] |= u8::from(self.read_bit()) << (7 - bit % 8);
+        }
+        self.set_position_in_bits(position);
+        Some((bits, count))
     }
 
     pub(crate) fn invalidate(&self, message: impl Into<String>) {

@@ -13,6 +13,8 @@ use crate::io::dwg::dwg_reference_type::DwgReferenceType;
 use crate::io::dwg::dwg_stream_writers::merged_writer::DwgMergedWriter;
 use crate::types::{Color, Handle, LineWeight, Vector2, Vector3};
 
+use crate::document::{second_body_sum, SolidLists};
+use std::hash::{Hash, Hasher};
 use super::common;
 use super::DwgObjectWriter;
 
@@ -5376,7 +5378,7 @@ impl<'a> DwgObjectWriter<'a> {
             // AC1027+: ACIS data is stored in the AcDsPrototype_1b section.
             // Entity stream writes acis_empty=true with no inline data.
             self.queue_sab_entry(&e.acis_data, e.common.handle);
-            self.write_acis_empty(&e.acis_data, self.solid_point_as_read(e.common.handle));
+            self.write_acis_empty((e.common.handle, e.entity_type()), &e.acis_data, self.solid_point_as_read(e.common.handle));
             false
         } else {
             self.write_entity_acis_data(
@@ -5417,7 +5419,7 @@ impl<'a> DwgObjectWriter<'a> {
         let acds = self.needs_acds_section();
         let tail_written = if acds {
             self.queue_sab_entry(&e.acis_data, e.common.handle);
-            self.write_acis_empty(&e.acis_data, self.solid_point_as_read(e.common.handle));
+            self.write_acis_empty((e.common.handle, e.entity_type()), &e.acis_data, self.solid_point_as_read(e.common.handle));
             false
         } else {
             self.write_entity_acis_data(
@@ -5452,7 +5454,7 @@ impl<'a> DwgObjectWriter<'a> {
         let acds = self.needs_acds_section();
         let tail_written = if acds {
             self.queue_sab_entry(&e.acis_data, e.common.handle);
-            self.write_acis_empty(&e.acis_data, self.solid_point_as_read(e.common.handle));
+            self.write_acis_empty((e.common.handle, e.entity_type()), &e.acis_data, self.solid_point_as_read(e.common.handle));
             false
         } else {
             self.write_entity_acis_data(
@@ -5554,7 +5556,7 @@ impl<'a> DwgObjectWriter<'a> {
 
         let acds = self.needs_acds_section();
         let tail_written = if acds {
-            self.write_acis_empty(&e.acis_data, None);
+            self.write_acis_empty((e.common.handle, e.kind.dxf_name()), &e.acis_data, None);
             self.queue_sab_entry(&e.acis_data, e.common.handle);
             false
         } else {
@@ -5733,26 +5735,61 @@ impl<'a> DwgObjectWriter<'a> {
         (crate::io::dwg::sab_fingerprint([(handle, body)])[0] == read[at]).then_some(point)
     }
 
+    /// The lists that the record was read with, for a save in the format read
+    /// while the kind, both bodies, the count of isolines and the mark of the
+    /// wires' list are as they were read. The entity's body is asked as it
+    /// stands, not as it is queued; one written from text is never the one read.
+    fn solid_lists_as_read(&self, (handle, kind): (Handle, &str), acis: &AcisData) -> Option<&'a SolidLists> {
+        let document = self.document;
+        let lists = document.as_read.solid_lists.get(&handle)?;
+        let read = &document.raw_acds_fingerprint;
+        let at = read.binary_search_by_key(&handle.value(), |entry| entry.0).ok()?;
+        // Summed as `sab_fingerprint` does it.
+        let sum = || {
+            let mut sum = std::hash::DefaultHasher::new();
+            acis.sab_data.hash(&mut sum);
+            sum.finish()
+        };
+        (lists.kind == kind
+            && document.is_read_as_stored()
+            && document.dwg_source_version == Some(self.dxf_version)
+            && lists.isolines == (acis.wireframe_isolines, acis.wireframe_isoline_present)
+            && lists.second_body == acis.extra_acis_data.as_deref().map(second_body_sum)
+            && acis.is_binary
+            && !acis.sab_data.is_empty()
+            && (acis.sab_data.len(), sum()) == (read[at].1, read[at].2))
+        .then_some(&**lists)
+    }
+
     /// Write an empty ACIS entity stub (AC1027+).
     ///
     /// For R2013 and later, ACIS data lives in the AcDsPrototype_1b section.
     /// The entity stream indicates that modeler geometry is not inline, but its
-    /// display cache is, without wires and silhouettes. `point` is the cache's
+    /// display cache is. `point` is, but for a surface, the cache's
     /// point where the record was read with one.
-    fn write_acis_empty(&mut self, acis: &AcisData, point: Option<Vector3>) {
+    fn write_acis_empty(&mut self, record: (Handle, &str), acis: &AcisData, point: Option<Vector3>) {
         // R2013+ AcDs-backed records no longer carry the legacy leading
         // `acis_empty` bit.  Their first modeler-geometry bit is the
         // wireframe-presence flag.
         //
         // Of the cache the header is kept, and the point of a record that was
         // read with one and with neither wires nor silhouettes, while its body
-        // is unchanged: that is the cache as the file held it. No other point
-        // is written, and no wires or silhouettes. An application-built point
-        // or wire list here makes the reference application's console engine
-        // reject the whole drawing, and the cache is rebuilt from the body
-        // anyway.
+        // is unchanged: that is the cache as the file held it. Wires and
+        // silhouettes, and all of a surface, go back in the record's own bits
+        // while its bodies and header are unchanged; no others do. An
+        // application-built point or wire list here makes the reference
+        // application's console engine reject the whole drawing, and the cache
+        // is rebuilt from the body anyway.
         self.writer.write_bit(acis.wireframe_data_present);
         if !acis.wireframe_data_present {
+            return;
+        }
+        if let Some(SolidLists { bits: (bytes, count), .. }) = self.solid_lists_as_read(record, acis) {
+            for bit in 0..*count {
+                self.writer.write_bit(bytes[bit / 8] & (128 >> (bit % 8)) != 0);
+            }
+            self.writer.write_bit(acis.extra_acis_data.is_none());
+            self.write_extra_acis_data(acis);
             return;
         }
         self.writer.write_bit(point.is_some());

@@ -13,7 +13,7 @@
 //! handle references (e.g., layer_handle → layer name, block_handle →
 //! block name) using the maps built in Pass 1.
 
-use crate::document::{CadDocument, DwgStatedForms, DwgList, DwgReadNotes};
+use crate::document::{second_body_sum, CadDocument, DwgStatedForms, DwgList, DwgReadNotes, SolidLists};
 use crate::entities::*;
 use crate::entities::attribute_entity::multiline_attribute_placement;
 use crate::entities::mtext::ReadFrameForm;
@@ -666,6 +666,7 @@ struct Pass2Output {
     stated_forms: DwgStatedForms,
     /// See `AsRead::solid_points`.
     solid_points: HashMap<Handle, crate::types::Vector3>,
+    solid_lists: HashMap<Handle, std::sync::Arc<SolidLists>>,
     read_notes: DwgReadNotes,
     warnings: Vec<(u64, String)>,
 }
@@ -703,6 +704,7 @@ impl Pass2Output {
             insert_sequences: Vec::new(),
             stated_forms: DwgStatedForms::default(),
             solid_points: HashMap::new(),
+            solid_lists: HashMap::new(),
             read_notes: DwgReadNotes::default(),
             warnings: Vec::new(),
         }
@@ -733,11 +735,34 @@ impl Pass2Output {
         self.insert_sequences.retain(|h| *h != handle);
         self.stated_forms.forget(handle);
         self.solid_points.remove(&handle);
+        self.solid_lists.remove(&handle);
     }
 
     fn note_solid_point(&mut self, handle: Handle, data: &entities::AcisEntityData) {
         if data.wireframe_point_present && data.wires.is_empty() && data.silhouettes.is_empty() {
             self.solid_points.insert(handle, data.point);
+        }
+    }
+
+    /// For what `note_solid_point` leaves out, which a surface never goes to.
+    fn note_solid_lists(
+        &mut self,
+        is_stored: bool,
+        (handle, kind): (Handle, &'static str),
+        data: &entities::AcisEntityData,
+        reader: &mut DwgMergedReader,
+    ) {
+        let is_empty = !data.wireframe_point_present && data.wires.is_empty() && data.silhouettes.is_empty();
+        // Without the bit a second body follows, and it may not have been read.
+        let is_whole = data.acis_empty_bit || data.extra_acis_data.is_some();
+        let has_lists = self.version >= crate::types::DxfVersion::AC1027 && is_whole && !is_empty;
+        if !is_stored || !has_lists || self.solid_points.contains_key(&handle) {
+            return;
+        }
+        if let Some(bits) = reader.solid_list_bits() {
+            let isolines = (data.isolines, data.wireframe_isoline_present);
+            let second_body = data.extra_acis_data.as_ref().map(second_body_sum);
+            self.solid_lists.insert(handle, SolidLists { kind, bits, isolines, second_body }.into());
         }
     }
 }
@@ -3183,6 +3208,10 @@ impl DwgDocumentBuilder {
                     let as_read = std::sync::Arc::make_mut(&mut document.as_read);
                     as_read.solid_points.extend(chunk.output.solid_points.drain());
                 }
+                if !chunk.output.solid_lists.is_empty() {
+                    let as_read = std::sync::Arc::make_mut(&mut document.as_read);
+                    as_read.solid_lists.extend(chunk.output.solid_lists.drain());
+                }
                 read_notes.missing.extend(chunk.output.read_notes.missing.drain());
                 read_notes.empty_plot_styles.extend(chunk.output.read_notes.empty_plot_styles.drain());
                 for view_rep in chunk.output.section_view_reps.drain(..) {
@@ -4973,6 +5002,7 @@ impl DwgDocumentBuilder {
         class_names: &ClassNames,
         photometric_lighting: bool,
     ) {
+        let is_stored = self.stored_form && self.whole_drawing;
         if is_entity_code(type_code, entity_class_numbers) {
             let entity_data = self
                 .obj_reader
@@ -6470,6 +6500,7 @@ impl DwgDocumentBuilder {
                         |reader| self.obj_reader.version().r2007_plus().then(|| reader.read_typed_handle()),
                     );
                     document.note_solid_point(entity_common.handle, &data);
+                    document.note_solid_lists(is_stored, (entity_common.handle, "3DSOLID"), &data, reader);
                     let mut e = Solid3D::new();
                     e.common = entity_common;
                     e.acis_data.version = if data.is_binary {
@@ -6525,6 +6556,7 @@ impl DwgDocumentBuilder {
                         entity_common.has_ds_data,
                     );
                     document.note_solid_point(entity_common.handle, &data);
+                    document.note_solid_lists(is_stored, (entity_common.handle, "REGION"), &data, reader);
                     let mut e = Region::new();
                     e.common = entity_common;
                     e.acis_data.version = if data.is_binary {
@@ -6571,6 +6603,7 @@ impl DwgDocumentBuilder {
                         },
                     );
                     document.note_solid_point(entity_common.handle, &data);
+                    document.note_solid_lists(is_stored, (entity_common.handle, "BODY"), &data, reader);
                     let mut e = Body::new();
                     e.common = entity_common;
                     e.acis_data.version = if data.is_binary {
@@ -6632,6 +6665,7 @@ impl DwgDocumentBuilder {
                         entity_common.has_ds_data,
                         kind,
                     );
+                    document.note_solid_lists(is_stored, (entity_common.handle, kind.dxf_name()), &data.acis, reader);
                     let mut e = Surface::new(kind);
                     e.common = entity_common;
                     e.acis_data.version = if data.acis.is_binary {
