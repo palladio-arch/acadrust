@@ -8,12 +8,13 @@ use std::io::Cursor;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use acadrust::document::HeaderVariables;
+use acadrust::document::{DwgPartId, DwgUnwrittenKind, HeaderVariables};
 use acadrust::io::dwg::checksum::{adler32_checksum, apply_mask};
 use acadrust::io::dwg::compression::DwgLZ77AC18Compressor;
 use acadrust::io::dwg::compressor_ac21::compress_ac21;
 use acadrust::io::dwg::crc::{
-    crc16, dwg_ac21_header_crc64, dwg_ac21_mirrored_crc64, dwg_ac21_normal_crc64, CRC16_SEED,
+    crc16, dwg_ac21_header_crc64, dwg_ac21_mirrored_crc64, dwg_ac21_normal_crc64,
+    dwg_ac21_page_checksum, CRC16_SEED,
 };
 use acadrust::io::dwg::decompressor_ac21::{decompress_ac21, decompress_copy_n_reordered};
 use acadrust::io::dwg::dwg_reader::{DwgFileHeaderInfo, DwgSectionInfo};
@@ -53,11 +54,15 @@ fn long(bytes: &[u8], offset: usize) -> i32 {
 #[derive(Clone, Copy)]
 struct Layout {
     extra: usize,
+    /// AC1015 has the place of the record of the drawing's properties where the
+    /// others have -1. It has -1 where there is no such record, as in every
+    /// drawing here.
+    has_place: bool,
 }
 
 impl Layout {
     fn of(version: DxfVersion) -> Self {
-        Self { extra: if version == AC1032 { 2 } else { 0 } }
+        Self { extra: if version == AC1032 { 2 } else { 0 }, has_place: version == AC1015 }
     }
 
     /// 123 bytes, or 129.
@@ -68,6 +73,23 @@ impl Layout {
     /// The end of the last save count, which only 16 more bytes follow.
     fn counts_end(self) -> usize {
         107 + 3 * self.extra
+    }
+
+    /// The -1 behind the first save count.
+    fn minus_one(self) -> Range<usize> {
+        11 + self.extra..15 + self.extra
+    }
+
+    /// The second value that tells a second header, beside the small number at
+    /// byte 3: the -1, and in AC1015 the 1 of two bytes at byte 41.
+    fn second_sign(self) -> (Range<usize>, &'static [u8]) {
+        if self.has_place { (41..43, &[1, 0]) } else { (self.minus_one(), &[0xff; 4]) }
+    }
+
+    /// Whether the bytes are a second header by what it holds.
+    fn tells(self, aux: &[u8]) -> bool {
+        let (range, sign) = self.second_sign();
+        aux[3] != 0 && aux[4] == 0 && aux[range] == *sign
     }
 
     /// The values that repeat AcDb:Header: creation date, update date and
@@ -682,10 +704,11 @@ fn edit_ac21_section_map(file: &mut [u8], edit: impl FnOnce(&mut Vec<Ac21Section
     reed_solomon_encode(&file_header, page, 3, 239, RS_SYSTEM_PRIM_POLY);
 }
 
-/// A drawing, and a second header for it of which every byte after the three
-/// the section begins with is neither zero nor what the library writes there,
-/// and no two neighbours are alike; but the two dates and the next free handle
-/// say what the drawing's main header says.
+/// A drawing, and a second header for it of which every byte is neither zero
+/// nor what the library writes there, and no two neighbours are alike; but the
+/// first three bytes and the two values that tell a second header are the
+/// library's, and the two dates and the next free handle say what the
+/// drawing's main header says.
 struct Dense {
     version: DxfVersion,
     layout: Layout,
@@ -744,6 +767,7 @@ impl Dense {
             );
         }
         assert_eq!(aux[..3], SIGNATURE);
+        assert!(layout.tells(&aux));
         Self { version, layout, precursor, main, aux }
     }
 
@@ -767,10 +791,15 @@ impl Dense {
         self
     }
 
-    /// Every place but the first three bytes and the three repeated values.
+    /// Every place but the first three bytes, the two values that tell a second
+    /// header, the -1 or the place in AC1015, and the three repeated values.
     fn telling(layout: Layout) -> Vec<usize> {
         let [create, _, seed] = layout.repeated();
-        (3..create.start).chain(seed.end..layout.len()).collect()
+        let (minus_one, (sign, _)) = (layout.minus_one(), layout.second_sign());
+        (5..create.start)
+            .filter(|at| !minus_one.contains(at) && !sign.contains(at))
+            .chain(seed.end..layout.len())
+            .collect()
     }
 
     fn six(&self) -> Six {
@@ -1418,13 +1447,18 @@ fn ac21_literal(data: &[u8]) -> Vec<u8> {
     payload
 }
 
-/// As `ac18_page_supplying`, for AC1021.
+/// As `ac18_page_supplying`, for AC1021. The checksum is that of the page
+/// unpacked to its declared length, with zeros for the missing bytes.
 fn ac21_page_supplying(source: &Dense, supplied: usize) -> Vec<u8> {
-    ac21_page_with(source, &ac21_literal(&source.aux[..supplied]))
+    let mut unpacked = source.aux[..supplied].to_vec();
+    unpacked.resize(source.aux.len(), 0);
+    let checksum = dwg_ac21_page_checksum(0, &unpacked);
+    ac21_page_with(source, &ac21_literal(&source.aux[..supplied]), checksum.into())
 }
 
-/// As `ac18_page_with`, for AC1021.
-fn ac21_page_with(source: &Dense, payload: &[u8]) -> Vec<u8> {
+/// As `ac18_page_with`, for AC1021. The section map states this checksum of
+/// the unpacked page, 0 for none, and the CRC that is right for the payload.
+fn ac21_page_with(source: &Dense, payload: &[u8], checksum: u64) -> Vec<u8> {
     let mut file = source.file();
     let (page, size) = Container::open(&file).aux_pages()[0];
     assert!(size >= 255 && payload.len() != source.aux.len());
@@ -1433,6 +1467,8 @@ fn ac21_page_with(source: &Dense, payload: &[u8]) -> Vec<u8> {
         let aux = sections.iter_mut().find(|section| section.is_aux()).unwrap();
         assert_eq!((aux.fields[0], aux.pages[0][3]), (123, 123), "declared sizes stay");
         aux.pages[0][4] = payload.len() as u64;
+        aux.pages[0][5] = checksum;
+        aux.pages[0][6] = dwg_ac21_mirrored_crc64(0, payload.len() as u32, payload);
     });
     file
 }
@@ -1476,7 +1512,8 @@ fn a_second_header_whose_last_bytes_the_unpacker_made_up_is_not_carried() {
             let mut payload = ac21_literal(literals);
             // Copy 13 + 3 bytes from 4352 bytes back.
             payload.extend_from_slice(&[0x1d, 0xff, 0x80]);
-            ac21_page_with(&source, &payload)
+            // No checksum is right for bytes that the page does not give.
+            ac21_page_with(&source, &payload, 0)
         } else {
             // A run of literals, whose length is stored less 18.
             let mut payload = vec![0, (supplied - 18) as u8];
@@ -1536,7 +1573,9 @@ fn a_second_header_of_which_a_page_fails_is_not_carried() {
                 assert_eq!(aux[at], expected, "{version:?}: byte {at} beside the failed page");
             }
             let context = format!("bytes {hole:?} in a failed page");
-            assert_not_carried(&source, &file, true, six, &context);
+            for recovery in [false, true] {
+                assert_not_carried(&source, &file, recovery, six, &context);
+            }
         }
     }
 }
@@ -1588,8 +1627,8 @@ fn a_second_header_of_another_length_is_not_carried() {
 }
 
 /// A control: zeros beyond the layout are no reason to lose the six values, nor
-/// to carry the part cut to the layout. No byte of the source's part outside
-/// its first three and the repeated values is what the library writes there.
+/// to carry the part cut to the layout. None of the source's six values is what
+/// the library writes there.
 #[test]
 fn a_second_header_with_zeros_beyond_its_layout_is_not_carried() {
     let source = Dense::new(AC1032);
@@ -1606,11 +1645,15 @@ fn a_second_header_with_zeros_beyond_its_layout_is_not_carried() {
     }
 }
 
+/// The number at byte 3 is a small one, so that byte 4 is zero. The first save
+/// count is followed by -1, and in AC1015, which may have a place there, byte 41
+/// begins a 1 of two bytes. A section with another byte there is not a second
+/// header, whatever its first three bytes are.
 #[test]
 fn a_section_that_does_not_begin_as_a_second_header_is_not_carried() {
     for version in [AC1015, AC1021, AC1032] {
         let source = Dense::new(version);
-        for at in 0..SIGNATURE.len() {
+        for at in [4].into_iter().chain(source.layout.second_sign().0) {
             let mut aux = source.aux.clone();
             aux[at] ^= 0x10;
             let file = if version == AC1015 {
@@ -1669,6 +1712,142 @@ fn break_main_header(file: &mut [u8], version: DxfVersion) {
     }
 }
 
+/// Reads a file of which the second header is told as lost, once among the
+/// drawing's parts and once among the diagnostics. Gives the drawing and the
+/// reason that both state.
+fn read_told(file: &[u8], recovery: bool, context: &str) -> (CadDocument, &'static str) {
+    let outcome = DwgReader::from_stream_with_options(Cursor::new(file), options(recovery))
+        .read_with_stats()
+        .expect("read DWG drawing");
+    let id = DwgPartId::Name(AUX.into());
+    let told: Vec<_> =
+        outcome.document.dwg_unwritten_parts().iter().filter(|part| part.id == id).collect();
+    let length = Container::open(file).aux_length();
+    assert_eq!(
+        told.iter().map(|part| (part.length, part.kind)).collect::<Vec<_>>(),
+        [(length as u64, DwgUnwrittenKind::CannotBeGivenBack)],
+        "{context}: told among the parts"
+    );
+    let reason = told[0].reason;
+    let diagnostics = outcome.stats.diagnostics.iter().filter(|diagnostic| {
+        diagnostic.code == "part-not-written-back" && diagnostic.section.as_deref() == Some(AUX)
+    });
+    let messages: Vec<_> = diagnostics.map(|diagnostic| &diagnostic.message).collect();
+    assert_eq!(messages.len(), 1, "{context}: told among the diagnostics");
+    let length = length.to_string();
+    assert!(
+        messages[0].split(|c: char| !c.is_ascii_digit()).any(|digits| digits == length),
+        "{context}: the length in {messages:?}"
+    );
+    assert!(!reason.is_empty() && messages[0].contains(reason), "{context}: the reason in {messages:?}");
+    (outcome.document, reason)
+}
+
+/// The file of the source with its second header in pages of this size, of
+/// which it lists these alone. The part keeps its stated length.
+fn ac18_listing(source: &Dense, page_size: usize, listed: &[usize]) -> Vec<u8> {
+    let pages = listed.iter().zip(PAGE_IDS).map(|(&index, id)| {
+        let chunk = source.aux.chunks(page_size).nth(index).expect("a page of the part");
+        let payload = [&ac18_literal(chunk)[..], &[0x11, 0, 0]].concat();
+        let logical = (page_size * index) as u64;
+        let mut bytes = ac18_page(&payload, chunk.len());
+        bytes[16..24].copy_from_slice(&logical.to_le_bytes());
+        seal_ac18_page(&mut bytes);
+        LaidPage {
+            whole: bytes.len() as i64,
+            bytes,
+            id,
+            stored: payload.len() as u64,
+            unpacked: chunk.len() as u64,
+            logical,
+            checksum: 0,
+            crc: 0,
+        }
+    });
+    let laid = Laid {
+        declared: source.aux.len() as u64,
+        page_size: page_size as u64,
+        encoding: 2,
+        shift: 0,
+        pages: pages.collect(),
+    };
+    lay_ac18(&source.precursor, &laid).0
+}
+
+/// The list of the part's pages has none for the bytes behind the last count,
+/// or none for some in the middle. For other parts that says that those bytes
+/// are zeros; of a second header it says that the file does not supply them. A
+/// control lists every page.
+#[test]
+fn a_second_header_of_which_a_page_is_not_listed_is_told_or_refused() {
+    for version in [AC1018, AC1024, AC1032] {
+        let source = Dense::new(version);
+        let prefix = source.layout.counts_end();
+        let as_stored = |file: &[u8]| {
+            DwgReader::from_stream(Cursor::new(file)).with_stored_form().read()
+        };
+        let control = ac18_listing(&source, prefix, &[0, 1]);
+        for document in [read(&control), as_stored(&control).expect("read as stored")] {
+            assert!(Headers::read(&write(&document), "control").aux == source.aux, "{version:?}");
+        }
+        for (what, page_size, listed, six) in [
+            ("no page behind the last count", prefix, &[0][..], source.six()),
+            ("no page in the middle", 50, &[0, 2], FRESH_SIX),
+        ] {
+            let file = ac18_listing(&source, page_size, listed);
+            for recovery in [false, true] {
+                assert_not_carried(&source, &file, recovery, six, what);
+            }
+            let error = as_stored(&file).err().map(|error| error.to_string());
+            let error = error.unwrap_or_else(|| panic!("{version:?}, {what}: read as stored"));
+            assert!(
+                error.contains("cannot be read as it is stored") && error.contains(AUX),
+                "{version:?}, {what}: {error}"
+            );
+            for recovery in [false, true] {
+                read_told(&file, recovery, &format!("{version:?}, {what}, recovery={recovery}"));
+            }
+        }
+    }
+}
+
+/// The file supplies the part whole each time. That it is no second header,
+/// that it has another length than one, and that the main header beside it
+/// cannot be read are three reasons.
+#[test]
+fn each_loss_of_a_whole_second_header_is_told_with_its_own_reason() {
+    for version in [AC1015, AC1021, AC1024, AC1032] {
+        let source = Dense::new(version);
+        let with = |aux: &[u8]| {
+            if version == AC1015 {
+                ac1015_with_aux(&source.precursor, aux, aux.len())
+            } else {
+                repack(&source.precursor, aux, None)
+            }
+        };
+        let mut other = source.aux.clone();
+        other[4] ^= 0x10;
+        let longer = [&source.aux[..], &[0; 6]].concat();
+        let mut beside_no_header = source.file();
+        break_main_header(&mut beside_no_header, version);
+        for recovery in [false, true] {
+            let reasons = [
+                ("other content", &with(&other)),
+                ("another length", &with(&longer)),
+                ("no main header", &beside_no_header),
+            ]
+            .map(|(what, file)| {
+                read_told(file, recovery, &format!("{version:?}, {what}, recovery={recovery}")).1
+            });
+            let [content, length, header] = reasons;
+            assert!(
+                content != length && length != header && header != content,
+                "{version:?}, recovery={recovery}: {reasons:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_second_header_beside_an_unreadable_header_is_not_carried() {
     for version in [AC1015, AC1021, AC1024, AC1032] {
@@ -1683,7 +1862,8 @@ fn a_second_header_beside_an_unreadable_header_is_not_carried() {
         let original = read(&source.precursor);
         for recovery in [false, true] {
             let context = format!("{version:?}, no header, recovery={recovery}");
-            let document = read_as(&file, recovery);
+            // The part is whole, and is told as lost all the same.
+            let (document, _) = read_told(&file, recovery, &context);
             assert!(document.entities().eq(original.entities()), "{context}: entities");
             assert_eq!(
                 Repeated::from(&document.header).dates,
@@ -1855,7 +2035,8 @@ enum Storage {
     /// In pages with checksums that the reader compares.
     Ac18Stored,
     Ac18Packed,
-    /// In pages with checksums that the reader does not compare.
+    /// In pages whose checksums stand in the section map. The map states none
+    /// here, so that nothing covers the bytes of a page.
     Ac21Stored,
     Ac21Packed,
 }
@@ -1868,9 +2049,9 @@ enum Class {
     /// that says where they lie: the section is carried.
     Sound,
     /// The same, but a number that the reader does not go by for this page says
-    /// otherwise: a checksum of AC1021, which it does not compare, or a size
-    /// or an offset beside the one that it goes by. No map fails its checksum
-    /// and no page fails. The section is carried, and is what the source held.
+    /// otherwise: a size or an offset beside the one that it goes by. No map
+    /// fails its checksum and no page fails. The section is carried, and is
+    /// what the source held.
     Unread,
     /// A limit, and no faithful carry: in AC1021 a number that contradicts the
     /// page makes the reader take other bytes than the section's, and nothing
@@ -2314,8 +2495,14 @@ impl Sweep {
 
     /// The outcome where nothing tells of what the part became.
     fn uncovered(&self, part: &[u8]) -> (Class, Outcome) {
-        if part.starts_with(&SIGNATURE) {
-            (Class::Unseen, Outcome::Carried(part.to_vec()))
+        let layout = self.source.layout;
+        if layout.tells(part) {
+            let mut part = part.to_vec();
+            if layout.has_place {
+                // The drawing has no record whose place it could be.
+                part[layout.minus_one()].fill(0xff);
+            }
+            (Class::Unseen, Outcome::Carried(part))
         } else {
             (Class::Unfit, Outcome::Rebuilt(FRESH_SIX))
         }
@@ -2328,7 +2515,7 @@ impl Sweep {
         let mut part = ac21_unpacked(packed);
         if part.len() < layout.counts_end() {
             (Class::MustTell, Outcome::Rebuilt(FRESH_SIX))
-        } else if part.len() < layout.len() && part.starts_with(&SIGNATURE) {
+        } else if part.len() < layout.len() && layout.tells(&part) {
             (Class::MustTell, Outcome::Rebuilt(layout.read_six(&part)))
         } else {
             part.truncate(layout.len());
@@ -2510,9 +2697,17 @@ impl Sweep {
                     laid.page_size = value;
                 });
             }
-            // The page's own header has this length too.
-            for value in [0, stored - 1, stored + 1, FAR] {
-                change(format!("stored length {value}"), Unread, &carried, &|laid| {
+            // The page's own header has this length too. A shorter one here
+            // takes the last byte of a page stored as it is, and of a packed
+            // one the end mark alone. 0 states no length.
+            let shorter = if packed { (Unread, &carried) } else { (MustTell, &six) };
+            for (value, (class, outcome)) in [
+                (0, (Unread, &carried)),
+                (stored - 1, shorter),
+                (stored + 1, (Unread, &carried)),
+                (FAR, (Unread, &carried)),
+            ] {
+                change(format!("stored length {value}"), class, outcome, &|laid| {
                     laid.pages[0].stored = value;
                 });
             }
@@ -2550,9 +2745,9 @@ impl Sweep {
                     laid.pages[0].stored = value;
                 });
             }
-            // The reader does not compare these two.
-            change("checksum".into(), Unread, &carried, &|laid| laid.pages[0].checksum = 1);
-            change("CRC".into(), Unread, &carried, &|laid| laid.pages[0].crc = 1);
+            // Where the map states one of these two it has to be right.
+            change("checksum".into(), MustTell, &fresh, &|laid| laid.pages[0].checksum = 1);
+            change("CRC".into(), MustTell, &fresh, &|laid| laid.pages[0].crc = 1);
         }
 
         // How long the page is with its header, and how much of the part that
@@ -2629,10 +2824,16 @@ impl Sweep {
             seal_ac18_page(&mut in_two.pages[1].bytes);
         }
         changes.push(("two pages".into(), Sound, carried.clone(), in_two.clone()));
+        let mut missing = in_two.clone();
+        missing.pages[1].id = MISSING_ID;
+        changes.push(("no page after the last count".into(), MustTell, six.clone(), missing));
         if ac18 {
             in_two.pages[1].bytes[24] ^= 1;
             changes.push(("wrong checksum after the last count".into(), MustTell, six, in_two));
         } else {
+            let mut wrong = in_two.clone();
+            wrong.pages[1].crc = 1;
+            changes.push(("wrong CRC after the last count".into(), MustTell, six.clone(), wrong));
             in_two.pages[1].whole = tail.len() as i64 - 1;
             changes.push(("a byte missing after the last count".into(), MustTell, six, in_two));
         }
@@ -2644,11 +2845,11 @@ impl Sweep {
     }
 
     /// The two contradictions of AC1021 by which the reader takes bytes that
-    /// are not the section's. Its page checksums are not compared, so the page
-    /// counts as supplied. Such a file needs a page that holds more than the
-    /// section, and a section whose bytes look like a second header also where
-    /// they are not in their places; both are made so here, and each page is
-    /// read as it was too.
+    /// are not the section's. The map states no checksum of the page, so the
+    /// page counts as supplied. Such a file needs a page that holds more than
+    /// the section, and bytes that look like a second header where they are not
+    /// in their places; both are made so here, and each page is read as it was
+    /// too.
     fn reach_the_limits(&mut self) {
         let whole = self.source.aux.len();
         let mut laid = self.laid.clone();
@@ -2657,15 +2858,17 @@ impl Sweep {
             // alone, and three copies from 32 bytes back make 400 bytes.
             const UNPACKED: usize = 400;
             let mut data = self.source.aux.clone();
-            // These two are the first the literal stores.
-            data[24..26].copy_from_slice(&SIGNATURE[1..]);
+            // The literal stores these where a second header has its number
+            // and its -1.
+            data[26..28].copy_from_slice(&[27, 0]);
+            data[18..22].fill(0xff);
             let part = data.clone();
             data.extend((whole..263).map(|at| (at * 7 % 251) as u8));
             let copies = [[0x0f, 0x1f, 0x80], [0xff, 0x1f, 0x80], [0xf2, 0x1f, 0x80]].concat();
             let payload = [&SIGNATURE[..1], &ac21_literal(&data)[2..], &copies].concat();
             let given = ac21_unpacked(&payload);
             assert_eq!((given.len(), &given[..263]), (UNPACKED, &data[..]));
-            assert!(payload.len() < UNPACKED && payload.starts_with(&SIGNATURE));
+            assert!(payload.len() < UNPACKED && self.source.layout.tells(&payload));
 
             let page = &mut laid.pages[0];
             page.bytes = vec![0; 2 * 255];
@@ -2684,17 +2887,27 @@ impl Sweep {
             // Interleaved, 600 bytes are three blocks, and the first bytes of
             // the section are each third byte of the page.
             const STORED: usize = 600;
-            let mut data = self.source.aux.clone();
-            data[3] = SIGNATURE[1];
-            data[6] = SIGNATURE[2];
-            let part = data.clone();
+            let part = self.source.aux.clone();
+            let mut data = part.clone();
             data.extend((whole..STORED).map(|at| (at * 7 % 251) as u8));
-            let taken: Vec<u8> = data.iter().copied().step_by(3).take(whole).collect();
-            assert!(taken.starts_with(&SIGNATURE) && taken != part);
-
             laid.pages = vec![self.page(&data, PAGE_IDS[0])];
             let file = Damage::File(self.lay(&laid).0);
             self.add("a stored page of 600 bytes", Class::Sound, file, Outcome::Carried(part));
+
+            // In their places these bytes are no second header, by byte 4.
+            // Each third of them is one.
+            data[4] = 1;
+            data[9] = 27;
+            data[12] = 0;
+            for at in [33, 36, 39, 42] {
+                data[at] = 0xff;
+            }
+            let taken: Vec<u8> = data.iter().copied().step_by(3).take(whole).collect();
+            assert!(self.source.layout.tells(&taken) && !self.source.layout.tells(&data));
+            laid.pages = vec![self.page(&data, PAGE_IDS[0])];
+            let file = Damage::File(self.lay(&laid).0);
+            let fresh = Outcome::Rebuilt(FRESH_SIX);
+            self.add("a stored page of 600 other bytes", Class::Unfit, file, fresh);
             // Three blocks take more bytes than the page has: it is not whole,
             // and only the six values are taken.
             laid.encoding = 4;
@@ -2723,6 +2936,9 @@ impl Sweep {
         let mut wrong_checksum = other.clone();
         wrong_checksum.bytes[24] ^= 1;
         let missing = LaidPage { id: MISSING_ID, ..other.clone() };
+        // A page whose header says that it holds no data is not read at all.
+        let mut empty = other.clone();
+        empty.bytes[8..12].fill(0);
 
         let fresh = Outcome::Rebuilt(FRESH_SIX);
         let first_six = Outcome::Rebuilt(self.source.six());
@@ -2744,16 +2960,30 @@ impl Sweep {
                 "a missing page over a sound one",
                 [&sound, &missing],
                 Class::MustTell,
-                [fresh.clone(), first_six.clone()],
+                if ac18 {
+                    [fresh.clone(), fresh.clone()]
+                } else {
+                    [first_six.clone(), first_six.clone()]
+                },
             ),
             (
                 "a sound page over a missing one",
                 [&missing, &sound],
                 Class::MustTell,
-                [fresh.clone(), if ac18 { first_six.clone() } else { fresh.clone() }],
+                if ac18 {
+                    [first_six.clone(), first_six.clone()]
+                } else {
+                    [fresh.clone(), fresh.clone()]
+                },
             ),
         ];
         if ac18 {
+            orders.push((
+                "a page without data over a sound one",
+                [&sound, &empty],
+                Class::MustTell,
+                [fresh.clone(), fresh.clone()],
+            ));
             orders.push((
                 "a page with a wrong checksum over a sound one",
                 [&sound, &wrong_checksum],

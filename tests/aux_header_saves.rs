@@ -622,8 +622,39 @@ fn ac18_aux_page(
     source
 }
 
+/// The section map states the packed length of the AuxHeader page too.
+fn set_ac18_mapped_length(source: &mut [u8], length: usize) {
+    use acadrust::io::dwg::checksum::{adler32_checksum, apply_magic_sequence};
+    use acadrust::io::dwg::compression::DwgLZ77AC18Compressor;
+    use acadrust::io::dwg::decompressor_ac18::decompress_ac18;
+
+    let mut inner: [u8; 0x6c] = source[0x80..0xec].try_into().unwrap();
+    apply_magic_sequence(&mut inner);
+    let info = DwgReader::from_stream(Cursor::new(&*source)).read_file_header().unwrap();
+    let (at, room) = info.page_records[&long(&inner, 0x5c)];
+    let page = &mut source[at as usize..][..room as usize];
+    assert_eq!(long(page, 12), 2, "the section map is compressed");
+    let packed = &page[20..20 + long(page, 8) as usize];
+    let mut map = decompress_ac18(packed, long(page, 4) as usize);
+    let entry =
+        map.windows(AUX_HEADER.len()).position(|name| name == AUX_HEADER.as_bytes()).unwrap() - 32;
+    map[entry + 100..entry + 104].copy_from_slice(&(length as i32).to_le_bytes());
+
+    let packed = DwgLZ77AC18Compressor::new().compress(&map, 0, map.len());
+    assert!(20 + packed.len() <= page.len(), "the changed section map fits its page");
+    page[8..12].copy_from_slice(&(packed.len() as i32).to_le_bytes());
+    page[16..20].fill(0);
+    let checksum = adler32_checksum(adler32_checksum(0, &page[..20]), &packed);
+    page[16..20].copy_from_slice(&checksum.to_le_bytes());
+    page[20..20 + packed.len()].copy_from_slice(&packed);
+    let info = DwgReader::from_stream(Cursor::new(&*source)).read_file_header().unwrap();
+    let section = DwgReader::<Cursor<&[u8]>>::find_section(&info, AUX_HEADER).unwrap();
+    assert_eq!(section.pages[0].compressed_size, length as u64);
+}
+
 fn set_ac18_page_payload(source: &mut [u8], offset: usize, payload: &[u8]) {
     use acadrust::io::dwg::checksum::{adler32_checksum, apply_mask};
+    set_ac18_mapped_length(source, payload.len());
     let (prefix, data) = source.split_at_mut(offset + 32);
     let header = &mut prefix[offset..];
     apply_mask(header, offset as u64);
@@ -788,6 +819,7 @@ fn ac21_aux_page(declared: usize, supplied: usize, stored: bool) -> Vec<u8> {
     use acadrust::io::dwg::compressor_ac21::compress_ac21;
     use acadrust::io::dwg::crc::{
         dwg_ac21_header_crc64, dwg_ac21_mirrored_crc64, dwg_ac21_normal_crc64,
+        dwg_ac21_page_checksum,
     };
     use acadrust::io::dwg::decompressor_ac21::decompress_ac21;
     use acadrust::io::dwg::reed_solomon::{
@@ -809,16 +841,22 @@ fn ac21_aux_page(declared: usize, supplied: usize, stored: bool) -> Vec<u8> {
     let &(offset, size) = &info.page_records[&(page.page_number as i32)];
     let start = 0x480 + offset as usize;
     assert!(size >= 255);
-    let stored_bytes = if stored {
+    let data = if stored {
         let payload = reed_solomon_encode_compact(&aux[..supplied], 251);
         source[start..start + 255].fill(0xa5);
         source[start..start + payload.len()].copy_from_slice(&payload);
-        supplied
+        aux[..supplied].to_vec()
     } else {
         let payload = ac21_literal(&aux[..supplied]);
         reed_solomon_encode(&payload, &mut source[start..start + 255], 1, 251, RS_DATA_PRIM_POLY);
-        payload.len()
+        payload
     };
+    // The checksum is that of the page unpacked to its declared length, with
+    // zeros for missing bytes; the CRC is that of the data in the page.
+    let mut unpacked = aux[..supplied.min(declared)].to_vec();
+    unpacked.resize(declared, 0);
+    let checksum = u64::from(dwg_ac21_page_checksum(0, &unpacked));
+    let crc = dwg_ac21_mirrored_crc64(0, data.len() as u32, &data);
 
     let mut metadata = info.ac21_metadata.unwrap();
     let &(map_offset, map_size) = &info.page_records[&(metadata.sections_map_id as i32)];
@@ -842,7 +880,9 @@ fn ac21_aux_page(declared: usize, supplied: usize, stored: bool) -> Vec<u8> {
     }
     let page_record = name_start + name.len();
     map[page_record + 24..page_record + 32].copy_from_slice(&(declared as u64).to_le_bytes());
-    map[page_record + 32..page_record + 40].copy_from_slice(&(stored_bytes as u64).to_le_bytes());
+    map[page_record + 32..page_record + 40].copy_from_slice(&(data.len() as u64).to_le_bytes());
+    map[page_record + 40..page_record + 48].copy_from_slice(&checksum.to_le_bytes());
+    map[page_record + 48..page_record + 56].copy_from_slice(&crc.to_le_bytes());
 
     let packed = compress_ac21(&map);
     let factor = packed.len().next_multiple_of(8).div_ceil(239);

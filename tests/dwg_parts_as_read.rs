@@ -4076,9 +4076,10 @@ mod supplied {
             assert_eq!(own[range.start], value);
             assert!(own[range.start + 1..range.end].iter().all(|&byte| byte == 0));
         }
-        // All but the signature, the two dates and the next free handle.
+        // All but the signature, the version number, the -1 behind the first
+        // count, the 1 at byte 41, the two dates and the next free handle.
         let mut unlike = own.clone();
-        for at in (3..63).chain(83..123) { unlike[at] ^= 0x55; }
+        for at in (5..11).chain(15..41).chain(43..63).chain(83..123) { unlike[at] ^= 0x55; }
         let at = c.info.section_locators[AUX].0 as usize;
         let mut file = base.clone();
         file[at..at + unlike.len()].copy_from_slice(&unlike);

@@ -3631,8 +3631,14 @@ fn a_part_under_an_unknown_number_is_told_by_the_number() { check_unknown_number
 #[test]
 fn a_part_under_an_unknown_number_is_refused_by_the_number() { check_unknown_numbers(false, unrefused); }
 
+/// The checksum of a head with seven locators is not compared, so an ordinary
+/// read makes the second header anew, and tells that too.
 #[test]
-fn each_of_two_unknown_numbers_is_told_a_seventh_locator_too() { check_unknown_numbers(true, untold); }
+fn each_of_two_unknown_numbers_is_told_a_seventh_locator_too() {
+    let (source, mut parts) = with_unknown_numbers(true);
+    parts.push(Part::new(AUX_HEADER, 123));
+    assert_eq!(untold(&source, &parts), None);
+}
 
 #[test]
 fn two_unknown_numbers_are_refused_a_seventh_locator_too() { check_unknown_numbers(true, unrefused); }
@@ -4103,10 +4109,13 @@ mod added {
             assert!(read_ordinary(&small_paged_source(version)).dwg_unwritten_parts().is_empty());
         }
         let (source, parts) = with_unknown_numbers(true);
-        let numbers: Vec<_> = parts.iter().map(|part| {
+        let mut numbers: Vec<_> = parts.iter().map(|part| {
             let number = DwgPartId::Number(part.name.parse().unwrap());
             (number, part.length, DwgUnwrittenKind::CannotBeGivenBack)
         }).collect();
+        // Behind a head whose checksum is not compared the second header is
+        // made anew. Its locator is between the two.
+        numbers.splice(1..1, lost(&[Part::new(AUX_HEADER, 123)]));
         assert_eq!(listed(&read_ordinary(&source)), numbers);
         assert!(CadDocument::new().dwg_unwritten_parts().is_empty());
     }
@@ -4446,6 +4455,31 @@ mod added {
             paged.pages[1].bytes = page;
             let error = read_stored(&paged.lay()).unwrap_err();
             assert!(error.contains(NOT_SUPPLIED) && error.contains(SUMMARY), "{version:?}: {error}");
+        }
+    }
+
+    /// Drawings that AutoCAD saved have no page for the end of these two parts.
+    /// What the file states of them is held against their pages no more than
+    /// that: the end is zeros, and the drawing is read.
+    #[test]
+    fn classes_and_a_data_store_without_their_last_page_are_supplied() {
+        for (version, source, name) in [
+            (AC1024, rich_source(AC1024), CLASSES),
+            (AC1032, rich_source(AC1032), CLASSES),
+            (AC1027, BLOCK_2013.to_vec(), DATA_STORE),
+        ] {
+            let mut paged = Paged::take(&source, version, name);
+            let part = section_bytes(&source, name).unwrap();
+            let entry = paged.entry();
+            let paged_to = entry.pages.len() as u64 * entry.decompressed_size;
+            assert!(part.len() as u64 <= paged_to);
+            entry.compressed_size = paged_to + 100;
+            let file = paged.lay();
+            let longer = section_bytes(&file, name).unwrap();
+            assert_eq!(longer.len() as u64, paged_to + 100, "{version:?} {name}");
+            assert!(longer.starts_with(&part) && longer[part.len()..].iter().all(|&byte| byte == 0));
+            let document = read_stored(&file).unwrap_or_else(|error| panic!("{version:?} {name}: {error}"));
+            assert!(document.entities().eq(read_stored(&source).unwrap().entities()), "{version:?} {name}");
         }
     }
 
@@ -5977,16 +6011,20 @@ mod added {
         let length = number_at(first, 5, 4);
         made.push(("two of six locators".into(), six, TEMPLATE, length));
         for (label, file, name, length) in made {
-            let told = tellings(&file);
-            assert_eq!(told.len(), 1, "{label}: {told:?}");
-            assert!(told[0].contains(name) && holds_word(&told[0], &length.to_string()), "{label}: {told:?}");
-            assert_eq!(listed(&read_ordinary(&file)), lost(&[Part::new(name, length)]), "{label}");
+            // The checksum of a head with seven locators is not compared, and
+            // the second header behind it is made anew.
+            let mut parts = vec![Part::new(name, length)];
+            if label == "a seventh locator" { parts.insert(0, Part::new(AUX_HEADER, 123)); }
+            assert_eq!(untold(&file, &parts), None, "{label}");
+            assert_eq!(listed(&read_ordinary(&file)), lost(&parts), "{label}");
             let error = read_stored(&file).unwrap_err();
             assert_eq!(class_of(&error), Some(Refusal::NotGivenBack), "{label}: {error}");
             assert!(error.contains(name) && holds_word(&error, &length.to_string()), "{label}: {error}");
         }
         let told = tellings(&behind);
-        assert!(told.len() == 2 && told[1].contains(FREE) && told[1].contains("behind the locators"), "{told:?}");
+        assert_eq!(told.len(), 3, "{told:?}");
+        assert!(told.iter().any(|text| text.contains(FREE) && text.contains("behind the locators")), "{told:?}");
+        assert!(told.iter().any(|text| text.contains(AUX_HEADER)), "{told:?}");
         let error = read_stored(&behind).unwrap_err();
         assert!(error.contains(FREE) && error.contains("behind the locators"), "{error}");
     }
@@ -6304,7 +6342,8 @@ mod added {
         for value in [length + 1, 2 * page_size.max(length) + 1, FAR + 1, u64::MAX] {
             change(format!("part of {value} bytes"), MustTell, None, &|paged| paged.entry().compressed_size = value);
         }
-        let class = if ac21 { MustTell } else { Zeros };
+        // A second header is not all zeros: without a page it is not supplied.
+        let class = if ac21 || name == AUX_HEADER { MustTell } else { Zeros };
         let zeros = other_part(vec![0; part.len()]);
         change("no page".into(), class, zeros.as_deref(), &|paged| {
             paged.entry().pages.clear();
@@ -6378,9 +6417,10 @@ mod added {
             for value in [0, 1, payload as u64 - 1, FAR] {
                 change(format!("stored length {value}"), MustTell, None, &|paged| paged.page().compressed_size = value);
             }
-            // No read compares these.
-            change("page checksum".into(), Kept, Some(part), &|paged| paged.page().checksum = 1);
-            change("page CRC".into(), Kept, Some(part), &|paged| paged.page().crc = 1);
+            // Only the read of a second header compares the first two.
+            let (class, carried) = if name == AUX_HEADER { (MustTell, None) } else { (Kept, Some(part)) };
+            change("page checksum".into(), class, carried, &|paged| paged.page().checksum = 1);
+            change("page CRC".into(), class, carried, &|paged| paged.page().crc = 1);
             change("page size at the page".into(), Kept, Some(part), &|paged| paged.page().size = 1);
             if !packed {
                 change("stored length one higher".into(), Kept, Some(part), &|paged| {
@@ -6401,7 +6441,11 @@ mod added {
             }
         } else {
             for value in [0, 1, FAR] {
-                change(format!("stored length {value} in the map"), Kept, Some(part), &|paged| {
+                // A second header is held to a length that is too short for
+                // it. 0 states none.
+                let short = name == AUX_HEADER && value == 1;
+                let (class, carried) = if short { (MustTell, None) } else { (Kept, Some(part)) };
+                change(format!("stored length {value} in the map"), class, carried, &|paged| {
                     paged.page().compressed_size = value;
                 });
             }
@@ -6436,6 +6480,17 @@ mod added {
                 change("stored page read as packed".into(), Open, None, &|paged| paged.entry().encoding = 2);
             }
         }
+    }
+
+    /// The -1 behind the first save count of a second header, in the formats
+    /// before AC1032.
+    const MINUS_ONE: std::ops::Range<usize> = 11..15;
+
+    /// Whether another bit in this byte of a second header, in the formats
+    /// before AC1032, makes it something else: the second byte of the version
+    /// number, which is zero, and the -1, or in AC1015 the 1 of two bytes.
+    fn tells_a_second_header(version: DxfVersion, byte: usize) -> bool {
+        byte == 4 || if version == AC1015 { 41..43 } else { MINUS_ONE }.contains(&byte)
     }
 
     /// One bit of each of the bytes, and every bit of the first `all`.
@@ -6512,8 +6567,7 @@ mod added {
                 let class = if byte < part.len() { Class::Unseen } else { Class::Kept };
                 let mut expected = part.clone();
                 if let Some(value) = expected.get_mut(byte) { *value ^= 1 << bit; }
-                // The first bytes of a second header say what it is.
-                let known = name != AUX_HEADER || byte >= 3;
+                let known = name != AUX_HEADER || !tells_a_second_header(AC1021, byte);
                 let carried = known.then_some(&expected[..]);
                 sweep.add(format!("bit {bit} of byte {byte}"), class, changed, carried);
             }
@@ -6592,15 +6646,19 @@ mod added {
                     let mut changed = source.clone();
                     changed[start as usize + byte] ^= 1 << bit;
                     let expected = &changed[start as usize..][..size as usize];
-                    // The first bytes of a second header say what it is, and the
-                    // oldest formats state in the third part where the first
+                    // The oldest formats state in the third part where the first
                     // record lies: another place is not carried.
                     let known = match name {
-                        AUX_HEADER => version >= AC1015 && byte >= 3,
+                        AUX_HEADER => version >= AC1015 && !tells_a_second_header(version, byte),
                         FREE => version >= AC1015 || !(16..20).contains(&byte),
                         _ => true,
                     };
-                    let expected = known.then(|| expected.to_vec());
+                    let mut expected = known.then(|| expected.to_vec());
+                    if let Some(part) = expected.as_mut().filter(|_| name == AUX_HEADER) {
+                        // The place of the record of the drawing's properties,
+                        // which this drawing does not have.
+                        part[MINUS_ONE].fill(0xff);
+                    }
                     sweep.add(format!("bit {bit} of byte {byte}"), Class::Unseen, changed, expected.as_deref());
                 }
                 failures.extend(sweep.run());
