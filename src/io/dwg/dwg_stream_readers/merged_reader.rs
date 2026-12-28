@@ -32,6 +32,20 @@ enum MergeMode {
     ThreeStream,
 }
 
+/// How the wires beside a modeler body are read, and what came of it.
+#[derive(Clone, Default)]
+pub(crate) struct WireReading {
+    /// Their colours are read as a BL, and not as a BS first.
+    pub(crate) is_wide: bool,
+    /// A colour read as a BS has another length as a BL.
+    pub(crate) can_differ: bool,
+    /// Where the lists end after the first form tried.
+    pub(crate) end: i64,
+    /// Set for a solid, a region, a body or a surface from AC1027 on: whether its
+    /// record ends where its data ends with both forms, after unlike lists.
+    pub(crate) ends_twice: Option<bool>,
+}
+
 /// Merged reader that transparently demultiplexes three-stream R2007+ data.
 ///
 /// For pre-R2007, this acts as a simple passthrough to the main reader.
@@ -62,6 +76,7 @@ pub struct DwgMergedReader {
     /// main stream.
     ref_handle: u64,
     leader_diagnostics: Vec<crate::ReadDiagnostic>,
+    pub(crate) wires: WireReading,
     /// Bit position where the handle stream starts.
     /// For R2007: equals the RL field (total_size_bits).
     /// For R2010+: equals total_data_bits - handle_bits.
@@ -134,6 +149,7 @@ impl DwgMergedReader {
                     handle_bits: 0,
                     ref_handle: 0,
                     leader_diagnostics: Vec::new(),
+                    wires: WireReading::default(),
                     handle_start_bit: handle_start_bits,
                     text_start_bit: handle_start_bits,
                 }
@@ -158,6 +174,7 @@ impl DwgMergedReader {
                     handle_bits: 0,
                     ref_handle: 0,
                     leader_diagnostics: Vec::new(),
+                    wires: WireReading::default(),
                     handle_start_bit: 0, // set later when RL is known
                     text_start_bit: 0,
                 }
@@ -191,6 +208,7 @@ impl DwgMergedReader {
             handle_bits: 0,
             ref_handle: 0,
             leader_diagnostics: Vec::new(),
+            wires: WireReading::default(),
             handle_start_bit: 0,
             text_start_bit: 0,
         }

@@ -2924,6 +2924,15 @@ impl DwgDocumentBuilder {
                             photometric_lighting,
                         );
                     }));
+                    let is_read = result.is_ok() && !reader.has_error();
+                    if let Some(ends_twice) = reader.wires.ends_twice.filter(|_| self.stored_form && is_read) {
+                        let left = reader.main_remaining_bits();
+                        if left > 0 {
+                            reader.invalidate(format!("the record is not read to its end: {left} bits are left"));
+                        } else if ends_twice {
+                            reader.invalidate("the record can be read to its end in two ways");
+                        }
+                    }
                     for mut warning in reader.take_leader_diagnostics() {
                         warning.source_offset = Some(offset as u64);
                         warning.source_offset_basis = Some("object-section-byte".into());
@@ -6453,11 +6462,12 @@ impl DwgDocumentBuilder {
 
                 // ── ACIS entities (3DSOLID, REGION, BODY) ───────────
                 OBJ_3DSOLID => {
-                    let data = entities::read_acis_entity(
+                    let (data, history) = entities::read_acis_entity_and(
                         &mut reader,
                         self.obj_reader.version(),
                         self.obj_reader.dxf_version(),
                         entity_common.has_ds_data,
+                        |reader| self.obj_reader.version().r2007_plus().then(|| reader.read_typed_handle()),
                     );
                     document.note_solid_point(entity_common.handle, &data);
                     let mut e = Solid3D::new();
@@ -6495,8 +6505,7 @@ impl DwgDocumentBuilder {
 
                     // 3DSOLID R2007+: history_id handle
                     // (always present since R2007, regardless of ACIS version)
-                    if self.obj_reader.version().r2007_plus() {
-                        let (h, kind) = reader.read_typed_handle();
+                    if let Some((h, kind)) = history {
                         // No kind is stated by a distance; the writer gives a soft one.
                         if self.stored_form && !matches!(kind.code(), 0 | 4) {
                             let histories = &mut document.stated_forms.histories;
@@ -6551,11 +6560,15 @@ impl DwgDocumentBuilder {
                     document.push_entity(EntityType::Region(e));
                 }
                 OBJ_BODY => {
-                    let data = entities::read_acis_entity(
+                    let (data, history) = entities::read_acis_entity_and(
                         &mut reader,
                         self.obj_reader.version(),
                         self.obj_reader.dxf_version(),
                         entity_common.has_ds_data,
+                        |reader| {
+                            let has_history = self.obj_reader.version().r2007_plus() && !entity_common.has_ds_data;
+                            (has_history && reader.handle_remaining_bits() >= 8).then(|| reader.read_handle())
+                        },
                     );
                     document.note_solid_point(entity_common.handle, &data);
                     let mut e = Body::new();
@@ -6592,11 +6605,7 @@ impl DwgDocumentBuilder {
                     e.silhouettes = data.silhouettes;
                     // Some native R2007 BODY records end after common handles
                     // and contain only byte padding, with no history slot.
-                    if self.obj_reader.version().r2007_plus()
-                        && !e.common.has_ds_data
-                        && reader.handle_remaining_bits() >= 8
-                    {
-                        let h = reader.read_handle();
+                    if let Some(h) = history {
                         if h != 0 {
                             e.history_handle = Some(Handle::new(h));
                         }

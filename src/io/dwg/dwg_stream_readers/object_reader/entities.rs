@@ -5647,14 +5647,54 @@ fn acis_or_reject(
     }
 }
 
+/// Read a record with the wire colour in the form with which it ends where its
+/// data ends. Where neither form or both do, the choice stands that is made at
+/// the end of the wires and silhouettes.
+fn read_to_its_end<T>(reader: &mut DwgMergedReader, read: impl Fn(&mut DwgMergedReader) -> T) -> T {
+    if reader.dxf_version() < DxfVersion::AC1018 {
+        return read(reader);
+    }
+    reader.wires.ends_twice = (reader.dxf_version() >= DxfVersion::AC1027).then_some(false);
+    let mut other = reader.clone();
+    let data = read(reader);
+    let is_exact = |reader: &DwgMergedReader| !reader.has_error() && reader.main_remaining_bits() == 0;
+    if !reader.wires.can_differ || reader.wires.ends_twice.is_none() && is_exact(reader) {
+        return data;
+    }
+    other.wires.is_wide = true;
+    let wide = read(&mut other);
+    if is_exact(&other) {
+        if !is_exact(reader) {
+            *reader = other;
+            return wide;
+        }
+        reader.wires.ends_twice = Some(reader.wires.end != other.wires.end);
+    }
+    data
+}
+
 pub fn read_acis_entity(
     reader: &mut DwgMergedReader,
     version: DwgVersion,
     dxf_version: DxfVersion,
     has_ds_data: bool,
 ) -> AcisEntityData {
-    let data = read_acis_entity_impl(reader, version, dxf_version, has_ds_data, true, false, None);
-    acis_or_reject(reader, data, "Unrecognized DWG modeler payload")
+    read_acis_entity_and(reader, version, dxf_version, has_ds_data, |_| ()).0
+}
+
+/// The same with what the record has behind it, which `rest` reads: a reading
+/// that fails there does not end where the record does.
+pub(crate) fn read_acis_entity_and<T>(
+    reader: &mut DwgMergedReader,
+    version: DwgVersion,
+    dxf_version: DxfVersion,
+    has_ds_data: bool,
+    rest: impl Fn(&mut DwgMergedReader) -> T,
+) -> (AcisEntityData, T) {
+    read_to_its_end(reader, |reader| {
+        let data = read_acis_entity_impl(reader, version, dxf_version, has_ds_data, true, false, None);
+        (acis_or_reject(reader, data, "Unrecognized DWG modeler payload"), rest(reader))
+    })
 }
 
 /// Solid-history B-rep objects keep their modeler body inline even in R2013+
@@ -5872,8 +5912,11 @@ fn read_acis_entity_impl(
         // and when that runs the wire block off the rails, read it again
         // as a BL from the same point.
         let start = (*reader).clone();
-        let mut frame = read_wireframe(reader, version, false);
-        if reader.check_error().is_err() && version.r2004_plus() {
+        let mut frame = read_wireframe(reader, version, start.wires.is_wide);
+        reader.wires.end = reader.position_in_bits();
+        if reader.check_error().is_err() && version.r2004_plus() && !start.wires.is_wide {
+            // The choice between the two is made here.
+            reader.wires.can_differ = false;
             let mut retry = start;
             let wide = read_wireframe(&mut retry, version, true);
             if retry.check_error().is_ok() {
@@ -6184,6 +6227,16 @@ pub fn read_surface(
     has_ds_data: bool,
     kind: SurfaceKind,
 ) -> SurfaceEntityData {
+    read_to_its_end(reader, |reader| read_surface_once(reader, version, dxf_version, has_ds_data, kind))
+}
+
+fn read_surface_once(
+    reader: &mut DwgMergedReader,
+    version: DwgVersion,
+    dxf_version: DxfVersion,
+    has_ds_data: bool,
+    kind: SurfaceKind,
+) -> SurfaceEntityData {
     // A clear extra-body flag (the bit after the wireframe) means a second
     // modeler body follows it, in every version: the surface isoline counts
     // come after that body, or right after the flag when it is set.
@@ -6381,7 +6434,11 @@ fn read_wire(reader: &mut DwgMergedReader, wide_color: bool) -> Wire {
     let color_val = if wide_color {
         reader.read_bit_long()
     } else {
-        i32::from(reader.read_bit_short())
+        let from = reader.position_in_bits();
+        let value = reader.read_bit_short();
+        // Only the form of 16 bits behind the mark has another length as a BL.
+        reader.wires.can_differ |= reader.position_in_bits() - from > 16;
+        i32::from(value)
     };
     let acis_index = reader.read_bit_long();
     let num_pts = safe_count(reader.read_bit_long(), reader);
