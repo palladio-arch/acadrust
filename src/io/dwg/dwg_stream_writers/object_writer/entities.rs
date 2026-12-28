@@ -132,7 +132,7 @@ impl<'a> DwgObjectWriter<'a> {
         let body = Self::architecture_record_body(data, self.dxf_version)
             .expect("Arch class record was validated before writing");
         let type_code = self.toolset_type_code(&data.dxf_name, &data.cpp_class_name, body.type_code);
-        self.pending_has_ds_data = body.has_ds_data;
+        self.pending_has_ds_data = Some(body.has_ds_data);
         self.pending_stored_header = Some(body.stored_header);
         self.entity_preamble(type_code, &entity.common);
         // The opaque class body is independent of the common entity header.
@@ -5359,7 +5359,7 @@ impl<'a> DwgObjectWriter<'a> {
         // R2013+: mark the entity as data-store-backed when its geometry will be
         // emitted as a SAB blob into the AcDs section (below), so readers pair
         // the blob with this solid. Must precede the common-data preamble.
-        self.pending_has_ds_data = self.needs_acds_section() && e.acis_data.contributes_sab();
+        self.pending_has_ds_data = Some(self.needs_acds_section() && e.acis_data.contributes_sab());
         self.entity_preamble(common::OBJ_3DSOLID, &e.common);
 
         let acds = self.needs_acds_section();
@@ -5402,7 +5402,7 @@ impl<'a> DwgObjectWriter<'a> {
     }
 
     fn write_region(&mut self, e: &Region) {
-        self.pending_has_ds_data = self.needs_acds_section() && e.acis_data.contributes_sab();
+        self.pending_has_ds_data = Some(self.needs_acds_section() && e.acis_data.contributes_sab());
         self.entity_preamble(common::OBJ_REGION, &e.common);
 
         let acds = self.needs_acds_section();
@@ -5437,7 +5437,7 @@ impl<'a> DwgObjectWriter<'a> {
     }
 
     fn write_body(&mut self, e: &Body) {
-        self.pending_has_ds_data = self.needs_acds_section() && e.acis_data.contributes_sab();
+        self.pending_has_ds_data = Some(self.needs_acds_section() && e.acis_data.contributes_sab());
         self.entity_preamble(common::OBJ_BODY, &e.common);
 
         let acds = self.needs_acds_section();
@@ -5539,7 +5539,7 @@ impl<'a> DwgObjectWriter<'a> {
     }
 
     fn write_surface(&mut self, e: &Surface) {
-        self.pending_has_ds_data = self.needs_acds_section() && e.acis_data.contributes_sab();
+        self.pending_has_ds_data = Some(self.needs_acds_section() && e.acis_data.contributes_sab());
         let type_code = self.class_type_code(e.kind.dxf_name(), common::OBJ_SURFACE);
         self.entity_preamble(type_code, &e.common);
 

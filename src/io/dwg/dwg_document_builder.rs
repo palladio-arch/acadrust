@@ -1655,13 +1655,13 @@ impl DwgDocumentBuilder {
                     let eed_raw = non_entity.common.eed_raw;
                     let xdic = non_entity.xdictionary_handle;
                     let reactors = non_entity.reactors.clone();
-                    (obj_handle, type_code, eed_raw, xdic, reactors)
+                    (obj_handle, type_code, eed_raw, xdic, reactors, non_entity.has_ds_data)
                 }));
                 let panic_message = result
                     .as_ref()
                     .err()
                     .map(|payload| crate::io::dwg::unwind_message(payload.as_ref()));
-                let (obj_handle, type_code, eed_raw_pass1, xdic_pass1, reactors_pass1) =
+                let (obj_handle, type_code, eed_raw_pass1, xdic_pass1, reactors_pass1, has_ds_data) =
                     match result {
                         Ok(v) if reader.check_error().is_ok() => v,
                         _ => {
@@ -1766,6 +1766,9 @@ impl DwgDocumentBuilder {
                         Handle::from(obj_handle),
                         reactors_pass1.iter().map(|&h| Handle::from(h)).collect(),
                     );
+                }
+                if has_ds_data {
+                    document.dwg_data_store_handles.insert(Handle::from(obj_handle));
                 }
 
                 let table_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1935,6 +1938,7 @@ impl DwgDocumentBuilder {
                     Ok(None) if reader.check_error().is_ok() => consumed_records += 1,
                     other => {
                         skipped_pass1 += 1;
+                        document.dwg_data_store_handles.remove(&Handle::from(obj_handle));
                         let reason = reader
                             .check_error()
                             .err()
@@ -4949,6 +4953,11 @@ impl DwgDocumentBuilder {
             }
             if reader.check_error().is_err() {
                 return;
+            }
+            if entity_data.has_ds_data {
+                document
+                    .dwg_data_store_handles
+                    .insert(Handle::from(entity_data.common.handle));
             }
             if !self.obj_reader.version().r2004_plus() {
                 let next = entity_data

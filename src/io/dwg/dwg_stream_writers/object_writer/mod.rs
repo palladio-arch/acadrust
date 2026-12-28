@@ -240,9 +240,9 @@ pub struct DwgObjectWriter<'a> {
     /// Set by a modeler-entity writer immediately before it emits the common
     /// entity data, so the R2013+ `has_ds_data` bit is written `true` for a
     /// 3DSOLID/REGION/BODY/SURFACE that contributes a SAB blob to the AcDs
-    /// section. `write_common_entity_data` consumes and clears it, so every
-    /// other entity writes `false`.
-    pub(super) pending_has_ds_data: bool,
+    /// section. `write_common_entity_data` consumes and clears it; an entity
+    /// whose writer leaves it `None` keeps the bit it was read with.
+    pub(super) pending_has_ds_data: Option<bool>,
     /// What a re-encoded record's own header stored beyond the entity
     /// model (see [`StoredHeader`]). `write_common_entity_data` consumes
     /// and clears it.
@@ -445,7 +445,7 @@ impl<'a> DwgObjectWriter<'a> {
             next_alloc_handle: max_h,
             model_space_extents: None,
             sab_entries: Vec::new(),
-            pending_has_ds_data: false,
+            pending_has_ds_data: None,
             pending_stored_header: None,
             visited_objects: HashSet::new(),
             class_instance_counts: HashMap::new(),
@@ -2637,7 +2637,7 @@ impl<'a> DwgObjectWriter<'a> {
             next_alloc_handle: self.next_alloc_handle,
             model_space_extents: None,
             sab_entries: Vec::new(),
-            pending_has_ds_data: false,
+            pending_has_ds_data: None,
             pending_stored_header: None,
             visited_objects: HashSet::new(),
             class_instance_counts: HashMap::new(),

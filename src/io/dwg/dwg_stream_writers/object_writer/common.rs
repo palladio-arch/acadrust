@@ -622,11 +622,11 @@ impl DwgObjectWriter<'_> {
 
         // R2013+: the data-store flag is present in every entity header. The
         // modeler writer sets it immediately before this call.
+        let own_mark = self.pending_has_ds_data.take();
         if self.version.r2013_plus(self.dxf_version) {
-            let has_ds = self.pending_has_ds_data;
+            let has_ds = own_mark.unwrap_or_else(|| self.has_kept_store_data(handle));
             self.writer.write_bit(has_ds);
         }
-        self.pending_has_ds_data = false;
 
         // ── R13-R14 only: layer + linetype ──
         if self.version.r13_14_only() {
@@ -1288,12 +1288,15 @@ impl DwgObjectWriter<'_> {
 
         // R2013+: retain data-store links while reusing the source section.
         if self.version.r2013_plus(self.dxf_version) {
-            let has_ds_data = has_ds_data_override.unwrap_or_else(|| {
-                self.document.dwg_source_version == Some(self.dxf_version)
-                    && self.document.dwg_data_store_handles.contains(&handle)
-            });
+            let has_ds_data = has_ds_data_override.unwrap_or_else(|| self.has_kept_store_data(handle));
             self.writer.write_bit(has_ds_data);
         }
+    }
+
+    /// Whether the record read under `handle` has data in a data store that this save keeps.
+    fn has_kept_store_data(&self, handle: Handle) -> bool {
+        self.document.dwg_source_version == Some(self.dxf_version)
+            && self.document.dwg_data_store_handles.contains(&handle)
     }
 
     // ── write_xref_dependant_bit ────────────────────────────────────

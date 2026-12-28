@@ -3856,7 +3856,26 @@ impl CadDocument {
         }
         self.raise_count(highest, count);
         self.forget_stated_forms(entity);
+        self.forget_store_marks(entity, owner);
         Ok(())
+    }
+
+    /// Forget the data-store marks of an entity that is new or goes for good, and of the
+    /// records it owns, but not where another has the handle, as the original of a copy.
+    fn forget_store_marks(&mut self, entity: &EntityType, owner: Handle) {
+        let mut marks = std::mem::take(&mut self.dwg_data_store_handles);
+        let mut forget = |handle: Handle, record: Option<OwnedRecord>| {
+            let mut held = !marks.contains(&handle) || self.holder_of(&[(handle, record)], entity, owner).is_some();
+            if !held && record.is_some() {
+                self.entities().for_each(|other| for_each_owned_handle(other, |own, _| held |= own == handle));
+            }
+            if !held {
+                marks.remove(&handle);
+            }
+        };
+        forget(entity.common().handle, None);
+        for_each_owned_handle(entity, |handle, record| forget(handle, Some(record)));
+        self.dwg_data_store_handles = marks;
     }
 
     /// Why no next free handle is left with `entity`, whose highest handle is
@@ -5615,6 +5634,7 @@ impl CadDocument {
             };
             let entity = Arc::try_unwrap(entity).unwrap_or_else(|arc| (*arc).clone());
             self.forget_stated_forms(&entity);
+            self.forget_store_marks(&entity, entity.common().owner_handle);
             listed.push((handle, entity.common().owner_handle));
             if wanted.contains(&handle) {
                 removed.insert(handle, entity);

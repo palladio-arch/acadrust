@@ -229,11 +229,12 @@ impl DwgObjectWriter<'_> {
         let body = Self::architecture_record_body(data, stored)?;
         let type_code = self.toolset_type_code(&data.dxf_name, &data.cpp_class_name, body.type_code);
         if stored == self.dxf_version {
-            self.pending_has_ds_data = body.has_ds_data;
+            self.pending_has_ds_data = Some(body.has_ds_data);
             self.pending_stored_header = Some(body.stored_header);
             self.entity_preamble(type_code, common);
             self.write_new_class_body(new, body.reference_forms, common.handle, body.final_pad);
         } else {
+            self.pending_has_ds_data = Some(false);
             self.entity_preamble(type_code, common);
             self.write_new_class_body(new, Vec::new(), common.handle, None);
         }
@@ -349,6 +350,7 @@ impl DwgObjectWriter<'_> {
         common: &EntityCommon,
         body: impl FnOnce(&mut DwgMergedWriter),
     ) -> (Vec<u8>, i64) {
+        self.pending_has_ds_data = Some(false);
         self.write_common_entity_data(
             type_code,
             common.handle,
@@ -434,7 +436,7 @@ impl DwgObjectWriter<'_> {
             body.reference_forms.clear();
         }
         let type_code = self.toolset_type_code(&data.dxf_name, &data.cpp_class_name, body.type_code);
-        self.pending_has_ds_data = body.has_ds_data;
+        self.pending_has_ds_data = Some(body.has_ds_data);
         self.write_common_entity_data(
             type_code,
             common.handle,
