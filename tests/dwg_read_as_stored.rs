@@ -11654,3 +11654,1282 @@ mod native_loft {
         assert_curve_payload(&raw.xrecord(record), &expected);
     }
 }
+
+// The record of a solid, a region, a body or a surface from the format of 2013
+// on holds, behind what all entities have, what shows its shape: a point, a
+// number of isolines, wires and silhouettes. Behind these lists stand a second
+// body or the mark that there is none, the materials, the revision of the
+// shape and, for a surface, data of its own. A wire's colour is stored in one
+// of two forms, a narrow or a wide one, and nothing in the record says in
+// which. The wrong one can run through the lists without a fault and end in
+// another place, and all behind it is then read from there.
+//
+// The record states to the bit where its own data ends, before its texts and
+// its references. So the form is taken with which the reading ends there
+// without a fault. Where neither does, the narrow form stands unless it fails
+// in the lists themselves; where both do, it stands too. A drawing that is
+// read as it is stored is refused then: where the reading that stands does not
+// end there, and where both do after lists of unlike lengths. The ordinary
+// read refuses neither.
+//
+// The lists are fixed bits. A reading of this module's own, apart from the
+// library's, says of each what either form makes of it. The lists themselves
+// are not looked for in a written record; all that stands behind them is.
+mod ends_of_solid_records {
+    use super::*;
+
+    use acadrust::entities::acis::primitives::build_box;
+    use acadrust::entities::solid3d::{AcisData, AcisMaterial, AcisRevision, Body, Region, Silhouette, Solid3D, Wire};
+    use acadrust::entities::{EmbeddedEntity, Line, Surface, SurfaceData, SurfaceKind};
+    use acadrust::io::dwg::dwg_stream_writers::DwgBitWriter;
+    use acadrust::DxfVersion::{AC1018, AC1021, AC1024, AC1027, AC1032};
+    use acadrust::{SabReader, SabWriter};
+
+    const VERSIONS: [DxfVersion; 2] = [AC1027, AC1032];
+    /// The formats before those that have the two forms as well.
+    const OLDER: [DxfVersion; 3] = [AC1018, AC1021, AC1024];
+    const KINDS: [Kind; 4] = [Kind::Solid, Kind::Region, Kind::Body, Kind::Surface(SurfaceKind::Plane)];
+    const SURFACES: [SurfaceKind; 7] = [
+        SurfaceKind::Generic, SurfaceKind::Plane, SurfaceKind::Extruded, SurfaceKind::Lofted, SurfaceKind::Revolved,
+        SurfaceKind::Swept, SurfaceKind::Nurb,
+    ];
+    const ISOLINES: i32 = 4;
+    const NOT_TO_THE_END: &str = "the record is not read to its end:";
+    const IMPOSSIBLE: &str = "Invalid DWG array count";
+    const IN_TWO_WAYS: &str = "the record can be read to its end in two ways";
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Kind {
+        Solid,
+        Region,
+        Body,
+        Surface(SurfaceKind),
+    }
+
+    // The lists that are read.
+
+    /// One wire in the wide colour, of two points. The narrow form finds one
+    /// without points and ends 167 bits too early, in the second point.
+    const ENDS_EARLY: Lists = Lists {
+        bits: "8bcc2a2c798a96d8045421182f8cce1201b19578e03b434a8082501028000100009020babb9b67905ac500f4b8ff0f3e\
+               79c1c03dbea9a34b222ab0000d7fe3b64bc46400e344519193830300fc9f49ea86a6a14040",
+        length: 675,
+        revision: REVISION,
+    };
+
+    /// One wire in the wide colour, without points. With this revision behind
+    /// it the narrow form ends 16 bits too late, and yet reads the record to
+    /// its last bit.
+    const ENDS_TWICE: Lists = Lists {
+        bits: "99dfd344062cd7980605edb8e1915cbe01496c1146a94560808250102800010000a4",
+        length: 271,
+        revision: (0x22D7_D866, -0x47A9, 0x56D2, [0x70, 0x13, 0x4E, 0x5D, 0x17, 0x23, 0xF0, 0xEA]),
+    };
+
+    /// Two wires and a silhouette with one, in the wide colours 256, 7 and 0.
+    /// The narrow form ends 873 bits too early and finds an impossible number
+    /// of materials there.
+    const ENDS_IN_A_FAULT: Lists = Lists {
+        bits: "935333332338d628033333333130260600cccccccccdacc480825020241c00010000409020000000000003e0fc000000\
+               0000000440000000000000031000000000000001240000000000000059000000000000001a400120e038000002048100\
+               00000000001f07e000000000000022000000000000001880000000000000092000000000000002c800000000000000d2\
+               01012040000000000000f200000000000000428000000000000011a05332808120e00000000204810000000000001f07\
+               e000000000000022000000000000001880000000000000092000000000000002c800000000000000d200",
+        length: 1870,
+        revision: REVISION,
+    };
+
+    /// No list of wires, and one silhouette with a wire in the wide colour. The
+    /// narrow form ends 396 bits too early.
+    const IN_A_SILHOUETTE: Lists = Lists {
+        bits: "80862930b91c17a8047e06d3f70a45f601bd2bbe41e30f8480821012040000000000000f200000000000000428000000\
+               000000011a0500000000000000081000000000000000812808120c0000800020681173919dffff0f87801e7025c81ca5\
+               d6e01c93ffa95e06f8480402e4d49349b61e0029491f24e77d768050301805a3bce12000",
+        length: 1050,
+        revision: REVISION,
+    };
+
+    /// One wire of two points with a narrow colour in its long form. The wide
+    /// form runs through as well, ends 223 bits too early and leaves the rest.
+    const NARROW_AT_LENGTH: Lists = Lists {
+        bits: "898d16eaf29077b8078031b4ae0245f2011d7d8659957f7b808250102800019021acc92a9221cf0700723481ffd822c0\
+               40136794bf100c2fb001cd0500ae343bdc02d8517d9b9dbf090020f3a765ea9c894040",
+        length: 659,
+        revision: REVISION,
+    };
+
+    type Revision = (u32, i16, i16, [u8; 8]);
+
+    const REVISION: Revision = (0x1A2B_3C4D, 0x5E6F, 0x7182, [0x93, 0xA4, 0xB5, 0xC6, 0xD7, 0xE8, 0xF9, 0x0A]);
+
+    /// The lists of a record, from the mark of the point to the silhouettes,
+    /// and the revision that stands behind them.
+    struct Lists {
+        bits: &'static str,
+        length: usize,
+        revision: Revision,
+    }
+
+    /// Bits as they stand in a record.
+    type Bits = Vec<bool>;
+
+    fn whole(bytes: &[u8]) -> Bits {
+        (0..bytes.len() * 8).map(|at| bits(bytes, at, 1) == 1).collect()
+    }
+
+    fn code(text: &str) -> Bits {
+        text.bytes().map(|bit| bit == b'1').collect()
+    }
+
+    impl Lists {
+        fn part(&self) -> Bits {
+            let digits: Vec<_> = self.bits.chars().map(|digit| digit.to_digit(16).unwrap() as u8).collect();
+            let mut part = whole(&digits.chunks(2).map(|pair| pair[0] << 4 | pair[1]).collect::<Vec<_>>());
+            assert!(part.split_off(self.length).iter().all(|bit| !bit) && part.len() == self.length);
+            part
+        }
+
+        fn source(&self, says: &str) -> Source {
+            Source { revision: self.revision, ..Source::new(says, self.part()) }
+        }
+    }
+
+    // Lists in the usual forms, put together here.
+
+    fn long(value: i32) -> Bits {
+        match value {
+            0 => code("10"),
+            1..=255 => [code("01"), whole(&[value as u8])].concat(),
+            _ => [code("00"), whole(&value.to_le_bytes())].concat(),
+        }
+    }
+
+    fn point(place: [f64; 3]) -> Bits {
+        place.iter().flat_map(|number| match number.to_bits() {
+            0 => code("10"),
+            _ => [code("00"), whole(&number.to_le_bytes())].concat(),
+        }).collect()
+    }
+
+    /// A visible edge with this colour, given as its bits.
+    fn edge(marker: i32, colour: &str, index: i32, points: &[[f64; 3]]) -> Bits {
+        let points = [long(points.len() as i32), points.iter().flat_map(|place| point(*place)).collect()].concat();
+        [whole(&[2]), long(marker), code(colour), long(index), points, code("0")].concat()
+    }
+
+    /// The colour 256 in the wide form, and in the narrow one.
+    const WIDE: &str = "0000000000000000010000000000000000";
+    const NARROW: &str = "11";
+
+    const ENDS: [[f64; 3]; 2] = [[1.5, 2.5, 3.5], [4.5, 5.5, 6.5]];
+
+    fn lists(wires: Option<&[Bits]>, silhouettes: &[Bits]) -> Bits {
+        [
+            code("1"), point([4550.1, -8200.3, 150.7]), long(ISOLINES),
+            wires.map_or(code("0"), |wires| [code("1"), long(wires.len() as i32), wires.concat()].concat()),
+            long(silhouettes.len() as i32), silhouettes.concat(),
+        ].concat()
+    }
+
+    /// A silhouette for the second viewport, with these wires of its own.
+    fn silhouette(wires: &[Bits]) -> Bits {
+        let views = [[7.5, 8.5, 9.5], [0.0, 0.0, 2.0], [0.0, 2.0, 0.0]].map(point).concat();
+        [code("001"), whole(&[2]), views, code("0"), code("1"), long(wires.len() as i32), wires.concat()].concat()
+    }
+
+    /// Wires in the narrow colours of a layer, of a block and of an index.
+    fn narrow_lists() -> Bits {
+        let wires = [edge(0, NARROW, 0, &ENDS), edge(-1, "10", 1, &ENDS), edge(7, "0100000111", 300, &[])];
+        lists(Some(&wires), &[silhouette(&wires)])
+    }
+
+    /// Twelve wires in the wide colour over which the narrow form fails.
+    fn wide_lists() -> Bits {
+        lists(Some(&(0..12).map(|index| edge(0, WIDE, index, &[])).collect::<Vec<_>>()), &[])
+    }
+
+    // What either form makes of a record.
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Edge {
+        kind: u8,
+        marker: i32,
+        colour: i32,
+        index: i32,
+        points: Vec<[u64; 3]>,
+    }
+
+    /// What stands behind the lists.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct Behind {
+        no_second_body: bool,
+        second_body: bool,
+        /// The two numbers of each material.
+        materials: Vec<(i32, i32)>,
+        revision: AcisRevision,
+        isolines: (i16, i16),
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct Reading {
+        /// The record says that it has the lists.
+        shown: bool,
+        /// The length of the lists.
+        part: usize,
+        /// The bits of the record's own data that are left when all is read.
+        left: usize,
+        /// The references that it asks for and that the record does not have.
+        lacking: usize,
+        wires: Vec<Edge>,
+        /// The wires of each silhouette.
+        silhouettes: Vec<Vec<Edge>>,
+        behind: Behind,
+    }
+
+    /// The place at which a reading fails, and the words for it.
+    #[derive(Clone, Debug, PartialEq)]
+    enum Fault {
+        InTheLists(String),
+        BehindThem(String),
+    }
+
+    struct Steps<'a> {
+        bits: &'a [bool],
+        at: usize,
+        /// The bits of the references behind those that all entities have: a
+        /// count can stand for one of them each.
+        references: usize,
+    }
+
+    type Step<T> = Result<T, String>;
+
+    impl<'a> Steps<'a> {
+        fn take(&mut self, count: usize) -> Step<&'a [bool]> {
+            let taken = self.bits.get(self.at..self.at + count).ok_or("behind the end of the record")?;
+            self.at += count;
+            Ok(taken)
+        }
+
+        fn mark(&mut self) -> Step<bool> {
+            Ok(self.take(1)?[0])
+        }
+
+        fn bytes<const N: usize>(&mut self) -> Step<[u8; N]> {
+            let taken = self.take(8 * N)?;
+            Ok(std::array::from_fn(|at| taken[8 * at..][..8].iter().fold(0, |value, bit| value << 1 | u8::from(*bit))))
+        }
+
+        fn long(&mut self) -> Step<i32> {
+            Ok(match self.take(2)? {
+                [false, false] => i32::from_le_bytes(self.bytes()?),
+                [false, true] => i32::from(self.bytes::<1>()?[0]),
+                _ => 0,
+            })
+        }
+
+        fn short(&mut self) -> Step<i16> {
+            Ok(match self.take(2)? {
+                [false, false] => i16::from_le_bytes(self.bytes()?),
+                [false, true] => i16::from(self.bytes::<1>()?[0]),
+                [true, false] => 0,
+                _ => 256,
+            })
+        }
+
+        fn double(&mut self) -> Step<u64> {
+            Ok(match self.take(2)? {
+                [false, false] => u64::from_le_bytes(self.bytes()?),
+                [false, true] => 1f64.to_bits(),
+                _ => 0,
+            })
+        }
+
+        fn point(&mut self) -> Step<[u64; 3]> {
+            Ok([self.double()?, self.double()?, self.double()?])
+        }
+
+        fn count(&mut self) -> Step<usize> {
+            let count = self.long()?;
+            let left = self.bits.len() - self.at + self.references;
+            // The library says it so.
+            usize::try_from(count).ok().filter(|count| *count <= left)
+                .ok_or_else(|| format!("Invalid DWG array count {count}: {left} record bits remain"))
+        }
+
+        fn edges(&mut self, wide: bool) -> Step<Vec<Edge>> {
+            (0..self.count()?).map(|_| {
+                let ([kind], marker) = (self.bytes()?, self.long()?);
+                let colour = if wide { self.long()? } else { i32::from(self.short()?) };
+                let index = self.long()?;
+                let points = (0..self.count()?).map(|_| self.point()).collect::<Step<_>>()?;
+                if self.mark()? {
+                    for _ in 0..4 { self.point()?; }
+                    self.double()?;
+                    self.take(3)?;
+                }
+                Ok(Edge { kind, marker, colour, index, points })
+            }).collect()
+        }
+
+        /// Whether a second body is there that can be told.
+        fn second_body(&mut self) -> Step<bool> {
+            let start = self.at;
+            if self.bits.len() - start < 11 { return Ok(false); }
+            self.take(1)?;
+            let form = self.short()?;
+            if form == 2 {
+                let rest: Vec<u8> = self.bits[self.at..].as_chunks::<8>().0.iter()
+                    .map(|byte| byte.iter().fold(0, |value, bit| value << 1 | u8::from(*bit))).collect();
+                if let Ok((_, length)) = SabReader::read_with_consumed(&rest) {
+                    self.at += 8 * length;
+                    return Ok(true);
+                }
+            }
+            assert_ne!(form, 1, "no source is read as one with a second body of text");
+            self.at = start;
+            Ok(false)
+        }
+
+        /// From the mark that the lists are there to the silhouettes.
+        fn lists(&mut self, wide: bool, reading: &mut Reading) -> Step<()> {
+            reading.shown = self.mark()?;
+            if !reading.shown { return Ok(()); }
+            if self.mark()? { self.point()?; }
+            self.long()?;
+            if self.mark()? { reading.wires = self.edges(wide)?; }
+            for _ in 0..self.count()? {
+                let length = self.take(3)?.iter().fold(0, |value, bit| value << 1 | usize::from(*bit));
+                self.take(8 * length)?;
+                for _ in 0..3 { self.point()?; }
+                self.take(1)?;
+                reading.silhouettes.push(if self.mark()? { self.edges(wide)? } else { Vec::new() });
+            }
+            reading.part = self.at - 1;
+            Ok(())
+        }
+
+        fn behind(&mut self, record: &Record, shown: bool) -> Step<Behind> {
+            let mut behind = Behind::default();
+            if shown {
+                behind.no_second_body = self.mark()?;
+                if !behind.no_second_body { behind.second_body = self.second_body()?; }
+            }
+            let materials = if record.version >= AC1021 { self.count()? } else { 0 };
+            behind.materials = (0..materials).map(|_| Ok((self.long()?, self.long()?))).collect::<Step<_>>()?;
+            if record.version >= AC1027 {
+                behind.revision = AcisRevision {
+                    has_guid: self.mark()?,
+                    major: self.long()?.cast_unsigned(),
+                    minor1: self.short()?,
+                    minor2: self.short()?,
+                    bytes: self.bytes()?,
+                    end_marker: self.long()?.cast_unsigned(),
+                };
+            }
+            if matches!(record.kind, Some(Kind::Surface(_))) { behind.isolines = (self.short()?, self.short()?); }
+            Ok(behind)
+        }
+    }
+
+    /// The record read with the colour in one form, from the mark that the
+    /// lists are there to the end of its own data. What a kind of surface has
+    /// of its own behind its isolines is left.
+    fn reading(record: &Record, wide: bool) -> Result<Reading, Fault> {
+        let own = record.bits(record.mark..record.end);
+        let mut steps = Steps { bits: &own, at: 0, references: record.open };
+        let mut reading = Reading::default();
+        steps.lists(wide, &mut reading).map_err(Fault::InTheLists)?;
+        reading.behind = steps.behind(record, reading.shown).map_err(Fault::BehindThem)?;
+        reading.left = own.len() - steps.at;
+        let materials = reading.behind.materials.len();
+        // A body's history is asked for only where a reference is left.
+        let history = record.has_history() && (record.kind == Some(Kind::Solid) || materials < record.named || record.is_cut);
+        reading.lacking = (materials + usize::from(history)).saturating_sub(record.named);
+        Ok(reading)
+    }
+
+    // The records.
+
+    struct Record {
+        version: DxfVersion,
+        /// `None` for a record of another kind.
+        kind: Option<Kind>,
+        data: Vec<u8>,
+        /// The place of the mark that the lists are there: behind what all
+        /// entities have and, before AC1027, behind the body.
+        mark: usize,
+        /// The end of the record's own data.
+        end: usize,
+        /// The begin and the end of the last reference. What fills the last
+        /// byte follows.
+        last: usize,
+        meaning: usize,
+        /// The length that the record states for its references.
+        references: usize,
+        /// The bits of the references behind those that all entities have, and
+        /// how many these are.
+        open: usize,
+        named: usize,
+        /// Behind the last one stands the begin of another.
+        is_cut: bool,
+    }
+
+    impl Record {
+        fn of(raw: &RawDrawing, handle: Handle) -> Self {
+            let (code, mut reader) = raw.record(handle.value());
+            raw.objects.read_common_entity_data(&mut reader, code);
+            let kind = match (code, raw.classes.get(&code)) {
+                (37, _) => Some(Kind::Region),
+                (38, _) => Some(Kind::Solid),
+                (39, _) => Some(Kind::Body),
+                (_, Some((name, _))) => surface_named(name).map(Kind::Surface),
+                _ => None,
+            };
+            if raw.version < AC1027 && kind.is_some() {
+                assert!(!reader.read_bit(), "{handle:?} has a body");
+                reader.read_bit();
+                assert_eq!(reader.read_bit_short(), 2, "{handle:?} has a body of bytes");
+                let rest = reader.clone().read_bytes(reader.remaining_bytes());
+                let (_, length) = SabReader::read_with_consumed(&rest).unwrap();
+                reader.read_bytes(length);
+            }
+            let mark = reader.position_in_bits() as usize;
+            let open = reader.handle_remaining_bits() as usize;
+            let bytes = reader.raw_merged_data().len();
+            let place = |reader: &DwgMergedReader| bytes * 8 - reader.handle_remaining_bits() as usize;
+            let (mut named, mut last) = (0, 0);
+            let mut is_cut = false;
+            while reader.handle_remaining_bits() >= 8 {
+                let length = bits(&reader.raw_merged_data(), place(&reader) + 4, 4) as i64;
+                is_cut = reader.handle_remaining_bits() < 8 + 8 * length;
+                if is_cut { break; }
+                last = place(&reader);
+                reader.read_handle();
+                named += 1;
+            }
+            reader.check_error().unwrap();
+            let data = reader.raw_merged_data();
+            let references = if raw.version >= AC1024 {
+                reader.get_handle_bits() as usize
+            } else {
+                data.len() * 8 - bytes_at(&data, stated_end(&data))
+            };
+            let mut end = data.len() * 8 - references;
+            if raw.version >= AC1021 {
+                // The bit before the references says whether texts stand there.
+                end -= 1;
+                assert_eq!(bits(&data, end, 1), 0, "{handle:?} has no texts");
+            }
+            let meaning = place(&reader);
+            Self { version: raw.version, kind, data, mark, end, last, meaning, references, open, named, is_cut }
+        }
+
+        /// From AC1021 on a solid has a reference for its history, and before
+        /// AC1027 a body has one too.
+        fn has_history(&self) -> bool {
+            match self.kind {
+                Some(Kind::Solid) => self.version >= AC1021,
+                Some(Kind::Body) => (AC1021..AC1027).contains(&self.version),
+                _ => false,
+            }
+        }
+
+        fn bits(&self, place: std::ops::Range<usize>) -> Bits {
+            place.map(|at| bits(&self.data, at, 1) == 1).collect()
+        }
+    }
+
+    fn surface_named(name: &str) -> Option<SurfaceKind> {
+        Some(match name {
+            "SURFACE" => SurfaceKind::Generic,
+            "PLANESURFACE" => SurfaceKind::Plane,
+            "EXTRUDEDSURFACE" => SurfaceKind::Extruded,
+            "LOFTEDSURFACE" => SurfaceKind::Lofted,
+            "REVOLVEDSURFACE" => SurfaceKind::Revolved,
+            "SWEPTSURFACE" => SurfaceKind::Swept,
+            "NURBSURFACE" => SurfaceKind::Nurb,
+            _ => return None,
+        })
+    }
+
+    /// Before AC1024 a record says itself where its references begin, in four
+    /// bytes behind the number of its type. This is their place.
+    fn stated_end(data: &[u8]) -> usize {
+        match bits(data, 0, 2) {
+            0 => 18,
+            1 => 10,
+            _ => 2,
+        }
+    }
+
+    fn bytes_at(data: &[u8], place: usize) -> usize {
+        u32::from_le_bytes(std::array::from_fn(|at| bits(data, place + 8 * at, 8) as u8)) as usize
+    }
+
+    /// Other bits in the place of a record's from one place to another.
+    fn replace(file: &mut Vec<u8>, handle: Handle, place: std::ops::Range<usize>, by: &[bool]) {
+        let raw = RawDrawing::read(file);
+        let record = Record::of(&raw, handle);
+        let mut body = [record.bits(0..place.start), by.to_vec(), record.bits(place.end..record.meaning)].concat();
+        let mut references = record.references - (record.data.len() * 8 - record.meaning);
+        if place.start > record.end { references = references - place.len() + by.len(); }
+        while body.len() % 8 != 0 {
+            body.push(true);
+            references += 1;
+        }
+        let mut body: Vec<_> = body.chunks(8).map(|byte| byte.iter().fold(0, |value, bit| value << 1 | u8::from(*bit))).collect();
+        let mut framed = DwgBitWriter::new(raw.dwg_version(), raw.version);
+        framed.write_modular_short(body.len());
+        if raw.version >= AC1024 {
+            framed.write_modular_char(references);
+        } else {
+            let begin = u32::try_from(body.len() * 8 - references).unwrap();
+            let place = stated_end(&body);
+            set_bits(&mut body, place, 32, u64::from(begin.swap_bytes()));
+        }
+        framed.write_bytes(&body);
+        framed.write_bytes(&[0; 2]);
+        let mut framed = framed.into_bytes();
+        close_record(&mut framed);
+        put_record(file, handle.value(), &framed);
+    }
+
+    /// What a drawing is made from.
+    #[derive(Clone)]
+    struct Source {
+        says: String,
+        /// The lists, or `None` for a record that says that it has none.
+        part: Option<Bits>,
+        /// The form of the colours in the lists.
+        wide: bool,
+        revision: Revision,
+        /// A second body, and a material, behind the lists.
+        more: bool,
+        /// A material without a reference of its own.
+        alone: bool,
+        /// A solid or a body without the slot for its history.
+        no_history: bool,
+        /// The begin of a reference behind the last one.
+        is_cut: bool,
+        /// Bits behind all that is known of the record's own data.
+        unknown: usize,
+    }
+
+    impl Source {
+        fn new(says: &str, part: Bits) -> Self {
+            Self { says: says.into(), part: Some(part), wide: true, revision: REVISION, more: false, alone: false, no_history: false, is_cut: false, unknown: 0 }
+        }
+
+        fn with_more(self) -> Self {
+            Self { says: format!("{}, with a second body and a material", self.says), more: true, ..self }
+        }
+
+        fn with_a_material_alone(self) -> Self {
+            Self { says: format!("{}, with a material that has no reference", self.says), alone: true, ..self }
+        }
+
+        fn without_history(self) -> Self {
+            Self { says: format!("{}, without the reference for the history", self.says), no_history: true, ..self }
+        }
+
+        fn with_the_begin_of_a_reference(self) -> Self {
+            Self { says: format!("{}, with the begin of a reference behind the last", self.says), is_cut: true, ..self }
+        }
+
+        /// Of lists that only the narrow form reads rightly.
+        fn in_narrow_form(self) -> Self {
+            Self { wide: false, ..self }
+        }
+
+        fn with_unknown(self, count: usize) -> Self {
+            Self { says: format!("{}, with {count} bits more", self.says), unknown: count, ..self }
+        }
+
+        /// A drawing of a line, of a solid that nothing is wrong with, and of
+        /// an entity with this record.
+        fn drawing(&self, version: DxfVersion, kind: Kind) -> Drawing {
+            let mut doc = CadDocument::with_version(version);
+            let line = doc.add_entity(EntityType::Line(Line::from_points(Vector3::ZERO, Vector3::UNIT_X))).unwrap();
+            let sound = doc.add_entity(entity(Kind::Solid, 0.0)).unwrap();
+            let mut entity = entity(kind, 1.0);
+            let (data, ..) = parts_of(&mut entity);
+            data.wireframe_data_present = self.part.is_some();
+            let (major, minor1, minor2, bytes) = self.revision;
+            data.revision = AcisRevision { has_guid: true, major, minor1, minor2, bytes, end_marker: 0 };
+            if self.more {
+                let second = SabWriter::write(&build_box([400.0, 2.0, 3.0], 1.5, 2.5, 3.5));
+                data.extra_acis_data = Some(Box::new(AcisData::from_sab(second)));
+                data.materials = vec![AcisMaterial { array_index: 3, absolute_reference: 5, material_handle: Some(sound) }];
+            }
+            // Behind a material the history names something else. The slot of
+            // any other solid is empty.
+            if self.more || self.alone {
+                if let EntityType::Solid3D(solid) = &mut entity { solid.history_handle = Some(line); }
+            }
+            let handle = doc.add_entity(entity).unwrap();
+            let mut file = write(&doc);
+            let place = |file: &[u8]| Record::of(&RawDrawing::read(file), handle);
+            let own = reading(&place(&file), true).unwrap().left;
+            if let Some(part) = &self.part {
+                // The library writes neither point nor wire nor silhouette.
+                let short = [code("0"), long(ISOLINES), code("1"), long(0), long(0)].concat();
+                let start = place(&file).mark + 1;
+                assert!(place(&file).bits(start..start + short.len()) == short, "{}: the lists as the library writes them", self.says);
+                replace(&mut file, handle, start..start + short.len(), part);
+                if self.alone {
+                    let count = start + part.len() + 1;
+                    assert!(place(&file).bits(count - 1..count + 2) == code("110"), "{}: no second body, no material", self.says);
+                    replace(&mut file, handle, count..count + 2, &[long(1), long(3), long(5)].concat());
+                }
+            }
+            let end = place(&file).end;
+            replace(&mut file, handle, end..end, &(0..self.unknown).map(|at| at % 3 != 1).collect::<Vec<_>>());
+            if self.no_history {
+                let record = place(&file);
+                assert!(record.has_history() && record.named == 1, "{}: the last reference is the history's", self.says);
+                replace(&mut file, handle, record.last..record.meaning, &[]);
+            }
+            if self.is_cut {
+                let record = place(&file);
+                assert!(record.has_history() && record.named == 1, "{}: the last reference is the history's", self.says);
+                // The same kind of reference twice, the second without its number.
+                let two = [0x41, u8::try_from(line.value()).unwrap(), 0x41];
+                replace(&mut file, handle, record.last..record.meaning, &whole(&two));
+                assert!(place(&file).is_cut, "{}: the begin of a reference", self.says);
+            }
+            let name = format!("{version:?}, {kind:?}, {}", self.says);
+            let part = self.part.as_ref().map_or(0, Vec::len);
+            let Self { wide, more, alone, no_history, unknown, .. } = *self;
+            let drawing = Drawing { name, file, handle, line, sound, part, wide, more, alone, no_history, own, unknown };
+            drawing.show(kind);
+            drawing
+        }
+    }
+
+    struct Drawing {
+        name: String,
+        file: Vec<u8>,
+        handle: Handle,
+        /// The line, which a solid or a body names as its history.
+        line: Handle,
+        /// The other solid.
+        sound: Handle,
+        part: usize,
+        wide: bool,
+        more: bool,
+        alone: bool,
+        no_history: bool,
+        /// The bits that its kind of surface has behind the isolines.
+        own: usize,
+        unknown: usize,
+    }
+
+    /// The two ways of reading.
+    const WAYS: [&str; 2] = ["as stored", "in the ordinary way"];
+
+    impl Drawing {
+        fn record(&self) -> Record {
+            Record::of(&RawDrawing::read(&self.file), self.handle)
+        }
+
+        /// The record is of its kind, its lists are as long as those that it
+        /// was given, and a reading to the end of them leaves the unknown bits.
+        fn show(&self, kind: Kind) {
+            let record = self.record();
+            assert_eq!(record.kind, Some(kind), "{}", self.name);
+            let history = usize::from(record.has_history() && !self.no_history);
+            assert_eq!(record.named, history + usize::from(self.more), "{}", self.name);
+            let right = self.right();
+            // A body needs no such slot.
+            let lacking = usize::from(self.alone) + usize::from(self.no_history && kind == Kind::Solid);
+            assert_eq!((right.part, right.left, right.lacking), (self.part, self.own + self.unknown, lacking), "{}", self.name);
+            let plain = !matches!(kind, Kind::Surface(of) if !matches!(of, SurfaceKind::Generic | SurfaceKind::Plane));
+            assert_eq!(self.own == 0, plain, "{}: {} bits of its own", self.name, self.own);
+        }
+
+        /// The reading in the form in which the lists are stored.
+        fn right(&self) -> Reading {
+            reading(&self.record(), self.wide).unwrap_or_else(|fault| panic!("{}: {fault:?}", self.name))
+        }
+
+        /// What the narrow form makes of the record, and the wide one.
+        fn readings(&self) -> [Result<Reading, Fault>; 2] {
+            [false, true].map(|wide| reading(&self.record(), wide))
+        }
+
+        /// The reading that stands for this record. The narrow form gives way
+        /// to a wide one that ends exactly, or where it fails in the lists.
+        fn standing(&self) -> Reading {
+            let [narrow, wide] = self.readings();
+            match (narrow, wide) {
+                (Ok(narrow), _) if (narrow.left, narrow.lacking) == (0, 0) => narrow,
+                (_, Ok(wide)) if (wide.left, wide.lacking) == (0, 0) => wide,
+                (Ok(standing), _) | (Err(Fault::InTheLists(_)), Ok(standing)) if standing.lacking == 0 => standing,
+                faults => panic!("{}: no reading stands: {faults:?}", self.name),
+            }
+        }
+
+        fn read(&self, way: &str) -> Result<CadDocument, String> {
+            let read = if way == WAYS[0] {
+                read_as_stored(&self.file, ReadMode::Ordinary)
+            } else {
+                DwgReader::from_stream(Cursor::new(self.file.as_slice())).read()
+            };
+            read.map_err(|error| error.to_string())
+        }
+
+        /// What of the wires that a read gives, and of what stands behind the
+        /// lists, is not as in `right`.
+        fn other_values(&self, way: &str, right: &Reading) -> Result<CadDocument, String> {
+            let name = format!("{}, read {way}", self.name);
+            let document = self.read(way).map_err(|error| format!("{name}: refused: {error}"))?;
+            let mut entity = document.get_entity(self.handle).unwrap().clone();
+            let (_, wires, silhouettes) = parts_of(&mut entity);
+            let found: Vec<_> = std::iter::once(&*wires).chain(silhouettes.iter().map(|outline| &outline.wires))
+                .map(|wires| wires.iter().map(values_of).collect::<Vec<_>>()).collect();
+            let expected: Vec<_> = std::iter::once(&right.wires).chain(&right.silhouettes)
+                .map(|edges| edges.iter().map(Edge::values).collect::<Vec<_>>()).collect();
+            if found != expected { return Err(format!("{name}: the lists are {found:?} for {expected:?}")); }
+            let behind = behind_of(&mut entity);
+            if behind != right.behind { return Err(format!("{name}: behind the lists stands {behind:?} for {:?}", right.behind)); }
+            Ok(document)
+        }
+
+        /// What is not as in the reading that stands, or that another history
+        /// than this is read.
+        fn other_history(&self, way: &str, right: Option<Handle>) -> Option<String> {
+            let document = match self.other_values(way, &self.standing()) {
+                Ok(document) => document,
+                Err(wrong) => return Some(wrong),
+            };
+            let history = match document.get_entity(self.handle) {
+                Some(EntityType::Solid3D(solid)) => solid.history_handle,
+                Some(EntityType::Body(body)) => body.history_handle,
+                other => panic!("{}: no entity with a history: {other:?}", self.name),
+            };
+            (history != right).then(|| format!("{}, read {way}: the history is {history:?} for {right:?}", self.name))
+        }
+
+        /// What of the values is not as in `right`, and what of a save stands
+        /// otherwise behind the lists.
+        fn wrong(&self, way: &str, right: &Reading) -> Option<String> {
+            let name = format!("{}, read {way}", self.name);
+            let document = match self.other_values(way, right) {
+                Ok(document) => document,
+                Err(wrong) => return Some(wrong),
+            };
+            let source = self.record();
+            let behind = source.bits(source.mark + 1 + self.part..source.meaning);
+            let written = Record::of(&RawDrawing::read(&write(&document)), self.handle);
+            let start = written.meaning.checked_sub(behind.len());
+            let back = start.map_or(Vec::new(), |start| written.bits(start..written.meaning));
+            let first = (0..behind.len()).find(|at| back.get(*at) != behind.get(*at));
+            first.map(|at| format!("{name}: bit {at} of the {} behind the lists is written otherwise", behind.len()))
+        }
+
+        /// What is wrong of a drawing that both ways of reading have to refuse
+        /// with the record's handle and this older fault.
+        fn not_refused_with(&self, fault: &str) -> Vec<String> {
+            let place = format!("at handle {:#X},", self.handle.value());
+            WAYS.into_iter().filter_map(|way| match self.read(way) {
+                Err(error) if error.ends_with(fault) && error.contains(&place) => None,
+                Err(error) => Some(format!("{}, read {way}: refused without {fault:?}: {error}", self.name)),
+                Ok(_) => Some(format!("{}, read {way}: the read did not refuse", self.name)),
+            }).collect()
+        }
+
+        /// What is wrong of a drawing that has to be refused as it is stored,
+        /// with the record's handle and with these words at the end.
+        fn not_refused(&self, words: &str) -> Option<String> {
+            match self.read(WAYS[0]) {
+                Ok(_) => Some(format!("{}: the read did not refuse", self.name)),
+                Err(error) => {
+                    let names = |handle: Handle| error.contains(&format!("at handle {:#X},", handle.value()));
+                    (!error.ends_with(words) || !names(self.handle) || names(self.sound))
+                        .then(|| format!("{}: refused without {words:?} for {:?}: {error}", self.name, self.handle))
+                }
+            }
+        }
+    }
+
+    /// A wire's kind, marker, colour and index, and the bits of its points.
+    type Values = (u8, i32, Color, i32, Vec<[u64; 3]>);
+
+    fn values_of(wire: &Wire) -> Values {
+        let points = wire.points.iter().map(|place| [place.x, place.y, place.z].map(f64::to_bits)).collect();
+        (wire.wire_type as u8, wire.selection_marker, wire.color, wire.acis_index, points)
+    }
+
+    impl Edge {
+        fn values(&self) -> Values {
+            let colour = match self.colour {
+                0 => Color::ByBlock,
+                256 => Color::ByLayer,
+                index => Color::Index(u8::try_from(index).unwrap()),
+            };
+            (self.kind, self.marker, colour, self.index, self.points.clone())
+        }
+    }
+
+    /// The body with what stands beside it, the wires and the silhouettes.
+    fn parts_of(entity: &mut EntityType) -> (&mut AcisData, &mut Vec<Wire>, &mut Vec<Silhouette>) {
+        macro_rules! parts {
+            ($entity:expr) => { (&mut $entity.acis_data, &mut $entity.wires, &mut $entity.silhouettes) };
+        }
+        match entity {
+            EntityType::Solid3D(entity) => parts!(entity),
+            EntityType::Region(entity) => parts!(entity),
+            EntityType::Body(entity) => parts!(entity),
+            EntityType::Surface(entity) => parts!(entity),
+            other => panic!("no entity with a body: {other:?}"),
+        }
+    }
+
+    fn behind_of(entity: &mut EntityType) -> Behind {
+        let isolines = if let EntityType::Surface(surface) = &*entity { (surface.u_isolines, surface.v_isolines) } else { (0, 0) };
+        let (data, ..) = parts_of(entity);
+        Behind {
+            no_second_body: data.acis_empty_bit,
+            second_body: data.extra_acis_data.is_some(),
+            materials: data.materials.iter().map(|material| (material.array_index, material.absolute_reference)).collect(),
+            revision: data.revision.clone(),
+            isolines,
+        }
+    }
+
+    fn circle(height: f64, radius: f64) -> EmbeddedEntity {
+        EmbeddedEntity::Circle(Circle::from_center_radius(Vector3::new(3.0, 0.0, height), radius))
+    }
+
+    /// A surface with something in what its kind has of its own. A loft has no
+    /// profiles here, since a save would lay a copy of them beside it.
+    fn surface(kind: SurfaceKind) -> Surface {
+        let mut surface = Surface::new(kind);
+        match &mut surface.surface_data {
+            SurfaceData::Extruded { sweep_entity, sweep_vector, .. } => {
+                *sweep_entity = Some(circle(0.0, 2.0));
+                *sweep_vector = Vector3::new(0.0, 0.0, 7.0);
+            }
+            SurfaceData::Revolved { revolve_entity, revolve_angle, .. } => {
+                *revolve_entity = Some(circle(0.0, 2.0));
+                *revolve_angle = 1.25;
+            }
+            SurfaceData::Swept { sweep_entity, path_entity, .. } => {
+                *sweep_entity = Some(circle(0.0, 2.0));
+                *path_entity = Some(circle(5.0, 40.0));
+            }
+            SurfaceData::Nurb { u_vector1, v_vector2, .. } => {
+                *u_vector1 = Vector3::new(1.5, 2.5, 3.5);
+                *v_vector2 = Vector3::new(4.5, 5.5, 6.5);
+            }
+            SurfaceData::Generic | SurfaceData::Plane { .. } | SurfaceData::Lofted { .. } => {}
+        }
+        surface
+    }
+
+    fn entity(kind: Kind, at: f64) -> EntityType {
+        let body = build_box([10.0 * at + 1.0, 2.0, 3.0], 2.0, 3.0, 4.0).to_sat_string();
+        let mut entity = match kind {
+            Kind::Solid => EntityType::Solid3D(Solid3D::from_sat(&body)),
+            Kind::Region => EntityType::Region(Region::from_sat(&body)),
+            Kind::Body => EntityType::Body(Body::from_sat(&body)),
+            Kind::Surface(kind) => {
+                let mut surface = surface(kind);
+                surface.acis_data = AcisData::from_sat(&body);
+                (surface.u_isolines, surface.v_isolines) = (7, 13);
+                EntityType::Surface(Box::new(surface))
+            }
+        };
+        let (data, ..) = parts_of(&mut entity);
+        data.wireframe_data_present = true;
+        data.wireframe_isolines = ISOLINES;
+        data.wireframe_isoline_present = true;
+        entity
+    }
+
+    fn drawings_of(kinds: &[Kind], sources: &[Source]) -> Vec<Drawing> {
+        VERSIONS.into_iter().flat_map(|version| kinds.iter().map(move |kind| (version, *kind)))
+            .flat_map(|(version, kind)| sources.iter().map(move |source| source.drawing(version, kind))).collect()
+    }
+
+    fn drawings(sources: &[Source]) -> Vec<Drawing> {
+        drawings_of(&KINDS, sources)
+    }
+
+    /// The same of the seven kinds of surface.
+    fn surfaces(sources: &[Source]) -> Vec<Drawing> {
+        drawings_of(&SURFACES.map(Kind::Surface), sources)
+    }
+
+    fn assert_none_wrong(wrong: impl Iterator<Item = String>) {
+        let wrong: Vec<_> = wrong.collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Both ways of reading give the wires of this reading and the save writes
+    /// what stands behind them as the source has it.
+    fn wrong_of(drawings: &[Drawing], right: impl Fn(&Drawing) -> Reading) -> Vec<String> {
+        drawings.iter().flat_map(|drawing| {
+            let right = right(drawing);
+            WAYS.into_iter().filter_map(|way| drawing.wrong(way, &right)).collect::<Vec<_>>()
+        }).collect()
+    }
+
+    // The regressions.
+
+    #[test]
+    fn a_record_that_the_narrow_colour_ends_too_early_is_read_with_the_wide_one() {
+        let source = ENDS_EARLY.source("a wide colour that ends early in the narrow form");
+        let drawings = drawings(&[source.clone(), source.with_more()]);
+        assert_none_wrong(wrong_of(&drawings, |drawing| {
+            let [narrow, wide] = drawing.readings().map(Result::unwrap);
+            assert_eq!((narrow.part, narrow.wires[0].points.len()), (508, 0), "{}", drawing.name);
+            assert!(narrow.left > 0 && wide.left == 0 && wide.wires[0].points.len() == 2, "{}", drawing.name);
+            wide
+        }).into_iter());
+    }
+
+    #[test]
+    fn a_record_that_the_narrow_colour_ends_in_a_fault_is_read_with_the_wide_one() {
+        let source = ENDS_IN_A_FAULT.source("wide colours that end in a fault in the narrow form");
+        assert_none_wrong(wrong_of(&drawings(&[source]), |drawing| {
+            let [narrow, wide] = drawing.readings();
+            assert!(matches!(narrow, Err(Fault::BehindThem(fault)) if fault.starts_with(IMPOSSIBLE)), "{}", drawing.name);
+            let wide = wide.unwrap();
+            assert_eq!((wide.left, wide.wires.len(), wide.silhouettes.len()), (0, 2, 1), "{}", drawing.name);
+            wide
+        }).into_iter());
+    }
+
+    #[test]
+    fn a_record_whose_only_wire_is_in_a_silhouette_is_read_with_the_wide_colour() {
+        let source = IN_A_SILHOUETTE.source("a wide colour in a silhouette alone");
+        assert_none_wrong(wrong_of(&drawings(&[source.clone(), source.with_more()]), |drawing| {
+            let [narrow, wide] = drawing.readings().map(Result::unwrap);
+            assert!(narrow.left > 0 && narrow.part < wide.part && wide.left == 0, "{}", drawing.name);
+            assert!(wide.wires.is_empty() && wide.silhouettes[0].len() == 1, "{}", drawing.name);
+            wide
+        }).into_iter());
+    }
+
+    /// What such a kind has of its own is read before the end is asked for.
+    #[test]
+    fn a_surface_of_any_kind_that_the_narrow_colour_ends_too_early_is_read_with_the_wide_one() {
+        let source = ENDS_EARLY.source("a wide colour that ends early in the narrow form");
+        assert_none_wrong(wrong_of(&surfaces(&[source]), |drawing| {
+            assert!(!matches!(drawing.readings(), [Err(Fault::InTheLists(_)), _]), "{}", drawing.name);
+            drawing.right()
+        }).into_iter());
+    }
+
+    /// The formats before that of 2013 have the two forms as well. What was
+    /// read is looked at, since a save copies the bytes of such a record. The
+    /// solid's slot for its history is empty, and the body has none.
+    #[test]
+    fn a_record_of_an_older_format_that_the_narrow_colour_ends_too_early_is_read_with_the_wide_one() {
+        let source = ENDS_EARLY.source("a wide colour that ends early in the narrow form");
+        let mut drawings: Vec<_> = OLDER.into_iter().map(|version| source.drawing(version, Kind::Solid)).collect();
+        let source = source.without_history();
+        drawings.extend([AC1021, AC1024].map(|version| source.drawing(version, Kind::Body)));
+        assert_none_wrong(drawings.iter().flat_map(|drawing| {
+            let [narrow, wide] = drawing.readings().map(Result::unwrap);
+            assert_eq!((narrow.part, narrow.left, wide.left), (508, 167, 0), "{}", drawing.name);
+            assert_eq!(drawing.standing(), wide, "{}", drawing.name);
+            WAYS.into_iter().filter_map(|way| drawing.other_history(way, None)).collect::<Vec<_>>()
+        }));
+    }
+
+    #[test]
+    fn a_record_that_ends_in_both_forms_after_unlike_lists_is_refused_by_name() {
+        let source = ENDS_TWICE.source("a wide colour that ends in either form");
+        assert_none_wrong(drawings(&[source]).iter().filter_map(|drawing| {
+            let [narrow, wide] = drawing.readings().map(Result::unwrap);
+            assert_eq!([(narrow.part, narrow.left), (wide.part, wide.left)], [(287, 0), (271, 0)], "{}", drawing.name);
+            drawing.not_refused(IN_TWO_WAYS)
+        }));
+    }
+
+    const UNKNOWN: [usize; 4] = [1, 7, 8, 33];
+
+    /// Records with bits that neither form uses.
+    fn unfinished() -> Vec<Drawing> {
+        drawings(&UNKNOWN.into_iter().flat_map(|count| [
+            Source::new("narrow colours", narrow_lists()), Source::new("wide colours", wide_lists()),
+            Source::new("no wires", lists(None, &[])), Source::new("narrow colours", narrow_lists()).with_more(),
+        ].map(|source| source.with_unknown(count))).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_record_with_bits_that_neither_form_uses_is_refused_by_name() {
+        assert_none_wrong(unfinished().iter().filter_map(|drawing| {
+            // One form fails over the wide colours, and no form leaves less.
+            let left: Vec<_> = drawing.readings().into_iter().flatten().map(|reading| reading.left).collect();
+            assert!(!left.is_empty() && left.iter().all(|left| *left == drawing.unknown), "{}: {left:?}", drawing.name);
+            drawing.not_refused(&format!("{NOT_TO_THE_END} {} bits are left", drawing.unknown))
+        }));
+    }
+
+    #[test]
+    fn a_surface_of_any_kind_with_a_bit_more_is_refused_by_name() {
+        let sources = [Source::new("narrow colours", narrow_lists()), Source::new("no wires", lists(None, &[]))];
+        assert_none_wrong(surfaces(&sources.map(|source| source.with_unknown(1))).iter().filter_map(|drawing| {
+            drawing.not_refused(&format!("{NOT_TO_THE_END} 1 bits are left"))
+        }));
+    }
+
+    /// Neither form ends such a record, and the narrow one did not fail in the
+    /// lists: it stands, and the number is of what it leaves.
+    fn ends_early_with_a_bit_more() -> Vec<Drawing> {
+        drawings(&[ENDS_EARLY.source("a wide colour that ends early in the narrow form").with_unknown(1)])
+    }
+
+    #[test]
+    fn the_bits_that_are_left_are_counted_by_the_form_that_stands() {
+        assert_none_wrong(ends_early_with_a_bit_more().iter().filter_map(|drawing| {
+            let [narrow, wide] = drawing.readings().map(Result::unwrap);
+            assert!(narrow.left > 100 && wide.left == 1 && drawing.standing() == narrow, "{}", drawing.name);
+            drawing.not_refused(&format!("{NOT_TO_THE_END} {} bits are left", narrow.left))
+        }));
+    }
+
+    /// The wide form ends the record's data and takes the reference for the
+    /// history as that of a material: then none is left for the history, and
+    /// it does not end such a record. The narrow one leaves 219 bits.
+    fn without_a_material_reference() -> Vec<Drawing> {
+        let source = ENDS_EARLY.source("a wide colour that ends early in the narrow form").with_a_material_alone();
+        let drawings = drawings_of(&[Kind::Solid], &[source]);
+        for drawing in &drawings {
+            let [narrow, wide] = drawing.readings().map(Result::unwrap);
+            assert_eq!([(narrow.left, narrow.lacking), (wide.left, wide.lacking)], [(219, 0), (0, 1)], "{}", drawing.name);
+            assert_eq!(drawing.standing(), narrow, "{}", drawing.name);
+        }
+        drawings
+    }
+
+    #[test]
+    fn a_reading_that_leaves_no_reference_for_the_history_does_not_end_the_record() {
+        assert_none_wrong(without_a_material_reference().iter().filter_map(|drawing| {
+            drawing.not_refused(&format!("{NOT_TO_THE_END} 219 bits are left"))
+        }));
+    }
+
+    // Controls: what is read as before.
+
+    #[test]
+    fn control_the_ordinary_read_keeps_the_history_that_the_wide_form_takes_for_a_material() {
+        assert_none_wrong(without_a_material_reference().iter().filter_map(|drawing| drawing.other_history(WAYS[1], Some(drawing.line))));
+    }
+
+    /// A body asks for its history where a reference is left. Behind the wide
+    /// reading's material only the begin of one is, and so that form does not
+    /// end such a record either. No such format is held to its end.
+    #[test]
+    fn control_an_older_body_keeps_the_history_that_the_wide_form_takes_for_a_material() {
+        let source = ENDS_EARLY.source("a wide colour that ends early in the narrow form")
+            .with_a_material_alone().with_the_begin_of_a_reference();
+        assert_none_wrong([AC1021, AC1024].into_iter().flat_map(|version| {
+            let drawing = source.drawing(version, Kind::Body);
+            let [narrow, wide] = drawing.readings().map(Result::unwrap);
+            assert_eq!([(narrow.left, narrow.lacking), (wide.left, wide.lacking)], [(195, 0), (0, 1)], "{}", drawing.name);
+            WAYS.into_iter().filter_map(|way| drawing.other_history(way, Some(drawing.line))).collect::<Vec<_>>()
+        }));
+    }
+
+    /// Both forms end the record's data, and then a reference is missing: that
+    /// is said as before, and not that there are two ways.
+    #[test]
+    fn control_a_missing_reference_is_told_before_the_two_ways() {
+        let source = ENDS_TWICE.source("a wide colour that ends in either form").without_history();
+        assert_none_wrong(drawings_of(&[Kind::Solid], &[source]).iter().flat_map(|drawing| {
+            let [narrow, wide] = drawing.readings().map(Result::unwrap);
+            assert_eq!([(narrow.left, narrow.lacking), (wide.left, wide.lacking)], [(0, 1); 2], "{}", drawing.name);
+            let record = drawing.record();
+            let fault = format!(
+                "Truncated DWG stream at bit {}: requested 8 bits, {} remain", record.meaning, record.data.len() * 8 - record.meaning,
+            );
+            drawing.not_refused_with(&fault)
+        }));
+    }
+
+    /// Of the records that the ordinary read has always read. It gives the
+    /// values of the reading that stands, before and behind the end of the lists.
+    #[test]
+    fn control_the_ordinary_read_refuses_no_record_over_its_end() {
+        let mut all = unfinished();
+        all.extend(ends_early_with_a_bit_more());
+        all.extend(drawings(&[ENDS_TWICE.source("a wide colour that ends in either form")]));
+        assert_none_wrong(all.iter().filter_map(|drawing| drawing.other_values(WAYS[1], &drawing.standing()).err()));
+    }
+
+    /// The narrow form does not fail in the lists but behind them, and the wide
+    /// one does not end such a record: the narrow one's fault stands.
+    #[test]
+    fn control_a_fault_behind_the_lists_stands_where_the_wide_colour_leaves_a_bit() {
+        let source = ENDS_IN_A_FAULT.source("wide colours that end in a fault in the narrow form").with_unknown(1);
+        assert_none_wrong(drawings(&[source]).iter().flat_map(|drawing| {
+            let [narrow, wide] = drawing.readings();
+            let Err(Fault::BehindThem(fault)) = narrow else { panic!("{}: {narrow:?}", drawing.name) };
+            assert!(fault.starts_with(IMPOSSIBLE) && wide.unwrap().left == 1, "{}", drawing.name);
+            drawing.not_refused_with(&fault)
+        }));
+    }
+
+    /// The formats before that of 2013 hold the body in the record, and a record
+    /// that nobody changed is written from its stored bytes.
+    #[test]
+    fn control_a_record_of_ac1024_is_not_held_to_its_end() {
+        for kind in KINDS {
+            let mut doc = CadDocument::with_version(AC1024);
+            let handle = doc.add_entity(entity(kind, 1.0)).unwrap();
+            let mut file = write(&doc);
+            let end = Record::of(&RawDrawing::read(&file), handle).end;
+            replace(&mut file, handle, end..end, &[true]);
+            let source = Record::of(&RawDrawing::read(&file), handle);
+            assert_eq!((source.kind, source.end), (Some(kind), end + 1));
+            let document = read_as_stored(&file, ReadMode::Ordinary).unwrap_or_else(|error| panic!("{kind:?} with a bit more: {error}"));
+            let [source, written] = [&file, &write(&document)].map(|file| record_bytes(file, handle.value()));
+            assert!(source == written, "{kind:?} with a bit more: the record is another one");
+        }
+    }
+
+    /// Either form ends such a record at the same bit, after the same lists,
+    /// and gives other colours: it is no record that is read in two ways.
+    #[test]
+    fn control_a_record_with_narrow_colours_is_read_as_before() {
+        let narrow = Source::new("narrow colours", narrow_lists());
+        assert_none_wrong(wrong_of(&drawings(&[narrow.clone(), narrow.with_more()]), |drawing| {
+            let [narrow, wide] = drawing.readings().map(Result::unwrap);
+            assert_eq!([(narrow.part, narrow.left), (wide.part, wide.left)], [(drawing.part, 0); 2], "{}", drawing.name);
+            let colours = |reading: &Reading| reading.wires.iter().map(|edge| edge.colour).collect::<Vec<_>>();
+            assert_eq!((colours(&narrow), colours(&wide)), (vec![256, 0, 7], vec![0, 0, 7]), "{}", drawing.name);
+            narrow
+        }).into_iter());
+    }
+
+    /// Only the narrow form ends such a record. That the wide one runs through
+    /// as well, and leaves bits, says nothing.
+    #[test]
+    fn control_a_narrow_colour_in_its_long_form_is_read_as_before() {
+        let source = NARROW_AT_LENGTH.source("a narrow colour in its long form").in_narrow_form();
+        assert_none_wrong(wrong_of(&drawings(&[source]), |drawing| {
+            let [narrow, wide] = drawing.readings().map(Result::unwrap);
+            assert_eq!((narrow.part, narrow.left, wide.part), (659, 0, 436), "{}", drawing.name);
+            assert!(wide.left > 200, "{}", drawing.name);
+            narrow
+        }).into_iter());
+    }
+
+    /// Nor does it say anything that the wide one fails.
+    #[test]
+    fn control_a_narrow_colour_over_which_the_wide_form_fails_is_read_as_before() {
+        let wires = [edge(0, "000000011100000000", 513, &[])];
+        let source = Source::new("a narrow colour over which the wide form fails", lists(Some(&wires), &[])).in_narrow_form();
+        assert_none_wrong(wrong_of(&drawings(&[source]), |drawing| {
+            let [narrow, wide] = drawing.readings();
+            let narrow = narrow.unwrap();
+            assert_eq!((narrow.left, narrow.wires[0].colour, narrow.wires[0].index), (0, 7, 513), "{}", drawing.name);
+            assert!(matches!(wide, Err(Fault::InTheLists(fault)) if fault.starts_with(IMPOSSIBLE)), "{}", drawing.name);
+            narrow
+        }).into_iter());
+    }
+
+    #[test]
+    fn control_a_surface_of_any_kind_is_read_as_before() {
+        let sources = [Source::new("narrow colours", narrow_lists()).in_narrow_form(), Source::new("no wires", lists(None, &[]))];
+        assert_none_wrong(wrong_of(&surfaces(&sources), Drawing::right).into_iter());
+    }
+
+    #[test]
+    fn control_a_record_whose_narrow_reading_fails_is_read_with_the_wide_colour_as_before() {
+        let wide = Source::new("wide colours", wide_lists());
+        assert_none_wrong(wrong_of(&drawings(&[wide.clone(), wide.with_more()]), |drawing| {
+            let [narrow, wide] = drawing.readings();
+            let wide = wide.unwrap();
+            assert!(matches!(narrow, Err(Fault::InTheLists(_))) && wide.left == 0 && wide.wires.len() == 12, "{}", drawing.name);
+            wide
+        }).into_iter());
+    }
+
+    #[test]
+    fn control_a_record_without_a_wire_is_read_as_before() {
+        let sources = [
+            Source::new("an empty list", lists(Some(&[]), &[])), Source::new("no list", lists(None, &[])),
+            Source::new("a silhouette without wires", lists(None, &[silhouette(&[])])),
+            Source { part: None, ..Source::new("nothing that shows the shape", Vec::new()) },
+        ];
+        assert_none_wrong(wrong_of(&drawings(&sources), |drawing| {
+            let [narrow, wide] = drawing.readings().map(Result::unwrap);
+            assert_eq!((&narrow, narrow.left), (&wide, 0), "{}", drawing.name);
+            narrow
+        }).into_iter());
+    }
+
+    /// The name under which a save lays a copy of a loft's profiles beside it.
+    const COPY: &str = "CADCODEC_LOFT_CURVES_V1";
+
+    fn names_beside(file: &[u8], loft: Handle) -> (u64, BTreeMap<String, u64>) {
+        let raw = RawDrawing::read(file);
+        let (code, mut reader) = raw.record(loft.value());
+        let dictionary = raw.objects.read_common_entity_data(&mut reader, code).xdictionary_handle.unwrap();
+        (dictionary, raw.dictionary(dictionary))
+    }
+
+    /// Give the copy another name, so that no read finds it.
+    fn hide_copy(file: &mut Vec<u8>, loft: Handle) {
+        let (dictionary, names) = names_beside(file, loft);
+        assert!(names.contains_key(COPY), "the copy beside the loft");
+        let name: Bits = COPY.encode_utf16().flat_map(|unit| whole(&unit.to_le_bytes())).collect();
+        edit_record(file, dictionary, |record| {
+            let all = whole(record);
+            let places: Vec<_> = (0..=all.len() - name.len()).filter(|at| all[*at..][..name.len()] == name[..]).collect();
+            let [place] = places.as_slice() else { panic!("the name stands at {places:?}") };
+            set_bits(record, place + name.len() - 16, 8, u64::from(b'X'));
+            close_record(record);
+        });
+    }
+
+    /// A loft has profiles behind the revision, in its own record. They are
+    /// read from there, since the copy beside it is hidden.
+    #[test]
+    fn control_a_loft_with_a_second_body_is_read_as_before() {
+        for version in VERSIONS {
+            let mut surface = Surface::new(SurfaceKind::Lofted);
+            let SurfaceData::Lofted { cross_section_entities, .. } = &mut surface.surface_data else { panic!("a loft") };
+            cross_section_entities.extend([circle(0.0, 2.0), circle(5.0, 4.0)]);
+            let profiles = surface.surface_data.clone();
+            surface.acis_data = AcisData::from_sat(&build_box([1.0, 2.0, 3.0], 2.0, 3.0, 4.0).to_sat_string());
+            surface.acis_data.wireframe_data_present = true;
+            let second = SabWriter::write(&build_box([400.0, 2.0, 3.0], 1.5, 2.5, 3.5));
+            surface.acis_data.extra_acis_data = Some(Box::new(AcisData::from_sab(second.clone())));
+            let mut doc = CadDocument::with_version(version);
+            let handle = doc.add_entity(EntityType::Surface(Box::new(surface))).unwrap();
+            let mut file = write(&doc);
+            hide_copy(&mut file, handle);
+            for save in ["the source", "its first save"] {
+                assert!(!names_beside(&file, handle).1.contains_key(COPY), "{version:?}, {save}: no copy");
+                let document = read_as_stored(&file, ReadMode::Ordinary).unwrap_or_else(|error| panic!("{version:?}, {save}: {error}"));
+                let Some(EntityType::Surface(loft)) = document.get_entity(handle) else { panic!("{version:?}, {save}: the loft") };
+                assert_eq!(loft.surface_data, profiles, "{version:?}, {save}");
+                assert!(loft.acis_data.extra_acis_data.as_ref().unwrap().sab_data == second, "{version:?}, {save}: the second body");
+                file = write(&document);
+            }
+        }
+    }
+
+    #[test]
+    fn control_a_record_of_another_kind_is_not_held_to_its_end() {
+        for (version, unknown) in VERSIONS.into_iter().flat_map(|version| UNKNOWN.map(|count| (version, count))) {
+            let mut doc = CadDocument::with_version(version);
+            let handle = doc.add_entity(EntityType::Line(Line::from_points(Vector3::ZERO, Vector3::UNIT_X))).unwrap();
+            let mut file = write(&doc);
+            let end = Record::of(&RawDrawing::read(&file), handle).end;
+            replace(&mut file, handle, end..end, &vec![true; unknown]);
+            let source = Record::of(&RawDrawing::read(&file), handle);
+            assert_eq!((source.kind, source.end), (None, end + unknown), "{version:?}");
+            let document = read_as_stored(&file, ReadMode::Ordinary)
+                .unwrap_or_else(|error| panic!("{version:?}, a line with {unknown} bits more: {error}"));
+            let [source, written] = [&file, &write(&document)].map(|file| record_bytes(file, handle.value()));
+            assert!(source == written, "{version:?}, a line with {unknown} bits more: the record is another one");
+        }
+    }
+}
