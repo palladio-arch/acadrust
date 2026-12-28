@@ -267,7 +267,8 @@ fn annotative_columns_2004_has_no_interference_style_slots() {
         None,
         "rewritten AC1018 has no {VARIABLES:?} slots"
     );
-    // The original may use different trailer values and encodings.
+    // What the original has behind the last handle, which is the last field
+    // known, is read here as the header reader reads it.
     let mut original_trailer = ac1018_inline_trailer(&original, "original");
     for _ in 0..4 {
         original_trailer.read_bit_short();
@@ -277,28 +278,16 @@ fn annotative_columns_2004_has_no_interference_style_slots() {
     original_trailer.read_bit();
     assert_only_trailer_padding(&original_trailer, "original");
 
-    // The header writer emits four -1 bit shorts (00 followed by a raw
-    // short), two zero bit longs (10 with no payload), then one false bit.
-    let mut written_trailer = ac1018_inline_trailer(&rewritten, "rewritten");
-    for index in 1..=4 {
-        assert_eq!(
-            (written_trailer.read_2bits(), written_trailer.read_raw_short()),
-            (0b00, -1),
-            "rewritten AC1018 trailer bit short {index} must encode -1 with a 00 prefix"
-        );
-    }
-    for index in 1..=2 {
-        assert_eq!(
-            written_trailer.read_2bits(),
-            0b10,
-            "rewritten AC1018 trailer bit long {index} must encode zero with a 10 prefix"
-        );
-    }
-    assert!(
-        !written_trailer.read_bit(),
-        "rewritten AC1018 trailer must end with a false bit"
+    // The rewritten drawing has the original's bits there.
+    let trailer = |bytes: &[u8], stage: &str| {
+        let mut bits = ac1018_inline_trailer(bytes, stage);
+        (0..bits.remaining_bits()).map(|_| u8::from(bits.read_bit())).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        trailer(&rewritten, "rewritten"),
+        trailer(&original, "original"),
+        "rewritten AC1018 bits behind the last field (left) must be the original's (right)"
     );
-    assert_only_trailer_padding(&written_trailer, "rewritten");
 }
 
 fn fixture_document_and_styles(path: &str) -> (CadDocument, [Handle; 2]) {
@@ -551,12 +540,18 @@ fn ac1032_new_document_names_no_interference_style() {
     new_document_names_no_interference_style(DxfVersion::AC1032);
 }
 
-fn interference_trailer(bytes: &[u8]) -> (StyleReferences, (u64, DwgReferenceType), i64) {
+/// The two styles, the handle after them, and every bit behind that handle.
+fn interference_trailer(bytes: &[u8]) -> (StyleReferences, (u64, DwgReferenceType), Vec<u8>) {
     let mut bits = interference_style_stream(bytes).expect("DWG has interference style slots");
     let styles = read_style_references(&mut bits);
     let drag_style = bits.read_handle_reference(0);
     bits.check_error().expect("read the final header handle");
-    (styles, drag_style, bits.handle_remaining_bits())
+    let section = bits.raw_merged_data();
+    let end = 8 * section.len();
+    let rest = (end - bits.handle_remaining_bits() as usize..end)
+        .map(|at| section[at / 8] >> (7 - at % 8) & 1)
+        .collect();
+    (styles, drag_style, rest)
 }
 
 #[test]
@@ -564,21 +559,21 @@ fn the_handle_after_the_two_stays_null() {
     for path in [ANNOTATIVE_2018, ANNOTATIVE_BLOCK_2013, ANNOTATIVE_BLOCK_2007] {
         let original = fixture_bytes(path);
         let rewritten = write_dwg(&read_dwg(&original));
-        // The fixtures have further bits that the header reader does not read.
-        // The writer ends its handle stream with DRAGVS, then byte padding.
-        let (_, (original_drag_style, _), _) = interference_trailer(&original);
+        // The fixtures have further bits behind DRAGVS. Nobody knows what they
+        // mean, and the rewritten drawing has the same.
+        let (_, (original_drag_style, _), original_rest) = interference_trailer(&original);
         assert_eq!(original_drag_style, 0, "original {path}: DRAGVS must be null");
-        let (styles, drag_style, remaining) = interference_trailer(&rewritten);
+        let (styles, drag_style, rest) = interference_trailer(&rewritten);
         assert_eq!(
             drag_style,
             (0, DwgReferenceType::HardPointer),
             "rewritten {path}: DRAGVS must be a null hard pointer"
         );
-        assert!(
-            (0..8).contains(&remaining),
-            "rewritten {path}: {remaining} bits remain after DRAGVS, expected only byte padding"
-        );
         assert_written_style_targets(styles, &written_object_map(&rewritten));
+        assert_eq!(
+            rest, original_rest,
+            "rewritten {path}: the bits behind DRAGVS (left) must be the original's (right)"
+        );
     }
 }
 
