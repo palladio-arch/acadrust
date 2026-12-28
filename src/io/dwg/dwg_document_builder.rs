@@ -648,6 +648,8 @@ struct Pass2Output {
     eed_by_handle: HashMap<Handle, Vec<(u64, Vec<u8>)>>,
     xdic_by_handle: HashMap<Handle, Handle>,
     reactors_by_handle: HashMap<Handle, Vec<Handle>>,
+    /// Each image's reactor, with its image and its class version.
+    image_reactors: HashMap<Handle, (Handle, i32)>,
     dwg_data_store_handles: HashSet<Handle>,
     context_scales: HashMap<Handle, Handle>,
     block_visibility_params: HashMap<Handle, crate::objects::BlockVisibilityParameter>,
@@ -683,6 +685,7 @@ impl Pass2Output {
             eed_by_handle: HashMap::new(),
             xdic_by_handle: HashMap::new(),
             reactors_by_handle: HashMap::new(),
+            image_reactors: HashMap::new(),
             dwg_data_store_handles: HashSet::new(),
             context_scales: HashMap::new(),
             block_visibility_params: HashMap::new(),
@@ -710,6 +713,7 @@ impl Pass2Output {
         self.eed_by_handle.remove(&handle);
         self.xdic_by_handle.remove(&handle);
         self.reactors_by_handle.remove(&handle);
+        self.image_reactors.remove(&handle);
         self.dwg_data_store_handles.remove(&handle);
         self.context_scales.remove(&handle);
         self.block_visibility_params.remove(&handle);
@@ -3119,6 +3123,7 @@ impl DwgDocumentBuilder {
                 document
                     .reactors_by_handle
                     .extend(chunk.output.reactors_by_handle.drain());
+                document.keep_image_reactors(chunk.output.image_reactors.drain());
                 document
                     .dwg_data_store_handles
                     .extend(chunk.output.dwg_data_store_handles.drain());
@@ -7375,7 +7380,10 @@ impl DwgDocumentBuilder {
                     );
                 }
                 OBJ_IMAGEDEFREACTOR => {
-                    let _data = objects::read_image_definition_reactor(&mut reader);
+                    let data = objects::read_image_definition_reactor(&mut reader);
+                    document
+                        .image_reactors
+                        .insert(Handle::from(handle), (owner_handle, data.class_version));
                     document.objects.insert(
                         Handle::from(handle),
                         crate::objects::ObjectType::ImageDefinitionReactor(

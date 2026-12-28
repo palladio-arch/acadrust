@@ -2055,8 +2055,9 @@ struct EntityAsRead {
 }
 
 /// What a DWG read left of the records that the DWG writer writes from their
-/// stored bytes, so that it can tell whether a caller changed one since.
-/// Written by the reader alone.
+/// stored bytes, so that it can tell whether a caller changed one since, and
+/// what a record states that its public type has no field for. Written by the
+/// reader alone.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct AsRead {
     /// Extended data of objects. An object that had none is not listed.
@@ -2066,6 +2067,9 @@ pub(crate) struct AsRead {
     /// What a reading's visitor changed on such an entity, by the stored
     /// bytes of the entity it gave back.
     visited: HashMap<Vec<u8>, VisitedEntity>,
+    /// By the handle of an image's reactor, the image that owned it and the
+    /// class version its record stated.
+    image_reactors: SeededMap<Handle, (Handle, i32)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -5548,6 +5552,9 @@ impl CadDocument {
         for owned in objects_owned_by(self, is_root) {
             self.objects.remove(&owned);
             self.reactors_by_handle.remove(&owned);
+            if self.as_read.image_reactors.contains_key(&owned) {
+                Arc::make_mut(&mut self.as_read).image_reactors.remove(&owned);
+            }
         }
         let mut listed = Vec::with_capacity(doomed.len());
         let mut removed = HashMap::new();
@@ -6398,6 +6405,24 @@ impl CadDocument {
         read.blocks != *blocks || !same_xdata(&read.values, values)
     }
 
+    /// Keep the image and the class version of each image's reactor read.
+    pub(crate) fn keep_image_reactors(&mut self, read: impl Iterator<Item = (Handle, (Handle, i32))>) {
+        Arc::make_mut(&mut self.as_read).image_reactors.extend(read);
+    }
+
+    /// The class version `reactor` was read with, or 0. A caller can put a
+    /// reactor of another image under the handle of one that was read, so it
+    /// counts only while both links name the image the record was read with.
+    pub(crate) fn image_reactor_class_version(
+        &self,
+        reactor: &crate::objects::ImageDefinitionReactor,
+    ) -> i32 {
+        match self.as_read.image_reactors.get(&reactor.handle) {
+            Some(&(image, version)) if reactor.owner == image && reactor.image_handle == image => version,
+            _ => 0,
+        }
+    }
+
     /// Whether the document was read with extended data under this handle, on
     /// an object that is written from its stored bytes.
     pub(crate) fn was_read_with_xdata(&self, handle: Handle) -> bool {
@@ -6480,7 +6505,7 @@ impl CadDocument {
         &self,
         is_decomposed: impl Fn(Handle) -> bool,
     ) -> Vec<(Handle, String)> {
-        let AsRead { object_xdata: _, entities, visited } = &*self.as_read;
+        let AsRead { object_xdata: _, entities, visited, image_reactors: _ } = &*self.as_read;
         if entities.is_empty() && visited.is_empty() {
             return Vec::new();
         }
@@ -6574,6 +6599,16 @@ impl CadDocument {
                 let read = &mut Arc::make_mut(&mut self.as_read).object_xdata;
                 if let Some(data) = read.remove(&old) {
                     read.insert(new, data);
+                }
+            }
+            if self.as_read.image_reactors.contains_key(&old) {
+                let read = &mut Arc::make_mut(&mut self.as_read).image_reactors;
+                let moved = self.objects.get(&new);
+                if let Some(reactor) = read.remove(&old) {
+                    // A caller can have put another object in the reactor's place.
+                    if moved.is_none_or(|object| matches!(object, ObjectType::ImageDefinitionReactor(_))) {
+                        read.insert(new, reactor);
+                    }
                 }
             }
             if let Some(blocks) = self.eed_by_handle.remove(&old) {
