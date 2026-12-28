@@ -10822,3 +10822,835 @@ mod names_nothing {
         assert!(plot_styles(&rewrite_ordinary(ANONYMOUS_NAMES)).values().all(|style| *style != EMPTY_SLOT));
     }
 }
+
+mod native_loft {
+    use super::*;
+    use acadrust::entities::acis::{primitives::build_box, SabWriter};
+    use acadrust::entities::solid3d::AcisData;
+    use acadrust::entities::{Ellipse, EmbeddedEntity, Line, Surface, SurfaceData, SurfaceKind};
+    use acadrust::io::dwg::dwg_stream_readers::{
+        bit_reader::DwgBitReader,
+        object_reader::{common::{OBJ_CIRCLE, OBJ_ELLIPSE, OBJ_LINE}, entities::read_surface},
+    };
+    use acadrust::io::dwg::dwg_stream_writers::{
+        handle_writer::write_handles, object_writer::DwgObjectWriter, DwgBitWriter,
+    };
+    use acadrust::objects::XRecordValue;
+
+    const CURVES: &str = "CADCODEC_LOFT_CURVES_V1";
+    const REFERENCES: &str = "CADCODEC_LOFT_REFERENCES_V1";
+    const CLASS: &str = "LOFTEDSURFACE/AcDbLoftedSurface";
+    const ACDS: &str = "AcDb:AcDsPrototype_1b";
+    const VERSIONS: [DxfVersion; 4] = [
+        DxfVersion::AC1021, DxfVersion::AC1024, DxfVersion::AC1027, DxfVersion::AC1032,
+    ];
+
+    #[derive(Debug, Clone, Copy)]
+    enum Profiles {
+        Circles,
+        Guide,
+        Path,
+    }
+
+    impl Profiles {
+        fn apply(self, surface: &mut Surface) {
+            let SurfaceData::Lofted {
+                loft_transform, cross_section_entities, guide_entities, path_entity,
+                plane_normal_lofting_type, start_draft_angle, end_draft_angle,
+                start_draft_magnitude, end_draft_magnitude, arc_length_parameterization,
+                no_twist, align_direction, simple_surfaces, closed_surfaces, solid,
+                ruled_surface, virtual_guide, ..
+            } = &mut surface.surface_data else { panic!("expected a loft") };
+            *loft_transform = [
+                1.0, 0.0, 0.0, 2.5, 0.0, 1.0, 0.0, -3.75,
+                0.0, 0.0, 1.0, 4.125, 0.0, 0.0, 0.0, 1.0,
+            ];
+            *plane_normal_lofting_type = 2;
+            *start_draft_angle = 0.125;
+            *end_draft_angle = 0.375;
+            *start_draft_magnitude = 1.5;
+            *end_draft_magnitude = 2.75;
+            *arc_length_parameterization = true;
+            *no_twist = matches!(self, Self::Guide);
+            *align_direction = true;
+            *simple_surfaces = false;
+            *closed_surfaces = false;
+            *solid = false;
+            *ruled_surface = matches!(self, Self::Circles);
+            *virtual_guide = matches!(self, Self::Path);
+            if matches!(self, Self::Guide) {
+                cross_section_entities.extend([
+                    EmbeddedEntity::Ellipse(Ellipse::from_center_axes(
+                        Vector3::new(1.0, 2.0, 0.0), Vector3::new(4.0, 0.0, 0.0), 0.75,
+                    )),
+                    EmbeddedEntity::Ellipse(Ellipse::from_center_axes(
+                        Vector3::new(1.5, 2.0, 5.0), Vector3::new(2.0, 0.0, 0.0), 0.5,
+                    )),
+                ]);
+                guide_entities.push(EmbeddedEntity::Line(Line::from_points(
+                    Vector3::new(5.0, 2.0, 0.0), Vector3::new(3.5, 2.0, 5.0),
+                )));
+            } else {
+                cross_section_entities.extend([
+                    EmbeddedEntity::Circle(Circle::from_center_radius(Vector3::new(3.0, 0.0, 0.0), 2.0)),
+                    EmbeddedEntity::Circle(Circle::from_center_radius(Vector3::new(3.0, 0.0, 5.0), 4.0)),
+                ]);
+            }
+            if matches!(self, Self::Path) {
+                *path_entity = Some(EmbeddedEntity::Line(Line::from_points(
+                    Vector3::new(3.0, 0.0, 0.0), Vector3::new(3.0, 0.0, 5.0),
+                )));
+            }
+        }
+    }
+
+    fn surface(profiles: Profiles) -> Surface {
+        let mut surface = Surface::new(SurfaceKind::Lofted);
+        profiles.apply(&mut surface);
+        surface.u_isolines = 7;
+        surface.v_isolines = 13;
+        surface
+    }
+
+    fn body() -> Vec<u8> {
+        SabWriter::write(&build_box([10.0, 20.0, -5.0], 2.0, 3.0, 4.0))
+    }
+
+    fn secondary_body() -> Vec<u8> {
+        SabWriter::write(&build_box([-7.0, 11.0, 2.0], 8.0, 1.0, 6.0))
+    }
+
+    // A native CIRCLE body uses full coordinates and normal. The extra byte
+    // is part of the framed profile length but not of the decoded circle.
+    fn pad_first_circle(surface: &mut Surface) {
+        let SurfaceData::Lofted { cross_section_entities, .. } = &mut surface.surface_data else {
+            panic!("expected a loft");
+        };
+        let EmbeddedEntity::Circle(circle) = &cross_section_entities[0] else {
+            panic!("expected a circle");
+        };
+        assert_eq!(circle.normal, Vector3::UNIT_Z);
+        let version = DxfVersion::AC1021;
+        let mut bits = DwgBitWriter::new(DwgVersion::from_dxf_version(version).unwrap(), version);
+        bits.write_3bit_double(circle.center);
+        bits.write_bit_double(circle.radius);
+        bits.write_3bit_double(circle.normal);
+        bits.write_byte(0);
+        cross_section_entities[0] = EmbeddedEntity::Unknown {
+            type_code: i32::from(OBJ_CIRCLE),
+            bit_count: bits.position_in_bits() as usize,
+            bytes: bits.into_bytes(),
+        };
+    }
+
+    fn merged_record(source: &DwgObjectReader, offset: usize) -> Vec<u8> {
+        source.read_record_at(offset).unwrap().1.raw_merged_data()
+    }
+
+    struct Fixture {
+        native: Vec<u8>,
+        compatible: Vec<u8>,
+        handle: Handle,
+        destination_layer: Handle,
+        expected: SurfaceData,
+        padded: bool,
+    }
+
+    fn fixture(version: DxfVersion, profiles: Profiles) -> Fixture {
+        let mut doc = CadDocument::with_version(version);
+        let [source_layer, destination_layer] = ["Original layer", "Edited layer"].map(|name| {
+            let mut layer = Layer::new(name);
+            layer.handle = doc.allocate_handle();
+            let handle = layer.handle;
+            doc.layers.add(layer).unwrap();
+            handle
+        });
+        let reactor = doc.add_entity(EntityType::Circle(Circle::new())).unwrap();
+        let owner = doc.header.model_space_block_handle;
+        let app_id = doc.app_ids.get("ACAD").unwrap().handle;
+
+        let mut entity = surface(profiles);
+        entity.acis_data = AcisData::from_sab(body());
+        let extra = (version == DxfVersion::AC1032 && matches!(profiles, Profiles::Guide))
+            .then(secondary_body);
+        if let Some(bytes) = &extra {
+            entity.acis_data.wireframe_data_present = true;
+            entity.acis_data.extra_acis_data = Some(Box::new(AcisData::from_sab(bytes.clone())));
+        }
+        entity.common.owner_handle = owner;
+        entity.common.entity_mode = Some(0);
+        entity.common.layer = "Original layer".into();
+        entity.common.color = Color::Index(5);
+        entity.common.reactors.push(reactor);
+        let mut xdata = ExtendedDataRecord::new("ACAD");
+        xdata.values.push(XDataValue::String("loft witness".into()));
+        entity.common.extended_data.upsert_record(xdata);
+        let expected = entity.surface_data.clone();
+        let handle = doc.add_entity(EntityType::Surface(Box::new(entity))).unwrap();
+
+        // The high-level save supplies the container, including the class
+        // numbers and (when separate) the modeler body. Encode the objects
+        // again without its compatibility preparation.
+        let compatible = write(&doc);
+        let mut bare = read_ordinary(&compatible);
+        let dict = bare.extension_dictionary_handle(handle).unwrap();
+        let Some(ObjectType::Dictionary(entries)) = bare.objects.remove(&dict) else {
+            panic!("expected the writer's curve dictionary")
+        };
+        bare.objects.remove(&entries.get(CURVES).unwrap()).unwrap();
+        bare.get_entity_mut(handle).unwrap().common_mut().xdictionary_handle = None;
+        let padded = version == DxfVersion::AC1021 && matches!(profiles, Profiles::Circles);
+        let canonical = padded.then(|| {
+            let (objects, places, ..) = DwgObjectWriter::new(&bare).unwrap().write();
+            let offset = places.iter().find(|(h, _)| *h == handle.value()).unwrap().1;
+            merged_record(&DwgObjectReader::new(objects, version, Default::default()).unwrap(), offset as usize)
+        });
+        if padded {
+            let Some(EntityType::Surface(loft)) = bare.get_entity_mut(handle) else {
+                panic!("bare drawing lacks the loft");
+            };
+            pad_first_circle(loft);
+        }
+        let (objects, places, _, sab) = DwgObjectWriter::new(&bare).unwrap().write();
+        if version >= DxfVersion::AC1027 {
+            assert_eq!(sab, [(handle, body())], "bare encoding queues the same owned body");
+        }
+        let native = repack_objects(&compatible, version, &objects, &places);
+
+        let raw = RawDrawing::read(&native);
+        assert_eq!(raw.pairs.len(), places.len());
+        assert_eq!(raw.classes, RawDrawing::read(&compatible).classes, "same class numbers");
+        let original = inspect(&native, &raw, handle);
+        assert_eq!(original.data, expected, "{version:?} {profiles:?}: native profiles and options");
+        assert_eq!(original.isolines, (7, 13));
+        assert_eq!(original.body, body(), "{version:?}: native modeler body");
+        assert_eq!(
+            original.extra_body.as_ref().map(|body| &body.sab_data),
+            extra.as_ref(),
+            "{version:?}: second body stored inline"
+        );
+        if let Some(canonical) = canonical {
+            let stored = raw.record(handle.value()).1.raw_merged_data();
+            assert_eq!(stored.len(), canonical.len() + 1, "the source contains a padded circle");
+            // The unchanged source can already use the bare writer's copy
+            // path, unlike the high-level ordinary save which adds metadata.
+            let doc = read_ordinary(&native);
+            let (objects, places, ..) = DwgObjectWriter::new(&doc).unwrap().write();
+            let offset = places.iter().find(|(h, _)| *h == handle.value()).unwrap().1;
+            assert_eq!(
+                merged_record(&DwgObjectReader::new(objects, version, Default::default()).unwrap(), offset as usize),
+                stored,
+                "the existing copy path preserves the padded record"
+            );
+        }
+        assert_eq!(original.owner, owner.value());
+        assert_eq!(original.reactors, [reactor.value()]);
+        assert_eq!(original.layer, source_layer.value());
+        assert_eq!(original.color, Color::Index(5));
+        let witness: Vec<_> = "loft witness".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(
+            original.eed.iter().any(|(app, bytes)| {
+                *app == app_id.value() && bytes.windows(witness.len()).any(|window| window == witness)
+            }),
+            "{version:?}: source loft {handle} lacks the ACAD extended-data witness"
+        );
+        assert_eq!(original.dictionary, None, "{version:?}: no dictionary pointer at all");
+        verify_no_loft_metadata(&raw);
+        Fixture { native, compatible, handle, destination_layer, expected, padded }
+    }
+
+    fn repack_objects(base: &[u8], version: DxfVersion, objects: &[u8], places: &[(u64, u32)]) -> Vec<u8> {
+        let pairs: Vec<_> = places.iter().map(|&(h, off)| (h, i64::from(off))).collect();
+        let index = write_handles(&pairs, 0);
+        let with_objects = repack(base, version, &[], Some((OBJECTS, objects)));
+        repack(&with_objects, version, &[], Some((HANDLES, &index)))
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct StoredLoft {
+        data: SurfaceData,
+        isolines: (i16, i16),
+        body: Vec<u8>,
+        extra_body: Option<AcisData>,
+        owner: u64,
+        reactors: Vec<u64>,
+        dictionary: Option<u64>,
+        layer: u64,
+        color: Color,
+        eed: Vec<(u64, Vec<u8>)>,
+    }
+
+    fn inspect(file: &[u8], raw: &RawDrawing, handle: Handle) -> StoredLoft {
+        let (kind, mut record) = raw.record(handle.value());
+        let (dxf, cpp) = &raw.classes[&kind];
+        assert_eq!(format!("{dxf}/{cpp}"), CLASS, "{handle}: the native loft class");
+        let common = raw.objects.read_common_entity_data(&mut record, kind);
+        assert_eq!(common.common.handle, handle.value(), "record's own identity");
+        let stored = read_surface(
+            &mut record, raw.dwg_version(), raw.version, common.has_ds_data, SurfaceKind::Lofted,
+        );
+        record.check_error().expect("complete loft record");
+        let body = if common.has_ds_data {
+            acds_body(file, handle)
+        } else {
+            stored.acis.sab_data
+        };
+        StoredLoft {
+            data: stored.surface_data,
+            isolines: (stored.u_isolines, stored.v_isolines),
+            body,
+            extra_body: stored.acis.extra_acis_data,
+            owner: common.owner_handle,
+            reactors: common.reactors,
+            dictionary: common.xdictionary_handle,
+            layer: common.layer_handle,
+            color: common.color,
+            eed: common.common.eed_raw,
+        }
+    }
+
+    // The small authored body fits inline in one AcDs data-segment entry.
+    // Read it by the entry's owner, not by scanning for the SAB signature.
+    fn acds_body(file: &[u8], handle: Handle) -> Vec<u8> {
+        let bytes = section_bytes(file, ACDS).unwrap();
+        assert_eq!(&bytes[..4], b"jard");
+        let index = number_at(&bytes, 24, 4) as usize;
+        assert_eq!(&bytes[index + 2..index + 8], b"segidx");
+        let segment = |id: usize, name: &[u8]| {
+            assert!(id < number_at(&bytes, 32, 4) as usize);
+            let p = index + 48 + 12 * id;
+            let at = number_at(&bytes, p, 8) as usize;
+            let size = number_at(&bytes, p + 8, 4) as usize;
+            let segment = &bytes[at..at + size];
+            assert_eq!(&segment[2..8], name);
+            segment
+        };
+        let data_index = segment(number_at(&bytes, 40, 4) as usize, b"datidx");
+        let count = number_at(data_index, 48, 4) as usize;
+        for p in (0..count).map(|i| 56 + 12 * i) {
+            let id = number_at(data_index, p, 4) as usize;
+            if id == 0 { continue; }
+            let data = segment(id, b"_data_");
+            let at = 48 + number_at(data_index, p + 4, 4) as usize;
+            assert_eq!(number_at(data, at, 4), 20);
+            if number_at(data, at + 8, 8) != handle.value() { continue; }
+            let body = 16 * number_at(data, 36, 4) as usize + number_at(data, at + 16, 4) as usize;
+            let size = number_at(data, body, 4) as usize;
+            return data[body + 4..body + 4 + size].to_vec();
+        }
+        panic!("AcDs body for loft {handle} is missing")
+    }
+
+    fn verify_no_loft_metadata(raw: &RawDrawing) {
+        for (handle, kind) in raw.inventory() {
+            if kind == "DICTIONARY" {
+                let entries = raw.dictionary(handle);
+                for key in [CURVES, REFERENCES] {
+                    assert!(!entries.contains_key(key), "dictionary {handle:X} holds {key}");
+                }
+            }
+        }
+    }
+
+    fn curve_record(raw: &RawDrawing, loft: Handle) -> (u64, u64) {
+        let (code, mut reader) = raw.record(loft.value());
+        let dict = raw.objects.read_common_entity_data(&mut reader, code).xdictionary_handle
+            .unwrap_or_else(|| panic!("loft {loft} must have its compatibility dictionary"));
+        let record = raw.dictionary(dict)[CURVES];
+        assert_eq!(raw.inventory()[&record], "XRECORD");
+        assert!(!raw.xrecord(record).is_empty(), "{CURVES} {record:X} has no data");
+        (dict, record)
+    }
+
+    fn read_native(fixture: &Fixture) -> Result<CadDocument, String> {
+        read_as_stored(&fixture.native, ReadMode::Ordinary).map_err(|error| {
+            let error = error.to_string();
+            assert_added_records(&error, fixture.handle, CLASS);
+            error
+        })
+    }
+
+    fn assert_added_records(error: &str, owner: Handle, class: &str) {
+        for kind in ["DICTIONARY", "XRECORD"] {
+            let reason = format!("a save would add the {kind} record ");
+            let holder = format!("for the {class} record {:#X}", owner.value());
+            assert!(error.split(';').any(|item| item.contains(&reason) && item.contains(&holder)),
+                "expected added {kind} for {holder}: {error}");
+        }
+    }
+
+    fn assert_native_saves(fixture: &Fixture, document: &CadDocument, expected: &StoredLoft) {
+        let source = RawDrawing::read(&fixture.native);
+        let inventory = source.inventory();
+        let padded = fixture.padded.then(|| record_bytes(&fixture.native, fixture.handle.value()));
+        for (method, file) in write_each_way(document) {
+            let back = RawDrawing::read(&file);
+            assert_eq!(back.version, source.version, "{method}");
+            let back_index = back.inventory();
+            assert!(inventory == back_index, "{method}: {}", difference(&inventory, &back_index));
+            assert_eq!(&inspect(&file, &back, fixture.handle), expected, "{method}: stored loft");
+            if let Some(original) = &padded {
+                assert_eq!(&record_bytes(&file, fixture.handle.value()), original, "{method}: copy the padded surface record");
+            }
+            verify_no_loft_metadata(&back);
+        }
+    }
+
+    fn check_native_roundtrip(profiles: Profiles) {
+        let mut refusals = Vec::new();
+        for version in VERSIONS {
+            let fixture = fixture(version, profiles);
+            match read_native(&fixture) {
+                Ok(document) => {
+                    let original = inspect(&fixture.native, &RawDrawing::read(&fixture.native), fixture.handle);
+                    assert_native_saves(&fixture, &document, &original);
+                }
+                Err(error) => refusals.push(format!("{version:?} {profiles:?}: {error}")),
+            }
+        }
+        assert!(refusals.is_empty(), "native loft should read as stored:\n{}", refusals.join("\n"));
+    }
+
+    #[test]
+    fn two_native_circles_keep_their_loft_in_every_save_path() {
+        check_native_roundtrip(Profiles::Circles);
+    }
+
+    #[test]
+    fn native_ellipses_and_a_guide_keep_their_loft_in_every_save_path() {
+        check_native_roundtrip(Profiles::Guide);
+    }
+
+    #[test]
+    fn a_native_path_keeps_its_loft_in_every_save_path() {
+        check_native_roundtrip(Profiles::Path);
+    }
+
+    fn inspect_document(fixture: &Fixture, doc: &CadDocument) {
+        let Some(EntityType::Surface(surface)) = doc.get_entity(fixture.handle) else {
+            panic!("the caller did not get the decoded surface {}", fixture.handle);
+        };
+        assert_eq!(surface.kind, SurfaceKind::Lofted);
+        assert_eq!(surface.surface_data, fixture.expected, "the caller gets every typed native profile and option");
+    }
+
+    #[test]
+    fn stored_read_exposes_typed_native_loft_profiles_to_the_caller() {
+        let fixture = fixture(DxfVersion::AC1027, Profiles::Guide);
+        match read_native(&fixture) {
+            Ok(doc) => inspect_document(&fixture, &doc),
+            Err(error) => panic!("stored read should expose typed profiles: {error}"),
+        }
+    }
+
+    #[test]
+    fn editing_a_native_lofts_colour_and_layer_keeps_everything_else() {
+        let fixture = fixture(DxfVersion::AC1021, Profiles::Path);
+        let mut doc = match read_native(&fixture) {
+            Ok(doc) => doc,
+            Err(error) => panic!("stored read should let its caller edit the loft: {error}"),
+        };
+        let common = doc.get_entity_mut(fixture.handle).unwrap().common_mut();
+        common.color = Color::Index(3);
+        common.layer = "Edited layer".into();
+
+        let mut expected = inspect(&fixture.native, &RawDrawing::read(&fixture.native), fixture.handle);
+        expected.color = Color::Index(3);
+        expected.layer = fixture.destination_layer.value();
+        assert_native_saves(&fixture, &doc, &expected);
+    }
+
+    #[test]
+    fn a_new_loft_gets_its_record_beside_the_native_loft_in_the_same_save() {
+        let fixture = fixture(DxfVersion::AC1032, Profiles::Circles);
+        let mut doc = match read_native(&fixture) {
+            Ok(doc) => doc,
+            Err(error) => panic!("stored read should let its caller add a loft: {error}"),
+        };
+        let added = doc.add_entity(EntityType::Surface(Box::new(surface(Profiles::Guide)))).unwrap();
+        let original = RawDrawing::read(&fixture.native);
+        let mut expected = original.inventory();
+        let stored_loft = inspect(&fixture.native, &original, fixture.handle);
+        let file = write(&doc);
+        let raw = RawDrawing::read(&file);
+        let (dict, record) = curve_record(&raw, added);
+        expected.extend([(added.value(), CLASS.into()), (dict, "DICTIONARY".into()), (record, "XRECORD".into())]);
+        let written = raw.inventory();
+        assert!(expected == written, "{}", difference(&expected, &written));
+        assert_eq!(inspect(&file, &raw, fixture.handle), stored_loft);
+        assert!(!raw.dictionary(dict).contains_key(REFERENCES));
+    }
+
+    #[test]
+    fn cloning_a_stored_loft_drawing_keeps_its_native_save_policy() {
+        let fixture = fixture(DxfVersion::AC1032, Profiles::Guide);
+        let doc = match read_native(&fixture) {
+            Ok(doc) => doc,
+            Err(error) => panic!("stored read should give a drawing that can be cloned and saved: {error}"),
+        };
+        let original = inspect(&fixture.native, &RawDrawing::read(&fixture.native), fixture.handle);
+        assert_native_saves(&fixture, &doc.clone(), &original);
+    }
+
+    #[test]
+    fn control_ordinary_native_loft_saves_make_the_compatibility_record() {
+        for version in VERSIONS {
+            let fixture = fixture(version, Profiles::Circles);
+            for (method, file) in write_each_way(&read_ordinary(&fixture.native)) {
+                let output = RawDrawing::read(&file);
+                let (dictionary, record) = curve_record(&output, fixture.handle);
+                let mut expected = RawDrawing::read(&fixture.native).inventory();
+                assert!(expected.insert(dictionary, "DICTIONARY".into()).is_none(), "{method}");
+                assert!(expected.insert(record, "XRECORD".into()).is_none(), "{method}");
+                assert_eq!(output.inventory(), expected, "{version:?}: {method}");
+            }
+        }
+    }
+
+    #[test]
+    fn control_existing_loft_compatibility_record_keeps_its_handle_and_data() {
+        for version in VERSIONS {
+            let fixture = fixture(version, Profiles::Guide);
+            let source = RawDrawing::read(&fixture.compatible);
+            let (dict, record) = curve_record(&source, fixture.handle);
+            let doc = read_as_stored(&fixture.compatible, ReadMode::Ordinary).expect("read stored source with existing curve record");
+            for (method, file) in write_each_way(&doc) {
+                let output = RawDrawing::read(&file);
+                assert_eq!(curve_record(&output, fixture.handle), (dict, record), "{method}");
+                assert_eq!(output.xrecord(record), source.xrecord(record), "{method}: curve data");
+            }
+        }
+    }
+
+    #[test]
+    fn control_a_loft_added_to_a_stored_drawing_gets_its_curve_record() {
+        let source = write(&CadDocument::with_version(DxfVersion::AC1021));
+        let mut doc = read_as_stored(&source, ReadMode::Ordinary).expect("read stored base");
+        let expected = surface(Profiles::Path).surface_data;
+        let SurfaceData::Lofted { cross_section_entities, path_entity, .. } = &expected else {
+            panic!("expected a loft");
+        };
+        let sections = cross_section_entities.iter().map(|curve| {
+            let EmbeddedEntity::Circle(circle) = curve else { panic!("expected a section circle") };
+            doc.add_entity(EntityType::Circle(circle.clone())).unwrap()
+        }).collect::<Vec<_>>();
+        let Some(EmbeddedEntity::Line(line)) = path_entity else { panic!("expected a path line") };
+        let path = doc.add_entity(EntityType::Line(line.clone())).unwrap();
+
+        let mut loft = Surface::new(SurfaceKind::Lofted);
+        let SurfaceData::Lofted { cross_sections, path_curve, .. } = &mut loft.surface_data else {
+            panic!("expected a loft");
+        };
+        cross_sections.clone_from(&sections);
+        *path_curve = Some(path);
+        let handle = doc.add_entity(EntityType::Surface(Box::new(loft))).unwrap();
+        let references = [
+            XRecordEntry::int32(90, 1),
+            XRecordEntry::int32(91, 2), // sections
+            XRecordEntry::int32(92, 0), // guides
+            XRecordEntry::int32(93, 1), // path
+            XRecordEntry::handle(330, sections[0]),
+            XRecordEntry::handle(330, sections[1]),
+            XRecordEntry::handle(330, path),
+        ];
+        for (method, file) in write_each_way(&doc) {
+            let raw = RawDrawing::read(&file);
+            let (dict, curves) = curve_record(&raw, handle);
+            let dictionary = raw.dictionary(dict);
+            let record = dictionary.get(REFERENCES)
+                .unwrap_or_else(|| panic!("{method}: loft {handle} lacks {REFERENCES}"));
+            assert_eq!(raw.xrecord(*record), references, "{method}: references by role");
+            assert_curve_payload(&raw.xrecord(curves), &expected);
+        }
+    }
+
+    fn assert_curve_payload(entries: &[XRecordEntry], expected: &SurfaceData) {
+        let SurfaceData::Lofted { cross_section_entities, guide_entities, path_entity, .. } = expected else {
+            panic!("expected a loft");
+        };
+        let mut remaining = entries;
+        assert_eq!(remaining.split_off_first(), Some(&XRecordEntry::int32(90, 1)), "{CURVES} version");
+        let profiles = cross_section_entities.iter().map(|profile| (0, profile))
+            .chain(guide_entities.iter().map(|profile| (1, profile)))
+            .chain(path_entity.iter().map(|profile| (2, profile)));
+        for (role, profile) in profiles {
+            assert_eq!(remaining.split_off_first(), Some(&XRecordEntry::int16(70, role)), "{CURVES} role");
+            let code = match profile {
+                EmbeddedEntity::Circle(_) => OBJ_CIRCLE,
+                EmbeddedEntity::Ellipse(_) => OBJ_ELLIPSE,
+                EmbeddedEntity::Line(_) => OBJ_LINE,
+                other => panic!("no curve witness for {other:?}"),
+            };
+            assert_eq!(remaining.split_off_first(), Some(&XRecordEntry::int32(91, i32::from(code))), "{CURVES} type");
+            let size = remaining.split_off_first().unwrap();
+            assert_eq!(size.code, 92, "{CURVES} curve length");
+            let bits = size.value.as_i32().unwrap() as usize;
+            let mut bytes = Vec::new();
+            while let Some((entry, rest)) = remaining.split_first().filter(|(entry, _)| entry.code == 310) {
+                let XRecordValue::Chunk(chunk) = &entry.value else { panic!("expected curve bytes") };
+                bytes.extend_from_slice(chunk);
+                remaining = rest;
+            }
+            assert_eq!(bytes.len(), bits.div_ceil(8), "{CURVES} framed curve bytes");
+            let dxf = DxfVersion::AC1032;
+            let version = DwgVersion::from_dxf_version(dxf).unwrap();
+            let reader = DwgBitReader::new(bytes, version, dxf);
+            let mut reader = DwgMergedReader::from_readers(reader, None, None, dxf);
+            reader.set_main_data_end(bits as i64);
+            match profile {
+                EmbeddedEntity::Circle(circle) => {
+                    assert_eq!(reader.read_3bit_double(), circle.center);
+                    assert_eq!(reader.read_bit_double(), circle.radius);
+                    assert_eq!(reader.read_3bit_double(), circle.normal);
+                }
+                EmbeddedEntity::Ellipse(ellipse) => {
+                    assert_eq!(reader.read_3bit_double(), ellipse.center);
+                    assert_eq!(reader.read_3bit_double(), ellipse.normal);
+                    assert_eq!(reader.read_3bit_double(), ellipse.major_axis);
+                    assert_eq!(reader.read_bit_double(), ellipse.minor_axis_ratio);
+                    assert_eq!(reader.read_bit_double(), ellipse.start_parameter);
+                    assert_eq!(reader.read_bit_double(), ellipse.end_parameter);
+                }
+                EmbeddedEntity::Line(line) => {
+                    assert_eq!(reader.read_3bit_double(), line.start);
+                    assert_eq!(reader.read_3bit_double(), line.end);
+                    assert_eq!(reader.read_3bit_double(), line.normal);
+                }
+                other => panic!("no curve witness for {other:?}"),
+            }
+            reader.check_error().unwrap();
+            assert_eq!(reader.position_in_bits(), bits as i64, "{CURVES} complete curve body");
+        }
+        assert!(remaining.is_empty(), "{CURVES} has extra profiles or groups: {remaining:?}");
+    }
+
+    fn assert_dxf_curves(doc: &CadDocument, loft: Handle, expected: &SurfaceData) {
+        let dxf = acadrust::DxfWriter::new(doc).write_to_vec().expect("write DXF");
+        let drawing = acadrust::DxfReader::from_reader(Cursor::new(dxf)).unwrap().read().unwrap();
+        let record = drawing.xrecord(loft, CURVES).unwrap_or_else(|| panic!("DXF loft {loft} lacks {CURVES}"));
+        assert_curve_payload(&record.entries, expected);
+    }
+
+    fn assert_other_format_curves(mut doc: CadDocument, loft: Handle, expected: &SurfaceData) {
+        assert_eq!(doc.version, DxfVersion::AC1027);
+        doc.version = DxfVersion::AC1032;
+        let file = write(&doc);
+        let raw = RawDrawing::read(&file);
+        assert_eq!(raw.version, DxfVersion::AC1032, "save in another DWG format");
+        let (_, record) = curve_record(&raw, loft);
+        assert_curve_payload(&raw.xrecord(record), expected);
+    }
+
+    // Regression: the stored native-only source must first become readable.
+    #[test]
+    fn a_stored_native_loft_gets_compatibility_curves_when_saved_as_dxf() {
+        let fixture = fixture(DxfVersion::AC1027, Profiles::Circles);
+        match read_native(&fixture) {
+            Ok(doc) => assert_dxf_curves(&doc, fixture.handle, &fixture.expected),
+            Err(error) => panic!("stored read should allow DXF output: {error}"),
+        }
+    }
+
+    // Regression: the stored native-only source must first become readable.
+    #[test]
+    fn a_stored_native_loft_gets_compatibility_curves_in_another_dwg_format() {
+        let fixture = fixture(DxfVersion::AC1027, Profiles::Guide);
+        match read_native(&fixture) {
+            Ok(doc) => assert_other_format_curves(doc, fixture.handle, &fixture.expected),
+            Err(error) => panic!("stored read should allow a save in another DWG format: {error}"),
+        }
+    }
+
+    // Control: a native-only source already reads by the ordinary path.
+    #[test]
+    fn control_an_ordinary_native_loft_gets_compatibility_curves_in_dxf_and_other_dwg_format() {
+        let fixture = fixture(DxfVersion::AC1027, Profiles::Guide);
+        let doc = read_ordinary(&fixture.native);
+        assert_dxf_curves(&doc, fixture.handle, &fixture.expected);
+        assert_other_format_curves(doc, fixture.handle, &fixture.expected);
+    }
+
+    // Control: a stored source that already has the record is already readable.
+    #[test]
+    fn control_a_stored_loft_with_compatibility_curves_keeps_them_in_dxf_and_other_dwg_format() {
+        let fixture = fixture(DxfVersion::AC1027, Profiles::Path);
+        let doc = read_as_stored(&fixture.compatible, ReadMode::Ordinary).expect("read stored loft with curve record");
+        assert_dxf_curves(&doc, fixture.handle, &fixture.expected);
+        assert_other_format_curves(doc, fixture.handle, &fixture.expected);
+    }
+
+    #[test]
+    fn control_lofted_solid_keeps_its_settings() {
+        use acadrust::entities::Solid3D;
+        use acadrust::objects::{
+            DynamicBlockData, SolidHistoryLoft, SolidHistoryLoftParameters, SolidHistoryNodeBase,
+            SolidHistoryOperation,
+        };
+        let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+        let handle = doc.add_entity(EntityType::Solid3D(Solid3D::new())).unwrap();
+        doc.create_solid_history(handle, SolidHistoryOperation::Loft(Box::new(SolidHistoryLoft {
+            base: SolidHistoryNodeBase::new(1),
+            parameters: Some(SolidHistoryLoftParameters {
+                start_magnitude: 1.25, end_magnitude: 3.75, ..Default::default()
+            }),
+            ..Default::default()
+        }))).unwrap();
+        let source = write(&doc);
+        check_index_is_kept(&source);
+        let written = rewrite_stored(&source);
+        for bytes in [&source, &written] {
+            let raw = RawDrawing::read(bytes);
+            verify_no_loft_metadata(&raw);
+            let doc = read_as_stored(bytes, ReadMode::Ordinary).unwrap();
+            let magnitudes = doc.objects.values().find_map(|object| {
+                let ObjectType::DynamicBlock(node) = object else { return None };
+                let DynamicBlockData::SolidHistoryNode(SolidHistoryOperation::Loft(loft)) = &node.data else { return None };
+                loft.parameters.as_ref().map(|p| (p.start_magnitude, p.end_magnitude))
+            });
+            assert_eq!(magnitudes, Some((1.25, 3.75)), "solid history loft settings");
+        }
+    }
+
+    #[test]
+    fn control_extruded_surface_keeps_its_native_profile_and_body() {
+        let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+        let mut entity = Surface::new(SurfaceKind::Extruded);
+        entity.acis_data = AcisData::from_sab(body());
+        let SurfaceData::Extruded { sweep_entity, sweep_vector, .. } = &mut entity.surface_data else {
+            panic!("expected extrusion")
+        };
+        *sweep_entity = Some(EmbeddedEntity::Circle(Circle::from_center_radius(Vector3::ZERO, 6.0)));
+        *sweep_vector = Vector3::new(0.0, 0.0, 7.0);
+        let expected = entity.surface_data.clone();
+        let handle = doc.add_entity(EntityType::Surface(Box::new(entity))).unwrap();
+        let source = write(&doc);
+        let raw = RawDrawing::read(&source);
+        assert_eq!(raw.inventory()[&handle.value()], "EXTRUDEDSURFACE/AcDbExtrudedSurface");
+        check_index_is_kept(&source);
+        let back = rewrite_stored(&source);
+        for bytes in [&source, &back] {
+            let raw = RawDrawing::read(bytes);
+            let (code, mut frame) = raw.record(handle.value());
+            let common = raw.objects.read_common_entity_data(&mut frame, code);
+            let stored = read_surface(&mut frame, raw.dwg_version(), raw.version, common.has_ds_data, SurfaceKind::Extruded);
+            frame.check_error().unwrap();
+            assert_eq!(stored.surface_data, expected);
+            assert_eq!(acds_body(bytes, handle), body());
+            verify_no_loft_metadata(&raw);
+        }
+    }
+
+    #[test]
+    fn native_loft_keeps_the_section_reference_a_caller_adds() {
+        let fixture = fixture(DxfVersion::AC1032, Profiles::Circles);
+        let mut doc = match read_native(&fixture) {
+            Ok(doc) => doc,
+            Err(error) => panic!("stored read should let its caller name a section: {error}"),
+        };
+        let circle = Circle::from_center_radius(Vector3::new(3.0, 0.0, 7.0), 6.0);
+        let section = doc.add_entity(EntityType::Circle(circle)).unwrap();
+        let Some(EntityType::Surface(loft)) = doc.get_entity_mut(fixture.handle) else {
+            panic!("expected the stored loft");
+        };
+        let SurfaceData::Lofted { cross_sections, .. } = &mut loft.surface_data else {
+            panic!("expected decoded loft data");
+        };
+        cross_sections.push(section);
+        let file = write(&doc);
+        let raw = RawDrawing::read(&file);
+        assert_eq!(raw.inventory()[&section.value()], "CIRCLE");
+        let stored = inspect(&file, &raw, fixture.handle);
+        assert_eq!(stored.data, fixture.expected, "native profiles are still in the surface");
+        let dictionary = raw.dictionary(stored.dictionary.expect("the new reference needs a dictionary"));
+        assert!(!dictionary.contains_key(CURVES), "native curves do not need a second copy");
+        let record = dictionary[REFERENCES];
+        assert_eq!(raw.xrecord(record), [
+            XRecordEntry::int32(90, 1),
+            XRecordEntry::int32(91, 1), // sections
+            XRecordEntry::int32(92, 0), // guides
+            XRecordEntry::int32(93, 0), // path
+            XRecordEntry::handle(330, section),
+        ]);
+    }
+
+    #[test]
+    fn native_loft_with_a_foreign_extension_record_keeps_its_dictionary() {
+        const NOTE: &str = "PROFILE_NOTE";
+        let mut refusals = Vec::new();
+        for version in VERSIONS {
+            let fixture = fixture(version, Profiles::Guide);
+            let mut doc = read_ordinary(&fixture.native);
+            let note = doc.ensure_xrecord(fixture.handle, NOTE);
+            let entries = [XRecordEntry::string(1, "Profile inspection note"), XRecordEntry::int32(90, 17)];
+            doc.xrecord_mut(fixture.handle, NOTE).unwrap().entries.extend(entries.clone());
+            let (objects, places, ..) = DwgObjectWriter::new(&doc).unwrap().write();
+            let source = repack_objects(&fixture.native, version, &objects, &places);
+
+            let raw = RawDrawing::read(&source);
+            let original = inspect(&source, &raw, fixture.handle);
+            assert_eq!(original.data, fixture.expected, "{version:?}: native profiles");
+            let dictionary = original.dictionary.expect("the source loft points to its own dictionary");
+            let (kind, mut dict_record) = raw.record(dictionary);
+            let common = raw.objects.read_common_non_entity_data(&mut dict_record, kind);
+            assert_eq!(common.owner_handle, fixture.handle.value());
+            let expected_keys = BTreeMap::from([(NOTE.into(), note.value())]);
+            assert_eq!(raw.dictionary(dictionary), expected_keys);
+            assert_eq!(raw.xrecord(note.value()), entries);
+            let inventory = raw.inventory();
+
+            match read_as_stored(&source, ReadMode::Ordinary) {
+                Ok(doc) => {
+                    for (method, file) in write_each_way(&doc) {
+                        let back = RawDrawing::read(&file);
+                        let written = back.inventory();
+                        assert!(written == inventory, "{version:?} {method}: {}", difference(&inventory, &written));
+                        assert_eq!(inspect(&file, &back, fixture.handle), original, "{version:?} {method}: native loft");
+                        assert_eq!(back.dictionary(dictionary), expected_keys);
+                        assert_eq!(back.xrecord(note.value()), entries);
+                    }
+                }
+                Err(error) => {
+                    // The trial names the first owner already in the source:
+                    // here the dictionary, whose raw owner is the loft.
+                    let error = error.to_string();
+                    let holder = format!("for the DICTIONARY record {dictionary:#X}");
+                    assert!(error.split(';').any(|item| {
+                        item.contains("a save would add the XRECORD record ") && item.contains(&holder)
+                    }), "{version:?}: unexpected refusal for loft {}: {error}", fixture.handle);
+                    refusals.push(format!("{version:?} loft {}: {error}", fixture.handle));
+                }
+            }
+        }
+        assert!(refusals.is_empty(), "a native loft with a foreign record should read as stored:\n{}", refusals.join("\n"));
+    }
+
+    #[test]
+    fn control_an_existing_compatibility_record_follows_an_edited_profile_list() {
+        let fixture = fixture(DxfVersion::AC1032, Profiles::Circles);
+        let source = RawDrawing::read(&fixture.compatible);
+        let (dictionary, record) = curve_record(&source, fixture.handle);
+        assert_curve_payload(&source.xrecord(record), &fixture.expected);
+
+        let mut expected = fixture.expected.clone();
+        let SurfaceData::Lofted { cross_section_entities, .. } = &mut expected else {
+            panic!("expected authored loft profiles");
+        };
+        assert_eq!(cross_section_entities.len(), 2);
+        cross_section_entities.remove(1);
+
+        let mut doc = read_as_stored(&fixture.compatible, ReadMode::Ordinary)
+            .expect("read stored loft with its compatibility record");
+        let Some(EntityType::Surface(loft)) = doc.get_entity_mut(fixture.handle) else {
+            panic!("expected the stored loft");
+        };
+        let SurfaceData::Lofted { cross_section_entities, .. } = &mut loft.surface_data else {
+            panic!("expected decoded loft profiles");
+        };
+        cross_section_entities.remove(1);
+        let file = write(&doc);
+        let raw = RawDrawing::read(&file);
+        assert_eq!(curve_record(&raw, fixture.handle), (dictionary, record));
+        assert_eq!(inspect(&file, &raw, fixture.handle).data, expected);
+        assert_curve_payload(&raw.xrecord(record), &expected);
+    }
+}
