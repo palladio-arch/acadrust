@@ -13,7 +13,7 @@
 //! handle references (e.g., layer_handle → layer name, block_handle →
 //! block name) using the maps built in Pass 1.
 
-use crate::document::{CadDocument, DwgStatedForms};
+use crate::document::{CadDocument, DwgStatedForms, DwgList, DwgReadNotes};
 use crate::entities::*;
 use crate::entities::attribute_entity::multiline_attribute_placement;
 use crate::entities::mtext::ReadFrameForm;
@@ -666,6 +666,7 @@ struct Pass2Output {
     stated_forms: DwgStatedForms,
     /// See `AsRead::solid_points`.
     solid_points: HashMap<Handle, crate::types::Vector3>,
+    read_notes: DwgReadNotes,
     warnings: Vec<(u64, String)>,
 }
 
@@ -702,6 +703,7 @@ impl Pass2Output {
             insert_sequences: Vec::new(),
             stated_forms: DwgStatedForms::default(),
             solid_points: HashMap::new(),
+            read_notes: DwgReadNotes::default(),
             warnings: Vec::new(),
         }
     }
@@ -2786,6 +2788,7 @@ impl DwgDocumentBuilder {
         let mut pending_attributes: HashMap<u64, Vec<AttributeEntity>> = HashMap::new();
         let mut entity_next_handles = HashMap::new();
         let mut insert_sequences = HashSet::new();
+        let mut read_notes = DwgReadNotes::default();
         let pass2_records: Vec<(u64, usize, i16, i16)> = record_catalog
             .iter()
             .copied()
@@ -3171,6 +3174,8 @@ impl DwgDocumentBuilder {
                     let as_read = std::sync::Arc::make_mut(&mut document.as_read);
                     as_read.solid_points.extend(chunk.output.solid_points.drain());
                 }
+                read_notes.missing.extend(chunk.output.read_notes.missing.drain());
+                read_notes.empty_plot_styles.extend(chunk.output.read_notes.empty_plot_styles.drain());
                 for view_rep in chunk.output.section_view_reps.drain(..) {
                     if !document.section_view_reps.contains(&view_rep) {
                         document.section_view_reps.push(view_rep);
@@ -4724,6 +4729,7 @@ impl DwgDocumentBuilder {
                 .collect();
             refusal = UnplacedRecords { records, sequences: insert_sequences, faults: Vec::new() }
                 .fault_of(document);
+            document.keep_read_notes(read_notes, |h| handles.binary_search(&h.value()).is_ok());
         }
 
         document.original_objects = document
@@ -4980,6 +4986,20 @@ impl DwgDocumentBuilder {
                 document
                     .entity_next_handles
                     .insert(Handle::from(entity_data.common.handle), Handle::from(next));
+            }
+            if self.stored_form && self.whole_drawing {
+                let record = Handle::from(handle);
+                let missing = entity_data.reactors.iter()
+                    .filter(|h| self.obj_reader.offset_for(**h).is_none())
+                    .map(|h| Handle::from(*h))
+                    .filter(|h| !h.is_null())
+                    .collect();
+                document.read_notes.note(record, DwgList::EntityReactors, missing);
+                if matches!(type_code, OBJ_SEQEND | OBJ_VERTEX_2D | OBJ_VERTEX_3D)
+                    && entity_data.plotstyle_handle == Some(0)
+                {
+                    document.read_notes.empty_plot_styles.insert(record);
+                }
             }
             let mut entity_common = map_entity_common(
                 &entity_data,

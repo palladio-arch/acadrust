@@ -185,8 +185,8 @@ fn number_after(handle: u64, if_left: bool) -> u64 {
 
 /// Take the next free handle off a document's two counts, its own and that of
 /// its header; `None`, with nothing changed, where they could not go above it.
-fn take_handle_if_left(count: &mut u64, seed: &mut u64) -> Option<Handle> {
-    let free = usable_handle((*count).max(*seed));
+fn take_handle_if_left(count: &mut u64, seed: &mut u64, notes: &DwgReadNotes) -> Option<Handle> {
+    let free = notes.free_handle((*count).max(*seed))?;
     let above = usable_handle(free.checked_add(1)?);
     (*count, *seed) = (above, above);
     Some(Handle::new(free))
@@ -194,11 +194,11 @@ fn take_handle_if_left(count: &mut u64, seed: &mut u64) -> Option<Handle> {
 
 /// [`take_handle_if_left`] with `if_left`; without it, the number `count`
 /// stands on, whatever it is and `seed` says.
-fn take_handle(count: &mut u64, seed: &mut u64, if_left: bool) -> Option<Handle> {
+fn take_handle(count: &mut u64, seed: &mut u64, notes: &DwgReadNotes, if_left: bool) -> Option<Handle> {
     if if_left {
-        return take_handle_if_left(count, seed);
+        return take_handle_if_left(count, seed, notes);
     }
-    let next = *count;
+    let next = if notes.held.contains(&Handle::new(*count)) { notes.free_handle(*count)? } else { *count };
     *count = next + 1;
     Some(Handle::new(next))
 }
@@ -2342,6 +2342,109 @@ fn describe_changes(changes: &[&str], read: Handle) -> String {
     words.join(", ")
 }
 
+/// A list of a DWG record whose members can name nothing. The reactors of an
+/// entity and of any other record are told apart, so that a record of the one
+/// kind takes over nothing from one of the other that had its handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum DwgList {
+    EntityReactors,
+    ObjectReactors,
+    /// The references to it that a block record lists.
+    BlockReferences,
+}
+
+/// What a DWG drawing read as it is stored held that its objects do not tell,
+/// so that a save in its format writes it again. Set by the reader alone.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct DwgReadNotes {
+    /// The members of a record's list that the file's index does not give.
+    pub missing: HashMap<(Handle, DwgList), HashSet<Handle>>,
+    /// All of those members. The library gives them to no new object.
+    pub held: HashSet<Handle>,
+    /// The references of the drawing, each with the block it named. The list of
+    /// that block says which of them it holds; a save adds none to it.
+    pub references: HashMap<Handle, Handle>,
+    /// The objects whose own list of reactors was not empty.
+    pub own_reactors: HashSet<Handle>,
+    /// The end markers and polyline vertices that say a plot style's handle
+    /// follows, which is null.
+    pub empty_plot_styles: HashSet<Handle>,
+}
+
+impl DwgReadNotes {
+    pub(crate) fn note(&mut self, record: Handle, list: DwgList, missing: HashSet<Handle>) {
+        if !missing.is_empty() {
+            self.missing.insert((record, list), missing);
+        }
+    }
+
+    /// Forget an object that goes, or that is given another handle.
+    fn forget_object(&mut self, record: Handle) {
+        self.missing.remove(&(record, DwgList::ObjectReactors));
+        self.own_reactors.remove(&record);
+    }
+
+    /// Forget what an entity had that `new`, which is to be added, takes the
+    /// place of. One that is taken out keeps its notes until then, for an undo
+    /// that puts it back. A copy still brings the handles of the records its
+    /// original owns: those that one of the `others` has or owns stay its own.
+    fn forget_before(&mut self, new: &EntityType, others: &[Arc<EntityType>]) {
+        let own = new.common().handle;
+        self.missing.remove(&(own, DwgList::EntityReactors));
+        self.references.remove(&own);
+        self.empty_plot_styles.remove(&own);
+        let mut gone = HashSet::new();
+        for_each_owned_handle(new, |handle, _| {
+            if self.empty_plot_styles.contains(&handle)
+                || self.missing.contains_key(&(handle, DwgList::EntityReactors))
+            {
+                gone.insert(handle);
+            }
+        });
+        for other in others {
+            if gone.is_empty() {
+                return;
+            }
+            gone.remove(&other.common().handle);
+            for_each_owned_handle(other, |handle, _| {
+                gone.remove(&handle);
+            });
+        }
+        gone.iter().for_each(|record| {
+            self.missing.remove(&(*record, DwgList::EntityReactors));
+            self.empty_plot_styles.remove(record);
+        });
+    }
+
+    /// `count`, or the next number that is a handle and that no list held;
+    /// `None` where there is none above it.
+    pub(crate) fn free_handle(&self, count: u64) -> Option<u64> {
+        let mut free = usable_handle(count);
+        while self.held.contains(&Handle::new(free)) {
+            free = usable_handle(free.checked_add(1)?);
+        }
+        Some(free)
+    }
+}
+
+/// The reactors that an object holds in a field of its own.
+pub(crate) fn own_reactors(object: &ObjectType) -> &[Handle] {
+    macro_rules! own {
+        ($($kind:ident),*) => {
+            match object {
+                $(ObjectType::$kind(value) => &value.reactors,)*
+                ObjectType::TableContent(value) | ObjectType::TableTemplate(value) => &value.common.reactors,
+                _ => object.toolset_record().map_or(&[], |(_, value)| &value.reactors),
+            }
+        };
+    }
+    own!(
+        Dictionary, Layout, XRecord, ImageDefinition, UnderlayDefinition, PlotSettings, ObjectContextData,
+        VisualStyle, Material, GeoData, DynamicBlock, Associative, ClassObject, DataObject, RegisteredClass,
+        DgnLineStyle, ProxyObject
+    )
+}
+
 /// A CAD document containing all drawing data
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -2573,6 +2676,9 @@ pub struct CadDocument {
     /// Set by a DWG read as stored alone, and not serialized.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) dwg_stated_forms: DwgStatedForms,
+    /// Empty but in a drawing read as it is stored. Not serialized.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) dwg_read_notes: DwgReadNotes,
 
     /// Source associations with an empty source list or missing reverse links.
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -2725,6 +2831,30 @@ impl CadDocument {
     /// taken through `serde`.
     pub fn dwg_unwritten_parts(&self) -> &[DwgUnwrittenPart] {
         self.dwg_read.as_ref().map_or(&[], |read| &read.unwritten_parts)
+    }
+
+    /// Keep `notes`, and beside them what the document tells once it is read
+    /// whole. `is_in_file` says whether the file's index gives a handle.
+    pub(crate) fn keep_read_notes(&mut self, mut notes: DwgReadNotes, is_in_file: impl Fn(Handle) -> bool) {
+        let missing = |list: &[Handle]| {
+            list.iter().copied().filter(|h| !h.is_null() && !is_in_file(*h)).collect()
+        };
+        self.reactors_by_handle.iter().for_each(|(record, list)| {
+            notes.note(*record, DwgList::ObjectReactors, missing(list));
+        });
+        // An image definition's list is no longer beside it.
+        let owns = self.objects.iter().map(|(record, object)| (*record, own_reactors(object)));
+        owns.filter(|(_, list)| !list.is_empty()).for_each(|(record, list)| {
+            notes.own_reactors.insert(record);
+            notes.note(record, DwgList::ObjectReactors, missing(list));
+        });
+        for record in self.block_records.iter() {
+            notes.note(record.handle, DwgList::BlockReferences, missing(&record.insert_handles));
+        }
+        let users = DwgObjectWriter::build_block_users(self).into_iter();
+        notes.references = users.flat_map(|(block, list)| list.into_iter().map(move |h| (h, block))).collect();
+        notes.held = notes.missing.values().flatten().copied().collect();
+        self.dwg_read_notes = notes;
     }
 
     /// Whether a multileader style names the version of its record in XDATA.
@@ -2907,6 +3037,7 @@ impl CadDocument {
             dwg_source_parts: None,
             dwg_read: None,
             dwg_stated_forms: DwgStatedForms::default(),
+            dwg_read_notes: DwgReadNotes::default(),
             source_hatch_links: SeededMap::default(),
             preview: None,
             source_preview: None,
@@ -3787,7 +3918,8 @@ impl CadDocument {
         // true max+1. Respect that as a floor so a post-load add (a new
         // linetype, a drawn entity) never re-issues a higher-handled existing
         // object's handle — which silently overwrites it and corrupts the file.
-        self.next_handle = usable_handle(self.next_handle.max(self.header.handle_seed));
+        let next = self.next_handle.max(self.header.handle_seed);
+        self.next_handle = self.dwg_read_notes.free_handle(next).unwrap_or(u64::MAX);
         let handle = Handle::new(self.next_handle);
         self.next_handle = usable_handle(self.next_handle + 1);
         // Keep HANDSEED in sync — DWG header requires this to be ≥ next_handle
@@ -3798,7 +3930,7 @@ impl CadDocument {
     /// [`allocate_handle`](Self::allocate_handle) where one is left; `None`,
     /// with nothing changed, where the count could not go above it.
     pub(crate) fn allocate_handle_if_left(&mut self) -> Option<Handle> {
-        take_handle_if_left(&mut self.next_handle, &mut self.header.handle_seed)
+        take_handle_if_left(&mut self.next_handle, &mut self.header.handle_seed, &self.dwg_read_notes)
     }
 
     /// Advance the allocator above every stored record identity.
@@ -5215,6 +5347,7 @@ impl CadDocument {
         };
         self.record_entity_before(handle, None);
         self.forget_solid_point(handle);
+        self.dwg_read_notes.forget_before(&entity, &self.entities);
 
         let owner = self.owner_or_space(entity.common());
         entity.common_mut().owner_handle = owner;
@@ -5625,6 +5758,7 @@ impl CadDocument {
         };
         self.record_entity_before(handle, None);
         self.forget_solid_point(handle);
+        self.dwg_read_notes.forget_before(&entity, &self.entities);
 
         // Route entity handle to the block record
         let mut added_to_block = false;
@@ -5735,6 +5869,7 @@ impl CadDocument {
             if self.as_read.image_reactors.contains_key(&owned) {
                 Arc::make_mut(&mut self.as_read).image_reactors.remove(&owned);
             }
+            self.dwg_read_notes.forget_object(owned);
         }
         let mut listed = Vec::with_capacity(doomed.len());
         let mut removed = HashMap::new();
@@ -5986,6 +6121,7 @@ impl CadDocument {
         }
         self.objects.remove(&layout_handle);
         self.reactors_by_handle.remove(&layout_handle);
+        self.dwg_read_notes.forget_object(layout_handle);
         let record_name = self
             .block_records
             .iter()
@@ -8596,7 +8732,7 @@ impl CadDocument {
             ($table:expr, $control:expr) => {
                 if used_handles.contains(&$table.handle().value()) {
                     let seed = &mut self.header.handle_seed;
-                    if let Some(h) = take_handle(&mut self.next_handle, seed, if_left) {
+                    if let Some(h) = take_handle(&mut self.next_handle, seed, &self.dwg_read_notes, if_left) {
                         $table.set_handle(h);
                         $control = h;
                     }
@@ -8641,7 +8777,7 @@ impl CadDocument {
                 || used_handles.contains(&br.block_entity_handle.value())
             {
                 let seed = &mut self.header.handle_seed;
-                if let Some(h) = take_handle(&mut self.next_handle, seed, if_left) {
+                if let Some(h) = take_handle(&mut self.next_handle, seed, &self.dwg_read_notes, if_left) {
                     br.block_entity_handle = h;
                 }
             }
@@ -8654,7 +8790,7 @@ impl CadDocument {
             if br.block_end_handle.is_null() || used_handles.contains(&br.block_end_handle.value())
             {
                 let seed = &mut self.header.handle_seed;
-                if let Some(h) = take_handle(&mut self.next_handle, seed, if_left) {
+                if let Some(h) = take_handle(&mut self.next_handle, seed, &self.dwg_read_notes, if_left) {
                     br.block_end_handle = h;
                 }
             }
@@ -8740,7 +8876,7 @@ impl CadDocument {
             let handle = entry.handle.value();
             if handle != 0 && !taken.insert(handle) {
                 let seed = &mut self.header.handle_seed;
-                let Some(new) = take_handle(&mut next_handle, seed, if_left) else { break };
+                let Some(new) = take_handle(&mut next_handle, seed, &self.dwg_read_notes, if_left) else { break };
                 entry.handle = new;
                 taken.insert(new.value());
             }
@@ -8756,7 +8892,7 @@ impl CadDocument {
         for old_h in obj_handles {
             if non_object_used.contains(&old_h.value()) {
                 let seed = &mut self.header.handle_seed;
-                let Some(new_h) = take_handle(&mut self.next_handle, seed, if_left) else { break };
+                let Some(new_h) = take_handle(&mut self.next_handle, seed, &self.dwg_read_notes, if_left) else { break };
                 remap.push((old_h, new_h));
             }
         }
@@ -9251,6 +9387,7 @@ impl CadDocument {
                     self.block_representations.insert(*new_handle, value);
                 }
                 self.move_object_eed(*old_handle, *new_handle);
+                self.dwg_read_notes.forget_object(*old_handle);
                 if let Some(value) = self.object_xdata.remove(old_handle) {
                     self.object_xdata.insert(*new_handle, value);
                 }

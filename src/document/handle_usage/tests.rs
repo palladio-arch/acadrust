@@ -372,6 +372,13 @@ fn private_reference_slots_protect_orphans() {
 }
 
 #[test]
+fn a_handle_that_a_list_was_read_with_is_counted() {
+    let mut d = CadDocument::new();
+    d.dwg_read_notes.held.insert(Handle::new(HIGH));
+    assert!(census(&d).unwrap() >= HIGH);
+}
+
+#[test]
 fn scalar_fingerprints_do_not_raise_floor() {
     let mut d = CadDocument::new();
     let before = census(&d).unwrap();

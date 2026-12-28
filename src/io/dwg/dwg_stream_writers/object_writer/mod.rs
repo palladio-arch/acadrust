@@ -30,7 +30,7 @@ pub mod objects;
 use crate::io::dwg::dwg_reference_type::HandleRefForm;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
-use crate::document::CadDocument;
+use crate::document::{own_reactors, CadDocument, DwgList};
 use crate::entities::{EntityCommon, EntityType};
 use crate::io::dwg::dwg_reference_type::DwgReferenceType;
 use crate::io::dwg::dwg_stream_writers::DwgMergedWriter;
@@ -290,6 +290,8 @@ pub struct DwgObjectWriter<'a> {
     /// its DIMSTYLE's reactors (and a deleted VIEWPORT in its layout's), and
     /// readers report "Object handle not found" / "Object was erased".
     pub(super) live_handles: std::sync::Arc<HashSet<u64>>,
+    /// See [`Self::build_taken_handles`].
+    pub(super) taken_handles: std::sync::Arc<HashSet<Handle>>,
     /// The extended data written, by application, while
     /// [`Self::written_xdata`] asks for it; a save does not keep it.
     pub(super) kept_xdata: Option<Vec<(u64, Vec<u8>)>>,
@@ -426,6 +428,7 @@ impl<'a> DwgObjectWriter<'a> {
             }
         }
 
+        let live_handles = Self::build_live_handles(document);
         Ok(Self {
             version,
             dxf_version,
@@ -460,7 +463,8 @@ impl<'a> DwgObjectWriter<'a> {
                 document,
                 paper_space_block_handle(document),
             )),
-            live_handles: std::sync::Arc::new(Self::build_live_handles(document)),
+            taken_handles: std::sync::Arc::new(Self::build_taken_handles(document, &live_handles)),
+            live_handles: std::sync::Arc::new(live_handles),
             block_ordinals: std::sync::Arc::new(
                 control_order(document, paper_space_block_handle(document))
                     .enumerate()
@@ -477,7 +481,7 @@ impl<'a> DwgObjectWriter<'a> {
         self.source_maintenance_word.unwrap_or(0)
     }
 
-    fn build_block_users(document: &CadDocument) -> HashMap<Handle, Vec<Handle>> {
+    pub(crate) fn build_block_users(document: &CadDocument) -> HashMap<Handle, Vec<Handle>> {
         let mut users: HashMap<Handle, Vec<Handle>> =
             HashMap::new();
         for entity in document.entities() {
@@ -512,19 +516,18 @@ impl<'a> DwgObjectWriter<'a> {
         // The insert list holds INSERT entities, and also block records when
         // one xref is nested in another. Keeping only entities dropped the
         // nested xref references, and AutoCAD then purges those xrefs.
-        let mut out: Vec<Handle> = record
-            .insert_handles
-            .iter()
-            .copied()
-            .filter(|h| self.live_handles.contains(&h.value()))
-            .collect();
+        let mut out = self.written_members(record.handle, DwgList::BlockReferences, &record.insert_handles);
         // The stored entries stay as they are (a repeat included); an insert
         // found in the drawing is added once. A set beside the list keeps the
         // check linear: a search of the list made the inserts of one block
         // quadratic to write (#1781).
         let mut listed: HashSet<Handle> = out.iter().copied().collect();
         for h in self.block_users.get(&record.handle).into_iter().flatten() {
-            if listed.insert(*h) {
+            // One that named the block in the file read is not added: the list
+            // lacked it there, or a caller took it off.
+            let as_read = self.is_format_read()
+                && self.document.dwg_read_notes.references.get(h) == Some(&record.handle);
+            if !as_read && listed.insert(*h) {
                 out.push(*h);
             }
         }
@@ -573,9 +576,57 @@ impl<'a> DwgObjectWriter<'a> {
         s
     }
 
-    /// Reactors that still point at something in this document.
-    pub(super) fn live_reactors(&self, reactors: &[Handle]) -> Vec<Handle> {
-        reactors.iter().copied().filter(|r| self.live_handles.contains(&r.value())).collect()
+    /// The handles that named nothing in the file read and that something has
+    /// now, a record that `live` does not count among them.
+    fn build_taken_handles(document: &CadDocument, live: &HashSet<u64>) -> HashSet<Handle> {
+        let held = &document.dwg_read_notes.held;
+        if held.is_empty() {
+            return HashSet::new();
+        }
+        let mut taken: HashSet<Handle> =
+            held.iter().copied().filter(|h| live.contains(&h.value())).collect();
+        let mut take = |h: Handle| if held.contains(&h) { taken.insert(h); };
+        for entity in document.entities() {
+            crate::document::for_each_owned_handle(entity, |h, _| take(h));
+        }
+        document.objects.keys().for_each(|h| take(*h));
+        document.vx_table.iter().for_each(|record| take(record.handle));
+        take(document.vx_table.handle());
+        taken
+    }
+
+    /// Whether the file is written in the format the document was read in.
+    pub(super) fn is_format_read(&self) -> bool {
+        self.document.dwg_source_version == Some(self.dxf_version)
+    }
+
+    /// The members of a record's list that are written: those that name
+    /// something, and in the format read those that named nothing in the file
+    /// as well, as long as nothing has their handle.
+    pub(super) fn written_members(&self, record: Handle, list: DwgList, members: &[Handle]) -> Vec<Handle> {
+        let missing = self.document.dwg_read_notes.missing.get(&(record, list));
+        let is_written = |member: &Handle| match missing {
+            Some(missing) if missing.contains(member) => {
+                self.is_format_read() && !self.taken_handles.contains(member)
+            }
+            _ => self.live_handles.contains(&member.value()),
+        };
+        members.iter().copied().filter(is_written).collect()
+    }
+
+    /// Whether a reactor of the record named nothing in the file and names
+    /// something now, so that the record's stored bytes are not to be written.
+    pub(super) fn has_taken_reactor(&self, record: Handle, list: DwgList) -> bool {
+        !self.taken_handles.is_empty()
+            && self.document.dwg_read_notes.missing.get(&(record, list))
+                .is_some_and(|missing| !missing.is_disjoint(&self.taken_handles))
+    }
+
+    /// Whether the record's own list of reactors was read with members and has
+    /// none now: then the list kept from the read does not stand for it.
+    pub(super) fn is_emptied(&self, record: Handle) -> bool {
+        self.document.dwg_read_notes.own_reactors.contains(&record)
+            && self.document.objects.get(&record).is_some_and(|object| own_reactors(object).is_empty())
     }
 
     /// owner → child dictionary (see `xdic_owner_index`). Mirrors the fallback in
@@ -2649,6 +2700,7 @@ impl<'a> DwgObjectWriter<'a> {
             block_users: std::sync::Arc::clone(&self.block_users),
             entity_modes: std::sync::Arc::clone(&self.entity_modes),
             live_handles: std::sync::Arc::clone(&self.live_handles),
+            taken_handles: std::sync::Arc::clone(&self.taken_handles),
             block_ordinals: std::sync::Arc::clone(&self.block_ordinals),
             owner_overrides: HashMap::new(),
             linetype_handles: HashMap::new(),
@@ -2794,12 +2846,17 @@ impl<'a> DwgObjectWriter<'a> {
         // R2000+: insert count bytes + block description + preview data
         if self.version.r2000_plus() {
             // Insert count bytes: one non-zero byte per insert handle written
-            // below, then a zero terminator.
-            for (i, _) in self.block_insert_handles(record).iter().enumerate() {
-                let b = record
-                    .insert_count_bytes
-                    .get(i)
-                    .copied()
+            // below, then a zero terminator. In a drawing read as it is stored
+            // the byte of a null handle goes with it.
+            let nulls_go = self.document.is_read_as_stored()
+                && self.is_format_read()
+                && !self.live_handles.contains(&0);
+            let is_kept = |i: usize| !(nulls_go && record.insert_handles.get(i) == Some(&Handle::NULL));
+            let mut counts = (0..).zip(&record.insert_count_bytes).filter(|(i, _)| is_kept(*i));
+            for _ in self.block_insert_handles(record) {
+                let b = counts
+                    .next()
+                    .map(|(_, b)| *b)
                     .filter(|b| *b != 0)
                     .unwrap_or(1);
                 self.writer.write_byte(b);

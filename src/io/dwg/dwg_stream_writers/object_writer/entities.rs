@@ -230,6 +230,7 @@ impl<'a> DwgObjectWriter<'a> {
                 && !architecture
                 && !(acis && self.version.r2013_plus(self.dxf_version))
                 && !self.owner_overrides.contains_key(&handle)
+                && !self.has_taken_reactor(handle, super::DwgList::EntityReactors)
                 // EED naming an application this drawing has no APPID for
                 // (carried in from another drawing) is dropped on the normal
                 // path; the verbatim record would keep it.
@@ -1476,7 +1477,7 @@ impl<'a> DwgObjectWriter<'a> {
                 0,
                 &None,
                 0,
-                0,
+                self.plot_style_flags(seqend_handle),
                 &None,
                 &None,
                 &None,
@@ -2889,7 +2890,7 @@ impl<'a> DwgObjectWriter<'a> {
             0,
             &None,
             0,
-            0,
+            self.plot_style_flags(seqend_handle),
             &None,
             &None,
             &None,
@@ -2927,7 +2928,7 @@ impl<'a> DwgObjectWriter<'a> {
             0,
             &None,
             0,
-            0,
+            self.plot_style_flags(vertex_handle),
             &None,
             &None,
             &None,
@@ -3054,7 +3055,7 @@ impl<'a> DwgObjectWriter<'a> {
             0,
             &None,
             0,
-            0,
+            self.plot_style_flags(seqend_handle),
             &None,
             &None,
             &None,
@@ -3098,7 +3099,7 @@ impl<'a> DwgObjectWriter<'a> {
             0,
             &None,
             0,
-            0,
+            self.plot_style_flags(vertex_handle),
             &None,
             &None,
             &None,
@@ -3254,7 +3255,7 @@ impl<'a> DwgObjectWriter<'a> {
             0,
             &None,
             0,
-            0,
+            self.plot_style_flags(seqend_handle),
             &None,
             &None,
             &None,
@@ -3369,7 +3370,7 @@ impl<'a> DwgObjectWriter<'a> {
             0,
             &None,
             0,
-            0,
+            self.plot_style_flags(seqend_handle),
             &None,
             &None,
             &None,
@@ -3384,6 +3385,14 @@ impl<'a> DwgObjectWriter<'a> {
     }
 
     // â”€â”€ Seqend â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+    /// The plot style of an end marker or a polyline's vertex: that a handle
+    /// follows, which is null, where the file read had it so.
+    fn plot_style_flags(&self, record: Handle) -> u8 {
+        let is_empty_slot = self.is_format_read()
+            && self.document.dwg_read_notes.empty_plot_styles.contains(&record);
+        if is_empty_slot { 0b11 } else { 0 }
+    }
 
     fn write_seqend(&mut self, e: &Seqend) {
         self.entity_preamble(common::OBJ_SEQEND, &e.common);

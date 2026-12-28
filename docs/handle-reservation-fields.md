@@ -186,3 +186,10 @@ number that a record gives its line weight and the kind of the reference by whic
 a solid names its history, each under the record's handle. The history's own
 handle is there only to be compared with the one that the solid names now. No
 save writes a handle from it, so none is counted.
+
+`CadDocument.dwg_read_notes` says, for a drawing read as it is stored, which
+members of the records' lists named nothing in the file, and does not refuse a
+document. `held` has the handles of all of them and is P: a list can still name
+one, so no range that is given out holds it. The other handles in it are those
+of records and of block references of the drawing, which are counted there, or
+of records that were taken out of it, which it then does not name any more.

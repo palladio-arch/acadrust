@@ -126,6 +126,7 @@ pub(super) fn census(d: &CadDocument) -> Result<u64> {
         // (docs/handle-reservation-fields.md).
         dwg_read: _,
         dwg_stated_forms: _,
+        dwg_read_notes: _,
         source_hatch_links: _,
         preview: _,
         source_preview: _,
@@ -198,6 +199,10 @@ pub(super) fn census(d: &CadDocument) -> Result<u64> {
     tables::visit(d, &mut u)?;
     u.refs(&d.vx_control_entries);
     u.refs(&d.section_view_reps);
+    #[expect(clippy::iter_over_hash_type, reason = "takes a maximum")]
+    for h in &d.dwg_read_notes.held {
+        u.protect(*h);
+    }
     #[expect(clippy::iter_over_hash_type, reason = "takes a maximum")]
     for h in &d.dwg_data_store_handles {
         u.protect(*h);

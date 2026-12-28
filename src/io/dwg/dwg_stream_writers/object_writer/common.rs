@@ -574,7 +574,7 @@ impl DwgObjectWriter<'_> {
 
         // ── MAIN + HANDLE: reactors + xdic ──
         // Reactor count (MAIN) — dangling reactors dropped (see `live_handles`)
-        let reactors = self.live_reactors(reactors);
+        let reactors = self.written_members(handle, super::DwgList::EntityReactors, reactors);
         self.writer.write_bit_long(reactors.len() as i32);
         // Reactor handles (HANDLE)
         for r in &reactors {
@@ -1229,7 +1229,7 @@ impl DwgObjectWriter<'_> {
 
         // Use side-channel reactors if struct reactors are empty (roundtrip preservation)
         let effective_reactors: Vec<Handle>;
-        let reactors_to_write: &[Handle] = if reactors.is_empty() && !complete_common {
+        let reactors_to_write: &[Handle] = if reactors.is_empty() && !complete_common && !self.is_emptied(handle) {
             if let Some(saved) = self.document.reactors_by_handle.get(&handle) {
                 effective_reactors = saved.clone();
                 &effective_reactors
@@ -1241,7 +1241,7 @@ impl DwgObjectWriter<'_> {
         };
 
         // Dangling reactors dropped (see `live_handles`)
-        let reactors_to_write = self.live_reactors(reactors_to_write);
+        let reactors_to_write = self.written_members(handle, super::DwgList::ObjectReactors, reactors_to_write);
         // MAIN: Reactor count
         self.writer.write_bit_long(reactors_to_write.len() as i32);
 
@@ -1533,8 +1533,8 @@ impl DwgObjectWriter<'_> {
     /// Allocate a new unique handle for sub-entities (vertices, seqend)
     /// that don't have handles assigned by the document.
     pub fn alloc_handle(&mut self) -> Handle {
-        let h = self.next_alloc_handle;
-        self.next_alloc_handle += 1;
+        let h = self.document.dwg_read_notes.free_handle(self.next_alloc_handle).unwrap_or(u64::MAX);
+        self.next_alloc_handle = h + 1;
         Handle::new(h)
     }
 

@@ -35,7 +35,7 @@ impl DwgObjectWriter<'_> {
                 .get(&object.handle)
                 .copied()
                 .unwrap_or(object.owner);
-            let reactors = if object.reactors.is_empty() {
+            let reactors = if object.reactors.is_empty() && !self.is_emptied(object.handle) {
                 self.document
                     .reactors_by_handle
                     .get(&object.handle)
@@ -48,7 +48,7 @@ impl DwgObjectWriter<'_> {
             // already put in the handle stream; keep its live-handle filter
             // (5592115a), or a handle that will not be in the file takes a
             // live reactor's slot in the main stream's count.
-            let reactors = self.live_reactors(&reactors);
+            let reactors = self.written_members(object.handle, super::DwgList::ObjectReactors, &reactors);
             let xdictionary = object.xdictionary_handle.or_else(|| {
                 self.document
                     .xdic_by_handle

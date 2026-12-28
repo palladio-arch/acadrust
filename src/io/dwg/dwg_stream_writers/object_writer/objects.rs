@@ -476,6 +476,8 @@ impl DwgObjectWriter<'_> {
             ObjectType::FieldList(value) => self.write_field_list(value),
             ObjectType::RegisteredClass(value) => {
                 if value.properties.is_empty()
+                    && !self.has_taken_reactor(value.handle, super::DwgList::ObjectReactors)
+                    && !self.is_emptied(value.handle)
                     && !self.raw_excluded_handles.contains(&value.handle.value())
                 {
                     if let Some(raw) = &value.raw_dwg_data {
@@ -1695,8 +1697,8 @@ impl DwgObjectWriter<'_> {
             && self.document.dwg_source_version == Some(self.dxf_version);
         // The reader keeps explicit null slots, including repeated empty
         // names. Preserve their positions on modern same-version rewrites.
-        let preserve_null = self.version.r2000_plus()
-            && self.document.dwg_source_version == Some(self.dxf_version);
+        let preserve_null = (self.version.r2000_plus() || self.document.is_read_as_stored())
+            && self.is_format_read();
         let entries: Vec<&(String, Handle)> = if self.version.r2000_plus() || preserve_source_schema
         {
             dict.entries
