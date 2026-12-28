@@ -2089,6 +2089,10 @@ pub(crate) struct AsRead {
     /// By the handle of an image's reactor, the image that owned it and the
     /// class version its record stated.
     image_reactors: SeededMap<Handle, (Handle, i32)>,
+    /// The point that the record of a solid, a region or a body held to show
+    /// its shape, where it held neither wires nor silhouettes. Of a drawing
+    /// read as it is stored alone.
+    pub(crate) solid_points: SeededMap<Handle, Vector3>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -5106,6 +5110,7 @@ impl CadDocument {
             h
         };
         self.record_entity_before(handle, None);
+        self.forget_solid_point(handle);
 
         let owner = self.owner_or_space(entity.common());
         entity.common_mut().owner_handle = owner;
@@ -5515,6 +5520,7 @@ impl CadDocument {
             entity.common().handle
         };
         self.record_entity_before(handle, None);
+        self.forget_solid_point(handle);
 
         // Route entity handle to the block record
         let mut added_to_block = false;
@@ -5632,6 +5638,7 @@ impl CadDocument {
             let Some(entity) = self.remove_entity_arc(handle) else {
                 continue;
             };
+            self.forget_solid_point(handle);
             let entity = Arc::try_unwrap(entity).unwrap_or_else(|arc| (*arc).clone());
             self.forget_stated_forms(&entity);
             self.forget_store_marks(&entity, entity.common().owner_handle);
@@ -6466,6 +6473,14 @@ impl CadDocument {
         }
     }
 
+    /// The record read under this handle is gone for good. One that an undo can
+    /// put back is not.
+    fn forget_solid_point(&mut self, handle: Handle) {
+        if self.as_read.solid_points.contains_key(&handle) {
+            Arc::make_mut(&mut self.as_read).solid_points.remove(&handle);
+        }
+    }
+
     /// Whether either form of an object's extended data, the values or the
     /// bytes of the file, is no longer what the DWG read left. For an object
     /// the document was not read with, whether it has any.
@@ -6577,7 +6592,7 @@ impl CadDocument {
         &self,
         is_decomposed: impl Fn(Handle) -> bool,
     ) -> Vec<(Handle, String)> {
-        let AsRead { object_xdata: _, entities, visited, image_reactors: _ } = &*self.as_read;
+        let AsRead { object_xdata: _, entities, visited, image_reactors: _, solid_points: _ } = &*self.as_read;
         if entities.is_empty() && visited.is_empty() {
             return Vec::new();
         }
@@ -6666,6 +6681,7 @@ impl CadDocument {
 
     pub(crate) fn move_object_eed(&mut self, old: Handle, new: Handle) {
         if old != new {
+            self.forget_solid_point(old);
             self.xdata_notes.rename(old, new);
             if self.as_read.object_xdata.contains_key(&old) {
                 let read = &mut Arc::make_mut(&mut self.as_read).object_xdata;

@@ -5366,8 +5366,8 @@ impl<'a> DwgObjectWriter<'a> {
         let tail_written = if acds {
             // AC1027+: ACIS data is stored in the AcDsPrototype_1b section.
             // Entity stream writes acis_empty=true with no inline data.
-            self.write_acis_empty(&e.acis_data);
             self.queue_sab_entry(&e.acis_data, e.common.handle);
+            self.write_acis_empty(&e.acis_data, self.solid_point_as_read(e.common.handle));
             false
         } else {
             self.write_entity_acis_data(
@@ -5407,8 +5407,8 @@ impl<'a> DwgObjectWriter<'a> {
 
         let acds = self.needs_acds_section();
         let tail_written = if acds {
-            self.write_acis_empty(&e.acis_data);
             self.queue_sab_entry(&e.acis_data, e.common.handle);
+            self.write_acis_empty(&e.acis_data, self.solid_point_as_read(e.common.handle));
             false
         } else {
             self.write_entity_acis_data(
@@ -5442,8 +5442,8 @@ impl<'a> DwgObjectWriter<'a> {
 
         let acds = self.needs_acds_section();
         let tail_written = if acds {
-            self.write_acis_empty(&e.acis_data);
             self.queue_sab_entry(&e.acis_data, e.common.handle);
+            self.write_acis_empty(&e.acis_data, self.solid_point_as_read(e.common.handle));
             false
         } else {
             self.write_entity_acis_data(
@@ -5545,7 +5545,7 @@ impl<'a> DwgObjectWriter<'a> {
 
         let acds = self.needs_acds_section();
         let tail_written = if acds {
-            self.write_acis_empty(&e.acis_data);
+            self.write_acis_empty(&e.acis_data, None);
             self.queue_sab_entry(&e.acis_data, e.common.handle);
             false
         } else {
@@ -5709,24 +5709,55 @@ impl<'a> DwgObjectWriter<'a> {
         self.register_object(e.common.handle);
     }
 
+    /// The point of the display cache that the record was read with, for a
+    /// save in the format read while the body, which is the last one queued,
+    /// is the one the record was read with.
+    fn solid_point_as_read(&self, handle: Handle) -> Option<Vector3> {
+        let document = self.document;
+        let point = *document.as_read.solid_points.get(&handle)?;
+        if !document.is_read_as_stored() || document.dwg_source_version != Some(self.dxf_version) {
+            return None;
+        }
+        let (_, body) = self.sab_entries.last().filter(|(queued, _)| *queued == handle)?;
+        let read = &document.raw_acds_fingerprint;
+        let at = read.binary_search_by_key(&handle.value(), |entry| entry.0).ok()?;
+        (crate::io::dwg::sab_fingerprint([(handle, body)])[0] == read[at]).then_some(point)
+    }
+
     /// Write an empty ACIS entity stub (AC1027+).
     ///
     /// For R2013 and later, ACIS data lives in the AcDsPrototype_1b section.
     /// The entity stream indicates that modeler geometry is not inline, but its
-    fn write_acis_empty(&mut self, acis: &AcisData) {
+    /// display cache is, without wires and silhouettes. `point` is the cache's
+    /// point where the record was read with one.
+    fn write_acis_empty(&mut self, acis: &AcisData, point: Option<Vector3>) {
         // R2013+ AcDs-backed records no longer carry the legacy leading
         // `acis_empty` bit.  Their first modeler-geometry bit is the
         // wireframe-presence flag.
         //
-        // Only the cache header is kept: no reference point, wires or
-        // silhouettes. An application-built point or wire list here makes
-        // the reference application's console engine reject the whole
-        // drawing, and the display cache is rebuilt from the body anyway.
+        // Of the cache the header is kept, and the point of a record that was
+        // read with one and with neither wires nor silhouettes, while its body
+        // is unchanged: that is the cache as the file held it. No other point
+        // is written, and no wires or silhouettes. An application-built point
+        // or wire list here makes the reference application's console engine
+        // reject the whole drawing, and the cache is rebuilt from the body
+        // anyway.
         self.writer.write_bit(acis.wireframe_data_present);
         if !acis.wireframe_data_present {
             return;
         }
-        self.writer.write_bit(false); // point_present
+        self.writer.write_bit(point.is_some());
+        if let Some(point) = point {
+            for value in [point.x, point.y, point.z] {
+                // The short form of zero has no sign.
+                if value == 0.0 && value.is_sign_negative() {
+                    self.writer.write_2bits(0);
+                    self.writer.write_raw_double(value);
+                } else {
+                    self.writer.write_bit_double(value);
+                }
+            }
+        }
         self.writer.write_bit_long(acis.wireframe_isolines);
         self.writer.write_bit(acis.wireframe_isoline_present);
         if acis.wireframe_isoline_present {

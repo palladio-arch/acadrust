@@ -664,6 +664,8 @@ struct Pass2Output {
     /// stored.
     insert_sequences: Vec<Handle>,
     stated_forms: DwgStatedForms,
+    /// See `AsRead::solid_points`.
+    solid_points: HashMap<Handle, crate::types::Vector3>,
     warnings: Vec<(u64, String)>,
 }
 
@@ -699,6 +701,7 @@ impl Pass2Output {
             section_view_style: None,
             insert_sequences: Vec::new(),
             stated_forms: DwgStatedForms::default(),
+            solid_points: HashMap::new(),
             warnings: Vec::new(),
         }
     }
@@ -727,6 +730,13 @@ impl Pass2Output {
         self.section_view_reps.retain(|h| *h != handle);
         self.insert_sequences.retain(|h| *h != handle);
         self.stated_forms.forget(handle);
+        self.solid_points.remove(&handle);
+    }
+
+    fn note_solid_point(&mut self, handle: Handle, data: &entities::AcisEntityData) {
+        if data.wireframe_point_present && data.wires.is_empty() && data.silhouettes.is_empty() {
+            self.solid_points.insert(handle, data.point);
+        }
     }
 }
 
@@ -3157,6 +3167,10 @@ impl DwgDocumentBuilder {
                 let stated = &mut chunk.output.stated_forms;
                 document.dwg_stated_forms.line_weights.extend(stated.line_weights.drain());
                 document.dwg_stated_forms.histories.extend(stated.histories.drain());
+                if self.stored_form && !chunk.output.solid_points.is_empty() {
+                    let as_read = std::sync::Arc::make_mut(&mut document.as_read);
+                    as_read.solid_points.extend(chunk.output.solid_points.drain());
+                }
                 for view_rep in chunk.output.section_view_reps.drain(..) {
                     if !document.section_view_reps.contains(&view_rep) {
                         document.section_view_reps.push(view_rep);
@@ -6425,6 +6439,7 @@ impl DwgDocumentBuilder {
                         self.obj_reader.dxf_version(),
                         entity_common.has_ds_data,
                     );
+                    document.note_solid_point(entity_common.handle, &data);
                     let mut e = Solid3D::new();
                     e.common = entity_common;
                     e.acis_data.version = if data.is_binary {
@@ -6480,6 +6495,7 @@ impl DwgDocumentBuilder {
                         self.obj_reader.dxf_version(),
                         entity_common.has_ds_data,
                     );
+                    document.note_solid_point(entity_common.handle, &data);
                     let mut e = Region::new();
                     e.common = entity_common;
                     e.acis_data.version = if data.is_binary {
@@ -6521,6 +6537,7 @@ impl DwgDocumentBuilder {
                         self.obj_reader.dxf_version(),
                         entity_common.has_ds_data,
                     );
+                    document.note_solid_point(entity_common.handle, &data);
                     let mut e = Body::new();
                     e.common = entity_common;
                     e.acis_data.version = if data.is_binary {
