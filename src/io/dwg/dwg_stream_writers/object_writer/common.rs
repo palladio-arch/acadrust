@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 
+use crate::document::DwgStatedForms;
 use crate::io::dwg::crc;
 use crate::io::dwg::dwg_reference_type::{DwgReferenceType, HandleRefForm};
 use crate::types::{Color, Handle, Transparency};
@@ -810,7 +811,22 @@ impl DwgObjectWriter<'_> {
         self.writer.write_bit_short(if invisible { 1 } else { 0 });
 
         // ── R2000+: Lineweight (5-bit DWG index) ──
-        self.writer.write_byte(line_weight.to_dwg_index());
+        // A block's marker that is not in the document is made here and is new.
+        let marker = matches!(type_code, OBJ_BLOCK | OBJ_ENDBLK);
+        let number = self
+            .stated_forms()
+            .filter(|_| *line_weight == crate::types::LineWeight::ByLayer)
+            .and_then(|forms| forms.line_weights.get(&handle).copied())
+            .filter(|_| !marker || self.document.entity_index.contains_key(&handle))
+            .unwrap_or_else(|| line_weight.to_dwg_index());
+        self.writer.write_byte(number);
+    }
+
+    /// How the records of the drawing stated what they state, for a save in
+    /// the format that it was read in.
+    pub(super) fn stated_forms(&self) -> Option<&DwgStatedForms> {
+        (self.document.dwg_source_version == Some(self.dxf_version))
+            .then_some(&self.document.dwg_stated_forms)
     }
 
     // ── write_common_non_entity_data ────────────────────────────────

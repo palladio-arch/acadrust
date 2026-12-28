@@ -22,6 +22,7 @@ use crate::entities::{
     Dimension, EntityCommon, EntityType, SubentityData, Vertex2D, Vertex3DPolyline,
 };
 use crate::io::dwg::dwg_document_builder::{viewport_override_base_layer, DECOMPOSITION_APP};
+use crate::io::dwg::dwg_reference_type::DwgReferenceType;
 use crate::io::dwg::dwg_stream_writers::object_writer::are_same_items;
 use crate::io::dwg::dwg_stream_writers::DwgObjectWriter;
 use crate::objects::{
@@ -1646,6 +1647,24 @@ pub(crate) struct DwgSourceParts {
     pub free_space: Option<DwgSourcePart<((i32, i32), u64)>>,
 }
 
+/// Forms in which records of a drawing read as it is stored state what the
+/// document holds. A save in the same format gives them while it still does.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct DwgStatedForms {
+    /// By an entity's record, a line weight's number that says "by the layer"
+    /// and is not the one that the writer has for it.
+    pub line_weights: HashMap<Handle, u8>,
+    /// By a solid, the history it names and how, where that is not softly.
+    pub histories: HashMap<Handle, (Handle, DwgReferenceType)>,
+}
+
+impl DwgStatedForms {
+    pub(crate) fn forget(&mut self, record: Handle) {
+        self.line_weights.remove(&record);
+        self.histories.remove(&record);
+    }
+}
+
 /// An entity that is added to a document is a new one there, also where it is
 /// a copy of one that was read or was read itself and taken out.
 fn forget_read_form(entity: &mut EntityType) {
@@ -2451,6 +2470,10 @@ pub struct CadDocument {
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) dwg_read: Option<Arc<DwgReadRecord>>,
 
+    /// Set by a DWG read as stored alone, and not serialized.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) dwg_stated_forms: DwgStatedForms,
+
     /// Source associations with an empty source list or missing reverse links.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) source_hatch_links: SeededMap<Handle, SourceHatchLinks>,
@@ -2775,6 +2798,7 @@ impl CadDocument {
             dwg_source_aux_header: None,
             dwg_source_parts: None,
             dwg_read: None,
+            dwg_stated_forms: DwgStatedForms::default(),
             source_hatch_links: SeededMap::default(),
             preview: None,
             source_preview: None,
@@ -3766,6 +3790,32 @@ impl CadDocument {
         Some(())
     }
 
+    /// Forget how the records of `entity` stated what they state: it has left the
+    /// document for good, or comes in as a new one. A record it owns can share its
+    /// handle with one still there, as a copy's do: what that one stated is kept.
+    fn forget_stated_forms(&mut self, entity: &EntityType) {
+        let forms = &mut self.dwg_stated_forms;
+        if forms.line_weights.is_empty() && forms.histories.is_empty() {
+            return;
+        }
+        forms.forget(entity.common().handle);
+        let mut owned = HashSet::new();
+        for_each_owned_handle(entity, |handle, _| {
+            if forms.line_weights.contains_key(&handle) && !self.entity_index.contains_key(&handle) {
+                owned.insert(handle);
+            }
+        });
+        for other in &self.entities {
+            if owned.is_empty() {
+                return;
+            }
+            for_each_owned_handle(other, |handle, _| {
+                owned.remove(&handle);
+            });
+        }
+        forms.line_weights.retain(|handle, _| !owned.contains(handle));
+    }
+
     /// Count every handle `entity` brings, or refuse it with nothing changed:
     /// see [`add_entity`](Self::add_entity). `owner` is the block it goes into.
     fn admit(&mut self, entity: &EntityType, owner: Handle) -> Result<()> {
@@ -3805,6 +3855,7 @@ impl CadDocument {
             }
         }
         self.raise_count(highest, count);
+        self.forget_stated_forms(entity);
         Ok(())
     }
 
@@ -5563,6 +5614,7 @@ impl CadDocument {
                 continue;
             };
             let entity = Arc::try_unwrap(entity).unwrap_or_else(|arc| (*arc).clone());
+            self.forget_stated_forms(&entity);
             listed.push((handle, entity.common().owner_handle));
             if wanted.contains(&handle) {
                 removed.insert(handle, entity);
@@ -8488,6 +8540,7 @@ impl CadDocument {
             let marker = Arc::make_mut(&mut self.entities[index]);
             marker.common_mut().handle = new_handle;
             marker.common_mut().owner_handle = owner;
+            self.dwg_stated_forms.forget(old_handle);
             self.entity_index.remove(&old_handle);
             if let Some((other_index, _)) = self
                 .entities

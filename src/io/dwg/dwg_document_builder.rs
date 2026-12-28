@@ -13,7 +13,7 @@
 //! handle references (e.g., layer_handle → layer name, block_handle →
 //! block name) using the maps built in Pass 1.
 
-use crate::document::CadDocument;
+use crate::document::{CadDocument, DwgStatedForms};
 use crate::entities::*;
 use crate::entities::attribute_entity::multiline_attribute_placement;
 use crate::entities::mtext::ReadFrameForm;
@@ -663,6 +663,7 @@ struct Pass2Output {
     /// Block references that say that attributes follow them, for a read as
     /// stored.
     insert_sequences: Vec<Handle>,
+    stated_forms: DwgStatedForms,
     warnings: Vec<(u64, String)>,
 }
 
@@ -697,6 +698,7 @@ impl Pass2Output {
             section_view_reps: Vec::new(),
             section_view_style: None,
             insert_sequences: Vec::new(),
+            stated_forms: DwgStatedForms::default(),
             warnings: Vec::new(),
         }
     }
@@ -724,6 +726,7 @@ impl Pass2Output {
         self.view_rep_refs.remove(&handle);
         self.section_view_reps.retain(|h| *h != handle);
         self.insert_sequences.retain(|h| *h != handle);
+        self.stated_forms.forget(handle);
     }
 }
 
@@ -3147,6 +3150,9 @@ impl DwgDocumentBuilder {
                     .view_rep_refs
                     .extend(chunk.output.view_rep_refs.drain());
                 insert_sequences.extend(chunk.output.insert_sequences.drain(..));
+                let stated = &mut chunk.output.stated_forms;
+                document.dwg_stated_forms.line_weights.extend(stated.line_weights.drain());
+                document.dwg_stated_forms.histories.extend(stated.histories.drain());
                 for view_rep in chunk.output.section_view_reps.drain(..) {
                     if !document.section_view_reps.contains(&view_rep) {
                         document.section_view_reps.push(view_rep);
@@ -4958,6 +4964,13 @@ impl DwgDocumentBuilder {
                 document.header.model_space_block_handle,
                 document.header.paper_space_block_handle,
             );
+            if self.stored_form
+                && entity_common.line_weight == LineWeight::ByLayer
+                && entity_data.line_weight != LineWeight::ByLayer.to_dwg_index()
+            {
+                let numbers = &mut document.stated_forms.line_weights;
+                numbers.insert(entity_common.handle, entity_data.line_weight);
+            }
             // Keep the verbatim record so an untouched entity can be copied on write
             // instead of re-encoded (see EntityCommon::raw_record).
             if !self.skip_roundtrip_data {
@@ -6439,7 +6452,12 @@ impl DwgDocumentBuilder {
                     // 3DSOLID R2007+: history_id handle
                     // (always present since R2007, regardless of ACIS version)
                     if self.obj_reader.version().r2007_plus() {
-                        let h = reader.read_handle();
+                        let (h, kind) = reader.read_typed_handle();
+                        // No kind is stated by a distance; the writer gives a soft one.
+                        if self.stored_form && !matches!(kind.code(), 0 | 4) {
+                            let histories = &mut document.stated_forms.histories;
+                            histories.insert(e.common.handle, (Handle::new(h), kind));
+                        }
                         if h != 0 {
                             e.history_handle = Some(Handle::new(h));
                         }

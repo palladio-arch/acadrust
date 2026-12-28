@@ -5389,8 +5389,13 @@ impl<'a> DwgObjectWriter<'a> {
 
         // 3DSOLID R2007+: history_id handle
         if self.version.r2007_plus() {
-            let h = e.history_handle.map(|h| h.value()).unwrap_or(0);
-            self.writer.write_handle(DwgReferenceType::SoftPointer, h);
+            let history = e.history_handle.unwrap_or(Handle::NULL);
+            let kind = self
+                .stated_forms()
+                .and_then(|forms| forms.histories.get(&e.common.handle))
+                .filter(|(named, _)| *named == history)
+                .map_or(DwgReferenceType::SoftPointer, |(_, kind)| *kind);
+            self.writer.write_handle(kind, history.value());
         }
 
         self.register_object(e.common.handle);

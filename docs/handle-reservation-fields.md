@@ -173,3 +173,9 @@ what the file held of its visual, table and multileader styles, of its
 paper-space layouts and their viewports, and of some dictionaries. A save only compares the document's
 own records with these and writes none of them, so the handles in them are not
 counted: a record that is still in the document is counted there.
+
+`CadDocument.dwg_stated_forms` keeps, for a drawing read as it is stored, the
+number that a record gives its line weight and the kind of the reference by which
+a solid names its history, each under the record's handle. The history's own
+handle is there only to be compared with the one that the solid names now. No
+save writes a handle from it, so none is counted.
