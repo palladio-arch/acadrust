@@ -4371,6 +4371,851 @@ mod tests {
         assert!(roundtripped.dwg_data_store_handles.contains(&layout_handle));
     }
 
+    mod data_store_marks {
+        use super::*;
+        use crate::entities::{AttributeEntity, EntityType, Insert, Line, Polyline2D, Solid3D, Vertex2D};
+        use crate::io::dwg::dwg_stream_readers::{
+            classes_reader::read_classes_with_encoding,
+            handle_reader::read_handle_map,
+            merged_reader::DwgMergedReader,
+            object_reader::{
+                common::{
+                    is_entity_type, OBJ_3DSOLID, OBJ_ATTRIB, OBJ_INSERT, OBJ_LAYER, OBJ_LAYER_CONTROL,
+                    OBJ_LAYOUT, OBJ_LINE, OBJ_POLYLINE_2D, OBJ_SEQEND, OBJ_VERTEX_2D, OBJ_VIEW,
+                    OBJ_VIEW_CONTROL,
+                },
+                tables::{read_view, ViewData},
+                DwgObjectReader,
+            },
+        };
+        use crate::io::dwg::{crc, preview, DwgReader};
+        use crate::io::dxf::code_page::encoding_from_dwg_code_page;
+        use crate::tables::{BlockRecord, Layer, View};
+        use crate::types::{Color, Vector3};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, LazyLock,
+        };
+
+        const MARKED: &str = "Marked view";
+        const PLAIN: &str = "Unmarked view";
+        const RENAMED: &str = "Renamed marked view";
+        const LAYOUTS: [Handle; 2] = [Handle::new(0x22), Handle::new(0xD3)];
+        const SAB: &[u8] = b"ACIS BinaryFile and the rest";
+
+        #[derive(Clone, Copy, Debug)]
+        struct Record {
+            handle: Handle,
+            code: i16,
+            entity: bool,
+        }
+
+        impl Record {
+            fn table(handle: Handle, code: i16) -> Self {
+                Self { handle, code, entity: false }
+            }
+
+            fn entity(handle: Handle, code: i16) -> Self {
+                Self { handle, code, entity: true }
+            }
+        }
+
+        struct Written {
+            frames: DwgObjectReader,
+            store: Option<Vec<u8>>,
+        }
+
+        impl Written {
+            fn read(bytes: &[u8]) -> Self {
+                let mut reader = DwgReader::from_stream(Cursor::new(bytes));
+                let header = reader.read_file_header().expect("read written DWG header");
+                assert!(header.is_ac18_format, "expected page-based DWG output");
+                assert_eq!(header.objects_base_offset, 0, "page-based handle offsets");
+                let version = DxfVersion::parse(&header.version_string).expect("written DWG version");
+                let handles = reader
+                    .get_section_buffer(section_names::HANDLES, &header)
+                    .expect("read written handle index");
+                let objects = reader
+                    .get_section_buffer(section_names::ACDB_OBJECTS, &header)
+                    .expect("read written object bytes");
+                let store = header.section_descriptors.iter()
+                    .any(|part| part.name == section_names::ACDS_PROTOTYPE && part.decompressed_size != 0)
+                    .then(|| reader
+                        .get_section_buffer(section_names::ACDS_PROTOTYPE, &header)
+                        .expect("read indexed data store"));
+                let frames = DwgObjectReader::with_handle_map(
+                    objects,
+                    version,
+                    read_handle_map(&handles).expect("read handle offsets"),
+                    encoding_from_dwg_code_page(header.code_page),
+                ).expect("open written records");
+                Self { frames, store }
+            }
+
+            fn open(&self, handle: Handle) -> (i16, DwgMergedReader) {
+                let offset = self.frames.offset_for(handle.value()).expect("written handle in index");
+                self.frames.read_record_at(offset.try_into().unwrap()).expect("open indexed record")
+            }
+
+            fn mark(&self, record: Record) -> bool {
+                let (code, mut bits) = self.open(record.handle);
+                assert_eq!(code, record.code, "{record:?}: wrong record kind");
+                self.mark_from(&mut bits, record)
+            }
+
+            fn mark_from(&self, bits: &mut DwgMergedReader, record: Record) -> bool {
+                let (handle, mark) = if record.entity {
+                    let common = self.frames.read_common_entity_data(bits, record.code);
+                    (common.common.handle, common.has_ds_data)
+                } else {
+                    let common = self.frames.read_common_non_entity_data(bits, record.code);
+                    (common.common.handle, common.has_ds_data)
+                };
+                bits.check_error().expect("read marked common fields");
+                assert_eq!(handle, record.handle.value(), "{record:?}: wrong record identity");
+                mark
+            }
+
+            fn store(&self) -> &[u8] {
+                self.store.as_deref().expect("drawing carries its data store")
+            }
+
+            fn view(&self, record: Record) -> ViewData {
+                let (code, mut bits) = self.open(record.handle);
+                self.frames.read_common_non_entity_data(&mut bits, code);
+                let view = read_view(&mut bits, self.frames.version());
+                bits.check_error().expect("read view after common fields");
+                view
+            }
+
+            fn line_color(&self, record: Record) -> Color {
+                let (code, mut bits) = self.open(record.handle);
+                let common = self.frames.read_common_entity_data(&mut bits, code);
+                bits.check_error().expect("read written line color");
+                common.color
+            }
+
+            fn assert_no_non_solid_marks(&self, bytes: &[u8], stored: bool) {
+                let mut reader = DwgReader::from_stream(Cursor::new(bytes));
+                let header = reader.read_file_header().expect("read converted file header");
+                let classes = reader
+                    .get_section_buffer(section_names::CLASSES, &header)
+                    .expect("read converted class table");
+                let version = self.frames.dxf_version();
+                let classes = read_classes_with_encoding(
+                    &classes, version, header.acad_maintenance_version,
+                    encoding_from_dwg_code_page(header.code_page),
+                ).expect("decode converted class table");
+                let mut handles = self.frames.handles();
+                handles.sort_unstable();
+                for handle in handles.into_iter().map(Handle::new) {
+                    let (code, mut bits) = self.open(handle);
+                    if code == OBJ_3DSOLID {
+                        continue;
+                    }
+                    let entity = classes.iter().find(|class| class.class_number == code)
+                        .map_or_else(|| is_entity_type(code), |class| class.is_an_entity);
+                    let record = Record { handle, code, entity };
+                    assert!(!self.mark_from(&mut bits, record),
+                        "stored={stored}: {version:?} must not carry {record:?}'s mark");
+                }
+            }
+        }
+
+        fn u32_at(bytes: &[u8], offset: usize) -> usize {
+            u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize
+        }
+
+        fn u64_at(bytes: &[u8], offset: usize) -> u64 {
+            u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+        }
+
+        fn store_segment(bytes: &[u8], id: usize) -> (usize, &[u8]) {
+            let entry = u32_at(bytes, 24) + 48 + 12 * id;
+            let start = u32_at(bytes, entry);
+            let end = start + u32_at(bytes, entry + 8);
+            (start, &bytes[start..end])
+        }
+
+        // Follow the data index, rather than searching for a handle byte pattern
+        // that could also occur inside a picture or another segment.
+        fn store_owner_places(bytes: &[u8]) -> Vec<(usize, Handle)> {
+            let (_, index) = store_segment(bytes, u32_at(bytes, 40));
+            assert_eq!(&index[2..8], b"datidx", "data-store index segment");
+            (0..u32_at(index, 48)).filter_map(|record| {
+                let entry = 56 + 12 * record;
+                let id = u32_at(index, entry);
+                if id == 0 {
+                    return None;
+                }
+                let (start, body) = store_segment(bytes, id);
+                assert_eq!(&body[2..8], b"_data_", "indexed data-store record segment");
+                let field = 48 + u32_at(index, entry + 4) + 8;
+                let owner = u64_at(body, field);
+                Some((start + field, Handle::new(owner)))
+            }).collect()
+        }
+
+        fn store_owners(bytes: &[u8]) -> Vec<Handle> {
+            store_owner_places(bytes).into_iter().map(|(_, handle)| handle).collect()
+        }
+
+        const LOOKUP_SIZE: usize = 24;
+
+        fn store_lookup_range(bytes: &[u8]) -> std::ops::Range<usize> {
+            let (offset, search) = store_segment(bytes, u32_at(bytes, 44));
+            assert_eq!(&search[2..8], b"search", "handle lookup segment");
+            assert_eq!(u32_at(search, 48), 1, "thumbnail store has one search schema");
+            assert_eq!(u32_at(search, 52), 0, "thumbnail schema index");
+            // The schema first lists its eight-byte record-ID keys. Their
+            // trailer is followed by a single handle index: schema ID, count,
+            // then 24-byte (handle, value count, record ID) entries.
+            let record_id_end = 60 + 8 * u32_at(search, 56);
+            assert_eq!(u32_at(search, record_id_end + 4), 1, "one handle index");
+            let handle_index = record_id_end + 8;
+            assert_eq!(u32_at(search, handle_index), 0, "handle index's thumbnail schema");
+            let start = handle_index + 8;
+            let end = start + LOOKUP_SIZE * u32_at(search, handle_index + 4);
+            assert!(end <= search.len(), "handle lookup fits in search segment");
+            offset + start..offset + end
+        }
+
+        fn expect_picture_lookup(bytes: &[u8], owners: &[Handle]) {
+            let mut expected: Vec<_> = owners.iter().enumerate()
+                .map(|(index, owner)| (owner.value(), index as u64)).collect();
+            expected.sort_unstable();
+            let lookup: Vec<_> = bytes[store_lookup_range(bytes)].chunks_exact(LOOKUP_SIZE)
+                .map(|entry| (u64_at(entry, 0), u64_at(entry, 16))).collect();
+            assert_eq!(lookup, expected, "ordered handle lookup maps to data-index records");
+        }
+
+        fn retarget_picture(bytes: &mut [u8], view: Handle) -> Vec<Handle> {
+            let places = store_owner_places(bytes);
+            let (owner_offset, owner) = places[0];
+            let mut owners: Vec<_> = places.into_iter().map(|(_, handle)| handle).collect();
+            expect_picture_lookup(bytes, &owners);
+            let lookup = store_lookup_range(bytes);
+            let mut entries: Vec<[u8; LOOKUP_SIZE]> = bytes[lookup.clone()]
+                .chunks_exact(LOOKUP_SIZE).map(|entry| entry.try_into().unwrap()).collect();
+            let entry = entries.iter_mut().find(|entry| u64_at(*entry, 0) == owner.value())
+                .expect("old picture owner has a handle lookup entry");
+            entry[..8].copy_from_slice(&view.value().to_le_bytes());
+            entries.sort_unstable_by_key(|entry| u64_at(entry, 0));
+            for (dest, entry) in bytes[lookup].chunks_exact_mut(LOOKUP_SIZE).zip(entries) {
+                dest.copy_from_slice(&entry);
+            }
+            bytes[owner_offset..owner_offset + 8].copy_from_slice(&view.value().to_le_bytes());
+            owners[0] = view;
+            owners
+        }
+
+        fn read_document(bytes: &[u8], stored: bool) -> CadDocument {
+            let reader = DwgReader::from_stream(Cursor::new(bytes));
+            if stored { reader.with_stored_form() } else { reader }
+                .read().expect("read test drawing")
+        }
+
+        // These generated entity records have no graphics. Locate the flag in
+        // their main stream, change one bit in place, and repair the record CRC.
+        // No length or handle index entry changes.
+        fn mark_entity_bytes(objects: &mut [u8], frames: &DwgObjectReader, record: Record) {
+            let offset: usize = frames.offset_for(record.handle.value()).unwrap().try_into().unwrap();
+            let (code, mut bits) = frames.read_record_at(offset).expect("open generated entity");
+            assert_eq!(code, record.code, "entity whose mark is patched");
+            let common = frames.read_common_data(&mut bits, code);
+            assert_eq!(common.handle, record.handle.value(), "generated entity identity");
+            assert!(!bits.read_bit(), "generated entity has no embedded graphics");
+            let _mode: u8 = bits.main_mut().read_2bits();
+            let _reactors: i32 = bits.read_bit_long();
+            let _missing_dictionary: bool = bits.read_bit();
+            let bit: usize = bits.position_in_bits().try_into().unwrap();
+            assert!(!bits.read_bit(), "generated entity initially has no mark");
+            bits.check_error().expect("locate entity mark");
+
+            let payload_size = usize::from(u16::from_le_bytes(objects[offset..offset + 2].try_into().unwrap()));
+            assert_eq!(payload_size, bits.raw_merged_data().len(), "fixture uses a one-word record size");
+            let prefix = offset + 2;
+            let handles_end = prefix + objects[prefix..].iter().position(|byte| byte & 0x80 == 0)
+                .expect("terminated handle-stream bit count") + 1;
+            let after_payload = handles_end + payload_size;
+            let at = handles_end + bit / 8;
+            assert!(at < after_payload, "entity mark lies inside its record");
+            objects[at] |= 0x80 >> (bit % 8);
+            let sum = crc::crc16(crc::CRC16_SEED, &objects[offset..after_payload]);
+            objects[after_payload..after_payload + 2].copy_from_slice(&sum.to_le_bytes());
+        }
+
+        fn mark_entities_in_file(doc: &CadDocument, bytes: &[u8], records: &[Record]) -> Vec<u8> {
+            let mut reader = DwgReader::from_stream(Cursor::new(bytes));
+            let header = reader.read_file_header().expect("read source page map");
+            let wire = Written::read(bytes);
+            let mut output = Cursor::new(Vec::new());
+            let mut container = DwgFileHeaderWriterAC18::new(
+                wire.frames.dxf_version(), header.acad_maintenance_version, &mut output,
+            ).expect("start marked source container");
+            container.set_code_page(header.code_page);
+            if let Some(word) = header.maintenance_word {
+                container.set_maintenance_word(word);
+            }
+            for entry in header.section_descriptors.iter().filter(|part| {
+                !part.name.is_empty() && part.decompressed_size != 0
+            }) {
+                let (part, compressed, page_size) = match entry.name.as_str() {
+                    section_names::PREVIEW => {
+                        // The preview stores absolute image offsets and has to
+                        // occupy a single uncompressed page in the new file.
+                        let position = output.position();
+                        let base = position + position % 0x20 + 0x20;
+                        let part = preview::build_document_preview(doc, base);
+                        let page_size = part.len().div_ceil(0x20).max(1) * 0x20;
+                        (part, false, page_size)
+                    }
+                    name => {
+                        let mut part = reader.get_section_buffer(name, &header).expect("read source section");
+                        if name == section_names::ACDB_OBJECTS {
+                            for &record in records {
+                                mark_entity_bytes(&mut part, &wire.frames, record);
+                            }
+                        }
+                        if name == section_names::SUMMARY_INFO {
+                            (part, false, 0x100)
+                        } else {
+                            (part, true, 0x7400)
+                        }
+                    }
+                };
+                container.add_section(&mut output, &entry.name, &part, compressed, page_size)
+                    .expect("write source section");
+            }
+            container.write_file(&mut output).expect("finish marked source container");
+            output.into_inner()
+        }
+
+        struct PolylineRecords {
+            owner: Record,
+            vertices: [Record; 3],
+            end: Record,
+        }
+
+        impl PolylineRecords {
+            fn read(doc: &CadDocument, owner: Record) -> Self {
+                let Some(EntityType::Polyline2D(poly)) = doc.get_entity(owner.handle) else {
+                    panic!("the source must hold its 2D polyline");
+                };
+                assert_eq!(poly.vertices.len(), 3, "generated polyline vertex count");
+                Self {
+                    owner,
+                    vertices: std::array::from_fn(|i| Record::entity(poly.vertices[i].handle, OBJ_VERTEX_2D)),
+                    end: Record::entity(poly.seqend_handle.expect("source sequence end"), OBJ_SEQEND),
+                }
+            }
+
+            fn records(&self) -> impl Iterator<Item = Record> {
+                [self.owner, self.end].into_iter().chain(self.vertices)
+            }
+        }
+
+        struct Source {
+            bytes: Vec<u8>,
+            store: Vec<u8>,
+            owners: Vec<Handle>,
+            view: Record,
+            plain: Record,
+            layer: Record,
+            plain_layer: Record,
+            control: Record,
+            plain_control: Record,
+            line: Record,
+            polyline: PolylineRecords,
+            plain_polyline: PolylineRecords,
+            insert: Record,
+            plain_attribute: Record,
+            attribute: Record,
+            insert_end: Record,
+            plain_insert: Record,
+            plain_insert_attribute: Record,
+            plain_insert_end: Record,
+        }
+
+        fn add_view(document: &mut CadDocument, name: &str, height: f64) -> Handle {
+            let mut view = View::new(name);
+            view.handle = document.allocate_handle();
+            view.height = height;
+            let handle = view.handle;
+            document.views.add(view).expect("add named view");
+            handle
+        }
+
+        fn source(version: DxfVersion) -> &'static Source {
+            static R2013: LazyLock<Source> = LazyLock::new(|| make_source(DxfVersion::AC1027));
+            static R2018: LazyLock<Source> = LazyLock::new(|| make_source(DxfVersion::AC1032));
+            match version {
+                DxfVersion::AC1027 => &R2013,
+                DxfVersion::AC1032 => &R2018,
+                _ => panic!("no data-store mark source for {version:?}"),
+            }
+        }
+
+        fn make_source(version: DxfVersion) -> Source {
+            let mut doc = if version == DxfVersion::AC1032 {
+                read_document(include_bytes!("../../../tests/fixtures/dynamic-blocks/constraints.dwg"), true)
+            } else {
+                CadDocument::with_version(version)
+            };
+            let view = Record::table(add_view(&mut doc, MARKED, 7.25), OBJ_VIEW);
+            let plain = Record::table(add_view(&mut doc, PLAIN, 5.0), OBJ_VIEW);
+            let layer = Record::table(doc.layers.get("0").unwrap().handle, OBJ_LAYER);
+            let mut another = Layer::new("Unmarked layer");
+            another.handle = doc.allocate_handle();
+            let plain_layer = Record::table(another.handle, OBJ_LAYER);
+            doc.layers.add(another).expect("add unmarked layer");
+            let control = Record::table(doc.views.handle(), OBJ_VIEW_CONTROL);
+            let plain_control = Record::table(doc.layers.handle(), OBJ_LAYER_CONTROL);
+            let mut line = Line::from_coords(0., 0., 0., 3., 1., 0.);
+            line.common.color = Color::RED;
+            let line = Record::entity(doc.add_entity(EntityType::Line(line)).unwrap(), OBJ_LINE);
+            let [polyline, plain_polyline] = [Vector3::ZERO, Vector3::UNIT_X * 4.0].map(|origin| {
+                let mut poly = Polyline2D::new();
+                for delta in [Vector3::ZERO, Vector3::UNIT_X, Vector3::UNIT_Y] {
+                    poly.add_vertex(Vertex2D::new(origin + delta));
+                }
+                Record::entity(doc.add_entity(EntityType::Polyline2D(poly)).unwrap(), OBJ_POLYLINE_2D)
+            });
+
+            const BLOCK: &str = "Tagged block";
+            let mut block = BlockRecord::new(BLOCK);
+            block.handle = doc.allocate_handle();
+            block.block_entity_handle = doc.allocate_handle();
+            block.block_end_handle = doc.allocate_handle();
+            doc.block_records.add(block).expect("add block for attributed reference");
+            let mut insert = Insert::new(BLOCK, Vector3::UNIT_Y);
+            insert.attributes = vec![
+                AttributeEntity::new("FIRST".into(), "First value".into()),
+                AttributeEntity::new("SECOND".into(), "Second value".into()),
+            ];
+            let insert = Record::entity(doc.add_entity(EntityType::Insert(insert)).unwrap(), OBJ_INSERT);
+            let mut plain_insert = Insert::new(BLOCK, Vector3::UNIT_X + Vector3::UNIT_Y);
+            plain_insert.attributes.push(AttributeEntity::new("FIRST".into(), "Other value".into()));
+            let plain_insert = Record::entity(
+                doc.add_entity(EntityType::Insert(plain_insert)).unwrap(), OBJ_INSERT,
+            );
+
+            let seeded = DwgWriter::write_to_vec(&doc).expect("write handles before placing marks");
+            let mut prepared = read_document(&seeded, true);
+            let polyline = PolylineRecords::read(&prepared, polyline);
+            let plain_polyline = PolylineRecords::read(&prepared, plain_polyline);
+            let Some(EntityType::Insert(reference)) = prepared.get_entity(insert.handle) else {
+                panic!("the source must hold its attributed block reference");
+            };
+            let [first, second] = reference.attributes.as_slice() else {
+                panic!("the source must hold both attributes of the block reference");
+            };
+            assert_eq!(first.tag, "FIRST", "first attribute's identity");
+            assert_eq!(second.tag, "SECOND", "second attribute's identity");
+            let plain_attribute = Record::entity(first.common.handle, OBJ_ATTRIB);
+            let attribute = Record::entity(second.common.handle, OBJ_ATTRIB);
+            let insert_end = Record::entity(reference.seqend_handle.expect("INSERT sequence end"), OBJ_SEQEND);
+            let Some(EntityType::Insert(reference)) = prepared.get_entity(plain_insert.handle) else {
+                panic!("the source must hold its second attributed block reference");
+            };
+            let [only] = reference.attributes.as_slice() else {
+                panic!("the second block reference must hold one attribute");
+            };
+            let plain_insert_attribute = Record::entity(only.common.handle, OBJ_ATTRIB);
+            let plain_insert_end = Record::entity(
+                reference.seqend_handle.expect("second INSERT sequence end"), OBJ_SEQEND,
+            );
+            let mut store = if version == DxfVersion::AC1032 {
+                let part = prepared.raw_acds_data.as_deref().expect("source layouts' data store");
+                assert_eq!(store_owners(part), LAYOUTS, "source has two indexed layout pictures");
+                part.clone()
+            } else {
+                // Use an actual thumbnail store from the source format; a
+                // conversion of the AC1032 drawing would discard its store.
+                let bytes = include_bytes!("../../../tests/fixtures/associative/dimassoc-perpendicular.dwg");
+                let mut donor = DwgReader::from_stream(Cursor::new(bytes.as_slice()));
+                let header = donor.read_file_header().expect("read thumbnail donor header");
+                assert_eq!(DxfVersion::parse(&header.version_string), Some(version), "thumbnail donor format");
+                donor.get_section_buffer(section_names::ACDS_PROTOTYPE, &header)
+                    .expect("AC1027 thumbnail store")
+            };
+            let owners = retarget_picture(&mut store, view.handle);
+            prepared.raw_acds_data = Some(Arc::new(store.clone()));
+            prepared.dwg_data_store_handles.extend([view.handle, layer.handle, control.handle]);
+
+            let tables_marked = DwgWriter::write_to_vec(&prepared).expect("write marked table records");
+            let marked_entities = [
+                line, polyline.owner, plain_polyline.vertices[1], plain_polyline.end,
+                insert, attribute, plain_insert_end,
+            ];
+            let bytes = mark_entities_in_file(&prepared, &tables_marked, &marked_entities);
+            let wire = Written::read(&bytes);
+            assert_eq!(wire.frames.dxf_version(), version, "made source version");
+            assert_eq!(wire.store(), store, "made source's indexed store bytes");
+            assert_eq!(store_owners(wire.store()), owners, "made source data-index owner order");
+            expect_picture_lookup(wire.store(), &owners);
+            for record in [view, layer, control].into_iter().chain(marked_entities) {
+                assert!(wire.mark(record), "made source must mark {record:?}");
+            }
+            for record in [plain, plain_layer, plain_control, polyline.end, plain_polyline.owner,
+                plain_polyline.vertices[0], plain_polyline.vertices[2], plain_attribute,
+                insert_end, plain_insert, plain_insert_attribute]
+                .into_iter().chain(polyline.vertices)
+            {
+                assert!(!wire.mark(record), "made source must leave {record:?} unmarked");
+            }
+            Source {
+                bytes, store, owners, view, plain, layer, plain_layer, control, plain_control,
+                line, polyline, plain_polyline, insert, plain_attribute, attribute, insert_end,
+                plain_insert, plain_insert_attribute, plain_insert_end,
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Route { Vector, Stream, Path }
+
+        struct TempFile(std::path::PathBuf);
+
+        impl Drop for TempFile {
+            fn drop(&mut self) {
+                let _cleanup: std::io::Result<()> = std::fs::remove_file(&self.0);
+            }
+        }
+
+        fn save(doc: &CadDocument, route: Route) -> Vec<u8> {
+            match route {
+                Route::Vector => DwgWriter::write_to_vec(doc).expect("write DWG vector"),
+                Route::Stream => {
+                    let mut out = Cursor::new(Vec::new());
+                    DwgWriter::write_to_writer(&mut out, doc).expect("write DWG stream");
+                    out.into_inner()
+                }
+                Route::Path => {
+                    static NEXT: AtomicUsize = AtomicUsize::new(0);
+                    let file = loop {
+                        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                        let path = std::env::temp_dir().join(format!("dwg-store-mark-{}-{id}", std::process::id()));
+                        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                            Ok(file) => {
+                                drop(file);
+                                break TempFile(path);
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                            Err(err) => panic!("create temporary DWG: {err}"),
+                        }
+                    };
+                    DwgWriter::write_to_file(&file.0, doc).expect("write DWG path");
+                    std::fs::read(&file.0).expect("read bytes written to DWG path")
+                }
+            }
+        }
+
+        fn retains_mark(select: impl Fn(&Source) -> Record) {
+            retains_mark_after(select, |_, _| (), |_, _, _| ());
+        }
+
+        fn retains_mark_after(
+            select: impl Fn(&Source) -> Record,
+            edit: impl Fn(&mut CadDocument, &Source),
+            check_written: impl Fn(&Written, Record, &Source),
+        ) {
+            let mut missing = Vec::new();
+            for version in [DxfVersion::AC1027, DxfVersion::AC1032] {
+                let fixture = source(version);
+                let record = select(fixture);
+                for stored in [false, true] {
+                    let mut doc = read_document(&fixture.bytes, stored);
+                    edit(&mut doc, fixture);
+                    for route in [Route::Vector, Route::Stream, Route::Path] {
+                        let output = Written::read(&save(&doc, route));
+                        assert_eq!(output.store(), fixture.store, "{version:?}, stored={stored}, {route:?}: store bytes");
+                        assert_eq!(store_owners(output.store()), fixture.owners,
+                            "{version:?}, stored={stored}, {route:?}: data-index owner order");
+                        expect_picture_lookup(output.store(), &fixture.owners);
+                        if !output.mark(record) {
+                            missing.push((version, stored, route, record));
+                        }
+                        check_written(&output, record, fixture);
+                    }
+                }
+            }
+            assert!(missing.is_empty(),
+                "data-store mark was 1 in the source and 0 in the written record: {missing:?}");
+        }
+
+        #[test]
+        fn view_record_keeps_mark() {
+            retains_mark(|s| s.view);
+        }
+
+        #[test]
+        fn layer_record_keeps_mark() {
+            retains_mark(|s| s.layer);
+        }
+
+        #[test]
+        fn table_control_keeps_mark() {
+            retains_mark(|s| s.control);
+        }
+
+        #[test]
+        fn renamed_view_keeps_mark() {
+            retains_mark_after(
+                |s| s.view,
+                |doc, fixture| {
+                    let mut view = doc.views.remove(MARKED).expect("remove view under its old name");
+                    assert_eq!(view.handle, fixture.view.handle, "rename keeps the original handle");
+                    view.name = RENAMED.into();
+                    doc.views.add(view).expect("insert view under its new name");
+                },
+                |out, record, _| assert_eq!(out.view(record).name, RENAMED, "write the new view name"),
+            );
+        }
+
+        #[test]
+        fn edited_line_keeps_mark() {
+            retains_mark_after(
+                |s| s.line,
+                |doc, fixture| {
+                    let common = doc.get_entity_mut(fixture.line.handle).unwrap().common_mut();
+                    assert_ne!(common.color, Color::GREEN, "line must be changed");
+                    common.color = Color::GREEN;
+                },
+                |out, record, _| assert_eq!(out.line_color(record), Color::GREEN, "write the new line color"),
+            );
+        }
+
+        #[test]
+        fn replaced_line_image_keeps_mark() {
+            retains_mark_after(
+                |s| s.line,
+                |doc, fixture| {
+                    let handle = fixture.line.handle;
+                    let mut image = doc.get_entity(handle).expect("source line").clone();
+                    image.common_mut().color = Color::GREEN;
+                    doc.replace_entity_arc(handle, Arc::new(image)).expect("replace line image");
+                },
+                |out, record, _| assert_eq!(out.line_color(record), Color::GREEN, "write the replaced image"),
+            );
+        }
+
+        #[test]
+        fn restored_line_image_keeps_mark() {
+            retains_mark_after(
+                |s| s.line,
+                |doc, fixture| {
+                    let handle = fixture.line.handle;
+                    let removed = doc.remove_entity_arc(handle).expect("take out line for undo");
+                    // Restore a distinct edited image, not the removed image's stored bytes.
+                    let mut image = removed.as_ref().clone();
+                    image.common_mut().color = Color::GREEN;
+                    assert_eq!(doc.restore_entity_arc(Arc::new(image)), Some(handle), "restore line at its old handle");
+                },
+                |out, record, _| assert_eq!(out.line_color(record), Color::GREEN, "write the restored image"),
+            );
+        }
+
+        #[test]
+        fn control_reused_line_handle_does_not_inherit_mark() {
+            for version in [DxfVersion::AC1027, DxfVersion::AC1032] {
+                let fixture = source(version);
+                let record = fixture.line;
+                for stored in [false, true] {
+                    for detach in [false, true] {
+                        let mut doc = read_document(&fixture.bytes, stored);
+                        let owner = doc.get_entity(record.handle).expect("source line").common().owner_handle;
+                        if detach {
+                            doc.remove_entity_arc(record.handle).expect("take out original line image");
+                            let block = doc.block_records.iter_mut().find(|block| block.handle == owner)
+                                .expect("find original line's block");
+                            let position = block.entity_handles.iter().position(|handle| *handle == record.handle)
+                                .expect("find the original line's remaining block entry");
+                            block.entity_handles.remove(position);
+                        } else {
+                            doc.remove_entity(record.handle).expect("erase original line");
+                        }
+                        let mut line = Line::from_coords(0., 4., 0., 3., 5., 0.);
+                        line.common.handle = record.handle;
+                        line.common.owner_handle = owner;
+                        line.common.color = Color::GREEN;
+                        assert_eq!(doc.add_entity(EntityType::Line(line)).expect("add new line"), record.handle);
+                        let output = Written::read(&save(&doc, Route::Vector));
+                        assert_eq!(output.line_color(record), Color::GREEN, "written line is the new one");
+                        assert_eq!(output.store(), fixture.store, "reusing the handle must not drop unrelated pictures");
+                        assert!(!output.mark(record),
+                            "{version:?}, stored={stored}, manual detach={detach}: new line must not inherit the old line's mark");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn polyline_keeps_mark() {
+            retains_mark(|s| s.polyline.owner);
+        }
+
+        #[test]
+        fn polyline_vertex_keeps_mark() {
+            retains_mark_after(
+                |s| s.plain_polyline.vertices[1],
+                |_, _| (),
+                |out, _, s| {
+                    for vertex in s.polyline.vertices.into_iter()
+                        .chain([s.plain_polyline.vertices[0], s.plain_polyline.vertices[2]])
+                    {
+                        assert!(!out.mark(vertex), "unmarked {vertex:?} must not inherit a mark");
+                    }
+                    assert!(!out.mark(s.plain_polyline.owner), "the marked vertex's owner stays unmarked");
+                },
+            );
+        }
+
+        #[test]
+        fn polyline_end_marker_keeps_mark() {
+            retains_mark_after(
+                |s| s.plain_polyline.end,
+                |_, _| (),
+                |out, _, s| {
+                    assert!(!out.mark(s.polyline.end), "unmarked SEQEND must not inherit its owner's mark");
+                    assert!(!out.mark(s.plain_polyline.owner), "the marked SEQEND's owner stays unmarked");
+                },
+            );
+        }
+
+        #[test]
+        fn attributed_block_reference_keeps_mark() {
+            retains_mark(|s| s.insert);
+        }
+
+        #[test]
+        fn block_reference_attribute_keeps_mark() {
+            retains_mark(|s| s.attribute);
+        }
+
+        #[test]
+        fn block_reference_end_marker_keeps_mark() {
+            retains_mark_after(
+                |s| s.plain_insert_end,
+                |_, _| (),
+                |out, _, s| {
+                    assert!(!out.mark(s.insert_end), "unmarked SEQEND must not inherit the marked INSERT's bit");
+                    assert!(!out.mark(s.plain_insert), "the marked SEQEND's INSERT stays unmarked");
+                    assert!(!out.mark(s.plain_insert_attribute), "the second INSERT's attribute stays unmarked");
+                },
+            );
+        }
+
+        #[test]
+        fn control_new_and_copied_records_have_no_mark() {
+            let fixture = source(DxfVersion::AC1032);
+            for stored in [false, true] {
+                let mut doc = read_document(&fixture.bytes, stored);
+                let new_view = Record::table(add_view(&mut doc, "New view", 5.0), OBJ_VIEW);
+                let mut view = doc.views.get(MARKED).unwrap().clone();
+                view.name = "View copy".into();
+                view.handle = doc.allocate_handle();
+                let view_copy = Record::table(view.handle, OBJ_VIEW);
+                doc.views.add(view).unwrap();
+                let mut line = doc.get_entity(fixture.line.handle).unwrap().clone();
+                line.common_mut().handle = Handle::NULL;
+                let line_copy = Record::entity(doc.add_entity(line).unwrap(), OBJ_LINE);
+                let output = Written::read(&save(&doc, Route::Vector));
+                for record in [
+                    fixture.plain, fixture.plain_layer, fixture.plain_control,
+                    fixture.polyline.vertices[0], fixture.polyline.vertices[2], fixture.plain_attribute,
+                    new_view, view_copy, line_copy,
+                ] {
+                    assert!(!output.mark(record), "stored={stored}: {record:?} must not acquire a mark");
+                }
+                assert!(output.mark(fixture.line), "stored={stored}: original line keeps its mark");
+                assert_eq!(output.store(), fixture.store, "copies do not change the store");
+            }
+        }
+
+        #[test]
+        fn control_erased_view_is_absent_and_other_marks_survive() {
+            let fixture = source(DxfVersion::AC1032);
+            for stored in [false, true] {
+                let mut doc = read_document(&fixture.bytes, stored);
+                let erased = doc.views.remove(MARKED).expect("erase marked view");
+                assert_eq!(erased.handle, fixture.view.handle, "erase intended view");
+                let output = Written::read(&save(&doc, Route::Vector));
+                assert!(output.frames.offset_for(erased.handle.value()).is_none(),
+                    "stored={stored}: erased view no longer has a record");
+                assert_eq!(output.store(), fixture.store, "erasing the view leaves the store byte-for-byte");
+                for handle in LAYOUTS {
+                    assert!(output.mark(Record::table(handle, OBJ_LAYOUT)), "stored={stored}: layout {handle} stays marked");
+                }
+                assert!(output.mark(fixture.line), "stored={stored}: untouched line stays marked");
+            }
+        }
+
+        #[test]
+        fn control_other_formats_do_not_write_source_marks() {
+            let fixture = source(DxfVersion::AC1032);
+            for stored in [false, true] {
+                for version in [DxfVersion::AC1027, DxfVersion::AC1024] {
+                    let mut doc = read_document(&fixture.bytes, stored);
+                    doc.version = version;
+                    let bytes = save(&doc, Route::Vector);
+                    let output = Written::read(&bytes);
+                    assert_eq!(output.frames.dxf_version(), version, "target format");
+                    assert!(output.store.is_none(), "stored={stored}: {version:?} must not carry the source store");
+                    output.assert_no_non_solid_marks(&bytes, stored);
+                    if version == DxfVersion::AC1027 {
+                        for record in [fixture.line].into_iter()
+                            .chain(fixture.polyline.records()).chain(fixture.plain_polyline.records())
+                        {
+                            assert!(!output.mark(record), "stored={stored}: converted {record:?} must survive with a clear mark");
+                        }
+                    } else {
+                        // AC1024 has no mark bit; an extra bit shifts the line's color.
+                        assert_eq!(output.line_color(fixture.line), Color::RED, "line color is at its expected position");
+                    }
+                    assert_eq!(output.view(fixture.view).height, 7.25, "view body starts at its expected position");
+                }
+            }
+        }
+
+        #[test]
+        fn control_solid_marks_follow_body_not_handle_set() {
+            let fixture = source(DxfVersion::AC1032);
+            for stored in [false, true] {
+                let mut doc = read_document(&fixture.bytes, stored);
+                let body = doc.add_entity(EntityType::Solid3D(Solid3D::from_sab(SAB.to_vec()))).unwrap();
+                let line = doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 3., 1., 0.))).unwrap();
+                let empty = doc.add_entity(EntityType::Solid3D(Solid3D::new())).unwrap();
+                assert!(doc.dwg_data_store_handles.insert(empty), "set claims the empty solid has data");
+                let output = Written::read(&save(&doc, Route::Vector));
+                let [body_at, line_at, empty_at] = [body, line, empty]
+                    .map(|handle| output.frames.offset_for(handle.value()).expect("written record offset"));
+                assert!(body_at < line_at && line_at < empty_at, "stored={stored}: written line lies between the solids");
+                assert!(output.mark(Record::entity(body, OBJ_3DSOLID)), "stored={stored}: body in the store is marked");
+                assert!(!output.mark(Record::entity(line, OBJ_LINE)), "stored={stored}: line must not inherit the preceding solid's mark");
+                assert!(!output.mark(Record::entity(empty, OBJ_3DSOLID)), "stored={stored}: empty body overrides the marked handle");
+                let owners = store_owners(output.store());
+                assert!(owners.contains(&body), "stored={stored}: body has an indexed store record");
+                assert!(!owners.contains(&empty), "stored={stored}: empty solid has no store record");
+            }
+        }
+
+        #[test]
+        fn control_reports_picture_store_when_a_solid_is_added() {
+            let fixture = source(DxfVersion::AC1032);
+            for stored in [false, true] {
+                let mut doc = read_document(&fixture.bytes, stored);
+                let solid = doc.add_entity(EntityType::Solid3D(Solid3D::from_sab(SAB.to_vec()))).unwrap();
+                let output = Written::read(&save(&doc, Route::Vector));
+                let before = store_owners(&fixture.store);
+                let after = output.store.as_deref().map(store_owners);
+                println!("stored={stored}, added solid {solid}: store owners {before:?} -> {after:?}");
+                for record in [fixture.view, Record::table(LAYOUTS[0], OBJ_LAYOUT), Record::table(LAYOUTS[1], OBJ_LAYOUT)] {
+                    println!("stored={stored}, {record:?}: output mark {}", output.mark(record));
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_build_template() {
         let t = build_template(&[], 1, 1).unwrap();
