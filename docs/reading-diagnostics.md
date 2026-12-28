@@ -188,9 +188,12 @@ written from the drawing does not hold and that the library cannot give back: a
 macro project, a signature, a part under a name or a number that the library
 does not know, a part that the file names more than once, for each entry that
 the reader does not take, or a list of referenced files that is named more than
-once or stored in a way that the library does not write. `section` is the part's name,
-or its number, or its place in the file's list where it has neither; the
-message gives its length as well. The read goes on.
+once or stored in a way that the library does not write. It is also given for
+`AcDb:AuxHeader`, the drawing's second header, from R2000 on, where the reader
+cannot keep it whole: a save then writes a new one, with the save counts of the
+file or, where those cannot be read, with those of a new drawing. `section` is
+the part's name, or its number, or its place in the file's list where it has
+neither; the message gives its length as well. The read goes on.
 
 `CadDocument::dwg_unwritten_parts()` lists the same parts, whole however many
 there are. It also holds the parts that the library leaves out on purpose, each
@@ -235,9 +238,12 @@ kind. Values may still be set right. A drawing that cannot be read so ends the
 read with an error that names what was found: a part that the file does not
 supply whole, a record that the document has no place for, a record that a save
 would write as another kind or leave out, one that it would add, or a part for
-which the ordinary read gives `part-not-written-back`. The failsafe mode, `recover()`
-and the formats before AC1012 do not offer it. Stop on every error of such a
-read. The text of an error is for a reader's eyes and not for a program.
+which the ordinary read gives `part-not-written-back`. The one exception is
+`AcDb:AuxHeader`: where the file supplies it and the reader cannot keep it, for
+what it holds or for its length, this read gives the diagnostic too and goes on.
+The failsafe mode, `recover()` and the formats before AC1012 do not offer it.
+Stop on every error of such a read. The text of an error is for a reader's eyes
+and not for a program.
 
 A save of the drawing as DWG in the same format holds back seven preparations for
 the records that the file held and that nobody changed since:

@@ -2544,6 +2544,15 @@ fn find_root_dict_handle(
 //  AC15 format (R13/R14/R2000) — linear file layout
 // ════════════════════════════════════════════════════════════════════════════
 
+/// The record that holds the drawing's properties, by its name in the root
+/// dictionary.
+fn properties_record(document: &CadDocument, header: &HeaderVariables) -> Option<Handle> {
+    match document.objects.get(&header.named_objects_dict_handle)? {
+        crate::objects::ObjectType::Dictionary(root) => root.get("DWGPROPS"),
+        _ => None,
+    }
+}
+
 fn write_ac15<W: Write + Seek>(
     output: &mut W,
     document: &CadDocument,
@@ -2634,12 +2643,23 @@ fn write_ac15<W: Write + Seek>(
     }
 
     // ── Section: AuxHeader (uses corrected HANDSEED) ──
-    let aux_data = aux_header_writer::write_document_aux_header(
+    let mut aux_data = aux_header_writer::write_document_aux_header(
         document,
         version,
         &corrected_header,
         aux_header_writer::dwg_maintenance_version(version),
     );
+    // AC1015 has no section for the drawing's properties. It keeps them in a
+    // record, and AuxHeader names the record's place in the file, or -1. In
+    // that format the objects follow AuxHeader. The place is set in a section
+    // that is written as read too, as a changed date or next free handle is.
+    if version >= DxfVersion::AC1015 {
+        let objects = fhw.handle_section_offset() + aux_data.len();
+        let place = properties_record(document, &corrected_header)
+            .and_then(|record| handle_map_u32.iter().find(|&&(handle, _)| handle == record.value()))
+            .map_or(-1, |&(_, offset)| (objects + offset as usize) as i32);
+        aux_data[11..15].copy_from_slice(&place.to_le_bytes());
+    }
     fhw.add_section(section_names::AUX_HEADER, aux_data);
 
     // ── Section: Handles (must be last — needs objects offset) ──

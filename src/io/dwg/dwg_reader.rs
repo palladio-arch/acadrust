@@ -40,6 +40,7 @@ use crate::document::{
 };
 use crate::error::DxfError;
 use crate::io::dwg::checksum::{adler32_checksum, apply_magic_sequence, apply_mask};
+use crate::io::dwg::crc::{dwg_ac21_mirrored_crc64, dwg_ac21_page_checksum};
 use crate::io::dwg::decompressor_ac18::{decompress_ac18, decompress_ac18_supplied};
 use crate::io::dwg::decompressor_ac21::{decompress_ac21, decompress_ac21_supplied};
 use crate::io::dwg::dwg21_metadata::Dwg21CompressedMetadata;
@@ -90,14 +91,31 @@ const AUX_HEADER_LONG_PREFIX: usize = AUX_HEADER_SHORT_PREFIX + 6;
 const AUX_HEADER_TRAILER: usize = 16;
 
 /// Decode the save fields as a unit; do not keep just the readable prefix.
+///
+/// The section's first three bytes are not asked for: they differ between
+/// sound drawings. What tells other bytes, or a section that is read off its
+/// place, is the version number behind them and one constant. The number is of
+/// the program that saved the file, which can be later than the format, so any
+/// that fits one byte will do. The constant is the -1 after the first count
+/// from AC1018 on. In AC1015 those bytes can hold a place in the file, and it
+/// is the 1 before the zeros in front of the dates; later formats can hold
+/// another value there.
 fn parse_aux_header(data: &[u8], version: crate::types::DxfVersion) -> Option<DwgAuxHeaderValues> {
     let extra = aux_header_release_extra(version);
-    if !data.starts_with(&[0xff, 0x77, 0x01]) || data.len() < AUX_HEADER_SHORT_PREFIX + 3 * extra {
+    if data.len() < AUX_HEADER_SHORT_PREFIX + 3 * extra {
         return None;
     }
 
     let long = |at| i32::from_le_bytes(data[at..at + 4].try_into().unwrap());
     let short = |at| i16::from_le_bytes(data[at..at + 2].try_into().unwrap());
+    let constant = if version < crate::types::DxfVersion::AC1018 {
+        short(41) == 1
+    } else {
+        long(11 + extra) == -1
+    };
+    if !(1..=0xff).contains(&short(3)) || !constant {
+        return None;
+    }
     Some(DwgAuxHeaderValues {
         first_save_count: long(7 + extra),
         save_count_part1: short(15 + extra),
@@ -321,12 +339,20 @@ mod aux_header_supply_sweep {
         } else {
             page.get(..stored)?
         };
-        if bytes.len() < required || !bytes.starts_with(&[0xff, 0x77, 1]) {
+        if bytes.len() < required {
             return None;
         }
         let long = |at| i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         let short = |at| i32::from(i16::from_le_bytes(bytes[at..at + 2].try_into().unwrap()));
         let head = tail / 3;
+        let constant = if version == DxfVersion::AC1015 {
+            bytes[41..43] == [1, 0]
+        } else {
+            long(11 + head) == -1
+        };
+        if bytes[3] == 0 || bytes[4] != 0 || !constant {
+            return None;
+        }
         Some([long(7 + head), short(15 + head), short(17 + head), short(89 + tail),
             long(103 + tail), long(83 + tail)])
     }
@@ -444,6 +470,8 @@ mod aux_header_supply_sweep {
             let mut options = DwgReadOptions::default();
             options.failsafe = failsafe;
             let mut reader = DwgReader::from_stream_with_options(Cursor::new(&self.bytes), options);
+            let numbered = self.info.page_records.iter().map(|(&id, &row)| (i64::from(id), row));
+            reader.numbered_pages = numbered.collect();
             let values = reader.read_aux_header(&self.info, self.version).unwrap_or_default();
             [
                 values.first_save_count, i32::from(values.save_count_part1),
@@ -508,9 +536,10 @@ mod aux_header_supply_sweep {
                 let required = if checked {
                     Some(NEW)
                 } else if trial.storage != Storage::Ac21Packed || byte >= 2 {
-                    // The literal layout is unchanged. Without a checked
-                    // checksum, the actual stored byte (or unchanged parity)
-                    // is authoritative; an invalid section marker defaults.
+                    // The literal layout is unchanged. The page states no
+                    // checksum, so the actual stored byte (or unchanged
+                    // parity) is authoritative; without the version number
+                    // or the format's constant it defaults.
                     Some(own.unwrap_or(NEW))
                 } else {
                     // A changed opcode can define a different instruction
@@ -539,9 +568,9 @@ mod aux_header_supply_sweep {
                     // The single AC18 page permits at most one page of padding.
                     && (!trial.storage.checks_data() || value <= 2 * trial.section_len as u64),
             ),
-            // The reader looks up page numbers as 32-bit IDs. Flipping a
-            // higher bit of an AC1021 page number still names this page.
-            Word::Number => has_prefix(value as i32 == PAGE),
+            // The whole number counts, not the 32 bits that a page is
+            // looked up by.
+            Word::Number => has_prefix(value == PAGE as u64),
             Word::Start => has_prefix(value == PREFIX as u64),
             Word::Stored if trial.storage == Storage::Linear => {
                 has_prefix(i64::from(value as i32) >= required as i64)
@@ -559,8 +588,9 @@ mod aux_header_supply_sweep {
             ),
             Word::Logical => has_prefix(value == 0),
             Word::Checksum | Word::Crc => {
-                // AC1021 does not check the page's checksum or CRC.
-                SOUND
+                // The page is as it was. Zero states no sum; no other value
+                // tried here is the page's own.
+                has_prefix(value == 0)
             }
             Word::Whole => {
                 let limit = (value as i64).max(0) as usize;
@@ -689,6 +719,7 @@ mod aux_header_supply_sweep {
             trial.bytes.resize(trial.at, 0);
             trial.bytes.extend(ac18_page(packed, raw.len(), trial.at, 0));
             trial.word(Word::Whole, bound as u64);
+            trial.word(Word::Stored, packed.len() as u64);
             trial.word(Word::Section, declared as u64);
             tally.check(trial, damage, None, Some(expected));
         };
@@ -727,6 +758,7 @@ mod aux_header_supply_sweep {
 
         trial.bytes = original;
         trial.word(Word::Whole, trial.whole as u64);
+        trial.word(Word::Stored, trial.page.compressed_size);
         trial.word(Word::Section, raw.len() as u64);
     }
 
@@ -949,6 +981,13 @@ impl SectionCoverage<'_> {
         }
     }
 
+    /// Whether what the file states of the section is held against its bytes:
+    /// for AuxHeader, whose save counts and mark nothing else in a drawing
+    /// confirms. What contradicts itself there does not count as supplied.
+    fn is_strict(&self, section_name: &str) -> bool {
+        self.is_tracked() && section_name == names::AUX_HEADER
+    }
+
     // Allocate whole-section tracking only after the same checks and budget
     // charge that authorize allocation of the section itself.
     fn prepare(&mut self) -> Result<&mut [bool], DxfError> {
@@ -971,6 +1010,9 @@ impl SectionCoverage<'_> {
 #[derive(Default)]
 struct ListedParts {
     entries: Vec<ListedPart>,
+    /// Where each entry of a head before AC1018 says that its part begins. The
+    /// maps of the later formats give none.
+    places: Vec<i32>,
     /// Why the list may hold more than `entries`.
     cut: Option<String>,
 }
@@ -1014,6 +1056,17 @@ const READ_SECTIONS: [&str; 13] = [
 /// Most parts that an error names; it counts the others.
 const MAX_NAMED_PARTS: usize = 20;
 
+/// The code of the diagnostic for a part that a save does not give back.
+const NOT_WRITTEN_BACK: &str = "part-not-written-back";
+
+/// What a read says of a part that a save does not give back.
+fn not_written_back(part: &DwgUnwrittenPart) -> ReadDiagnostic {
+    let message = format!("{part} is not written back");
+    let mut diagnostic = ReadDiagnostic::new(NOT_WRITTEN_BACK, ReadStage::Section, message);
+    diagnostic.section = Some(part.id.to_string());
+    diagnostic
+}
+
 /// The error of a read as stored: what was found, and that the read ends.
 fn stored_form_error(cause: impl std::fmt::Display) -> DxfError {
     DxfError::Parse(format!("the drawing cannot be read as it is stored: {cause}"))
@@ -1040,6 +1093,45 @@ fn read_supplied_page<R: Read>(stream: &mut R, bytes: &mut [u8]) -> std::io::Res
     Ok(filled)
 }
 
+/// Deinterleave only data bytes that exist, stopping at the first hole in the
+/// compressed stream, and give their count. Reed-Solomon parity is not data.
+fn deinterleave_supplied(bytes: &[u8], data: &mut [u8], factor: usize, block_size: usize) -> usize {
+    let mut filled = 0;
+    for (lane, chunk) in data.chunks_mut(block_size).enumerate() {
+        let mut count = 0;
+        for (dst, src) in chunk.iter_mut().zip(bytes.iter().skip(lane).step_by(factor)) {
+            *dst = *src;
+            count += 1;
+        }
+        filled += count;
+        if count < chunk.len() {
+            break;
+        }
+    }
+    filled
+}
+
+/// The checksum and the CRC that the section map states for an AC1021 page. A
+/// zero states none.
+struct Ac21PageSums {
+    checksum: u64,
+    crc: u64,
+}
+
+impl Ac21PageSums {
+    /// Whether the CRC is that of the page as packed, in the length stated for
+    /// it.
+    fn match_packed(&self, bytes: &[u8], size: u64) -> bool {
+        self.crc == dwg_ac21_mirrored_crc64(0, size as u32, bytes)
+    }
+
+    /// Whether the checksum is that of the page as unpacked, with zeros for
+    /// what is missing.
+    fn match_unpacked(&self, bytes: &[u8]) -> bool {
+        self.checksum == 0 || self.checksum == u64::from(dwg_ac21_page_checksum(0, bytes))
+    }
+}
+
 fn decode_ac21_page(
     encoded: Ac21EncodedPage<'_>,
     total_size: usize,
@@ -1056,22 +1148,8 @@ fn decode_ac21_page(
             None
         }
         Ac21EncodedPage::OnDisk(bytes) => {
-            // Deinterleave only data bytes that exist, stopping at the first
-            // hole in the compressed stream. Reed-Solomon parity is not data.
             let limit = (compressed_size as usize).min(compressed_data.len());
-            let mut filled = 0;
-            for (lane, chunk) in compressed_data[..limit].chunks_mut(block_size).enumerate() {
-                let mut count = 0;
-                for (dst, src) in chunk.iter_mut().zip(bytes.iter().skip(lane).step_by(factor)) {
-                    *dst = *src;
-                    count += 1;
-                }
-                filled += count;
-                if count < chunk.len() {
-                    break;
-                }
-            }
-            Some(filled)
+            Some(deinterleave_supplied(bytes, &mut compressed_data[..limit], factor, block_size))
         }
     };
     if let Some(key) = decryption_key {
@@ -1851,6 +1929,10 @@ pub struct DwgReader<R: Read + Seek> {
     /// whether that one's checksum was not compared.
     /// This gates section provenance, not ordinary extraction or diagnostics.
     map_checksum_failed: bool,
+    /// The rows of an AC1021 page map, place and size, by the number that the
+    /// map gives: whole, and below zero for a gap. `page_records` has them by
+    /// its low 32 bits, without the sign.
+    numbered_pages: HashMap<i64, (i64, i64)>,
     /// See [`Self::with_stored_form`].
     stored_form: bool,
     /// The parts that the current file lists.
@@ -1892,6 +1974,7 @@ impl DwgReader<File> {
             r12_code_page: None,
             pending_diagnostics: Vec::new(),
             map_checksum_failed: false,
+            numbered_pages: HashMap::new(),
             stored_form: false,
             listed_parts: ListedParts::default(),
             checked_sections: HashMap::new(),
@@ -1923,6 +2006,7 @@ impl DwgReader<Cursor<memmap2::Mmap>> {
             r12_code_page: None,
             pending_diagnostics: Vec::new(),
             map_checksum_failed: false,
+            numbered_pages: HashMap::new(),
             stored_form: false,
             listed_parts: ListedParts::default(),
             checked_sections: HashMap::new(),
@@ -1985,6 +2069,7 @@ impl<R: Read + Seek> DwgReader<R> {
             r12_code_page: None,
             pending_diagnostics: Vec::new(),
             map_checksum_failed: false,
+            numbered_pages: HashMap::new(),
             stored_form: false,
             listed_parts: ListedParts::default(),
             checked_sections: HashMap::new(),
@@ -2007,6 +2092,7 @@ impl<R: Read + Seek> DwgReader<R> {
             r12_code_page: None,
             pending_diagnostics: Vec::new(),
             map_checksum_failed: false,
+            numbered_pages: HashMap::new(),
             stored_form: false,
             listed_parts: ListedParts::default(),
             checked_sections: HashMap::new(),
@@ -2037,9 +2123,11 @@ impl<R: Read + Seek> DwgReader<R> {
     /// decode; where the document has no place for a record; where a save would
     /// write another record in the place of one, leave one out or add one; and
     /// where the file has a part that a save cannot give back (see
-    /// [`CadDocument::dwg_unwritten_parts`](crate::CadDocument::dwg_unwritten_parts)).
-    /// Stop on every error: the text of one is for a reader's eyes, and says
-    /// nothing that a program can go by.
+    /// [`CadDocument::dwg_unwritten_parts`](crate::CadDocument::dwg_unwritten_parts)),
+    /// but for `AcDb:AuxHeader` from R2000 on: where the file supplies that
+    /// part and the reader cannot keep it, the read goes on, and the document
+    /// names it in that list. Stop on every error: the text of one is for a
+    /// reader's eyes, and says nothing that a program can go by.
     ///
     /// [`CadDocument::is_read_as_stored`](crate::CadDocument::is_read_as_stored)
     /// tells such a document. A save as DWG in the format it was read in holds
@@ -2360,6 +2448,7 @@ impl<R: Read + Seek> DwgReader<R> {
             r12_code_page: self.r12_code_page.clone(),
             pending_diagnostics: Vec::new(),
             map_checksum_failed: false,
+            numbered_pages: HashMap::new(),
             stored_form: self.stored_form,
             listed_parts: ListedParts::default(),
             checked_sections: HashMap::new(),
@@ -2592,14 +2681,10 @@ impl<R: Read + Seek> DwgReader<R> {
         let dxf_version = crate::types::DxfVersion::parse(&info.version_string)
             .unwrap_or(crate::types::DxfVersion::Unknown);
         // One place on the way of every read, before anything is handed out.
-        let unwritten_parts = self.unwritten_parts(&info, dxf_version);
+        let (mut unwritten_parts, before_aux_header) = self.unwritten_parts(&info, dxf_version);
         for part in &unwritten_parts {
             if part.kind == DwgUnwrittenKind::CannotBeGivenBack {
-                let message = format!("{part} is not written back");
-                let mut diagnostic =
-                    ReadDiagnostic::new("part-not-written-back", ReadStage::Section, message);
-                diagnostic.section = Some(part.id.to_string());
-                push_read_diagnostic(&mut diagnostics, diagnostic);
+                push_read_diagnostic(&mut diagnostics, not_written_back(part));
             }
         }
         let file_dep_list_mark = Self::find_section(&info, names::FILE_DEP_LIST)
@@ -2670,8 +2755,9 @@ impl<R: Read + Seek> DwgReader<R> {
         // What the AuxHeader and ObjFreeSpace sections are held against. A
         // header whose own page fails its checksum is still decoded, with a
         // warning. AuxHeader is then kept as read, but for a date or a next
-        // free handle that the writer stores another value of. ObjFreeSpace is
-        // made anew, since its number would move by the difference.
+        // free handle that the writer stores another value of, and for the
+        // place of the properties' record in AC1015. ObjFreeSpace is made
+        // anew, since its number would move by the difference.
         let mut header_as_read = None;
         let mut header_unnamed = None;
         match self.get_paged_section_buffer("AcDb:Header", &info) {
@@ -3099,11 +3185,44 @@ impl<R: Read + Seek> DwgReader<R> {
         }
 
         // AuxHeader is optional. Recovery padding cannot supply save metadata.
-        if let Some((values, whole)) = self.read_aux_header_section(&info, dxf_version) {
-            document.dwg_aux_header = values;
-            document.dwg_source_aux_header = whole.zip(header_as_read).map(|(bytes, header)| {
-                std::sync::Arc::new(DwgSourceAuxHeader { version: dxf_version, bytes, header })
-            });
+        let aux_header_loss = match self.read_aux_header_section(&info, dxf_version) {
+            Ok((values, whole)) => {
+                document.dwg_aux_header = values;
+                match (whole, header_as_read) {
+                    (Ok(bytes), Some(header)) => {
+                        let source = DwgSourceAuxHeader { version: dxf_version, bytes, header };
+                        document.dwg_source_aux_header = Some(std::sync::Arc::new(source));
+                        None
+                    }
+                    (Ok(_), None) => Some(
+                        "the drawing's main header, which it repeats, cannot be read; a save writes a new one with its save counts",
+                    ),
+                    (Err(reason), _) => Some(reason),
+                }
+            }
+            Err(reason) => Some(reason),
+        };
+        // Told here and not refused: a read as stored has already asked whether
+        // the file supplies the section.
+        if let Some(reason) =
+            aux_header_loss.filter(|_| dxf_version >= crate::types::DxfVersion::AC1015)
+        {
+            if let Some(part) = Self::unwritten_aux_header(&info, reason) {
+                // Among the diagnostics too it stands before the parts that
+                // the file lists behind it.
+                let told = |part: &&DwgUnwrittenPart| part.kind == DwgUnwrittenKind::CannotBeGivenBack;
+                let before = unwritten_parts[..before_aux_header].iter().filter(told).count();
+                let behind = (diagnostics.iter().enumerate())
+                    .filter(|(_, diagnostic)| diagnostic.code == NOT_WRITTEN_BACK)
+                    .nth(before)
+                    .map(|(place, _)| place);
+                push_read_diagnostic(&mut diagnostics, not_written_back(&part));
+                let is_last = diagnostics.last().is_some_and(|last| last.code == NOT_WRITTEN_BACK);
+                if let Some(place) = behind.filter(|_| is_last) {
+                    diagnostics[place..].rotate_right(1);
+                }
+                unwritten_parts.insert(before_aux_header, part);
+            }
         }
 
         // A partial shard is a projection of the drawing, not a document
@@ -3289,6 +3408,7 @@ impl<R: Read + Seek> DwgReader<R> {
     pub fn read_file_header(&mut self) -> Result<DwgFileHeaderInfo, DxfError> {
         self.decompressed_bytes_used = 0;
         self.map_checksum_failed = false;
+        self.numbered_pages.clear();
         self.listed_parts = ListedParts::default();
         self.stream.seek(SeekFrom::Start(0))?;
 
@@ -3448,20 +3568,23 @@ impl<R: Read + Seek> DwgReader<R> {
                 "Unknown" => DwgPartId::Number(locator[0].into()),
                 name => DwgPartId::Name(name.to_owned()),
             };
+            let [_, place @ .., _, _, _, _] = locator;
             let length = u32::from_le_bytes([locator[5], locator[6], locator[7], locator[8]]);
             self.listed_parts.entries.push(ListedPart { id, length: length.into(), page_count: 0 });
+            self.listed_parts.places.push(i32::from_le_bytes(place));
         }
         self.stream.seek(SeekFrom::Start(start))?;
         Ok(())
     }
 
     /// The parts of the file's own list that a file written from the drawing
-    /// does not hold, in the order of that list.
+    /// does not hold, in the order of that list, and how many of them stand
+    /// before the AuxHeader that the reader takes.
     fn unwritten_parts(
         &self,
         info: &DwgFileHeaderInfo,
         version: crate::types::DxfVersion,
-    ) -> Vec<DwgUnwrittenPart> {
+    ) -> (Vec<DwgUnwrittenPart>, usize) {
         use DwgUnwrittenKind::{CannotBeGivenBack, LeftOutByDesign};
 
         let xref_manifest = Self::carried_xref_manifest(info, version);
@@ -3479,7 +3602,7 @@ impl<R: Read + Seek> DwgReader<R> {
                 }
             }
         }
-        entries
+        let unwritten: Vec<_> = entries
             .iter()
             .enumerate()
             .filter_map(|(index, part)| {
@@ -3513,9 +3636,27 @@ impl<R: Read + Seek> DwgReader<R> {
                         (CannotBeGivenBack, "it has no name, and this library does not know it")
                     }
                 };
-                Some(DwgUnwrittenPart { id: part.id.clone(), length: part.length, kind, reason })
+                let id = part.id.clone();
+                Some((index, DwgUnwrittenPart { id, length: part.length, kind, reason }))
             })
-            .collect()
+            .collect();
+        let row = taken.get(names::AUX_HEADER).copied().unwrap_or(0);
+        let before = unwritten.partition_point(|&(index, _)| index < row);
+        (unwritten.into_iter().map(|(_, part)| part).collect(), before)
+    }
+
+    /// The AuxHeader section, where the file names one, as a part that a save
+    /// does not give back.
+    fn unwritten_aux_header(
+        info: &DwgFileHeaderInfo,
+        reason: &'static str,
+    ) -> Option<DwgUnwrittenPart> {
+        let length = match info.section_locators.get(names::AUX_HEADER) {
+            Some(&(_, size)) => u64::from(size as u32),
+            None => Self::find_section(info, names::AUX_HEADER)?.compressed_size,
+        };
+        let id = DwgPartId::Name(names::AUX_HEADER.to_owned());
+        Some(DwgUnwrittenPart { id, length, kind: DwgUnwrittenKind::CannotBeGivenBack, reason })
     }
 
     /// End a read as stored for a part that a save cannot give back. The error
@@ -4272,7 +4413,9 @@ impl<R: Read + Seek> DwgReader<R> {
             let ind = id.unsigned_abs();
 
             info.page_records.insert(ind as i32, (offset, size));
-            offset += size;
+            self.numbered_pages.insert(id, (offset, size));
+            // Sizes that no file has must not end the read in a panic.
+            offset = offset.wrapping_add(size);
         }
 
         self.notifications.notify(
@@ -4687,7 +4830,12 @@ impl<R: Read + Seek> DwgReader<R> {
     ///
     /// Nothing is reported or kept, and what the reading is charged is given
     /// back. A checksum that the reader does not compare is not asked: that
-    /// of an encrypted page, and those of the pages of AC1021.
+    /// of an encrypted page, and those of the pages of AC1021 but for
+    /// AuxHeader's.
+    ///
+    /// For AuxHeader the answer is no also where the file lists no page for
+    /// some of its bytes, or where what it states of the section contradicts
+    /// itself; see [`Self::read_aux_header_section`].
     pub(crate) fn supplies_whole_section(&mut self, name: &str, info: &DwgFileHeaderInfo) -> bool {
         let charged = self.decompressed_bytes_used;
         let whole = self.read_whole_section(name, info).is_some();
@@ -4725,6 +4873,10 @@ impl<R: Read + Seek> DwgReader<R> {
             let section = Self::find_section(info, name)?;
             (usize::try_from(section.compressed_size).ok()?, self.listed_extent(section, info.is_ac18_format)?)
         };
+        // A page left out stands for zeros, which no AuxHeader is.
+        if SectionCoverage::Pages.is_strict(name) && paged_to != Some(size) {
+            return None;
+        }
         let (bytes, page_failed) =
             self.get_section_buffer_tracking(name, info, SectionCoverage::Pages).ok()?;
         (!page_failed && bytes.len() == size).then_some((bytes, paged_to))
@@ -4750,8 +4902,11 @@ impl<R: Read + Seek> DwgReader<R> {
         let mut listed: Vec<u64> = Vec::new();
         listed.try_reserve_exact(count).ok()?;
 
-        // The page map is asked for the low 32 bits of a page's number.
-        listed.extend(section.pages.iter().map(|page| page.page_number as u32 as u64));
+        // The page map is asked for the low 32 bits of a page's number, and for
+        // the whole of it where the page is AuxHeader's.
+        let whole = SectionCoverage::Pages.is_strict(&section.name);
+        let key = |number: i64| if whole { number as u64 } else { number as u32 as u64 };
+        listed.extend(section.pages.iter().map(|page| key(page.page_number)));
         listed.sort_unstable();
         if listed.windows(2).any(|pair| pair[0] == pair[1]) {
             return None;
@@ -4785,7 +4940,7 @@ impl<R: Read + Seek> DwgReader<R> {
         info: &DwgFileHeaderInfo,
         version: crate::types::DxfVersion,
     ) -> Option<DwgAuxHeaderValues> {
-        self.read_aux_header_section(info, version).map(|(values, _)| values)
+        self.read_aux_header_section(info, version).map(|(values, _)| values).ok()
     }
 
     /// The save values of the AuxHeader section, which need its bytes through
@@ -4793,37 +4948,70 @@ impl<R: Read + Seek> DwgReader<R> {
     /// the length of the format's layout, by its declaration too, the file
     /// supplied every byte of it, and none of its pages failed.
     ///
-    /// AC1021 has checksums for its pages and for its two maps that nothing
-    /// here compares, so damage they would tell of does not count as a failure.
+    /// Bytes do not count as supplied where the file contradicts itself:
+    ///
+    /// - before AC1018, those from where another part begins;
+    /// - from AC1018 on, those of a page beyond the length that the section
+    ///   map states for it, those that a later page should replace and is too
+    ///   short to, and zeros for which no page is listed;
+    /// - in AC1021, those of a page whose stated checksum or CRC is not its
+    ///   own, whose number the page map does not have, whole and above zero,
+    ///   or which that map puts before the first; and all of a section that is
+    ///   marked as encrypted in a file without a key.
+    ///
+    /// AC1021 has checksums for its two maps that nothing here compares, so
+    /// damage they would tell of does not count as a failure.
+    ///
+    /// Where the values or the section are not there, the reason is, in words.
     fn read_aux_header_section(
         &mut self,
         info: &DwgFileHeaderInfo,
         version: crate::types::DxfVersion,
-    ) -> Option<(DwgAuxHeaderValues, Option<Vec<u8>>)> {
-        if version < crate::types::DxfVersion::AC1015 {
-            return None;
-        }
+    ) -> Result<(DwgAuxHeaderValues, Result<Vec<u8>, &'static str>), &'static str> {
         const NAME: &str = "AcDb:AuxHeader";
+        const NOT_SUPPLIED: &str = "the file does not supply its save counts, or contradicts itself about them; a save writes a new one";
+        if version < crate::types::DxfVersion::AC1015 {
+            return Err("this format's second header is not read");
+        }
         let mut supplied = [false; AUX_HEADER_LONG_PREFIX + AUX_HEADER_TRAILER];
         let required = AUX_HEADER_SHORT_PREFIX + 3 * aux_header_release_extra(version);
         let supplied = &mut supplied[..required + AUX_HEADER_TRAILER];
-        let (buf, page_failed) = self
-            .get_section_buffer_tracking(NAME, info, SectionCoverage::Prefix(supplied))
-            .ok()?;
-        let (prefix, trailer) = supplied.split_at(required);
-        if !prefix.iter().all(|&present| present) {
-            return None;
-        }
-        let values = parse_aux_header(&buf, version)?;
         let declared = match info.section_locators.get(NAME) {
             Some(&(_, size)) => u64::try_from(size).ok(),
             None => Self::find_section(info, NAME).map(|section| section.compressed_size),
         };
-        let whole = !page_failed
-            && trailer.iter().all(|&present| present)
-            && buf.len() == supplied.len()
-            && declared == Some(supplied.len() as u64);
-        Some((values, whole.then_some(buf)))
+        // The first refusal of the whole read is kept; another part can have
+        // met the limit before.
+        let earlier_refusal = self.budget_refusal.take();
+        let read =
+            self.get_section_buffer_tracking(NAME, info, SectionCoverage::Prefix(supplied));
+        let no_room = self.budget_refusal.is_some();
+        self.budget_refusal = earlier_refusal.or(self.budget_refusal.take());
+        let (buf, page_failed) = read.map_err(|_unread| {
+            if no_room {
+                "the limit on unpacked bytes leaves no room for it; a save writes a new one"
+            } else {
+                NOT_SUPPLIED
+            }
+        })?;
+        let (prefix, trailer) = supplied.split_at(required);
+        if !prefix.iter().all(|&present| present) {
+            return Err(if declared.is_some_and(|declared| declared < required as u64) {
+                "it is too short to hold the save counts of a second header; a save writes a new one"
+            } else {
+                NOT_SUPPLIED
+            });
+        }
+        let values = parse_aux_header(&buf, version)
+            .ok_or("it does not hold what a second header does; a save writes a new one")?;
+        let whole = if declared != Some(supplied.len() as u64) {
+            Err("it is not as long as a second header of this format; a save writes a new one with its save counts")
+        } else if page_failed || buf.len() != supplied.len() || !trailer.iter().all(|&present| present) {
+            Err("the file does not supply all of it, or contradicts itself about it; a save writes a new one with its save counts")
+        } else {
+            Ok(buf)
+        };
+        Ok((values, whole))
     }
 
     /// The entry of the XrefManifest section, if the file names one that a save
@@ -4916,6 +5104,29 @@ impl<R: Read + Seek> DwgReader<R> {
         Some(DwgXrefManifest { source_version: version, bytes })
     }
 
+    /// Where the first other part begins, at or behind `start`, that the head
+    /// of a file before AC1018 gives a place and a length. It is asked by the
+    /// head's own rows: parts without a name share one key in
+    /// `section_locators`, and the place of the objects there is inferred and
+    /// may run across other sections.
+    fn next_stated_part(&self, section_name: &str, start: i64) -> Option<i64> {
+        let listed = &self.listed_parts;
+        listed
+            .entries
+            .iter()
+            .zip(&listed.places)
+            .filter(|(part, _)| (1..=i32::MAX as u64).contains(&part.length))
+            .map(|(part, &place)| (part, i64::from(place)))
+            .filter(|&(part, place)| {
+                // The section's own row, and not another row of its name.
+                let own = place == start
+                    && matches!(&part.id, DwgPartId::Name(name) if name == section_name);
+                place >= start && !own
+            })
+            .map(|(_, place)| place)
+            .min()
+    }
+
     /// Assemble the section and optionally mark which bytes of its prefix
     /// came from the file. Report page failures separately: an overlapping
     /// page can leave complete coverage even when another page failed.
@@ -4932,6 +5143,7 @@ impl<R: Read + Seek> DwgReader<R> {
         }
         let failsafe = self.options.failsafe;
         let track_supplied = coverage.is_tracked();
+        let strict = coverage.is_strict(section_name);
         let max_section = self.options.section_size_limit();
         let perf = std::env::var_os("PERF").is_some();
         let started = web_time::Instant::now();
@@ -5029,8 +5241,13 @@ impl<R: Read + Seek> DwgReader<R> {
                         buf.len(),
                     );
                 }
-                mark_supplied(supplied, 0, buf.len());
-                return Ok((buf, false));
+                let own = match self.next_stated_part(section_name, offset) {
+                    Some(next) if strict => buf.len().min((next - offset) as usize),
+                    _ => buf.len(),
+                };
+                mark_supplied(supplied, 0, own);
+                let runs_over = own < buf.len();
+                return Ok((buf, runs_over));
             }
             return Err(DxfError::Parse(format!(
                 "Section '{}' not found in AC15 locator records",
@@ -5066,6 +5283,18 @@ impl<R: Read + Seek> DwgReader<R> {
         if encrypted && self.decryption_key.is_none() {
             self.ensure_decryption_key(info)?;
         }
+
+        if strict && encrypted && self.decryption_key.is_none() {
+            // Marked as encrypted in a file that holds no key: nobody can say
+            // what its bytes are.
+            return Err(DxfError::Decryption(format!(
+                "Section '{section_name}' is encrypted but no decryption key is available"
+            )));
+        }
+        // A page of AuxHeader that fails is missing at its own place in every
+        // read. What it costs is told with the section.
+        let recovering = failsafe;
+        let failsafe = failsafe || (strict && matches!(coverage, SectionCoverage::Prefix(_)));
 
         // Field 0x00 ("Data size") holds the total section data size.
         // Field 0x08 ("Max size") is the page partition size per spec §5.4.
@@ -5138,6 +5367,8 @@ impl<R: Read + Seek> DwgReader<R> {
             number: i64,
             offset: u64,
             fill_size: usize,
+            packed_size: u64,
+            sums: Option<Ac21PageSums>,
             payload: PagePayload,
         }
 
@@ -5152,7 +5383,13 @@ impl<R: Read + Seek> DwgReader<R> {
             let mut prepared = Vec::with_capacity(page_batch.len());
             for page in page_batch {
                 let fill_size = page.decompressed_size as usize;
-                let payload = match info.page_records.get(&(page.page_number as i32)) {
+                let record = if strict {
+                    let own = self.numbered_pages.get(&page.page_number);
+                    own.filter(|&&(at, _)| at >= 0 && page.page_number > 0)
+                } else {
+                    info.page_records.get(&(page.page_number as i32))
+                };
+                let payload = match record {
                     Some(&(page_offset, page_size)) if encoding == 1 => {
                         let read = (|| -> Result<Vec<u8>, DxfError> {
                             self.stream.seek(SeekFrom::Start(
@@ -5248,6 +5485,10 @@ impl<R: Read + Seek> DwgReader<R> {
                     number: page.page_number,
                     offset: page.offset,
                     fill_size,
+                    packed_size: page.compressed_size,
+                    // What these cover in an encrypted page is not settled.
+                    sums: (strict && !encrypted)
+                        .then_some(Ac21PageSums { checksum: page.checksum, crc: page.crc }),
                     payload,
                 });
             }
@@ -5258,6 +5499,19 @@ impl<R: Read + Seek> DwgReader<R> {
                 None
             };
             let decoded = map_ordered(prepared, |page| {
+                // Without a stated CRC the packed bytes are not looked at.
+                let stated = page.sums.as_ref().filter(|sums| sums.crc != 0);
+                let packed_right = stated.is_none_or(|sums| match &page.payload {
+                    PagePayload::Ready(bytes) => sums.match_packed(bytes, page.packed_size),
+                    PagePayload::Encoded { bytes, total_size, factor, .. } => {
+                        let size = (page.packed_size as usize).min(*total_size);
+                        try_zeroed_vec(size, "AC21 packed page data").is_ok_and(|mut data| {
+                            let len = deinterleave_supplied(bytes, &mut data, *factor, block_size);
+                            sums.match_packed(&data[..len], page.packed_size)
+                        })
+                    }
+                    PagePayload::Failed(_) => false,
+                });
                 let data = match page.payload {
                     PagePayload::Ready(bytes) => {
                         let len = bytes.len();
@@ -5285,6 +5539,15 @@ impl<R: Read + Seek> DwgReader<R> {
                     .map_err(|error| error.to_string()),
                     PagePayload::Failed(error) => Err(error),
                 };
+                let data = data.map(|(mut data, present)| match &page.sums {
+                    Some(sums) => {
+                        data.truncate(present);
+                        data.resize(page.fill_size, 0);
+                        let right = packed_right && sums.match_unpacked(&data);
+                        (data, if right { present } else { 0 })
+                    }
+                    None => (data, present),
+                });
                 (page.number, page.offset, page.fill_size, data)
             });
 
@@ -5309,20 +5572,22 @@ impl<R: Read + Seek> DwgReader<R> {
                     }
                     Err(error) => {
                         skipped_pages += 1;
-                        self.notifications.notify(
-                            NotificationType::Error,
-                            format!(
-                                "Failsafe: skipped corrupt page {} in section '{}': {}",
-                                page_number, section_name, error
-                            ),
-                        );
+                        if recovering {
+                            self.notifications.notify(
+                                NotificationType::Error,
+                                format!(
+                                    "Failsafe: skipped corrupt page {} in section '{}': {}",
+                                    page_number, section_name, error
+                                ),
+                            );
+                        }
                         result.resize(result.len() + fill_size, 0);
                     }
                 }
             }
         }
 
-        if skipped_pages > 0 {
+        if recovering && skipped_pages > 0 {
             self.notifications.notify(
                 NotificationType::Warning,
                 format!(
@@ -5359,8 +5624,11 @@ impl<R: Read + Seek> DwgReader<R> {
         info: &DwgFileHeaderInfo,
         mut coverage: SectionCoverage<'_>,
     ) -> Result<(Vec<u8>, bool), DxfError> {
-        let failsafe = self.options.failsafe;
+        let recovering = self.options.failsafe;
         let check_pages = matches!(coverage, SectionCoverage::Pages);
+        let strict = coverage.is_strict(section_name);
+        // As for the pages of AC1021.
+        let failsafe = recovering || (strict && matches!(coverage, SectionCoverage::Prefix(_)));
         let max_section = self.options.section_size_limit();
         let section = info
             .section_descriptors
@@ -5518,7 +5786,13 @@ impl<R: Read + Seek> DwgReader<R> {
                         }
                     }
 
-                    let supplied_input = (page_total_size - 32).max(0) as usize;
+                    let mut supplied_input = (page_total_size - 32).max(0) as usize;
+                    // The section map states the page's length too, in 32
+                    // bits. A zero states none.
+                    let listed = page.compressed_size as i32;
+                    if strict && listed != 0 {
+                        supplied_input = supplied_input.min(listed.max(0) as usize);
+                    }
                     Ok((data_offset as usize, compressed, checksums, supplied_input))
                 })();
 
@@ -5545,17 +5819,26 @@ impl<R: Read + Seek> DwgReader<R> {
                     }
                     Err(error) if failsafe => {
                         skipped_pages += 1;
+                        if strict {
+                            // Nor does an earlier page fill in for one that
+                            // cannot be read: it holds nothing at the place
+                            // the section map gives it.
+                            let place = usize::try_from(page.offset).unwrap_or(usize::MAX);
+                            prepared.push((place, Vec::new(), None));
+                        }
                         let page_offset = info
                             .page_records
                             .get(&page_number)
                             .and_then(|(offset, _)| (*offset >= 0).then_some(*offset as u64));
-                        self.notifications.notify(
-                            NotificationType::Warning,
-                            format!(
-                                "Failsafe: skipped corrupt AC18 page {} in section '{}': {}",
-                                page_number, section_name, error
-                            ),
-                        );
+                        if recovering {
+                            self.notifications.notify(
+                                NotificationType::Warning,
+                                format!(
+                                    "Failsafe: skipped corrupt AC18 page {} in section '{}': {}",
+                                    page_number, section_name, error
+                                ),
+                            );
+                        }
                         self.report_section_diagnostic(
                             "section-page-skipped",
                             section_name,
@@ -5574,6 +5857,8 @@ impl<R: Read + Seek> DwgReader<R> {
             let unpack_to = max_page_size + usize::from(check_pages);
             let decoded = map_ordered(prepared, |(dst_start, compressed, supplied_input)| {
                 let (decompressed, backed) = match (is_compressed, supplied_input) {
+                    // Stands for a page that cannot be read.
+                    _ if compressed.is_empty() => (compressed, 0),
                     (true, Some(limit)) => decompress_ac18_supplied(&compressed, unpack_to, limit),
                     (true, None) => (decompress_ac18(&compressed, max_page_size), 0),
                     (false, limit) => (compressed, limit.unwrap_or(0)),
@@ -5599,12 +5884,19 @@ impl<R: Read + Seek> DwgReader<R> {
                         let (real, invented) = coverage.split_at_mut(backed.min(copied));
                         real.fill(true);
                         invented.fill(false);
+                        if strict {
+                            // Nor does what it lacks count from an earlier one.
+                            let end = dst_start.saturating_add(max_page_size).min(supplied.len());
+                            if let Some(missing) = supplied.get_mut(dst_start + copied..end) {
+                                missing.fill(false);
+                            }
+                        }
                     }
                 }
             }
         }
 
-        if skipped_pages > 0 {
+        if recovering && skipped_pages > 0 {
             self.notifications.notify(
                 NotificationType::Warning,
                 format!(

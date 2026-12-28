@@ -2675,10 +2675,11 @@ pub struct CadDocument {
 
     /// The AuxHeader section as read, set by the DWG reader alone. A drawing
     /// written in the format it was read in keeps it, with the dates and the
-    /// next free handle that have changed since. It is not serialized: a
-    /// deserialized document, like a new one and one written in another
-    /// format, gets the writer's own section with the values of
-    /// `dwg_aux_header`.
+    /// next free handle that have changed since, and in AC1015 with the place
+    /// that the record of the drawing's properties has in the written file. It
+    /// is not serialized: a deserialized document, like a new one and one
+    /// written in another format, gets the writer's own section with the
+    /// values of `dwg_aux_header`.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) dwg_source_aux_header: Option<Arc<DwgSourceAuxHeader>>,
 
@@ -2873,9 +2874,10 @@ impl CadDocument {
 
     /// The parts that the DWG file this document was read from lists and that
     /// a file written from the document does not hold, in the order of the
-    /// file's list. It is whole however many there are, unlike the read's
-    /// diagnostics. Empty for a document that was not read from DWG or was
-    /// taken through `serde`.
+    /// file's list. `AcDb:AuxHeader` is among them where a new one is written
+    /// in its place. The list is whole however many there are, unlike the
+    /// read's diagnostics. Empty for a document that was not read from DWG or
+    /// was taken through `serde`.
     pub fn dwg_unwritten_parts(&self) -> &[DwgUnwrittenPart] {
         self.dwg_read.as_ref().map_or(&[], |read| &read.unwritten_parts)
     }
