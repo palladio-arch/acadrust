@@ -6,7 +6,7 @@
 //!
 //! Based on the reference `DwgHeaderReader`.
 
-use crate::document::{DwgAuxHeaderRepeats, HeaderVariables};
+use crate::document::{DwgAuxHeaderRepeats, DwgBitRun, DwgHeaderUnnamed, HeaderVariables};
 use crate::error::{DxfError, Result};
 use crate::io::dwg::dwg_stream_readers::bit_reader::DwgBitReader;
 use crate::io::dwg::dwg_stream_readers::merged_reader::DwgMergedReader;
@@ -76,16 +76,19 @@ enum SectionReaderInner {
     MergedReader(DwgMergedReader),
 }
 
-struct SectionReader {
+struct SectionReader<'a> {
     inner: SectionReaderInner,
+    /// The bytes that `inner` reads.
+    data: &'a [u8],
 }
 
-impl SectionReader {
+impl<'a> SectionReader<'a> {
     fn with_encoding(
-        data: Vec<u8>,
+        section_data: &'a [u8],
         version: DxfVersion,
         encoding: crate::io::dxf::code_page::LegacyEncoding,
     ) -> Result<Self> {
+        let data = section_data.to_vec();
         if version >= DxfVersion::AC1021 {
             // R2007+: three-stream merge.
             // The section data starts with an RL (total size in bits).
@@ -97,6 +100,7 @@ impl SectionReader {
             merged.setup_text_and_handle(total_size_bits);
             Ok(SectionReader {
                 inner: SectionReaderInner::MergedReader(merged),
+                data: section_data,
             })
         } else {
             // Pre-R2007: single stream, everything inline
@@ -104,7 +108,53 @@ impl SectionReader {
             let reader = DwgBitReader::with_encoding(data, dwg, version, encoding);
             Ok(SectionReader {
                 inner: SectionReaderInner::BitReader(reader),
+                data: section_data,
             })
+        }
+    }
+
+    /// `count` bits of the section from bit `at` on.
+    fn run(&self, at: i64, count: i64) -> DwgBitRun {
+        DwgBitRun::copied(self.data, at as usize, count as usize)
+    }
+
+    // A reader that has failed says of each stream that no bit is left.
+
+    /// Read `COUNT` texts, and give them as they are stored.
+    fn read_text_run<const COUNT: usize>(&mut self) -> DwgBitRun {
+        let place = |r: &Self| match &r.inner {
+            SectionReaderInner::BitReader(r) => (r.position_in_bits(), r.remaining_bits()),
+            // The texts begin where the data end.
+            SectionReaderInner::MergedReader(r) => {
+                (r.position_in_bits() + r.main_remaining_bits(), r.text_remaining_bits())
+            }
+        };
+        let (at, left) = place(self);
+        for _ in 0..COUNT {
+            self.read_variable_text();
+        }
+        self.run(at, left - place(self).1)
+    }
+
+    /// The bits that are left of the data.
+    fn rest_of_fields(&self) -> DwgBitRun {
+        match &self.inner {
+            SectionReaderInner::BitReader(r) => self.run(r.position_in_bits(), r.remaining_bits()),
+            SectionReaderInner::MergedReader(r) => {
+                self.run(r.position_in_bits(), r.main_remaining_bits())
+            }
+        }
+    }
+
+    /// The bits that are left of the handles, where those stand apart. They
+    /// are the last of the section.
+    fn rest_of_handles(&self) -> Option<DwgBitRun> {
+        match &self.inner {
+            SectionReaderInner::BitReader(_) => None,
+            SectionReaderInner::MergedReader(r) => {
+                let left = r.handle_remaining_bits();
+                Some(self.run(self.data.len() as i64 * 8 - left, left))
+            }
         }
     }
 
@@ -238,18 +288,19 @@ pub fn read_header_with_encoding(
     encoding: impl Into<crate::io::dxf::code_page::LegacyEncoding>,
 ) -> Result<HeaderVariables> {
     read_header_with_stored_values(data, version, maintenance_version, encoding)
-        .map(|(header, _)| header)
+        .map(|(header, ..)| header)
 }
 
 /// The header, and the values of it that the AuxHeader section repeats as the
 /// file stores them. The dates of `HeaderVariables` are day numbers with a
-/// fraction, which do not hold every stored pair exactly.
+/// fraction, which do not hold every stored pair exactly. Last, what the
+/// header holds that `HeaderVariables` has no place for.
 pub(crate) fn read_header_with_stored_values(
     data: &[u8],
     version: DxfVersion,
     maintenance_version: u8,
     encoding: impl Into<crate::io::dxf::code_page::LegacyEncoding>,
-) -> Result<(HeaderVariables, DwgAuxHeaderRepeats)> {
+) -> Result<(HeaderVariables, DwgAuxHeaderRepeats, DwgHeaderUnnamed)> {
     // ── Verify start sentinel ──
     if data.len() < 36 {
         return Err(DxfError::Parse("Header section too short".to_string()));
@@ -293,16 +344,26 @@ pub(crate) fn read_header_with_stored_values(
         ))
     })?;
 
-    let mut r = SectionReader::with_encoding(section_data.to_vec(), version, encoding.into())?;
+    let mut r = SectionReader::with_encoding(section_data, version, encoding.into())?;
     let mut h = HeaderVariables::default();
+    let mut unnamed = DwgHeaderUnnamed::default();
 
-    let stored = read_header_fields(&mut r, version, &mut h);
+    let stored = read_header_fields(&mut r, version, &mut h, &mut unnamed);
+    unnamed.behind_fields = Some(r.rest_of_fields());
+    unnamed.behind_handles = r.rest_of_handles();
+    // The checksum and the end mark follow the data.
+    unnamed.behind_end_mark = Some(data.get(section_end + 2 + 16..).unwrap_or_default().to_vec());
+
+    // Before AC1021 nothing else tells a header that ends too early.
+    if !r2007_plus(version) {
+        read_trailing_fields(&mut r, version);
+    }
     match &r.inner {
         SectionReaderInner::BitReader(reader) => reader.check_error()?,
         SectionReaderInner::MergedReader(reader) => reader.check_error()?,
     }
 
-    Ok((h, stored))
+    Ok((h, stored, unnamed))
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -310,9 +371,10 @@ pub(crate) fn read_header_with_stored_values(
 // ════════════════════════════════════════════════════════════════════════════
 
 fn read_header_fields(
-    r: &mut SectionReader,
+    r: &mut SectionReader<'_>,
     v: DxfVersion,
     h: &mut HeaderVariables,
+    unnamed: &mut DwgHeaderUnnamed,
 ) -> DwgAuxHeaderRepeats {
     // R2013+: BLL REQUIREDVERSIONS
     if r2013_plus(v) {
@@ -320,22 +382,13 @@ fn read_header_fields(
     }
 
     // ── Unknown defaults (Common) ──
-    r.read_bit_double(); // 412148564080.0
-    r.read_bit_double(); // 1.0
-    r.read_bit_double(); // 1.0
-    r.read_bit_double(); // 1.0
-
-    r.read_variable_text(); // "m"
-    r.read_variable_text(); // ""
-    r.read_variable_text(); // ""
-    r.read_variable_text(); // ""
-
-    r.read_bit_long(); // 24
-    r.read_bit_long(); // 0
+    unnamed.numbers = std::array::from_fn(|_| r.read_bit_double());
+    unnamed.texts = Some(r.read_text_run::<4>());
+    unnamed.longs = std::array::from_fn(|_| r.read_bit_long());
 
     // R13-R14 Only: BS unknown
     if r13_14_only(v) {
-        r.read_bit_short();
+        unnamed.short = r.read_bit_short();
     }
 
     // Pre-2004: current viewport header handle
@@ -348,7 +401,7 @@ fn read_header_fields(
     h.update_dimensions_while_dragging = r.read_bit();
 
     if r13_14_only(v) {
-        r.read_bit(); // DIMSAV undocumented
+        unnamed.dimsav = r.read_bit(); // DIMSAV undocumented
     }
 
     h.polyline_linetype_generation = r.read_bit();
@@ -364,7 +417,7 @@ fn read_header_fields(
     }
 
     if r2004_plus(v) {
-        r.read_bit(); // undocumented
+        unnamed.behind_limcheck = r.read_bit(); // undocumented
     }
 
     h.user_timer = r.read_bit();
@@ -381,7 +434,7 @@ fn read_header_fields(
     h.world_view = r.read_bit();
 
     if r13_14_only(v) {
-        r.read_bit(); // WIREFRAME
+        unnamed.wireframe = r.read_bit(); // WIREFRAME
     }
 
     h.show_model_space = r.read_bit();
@@ -424,9 +477,7 @@ fn read_header_fields(
     }
 
     if r2004_plus(v) {
-        r.read_bit_long(); // unknown
-        r.read_bit_long(); // unknown
-        r.read_bit_long(); // unknown
+        unnamed.before_useri1 = std::array::from_fn(|_| r.read_bit_long());
     }
 
     h.user_int1 = r.read_bit_short();
@@ -486,9 +537,7 @@ fn read_header_fields(
     h.update_date_julian = h.universal_update_date_julian;
 
     if r2004_plus(v) {
-        r.read_bit_long(); // unknown
-        r.read_bit_long(); // unknown
-        r.read_bit_long(); // unknown
+        unnamed.behind_tdupdate = std::array::from_fn(|_| r.read_bit_long());
     }
 
     let (ted, tems) = r.read_timespan();
@@ -551,6 +600,9 @@ fn read_header_fields(
     h.model_space_insertion_base = r.read_3bit_double();
     h.model_space_extents_min = r.read_3bit_double();
     h.model_space_extents_max = r.read_3bit_double();
+    let (min, max) = (h.model_space_extents_min, h.model_space_extents_max);
+    unnamed.model_space_extents =
+        Some([min.x, min.y, min.z, max.x, max.y, max.z].map(f64::to_bits));
     h.model_space_limits_min = r.read_2raw_double();
     h.model_space_limits_max = r.read_2raw_double();
     h.elevation = r.read_bit_double();
@@ -766,8 +818,7 @@ fn read_header_fields(
 
     // R2000+ dictionaries and flags
     if r2000_plus(v) {
-        r.read_bit_short(); // TSTACKALIGN
-        r.read_bit_short(); // TSTACKSIZE
+        unnamed.text_stack = std::array::from_fn(|_| r.read_bit_short()); // TSTACKALIGN, TSTACKSIZE
 
         h.hyperlink_base = r.read_variable_text();
         h.stylesheet = r.read_variable_text();
@@ -802,6 +853,7 @@ fn read_header_fields(
         h.extended_names = (flags & 0x800) != 0;
         h.plotstyle_mode = (flags & 0x2000) != 0;
         h.ole_startup = (flags & 0x4000) != 0;
+        unnamed.flags = flags & !DwgHeaderUnnamed::NAMED_FLAGS;
 
         h.insertion_units = r.read_bit_short();
         h.current_plotstyle_type = r.read_bit_short();
@@ -840,9 +892,8 @@ fn read_header_fields(
     // ── R2007+ extended fields ──
     if r2007_plus(v) {
         h.camera_display = r.read_bit();
-        r.read_bit_long(); // unknown
-        r.read_bit_long(); // unknown
-        r.read_bit_double(); // unknown
+        unnamed.behind_camera_display.0 = std::array::from_fn(|_| r.read_bit_long());
+        unnamed.behind_camera_display.1 = r.read_bit_double();
 
         h.steps_per_second = r.read_bit_double();
         h.step_size = r.read_bit_double();
@@ -880,6 +931,12 @@ fn read_header_fields(
         h.shadow_plane_location = r.read_bit_double();
     }
 
+    stored
+}
+
+/// The values that were seen behind the last field. They are kept as bits, and
+/// read for whether they are there.
+fn read_trailing_fields(r: &mut SectionReader<'_>, v: DxfVersion) {
     // ── R14+ trailing fields ──
     // IntelliCAD's AC1014 writer can omit the final undocumented BS value.
     // Keep the values that are present, but treat a partial/missing AC1014
@@ -907,8 +964,6 @@ fn read_header_fields(
             r.read_bit();
         }
     }
-
-    stored
 }
 
 // ════════════════════════════════════════════════════════════════════════════

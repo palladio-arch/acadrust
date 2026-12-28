@@ -208,6 +208,7 @@ impl<'a> SemanticInventoryV1<'a> {
             dwg_source_maintenance_word: _,
             dwg_aux_header: _,
             dwg_source_aux_header: _,
+            dwg_header_unnamed: _,
             dwg_source_parts: _,
             dwg_read: _,
             dwg_stated_forms: _,

@@ -1590,6 +1590,95 @@ pub(crate) struct DwgSourceAuxHeader {
     pub header: DwgAuxHeaderRepeats,
 }
 
+/// What the DWG header holds that is no variable of [`HeaderVariables`]. The
+/// meaning of these values is not known. The default is what the writer puts
+/// there when it has no file's values, with `None` for what it lays itself.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DwgHeaderUnnamed {
+    /// Four numbers, four texts and two longs at the beginning. The texts are
+    /// kept as stored: some have a closing zero, which a string has not.
+    pub numbers: [f64; 4],
+    pub texts: Option<DwgBitRun>,
+    pub longs: [i32; 2],
+    /// R13 and R14: a short behind them, and the bits DIMSAV and WIREFRAME.
+    pub short: i16,
+    pub dimsav: bool,
+    pub wireframe: bool,
+    /// From AC1018 on.
+    pub behind_limcheck: bool,
+    pub before_useri1: [i32; 3],
+    pub behind_tdupdate: [i32; 3],
+    /// From AC1015 on: TSTACKALIGN and TSTACKSIZE.
+    pub text_stack: [i16; 2],
+    /// From AC1015 on: the flags without [`Self::NAMED_FLAGS`].
+    pub flags: i32,
+    /// From AC1021 on.
+    pub behind_camera_display: ([i32; 2], f64),
+    /// Behind the last field: from AC1021 on up to the texts, before that up
+    /// to the end of the data, with the bits that fill the last byte.
+    pub behind_fields: Option<DwgBitRun>,
+    /// From AC1021 on: behind the last handle, with the bits that fill the
+    /// last byte.
+    pub behind_handles: Option<DwgBitRun>,
+    /// The bytes behind the end mark.
+    pub behind_end_mark: Option<Vec<u8>>,
+    /// EXTMIN and EXTMAX of model space as read, which are variables: the bits
+    /// of x, y and z of each. They tell whether the document's are still the
+    /// file's, also where one is no number, which equals nothing.
+    pub model_space_extents: Option<[u64; 6]>,
+}
+
+impl DwgHeaderUnnamed {
+    /// The bits of the flags that [`HeaderVariables`] has variables for.
+    pub(crate) const NAMED_FLAGS: i32 = 0x6FFF;
+}
+
+impl Default for DwgHeaderUnnamed {
+    fn default() -> Self {
+        Self {
+            numbers: [412148564080.0, 1.0, 1.0, 1.0],
+            texts: None,
+            longs: [24, 0],
+            short: 0,
+            dimsav: false,
+            wireframe: false,
+            behind_limcheck: false,
+            before_useri1: [0; 3],
+            behind_tdupdate: [0; 3],
+            text_stack: [1, 70],
+            flags: 0,
+            behind_camera_display: ([0; 2], 0.0),
+            behind_fields: None,
+            behind_handles: None,
+            behind_end_mark: None,
+            model_space_extents: None,
+        }
+    }
+}
+
+/// Bits in a row, the first in the highest bit of the first byte.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DwgBitRun {
+    pub bytes: Vec<u8>,
+    /// How many of the bits in `bytes` count.
+    pub count: usize,
+}
+
+impl DwgBitRun {
+    /// `count` bits of `data` from bit `at` on, or as many as `data` has.
+    pub(crate) fn copied(data: &[u8], at: usize, count: usize) -> Self {
+        let count = count.min((data.len() * 8).saturating_sub(at));
+        let bytes = (0..count.div_ceil(8))
+            .map(|index| {
+                let first = at / 8 + index;
+                let pair = [data[first], data.get(first + 1).copied().unwrap_or(0)];
+                (u16::from_be_bytes(pair) << (at % 8)).to_be_bytes()[0]
+            })
+            .collect();
+        Self { bytes, count }
+    }
+}
+
 /// A section of a DWG file as the file supplied it, whole.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DwgStoredSection {
@@ -2462,6 +2551,13 @@ pub struct CadDocument {
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) dwg_source_aux_header: Option<Arc<DwgSourceAuxHeader>>,
 
+    /// The values of the DWG header that `header` has no place for, with the
+    /// format they were read in, set by the DWG reader alone and only from a
+    /// header that the file supplied whole. A drawing written in that format
+    /// keeps them. Not serialized.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) dwg_header_unnamed: Option<Arc<(DxfVersion, DwgHeaderUnnamed)>>,
+
     /// The Template, FileDepList, SummaryInfo and ObjFreeSpace sections as
     /// read, or that the file had none, set by the DWG reader alone. A drawing
     /// written in the format it was read in keeps each while the document
@@ -2590,6 +2686,13 @@ impl CadDocument {
     /// Discard the read XrefManifest so it is not written on a same-format save.
     pub fn drop_dwg_xref_manifest(&mut self) {
         self.dwg_xref_manifest = None;
+    }
+
+    /// The unnamed values of the header for a save as `version`, if they were
+    /// read in that format.
+    pub(crate) fn dwg_header_unnamed_for(&self, version: DxfVersion) -> Option<&DwgHeaderUnnamed> {
+        let (source_version, unnamed) = self.dwg_header_unnamed.as_deref()?;
+        (*source_version == version).then_some(unnamed)
     }
 
     pub(crate) fn dwg_xref_manifest_for(&self, version: DxfVersion) -> Option<&[u8]> {
@@ -2800,6 +2903,7 @@ impl CadDocument {
             dwg_source_maintenance_word: None,
             dwg_aux_header: DwgAuxHeaderValues::default(),
             dwg_source_aux_header: None,
+            dwg_header_unnamed: None,
             dwg_source_parts: None,
             dwg_read: None,
             dwg_stated_forms: DwgStatedForms::default(),

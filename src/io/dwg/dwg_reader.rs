@@ -2654,6 +2654,7 @@ impl<R: Read + Seek> DwgReader<R> {
         // free handle that the writer stores another value of. ObjFreeSpace is
         // made anew, since its number would move by the difference.
         let mut header_as_read = None;
+        let mut header_unnamed = None;
         match self.get_paged_section_buffer("AcDb:Header", &info) {
             Ok(header_buf) => {
                 match crate::io::dwg::dwg_stream_readers::header_reader::read_header_with_stored_values(
@@ -2662,8 +2663,9 @@ impl<R: Read + Seek> DwgReader<R> {
                     info.acad_maintenance_version,
                     crate::io::dxf::code_page::encoding_from_dwg_code_page(info.code_page),
                 ) {
-                    Ok((header_vars, stored)) => {
+                    Ok((header_vars, stored, unnamed)) => {
                         header_as_read = Some(stored);
+                        header_unnamed = Some(unnamed);
                         document.header = header_vars;
                     }
                     Err(e) if stored => {
@@ -3179,7 +3181,7 @@ impl<R: Read + Seek> DwgReader<R> {
         document.restore_constraint_vertex_ids();
 
         // Last, so that it takes nothing from what the drawing is read with.
-        let parts = self.read_source_parts(
+        let (parts, header_whole) = self.read_source_parts(
             &info,
             &document,
             file_dep_list_mark,
@@ -3187,6 +3189,9 @@ impl<R: Read + Seek> DwgReader<R> {
             first_record,
         );
         document.dwg_source_parts = Some(std::sync::Arc::new(parts));
+        document.dwg_header_unnamed = header_unnamed
+            .filter(|_| header_whole)
+            .map(|unnamed| std::sync::Arc::new((dxf_version, unnamed)));
 
         // A section that the budget had no room for would be made anew.
         if let Some(cause) = self.budget_refusal.take().filter(|_| stored) {
@@ -4530,7 +4535,8 @@ impl<R: Read + Seek> DwgReader<R> {
     /// What the file holds of the four small sections that a drawing gets back
     /// as they were read, with what `document` says of each. `header` is what
     /// the header of the file stated, and `file_dep_list_mark` what the
-    /// entry of FileDepList did.
+    /// entry of FileDepList did. Also whether the file supplied that header
+    /// whole, so that values nobody can check may be taken from it.
     fn read_source_parts(
         &mut self,
         info: &DwgFileHeaderInfo,
@@ -4538,7 +4544,7 @@ impl<R: Read + Seek> DwgReader<R> {
         file_dep_list_mark: u64,
         header: Option<DwgAuxHeaderRepeats>,
         first_record: Option<i64>,
-    ) -> DwgSourceParts {
+    ) -> (DwgSourceParts, bool) {
         let version = document.version;
         let template = self.read_source_section("AcDb:Template", info).map(|section| {
             let header = &document.header;
@@ -4556,7 +4562,14 @@ impl<R: Read + Seek> DwgReader<R> {
             let restated = (document.summary_info.clone(), document.dwg_summary_times);
             DwgSourcePart { section, restated }
         });
-        let free_space = self.read_source_section("AcDb:ObjFreeSpace", info).and_then(|section| {
+        let free_space = self.read_source_section("AcDb:ObjFreeSpace", info);
+        // Before AC1018 and in AC1021 the reader compares no checksum over the
+        // header's bytes: there a changed bit of them is not told. A read as
+        // stored has found it whole before it began, and needs no room to ask
+        // again.
+        let header_whole = header.is_some()
+            && (self.stored_form || self.supplies_whole_section("AcDb:Header", info));
+        let free_space = free_space.and_then(|section| {
             let Some(section) = section else {
                 return Some(DwgSourcePart { section: None, restated: ((0, 0), 0) });
             };
@@ -4570,25 +4583,21 @@ impl<R: Read + Seek> DwgReader<R> {
                 }
             }
             // The section's number moves with the next free handle, so that one
-            // must not come from a damaged header. Before AC1018 and in AC1021
-            // the reader compares no checksum over the header's bytes: there
-            // a changed bit of them is not told. A read as stored has found it
-            // whole before it began, and needs no room to ask again.
-            let header = header.filter(|_| {
-                self.stored_form || self.supplies_whole_section("AcDb:Header", info)
-            })?;
+            // must not come from a damaged header.
+            let header = header.filter(|_| header_whole)?;
             let restated = (header.updated, header.handle_seed);
             Some(DwgSourcePart { section: Some(section), restated })
         });
 
-        DwgSourceParts {
+        let parts = DwgSourceParts {
             version,
             code_page: document.header.code_page.clone(),
             template,
             file_dependencies,
             summary,
             free_space,
-        }
+        };
+        (parts, header_whole)
     }
 
     /// A section to be written back as the file stored it: `Some(None)` where

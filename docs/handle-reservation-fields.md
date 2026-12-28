@@ -142,6 +142,13 @@ out handles, repeated from the header. The meaning of some of its bytes is not
 known; they are not searched for handles. Only a section of exactly the known
 length is kept.
 
+`CadDocument.dwg_header_unnamed` keeps the values of a DWG header that no
+header variable has a place for, with the bits behind its last field and its
+last handle and the bytes behind its end mark, and does not refuse a document.
+They have no name, and nobody can say which of the bits, if any, would be a
+handle, so they are not searched for one. The handles without a variable that
+the header holds at known places are not kept: they are written null.
+
 `CadDocument.dwg_source_parts` keeps four small sections of a DWG file as they
 were read, and does not refuse a document. By their layouts none of the four
 names an object:

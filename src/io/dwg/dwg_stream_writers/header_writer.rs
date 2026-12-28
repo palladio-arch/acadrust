@@ -20,7 +20,7 @@
 //!
 //! Based on the reference `DwgHeaderWriter`.
 
-use crate::document::HeaderVariables;
+use crate::document::{DwgBitRun, DwgHeaderUnnamed, HeaderVariables};
 use crate::io::dwg::crc::{crc16, CRC16_SEED};
 use crate::io::dwg::dwg_reference_type::DwgReferenceType;
 use crate::io::dwg::dwg_stream_writers::DwgBitWriter;
@@ -180,6 +180,29 @@ impl SectionWriter {
         }
     }
 
+    /// Write bits behind the last field.
+    fn write_run(&mut self, run: &DwgBitRun) {
+        match &mut self.inner {
+            SectionWriterInner::BitWriter(w) => write_run(w, run),
+            SectionWriterInner::MergedWriter(w) => write_run(w.main_mut(), run),
+        }
+    }
+
+    /// Write texts as they were stored.
+    fn write_text_run(&mut self, run: &DwgBitRun) {
+        match &mut self.inner {
+            SectionWriterInner::BitWriter(w) => write_run(w, run),
+            SectionWriterInner::MergedWriter(w) => write_run(w.text_mut(), run),
+        }
+    }
+
+    /// Write bits behind the last handle, where the handles stand apart.
+    fn write_handle_run(&mut self, run: &DwgBitRun) {
+        if let SectionWriterInner::MergedWriter(w) = &mut self.inner {
+            write_run(w.handle_mut(), run);
+        }
+    }
+
     /// Finalize and return section data bytes.
     fn finalize(self) -> Vec<u8> {
         match self.inner {
@@ -191,9 +214,24 @@ impl SectionWriter {
             SectionWriterInner::MergedWriter(mut w) => {
                 // R2007+: three-stream merge handles RL patching,
                 // text-size flags, and byte alignment automatically.
-                w.merge()
+                let handle_bits = w.handle_writer().position_in_bits();
+                let mut bytes = w.merge();
+                // The merge fills the handles to whole bytes before it lays
+                // them. Bits behind the last handle need not be whole bytes,
+                // and that fill can take a byte more.
+                let end = w.handle_start_bits() + handle_bits;
+                bytes.truncate((end as usize).div_ceil(8));
+                bytes
             }
         }
+    }
+}
+
+fn write_run(w: &mut DwgBitWriter, run: &DwgBitRun) {
+    let (whole, last) = run.bytes.split_at(run.count / 8);
+    w.write_bytes(whole);
+    for bit in 0..run.count % 8 {
+        w.write_bit(last[0] & (0x80 >> bit) != 0);
     }
 }
 
@@ -228,10 +266,30 @@ pub fn write_header_with_encoding(
     maintenance_version: u8,
     encoding: impl Into<crate::io::dxf::code_page::LegacyEncoding>,
 ) -> Vec<u8> {
+    write_header_with_unnamed(version, header, None, maintenance_version, encoding)
+}
+
+/// The header with the values that `HeaderVariables` has no place for, as they
+/// were read in the same format, or with the writer's own.
+pub(crate) fn write_header_with_unnamed(
+    version: DxfVersion,
+    header: &HeaderVariables,
+    unnamed: Option<&DwgHeaderUnnamed>,
+    maintenance_version: u8,
+    encoding: impl Into<crate::io::dxf::code_page::LegacyEncoding>,
+) -> Vec<u8> {
+    let own = DwgHeaderUnnamed::default();
+    let unnamed = unnamed.unwrap_or(&own);
     let mut w = SectionWriter::with_encoding(version, encoding.into());
-    write_header_fields(&mut w, version, header);
+    write_header_fields(&mut w, version, header, unnamed);
     let section_data = w.finalize();
-    wrap_with_sentinels_and_crc(version, maintenance_version, &section_data)
+    let behind_end_mark: &[u8] = match &unnamed.behind_end_mark {
+        Some(bytes) => bytes,
+        // R2004+: trailing 8 zero bytes (matches classes_writer pattern)
+        None if r2004_plus(version) => &[0; 8],
+        None => &[],
+    };
+    wrap_with_sentinels_and_crc(version, maintenance_version, &section_data, behind_end_mark)
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -242,8 +300,10 @@ fn wrap_with_sentinels_and_crc(
     version: DxfVersion,
     maintenance_version: u8,
     section_data: &[u8],
+    behind_end_mark: &[u8],
 ) -> Vec<u8> {
-    let mut output = Vec::with_capacity(16 + 4 + section_data.len() + 2 + 16 + 8);
+    let mut output =
+        Vec::with_capacity(16 + 8 + section_data.len() + 2 + 16 + behind_end_mark.len());
 
     output.extend_from_slice(&start_sentinels::HEADER);
 
@@ -262,11 +322,7 @@ fn wrap_with_sentinels_and_crc(
     output.extend_from_slice(&crc.to_le_bytes());
 
     output.extend_from_slice(&end_sentinels::HEADER);
-
-    // R2004+: trailing 8 zero bytes (matches classes_writer pattern)
-    if version >= DxfVersion::AC1018 {
-        output.extend_from_slice(&[0u8; 8]);
-    }
+    output.extend_from_slice(behind_end_mark);
 
     output
 }
@@ -330,29 +386,32 @@ pub(super) fn split_days(days: f64) -> (i32, i32) {
 //  Header field writer — the big one (~200 fields)
 // ════════════════════════════════════════════════════════════════════════════
 
-fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables) {
+fn write_header_fields(
+    w: &mut SectionWriter,
+    v: DxfVersion,
+    h: &HeaderVariables,
+    unnamed: &DwgHeaderUnnamed,
+) {
     // R2013+: BLL REQUIREDVERSIONS
     if r2013_plus(v) {
         w.write_bit_long_long(h.required_versions);
     }
 
     // ── Unknown defaults (Common) ──
-    w.write_bit_double(412148564080.0);
-    w.write_bit_double(1.0);
-    w.write_bit_double(1.0);
-    w.write_bit_double(1.0);
-
-    w.write_variable_text("m");
-    w.write_variable_text("");
-    w.write_variable_text("");
-    w.write_variable_text("");
-
-    w.write_bit_long(24);
-    w.write_bit_long(0);
+    for number in unnamed.numbers {
+        w.write_bit_double(number);
+    }
+    match &unnamed.texts {
+        Some(run) => w.write_text_run(run),
+        None => ["m", "", "", ""].iter().for_each(|text| w.write_variable_text(text)),
+    }
+    for long in unnamed.longs {
+        w.write_bit_long(long);
+    }
 
     // R13-R14 Only: BS unknown
     if r13_14_only(v) {
-        w.write_bit_short(0);
+        w.write_bit_short(unnamed.short);
     }
 
     // Pre-2004: current viewport header handle
@@ -365,7 +424,7 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
     w.write_bit(h.update_dimensions_while_dragging);
 
     if r13_14_only(v) {
-        w.write_bit(false); // DIMSAV undocumented
+        w.write_bit(unnamed.dimsav); // DIMSAV undocumented
     }
 
     w.write_bit(h.polyline_linetype_generation);
@@ -381,7 +440,7 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
     }
 
     if r2004_plus(v) {
-        w.write_bit(false); // undocumented
+        w.write_bit(unnamed.behind_limcheck); // undocumented
     }
 
     w.write_bit(h.user_timer);
@@ -399,7 +458,7 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
     w.write_bit(h.world_view);
 
     if r13_14_only(v) {
-        w.write_bit(false); // WIREFRAME
+        w.write_bit(unnamed.wireframe); // WIREFRAME
     }
 
     w.write_bit(h.show_model_space);
@@ -442,9 +501,9 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
     }
 
     if r2004_plus(v) {
-        w.write_bit_long(0); // unknown
-        w.write_bit_long(0); // unknown
-        w.write_bit_long(0); // unknown
+        for long in unnamed.before_useri1 {
+            w.write_bit_long(long); // unknown
+        }
     }
 
     w.write_bit_short(h.user_int1);
@@ -501,9 +560,9 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
     w.write_datetime(ud, ums);
 
     if r2004_plus(v) {
-        w.write_bit_long(0); // unknown
-        w.write_bit_long(0); // unknown
-        w.write_bit_long(0); // unknown
+        for long in unnamed.behind_tdupdate {
+            w.write_bit_long(long); // unknown
+        }
     }
 
     let (ted, tems) = split_days(h.total_editing_time);
@@ -791,8 +850,9 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
 
     // R2000+ dictionaries and flags
     if r2000_plus(v) {
-        w.write_bit_short(1); // TSTACKALIGN default
-        w.write_bit_short(70); // TSTACKSIZE default
+        for short in unnamed.text_stack {
+            w.write_bit_short(short); // TSTACKALIGN, TSTACKSIZE
+        }
 
         w.write_variable_text(&h.hyperlink_base);
         w.write_variable_text(&h.stylesheet);
@@ -845,7 +905,7 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
         if h.ole_startup {
             flags |= 0x4000;
         }
-        w.write_bit_long(flags);
+        w.write_bit_long(flags | unnamed.flags);
 
         w.write_bit_short(h.insertion_units);
         w.write_bit_short(h.current_plotstyle_type);
@@ -885,9 +945,11 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
     // ── R2007+ extended fields ──
     if r2007_plus(v) {
         w.write_bit(h.camera_display);
-        w.write_bit_long(0); // unknown
-        w.write_bit_long(0); // unknown
-        w.write_bit_double(0.0); // unknown
+        let (longs, number) = unnamed.behind_camera_display;
+        for long in longs {
+            w.write_bit_long(long); // unknown
+        }
+        w.write_bit_double(number); // unknown
 
         w.write_bit_double(h.steps_per_second);
         w.write_bit_double(h.step_size);
@@ -940,8 +1002,14 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
         w.write_bit_double(h.shadow_plane_location);
     }
 
+    if let Some(run) = &unnamed.behind_handles {
+        w.write_handle_run(run);
+    }
+
     // ── R14+ trailing fields ──
-    if v >= DxfVersion::AC1014 {
+    if let Some(run) = &unnamed.behind_fields {
+        w.write_run(run);
+    } else if v >= DxfVersion::AC1014 {
         w.write_bit_short(-1);
         w.write_bit_short(-1);
         w.write_bit_short(-1);

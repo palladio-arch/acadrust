@@ -118,6 +118,9 @@ pub(super) fn census(d: &CadDocument) -> Result<u64> {
         // Holds no object reference by its layout; its other bytes are not
         // searched (docs/handle-reservation-fields.md).
         dwg_source_aux_header: _,
+        // Bits without a name: nobody can say which would be a handle
+        // (docs/handle-reservation-fields.md).
+        dwg_header_unnamed: _,
         dwg_source_parts,
         // Records as the file held them, which are the document's own or were
         // (docs/handle-reservation-fields.md).

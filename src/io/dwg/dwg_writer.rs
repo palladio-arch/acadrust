@@ -2022,7 +2022,8 @@ fn uses_paged_format(version: DxfVersion) -> bool {
 ///
 /// A document without EXTMIN/EXTMAX (the 1e20 defaults) gets the computed
 /// model-space extents, so that "Zoom Extents" works when the file is first
-/// opened; extents the document holds are kept.
+/// opened; extents the document holds are kept. So are those that the file
+/// stated, also where they say that there are none, if its format is kept.
 fn prepare_header(
     document: &CadDocument,
     handle_map: &[(u64, u32)],
@@ -2415,16 +2416,21 @@ fn prepare_header(
     // caller) are kept: EXTMIN/EXTMAX are what the authoring application last
     // computed, and the entity bounding boxes are no substitute (an XLINE or
     // RAY is unbounded, and block references are boxed by their insertion
-    // point). Only a document without extents gets the computed ones.
+    // point). Only a document without extents gets the computed ones, and not
+    // where the file it was read from says so in this format.
     let (min, max) = (h.model_space_extents_min, h.model_space_extents_max);
-    let has_extents = [min.x, min.y, min.z, max.x, max.y, max.z]
+    let corners = [min.x, min.y, min.z, max.x, max.y, max.z];
+    let has_extents = corners
         .iter()
         .all(|c| c.is_finite() && c.abs() < 1e20)
         && min.x <= max.x
         && min.y <= max.y
         && min.z <= max.z;
+    let as_read = document
+        .dwg_header_unnamed_for(document.version)
+        .is_some_and(|unnamed| unnamed.model_space_extents == Some(corners.map(f64::to_bits)));
     if let Some(ref ext) = extents {
-        if !has_extents {
+        if !has_extents && !as_read {
             h.model_space_extents_min = ext.min;
             h.model_space_extents_max = ext.max;
         }
@@ -2516,9 +2522,10 @@ fn write_ac15<W: Write + Seek>(
     let header_encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(
         crate::io::dxf::code_page::dwg_code_page_index(&document.header.code_page),
     );
-    let header_data = header_writer::write_header_with_encoding(
+    let header_data = header_writer::write_header_with_unnamed(
         version,
         &corrected_header,
+        document.dwg_header_unnamed_for(version),
         maint,
         header_encoding,
     );
@@ -2640,9 +2647,10 @@ fn write_ac18<W: Write + Seek>(
     let header_encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(
         crate::io::dxf::code_page::dwg_code_page_index(&document.header.code_page),
     );
-    let header_data = header_writer::write_header_with_encoding(
+    let header_data = header_writer::write_header_with_unnamed(
         version,
         &corrected_header,
+        document.dwg_header_unnamed_for(version),
         maint,
         header_encoding,
     );
@@ -2917,9 +2925,10 @@ fn write_ac21_impl<W: Write + Seek>(
     fhw.add_section(output, section_names::AUX_HEADER, &aux_data)?;
 
     // Header (uses corrected HANDSEED)
-    let header_data = header_writer::write_header_with_encoding(
+    let header_data = header_writer::write_header_with_unnamed(
         version,
         &corrected_header,
+        document.dwg_header_unnamed_for(version),
         maint,
         header_encoding,
     );
