@@ -5188,7 +5188,7 @@ mod tests {
 
         #[test]
         fn control_solid_marks_follow_body_not_handle_set() {
-            let fixture = source(DxfVersion::AC1032);
+            let fixture = bodies_beside_pictures::body_alone();
             for stored in [false, true] {
                 let mut doc = read_document(&fixture.bytes, stored);
                 let body = doc.add_entity(EntityType::Solid3D(Solid3D::from_sab(SAB.to_vec()))).unwrap();
@@ -5209,17 +5209,629 @@ mod tests {
         }
 
         #[test]
-        fn control_reports_picture_store_when_a_solid_is_added() {
+        fn reports_picture_store_when_a_solid_is_added() {
             let fixture = source(DxfVersion::AC1032);
             for stored in [false, true] {
                 let mut doc = read_document(&fixture.bytes, stored);
                 let solid = doc.add_entity(EntityType::Solid3D(Solid3D::from_sab(SAB.to_vec()))).unwrap();
+                if stored {
+                    assert_eq!(bodies_beside_pictures::faults_of_refused_save(&doc), [""; 0],
+                        "a save that would lose the pictures of the view and the layout must be refused");
+                    continue;
+                }
                 let output = Written::read(&save(&doc, Route::Vector));
                 let before = store_owners(&fixture.store);
                 let after = output.store.as_deref().map(store_owners);
                 println!("stored={stored}, added solid {solid}: store owners {before:?} -> {after:?}");
                 for record in [fixture.view, Record::table(LAYOUTS[0], OBJ_LAYOUT), Record::table(LAYOUTS[1], OBJ_LAYOUT)] {
                     println!("stored={stored}, {record:?}: output mark {}", output.mark(record));
+                }
+            }
+        }
+
+        /// Drawings whose store holds the body of a solid, alone or beside the
+        /// picture of a layout. A store made anew holds bodies alone, so in a
+        /// drawing read as stored and saved in its own format a change of a
+        /// body is refused while the store holds more than bodies.
+        mod bodies_beside_pictures {
+            use super::*;
+            use crate::entities::{
+                acis::{primitives::build_box, SabWriter},
+                solid3d::AcisData,
+                Body, Region, Surface, SurfaceKind,
+            };
+
+            const LAYOUT: Handle = LAYOUTS[0];
+            const PICTURE_KIND: &str = "AcDb_Thumbnail_Schema";
+            const BODY_KIND: &str = "AcDb3DSolid_ASM_Data";
+            const NO_FAULTS: [&str; 0] = [];
+
+            /// What is done to a store after it is made.
+            type Damage = fn(&mut Vec<u8>);
+
+            pub(super) struct Drawing {
+                name: String,
+                pub(super) bytes: Vec<u8>,
+                store: Vec<u8>,
+                /// The solid whose body is the store's first record.
+                solid: Handle,
+            }
+
+            impl Drawing {
+                /// A drawing with a solid for each of `bodies`, and with the
+                /// picture of a layout as the store's second record if
+                /// `picture` says so. `damage` changes the finished store.
+                fn make(name: String, bodies: &[Vec<u8>], picture: bool, damage: Damage) -> Self {
+                    let base = include_bytes!("../../../tests/fixtures/dynamic-blocks/constraints.dwg");
+                    let mut doc = read_document(base, false);
+                    let mut records: Vec<_> = bodies.iter().map(|body| {
+                        let solid = EntityType::Solid3D(Solid3D::from_sab(body.clone()));
+                        (doc.add_entity(solid).expect("add solid"), body.clone())
+                    }).collect();
+                    let solid = records[0].0;
+                    let mut expected: Vec<_> = records.iter().map(|(owner, _)| (*owner, BODY_KIND.to_string())).collect();
+                    let encoded: Vec<_> = records.iter()
+                        .map(|(owner, body)| (*owner, AcisData::from_sab(body.clone()).sab_for_save().into_owned()))
+                        .collect();
+                    if picture {
+                        records.insert(1, (LAYOUT, b"\x89PNG picture of a layout".to_vec()));
+                        expected.insert(1, (LAYOUT, PICTURE_KIND.to_string()));
+                    }
+                    let mut store = build_acds_prototype(&records);
+                    if picture {
+                        // The kind of the second record, in the data index.
+                        let kind = store_segment(&store, u32_at(&store, 40)).0 + 56 + 12 + 8;
+                        store[kind..kind + 4].copy_from_slice(&0u32.to_le_bytes());
+                    }
+                    assert_eq!(kinds(&store), expected, "{name}: the records of the made store");
+                    damage(&mut store);
+
+                    doc.dwg_data_store_handles.clear();
+                    if picture {
+                        doc.dwg_data_store_handles.insert(LAYOUT);
+                    }
+                    doc.raw_acds_data = Some(Arc::new(store.clone()));
+                    // Of the bodies as this save encodes them, so that it
+                    // writes the made store and none of its own.
+                    doc.raw_acds_fingerprint = crate::io::dwg::sab_fingerprint(encoded);
+                    let bytes = DwgWriter::write_to_vec(&doc).expect("write source drawing");
+                    Self { name, bytes, store, solid }
+                }
+
+                fn read(&self, stored: bool) -> CadDocument {
+                    read_document(&self.bytes, stored)
+                }
+
+                fn changed(&self, stored: bool, (_, change): Change) -> CadDocument {
+                    let mut doc = self.read(stored);
+                    change(&mut doc, self.solid);
+                    doc
+                }
+            }
+
+            fn a_box(size: f64) -> Vec<u8> {
+                SabWriter::write(&build_box([5.0; 3], size, size, size))
+            }
+
+            /// A body this library wrote that it encodes otherwise at a save:
+            /// what follows the end of the body goes.
+            fn a_box_encoded_otherwise() -> Vec<u8> {
+                [a_box(10.0), vec![0; 3]].concat()
+            }
+
+            fn body_and_picture() -> &'static Drawing {
+                static MADE: LazyLock<Drawing> = LazyLock::new(||
+                    Drawing::make("body and picture".into(), &[a_box(10.0)], true, |_| ()));
+                &MADE
+            }
+
+            pub(super) fn body_alone() -> &'static Drawing {
+                static MADE: LazyLock<Drawing> = LazyLock::new(||
+                    Drawing::make("body alone".into(), &[a_box(10.0)], false, |_| ()));
+                &MADE
+            }
+
+            fn two_bodies_and_picture() -> &'static Drawing {
+                static MADE: LazyLock<Drawing> = LazyLock::new(||
+                    Drawing::make("two bodies and picture".into(), &[a_box(10.0), a_box(4.0)], true, |_| ()));
+                &MADE
+            }
+
+            fn two_bodies_alone() -> &'static Drawing {
+                static MADE: LazyLock<Drawing> = LazyLock::new(||
+                    Drawing::make("two bodies alone".into(), &[a_box(10.0), a_box(4.0)], false, |_| ()));
+                &MADE
+            }
+
+            fn body_encoded_otherwise_and_picture() -> &'static Drawing {
+                static MADE: LazyLock<Drawing> = LazyLock::new(||
+                    Drawing::make("body encoded otherwise and picture".into(), &[a_box_encoded_otherwise()], true, |_| ()));
+                &MADE
+            }
+
+            fn body_encoded_otherwise_alone() -> &'static Drawing {
+                static MADE: LazyLock<Drawing> = LazyLock::new(||
+                    Drawing::make("body encoded otherwise alone".into(), &[a_box_encoded_otherwise()], false, |_| ()));
+                &MADE
+            }
+
+            /// Lists a free record, of zeros, after the one the store holds.
+            /// Zero is also the number of the pictures' kind.
+            fn list_free_record(store: &mut [u8]) {
+                let count = store_segment(store, u32_at(store, 40)).0 + 48;
+                store[count..count + 4].copy_from_slice(&2u32.to_le_bytes());
+                let second = count + 8 + 12;
+                store[second..second + 12].fill(0);
+            }
+
+            fn body_and_free_record() -> &'static Drawing {
+                static MADE: LazyLock<Drawing> = LazyLock::new(||
+                    Drawing::make("body and free record".into(), &[a_box(10.0)], false, |store| list_free_record(store)));
+                &MADE
+            }
+
+            /// The same, but that the data index ends within the free record's
+            /// row, behind the zero that says it is free: such an index does
+            /// not read.
+            fn body_and_free_record_cut_short() -> Drawing {
+                Drawing::make("data index cut short in the row of a free record".into(), &[a_box(10.0)], false, |store| {
+                    list_free_record(store);
+                    let size = u32_at(store, 24) + 48 + 12 * u32_at(store, 40) + 8;
+                    store[size..size + 4].copy_from_slice(&72u32.to_le_bytes());
+                })
+            }
+
+            /// Stores of which an index does not read, so that nothing tells
+            /// what they hold: each made with the picture and without it, but
+            /// for the last, which has a free record in the picture's place.
+            fn unread_indexes() -> &'static [Drawing] {
+                fn rename_segment(store: &mut [u8], start: usize) {
+                    store[start + 2] = b'X';
+                }
+                static MADE: LazyLock<Vec<Drawing>> = LazyLock::new(|| {
+                    let damages: [(&str, Damage); 4] = [
+                        ("segment index of another name", |store| {
+                            let start = u32_at(store, 24);
+                            rename_segment(store, start);
+                        }),
+                        ("schema index of another name", |store| {
+                            let start = store_segment(store, u32_at(store, 36)).0;
+                            rename_segment(store, start);
+                        }),
+                        ("data index of another name", |store| {
+                            let start = store_segment(store, u32_at(store, 40)).0;
+                            rename_segment(store, start);
+                        }),
+                        ("data index of more records than it has room for", |store| {
+                            let count = store_segment(store, u32_at(store, 40)).0 + 48;
+                            store[count..count + 4].copy_from_slice(&1000u32.to_le_bytes());
+                        }),
+                    ];
+                    damages.into_iter().flat_map(|(what, damage)| [true, false].map(|picture|
+                        Drawing::make(format!("{what}, picture={picture}"), &[a_box(10.0)], picture, damage)
+                    )).chain([body_and_free_record_cut_short()]).collect()
+                });
+                &MADE
+            }
+
+            /// The owner and the kind of each record that the store's index lists.
+            fn kinds(store: &[u8]) -> Vec<(Handle, String)> {
+                if store.is_empty() {
+                    return Vec::new();
+                }
+                let (_, schemas) = store_segment(store, u32_at(store, 36));
+                assert_eq!(&schemas[2..8], b"schidx", "schema index segment");
+                let names = 16 * u32_at(schemas, 32);
+                let names: Vec<_> = schemas[names + 4..].split(|&byte| byte == 0).take(u32_at(schemas, names))
+                    .map(|name| String::from_utf8(name.to_vec()).expect("schema name")).collect();
+                let (_, index) = store_segment(store, u32_at(store, 40));
+                let owners = store_owners(store);
+                assert_eq!(owners.len(), u32_at(index, 48), "no free record in the store");
+                owners.into_iter().enumerate()
+                    .map(|(record, owner)| (owner, names[u32_at(index, 56 + 12 * record + 8)].clone())).collect()
+            }
+
+            fn acis_of(entity: &EntityType) -> Option<&AcisData> {
+                match entity {
+                    EntityType::Solid3D(entity) => Some(&entity.acis_data),
+                    EntityType::Region(entity) => Some(&entity.acis_data),
+                    EntityType::Body(entity) => Some(&entity.acis_data),
+                    EntityType::Surface(entity) => Some(&entity.acis_data),
+                    _ => None,
+                }
+            }
+
+            fn body_of(doc: &CadDocument, handle: Handle) -> &AcisData {
+                doc.get_entity(handle).and_then(acis_of).expect("entity with a body")
+            }
+
+            fn body_of_mut(doc: &mut CadDocument, handle: Handle) -> &mut AcisData {
+                match doc.get_entity_mut(handle) {
+                    Some(EntityType::Solid3D(solid)) => &mut solid.acis_data,
+                    other => panic!("{handle} must be a solid: {other:?}"),
+                }
+            }
+
+            /// What is done to a drawing, in words, and how; the handle is that
+            /// of [`Drawing::solid`].
+            type Change = (&'static str, fn(&mut CadDocument, Handle));
+
+            fn add(doc: &mut CadDocument, entity: EntityType) {
+                doc.add_entity(entity).expect("add entity");
+            }
+
+            const NOTHING: Change = ("nothing changed", |_, _| ());
+            const HARMLESS: [Change; 3] = [
+                NOTHING,
+                ("line added", |doc, _| add(doc, EntityType::Line(Line::from_coords(0., 0., 0., 3., 1., 0.)))),
+                ("solid's colour changed", |doc, solid| {
+                    let common = doc.get_entity_mut(solid).expect("solid").common_mut();
+                    assert_ne!(common.color, Color::GREEN, "the colour must change");
+                    common.color = Color::GREEN;
+                }),
+            ];
+            const ADDED: Change =
+                ("body added", |doc, _| add(doc, EntityType::Solid3D(Solid3D::from_sab(a_box(7.0)))));
+            const CHANGED: Change =
+                ("body changed", |doc, solid| *body_of_mut(doc, solid) = AcisData::from_sab(a_box(7.0)));
+            const MOVED: Change =
+                ("solid moved", |doc, solid| doc.get_entity_mut(solid).expect("solid").translate(Vector3::UNIT_X));
+            const ERASED: Change = ("solid erased", |doc, solid| {
+                doc.remove_entity(solid).expect("erase solid");
+            });
+            /// A save encodes the body as it was read, without the byte.
+            const CHANGED_BEHIND_ITS_END: Change =
+                ("byte added behind the body", |doc, solid| body_of_mut(doc, solid).sab_data.push(7));
+            const ADDED_AS_TEXT: [Change; 2] = [
+                ("body added as text", |doc, _| add_text(doc, false)),
+                ("body added as text under the flag for binary", |doc, _| add_text(doc, true)),
+            ];
+            const COPIED_OR_OF_ANOTHER_KIND: [Change; 4] = [
+                ("solid copied", |doc, solid| {
+                    let mut copy = doc.get_entity(solid).expect("solid").clone();
+                    copy.common_mut().handle = Handle::NULL;
+                    add(doc, copy);
+                }),
+                ("region added", |doc, _| {
+                    let mut region = Region::new();
+                    region.acis_data = AcisData::from_sab(a_box(7.0));
+                    add(doc, EntityType::Region(region));
+                }),
+                ("body entity added", |doc, _| {
+                    let mut body = Body::new();
+                    body.acis_data = AcisData::from_sab(a_box(7.0));
+                    add(doc, EntityType::Body(body));
+                }),
+                ("surface added", |doc, _| {
+                    let mut surface = Surface::new(SurfaceKind::Generic);
+                    surface.acis_data = AcisData::from_sab(a_box(7.0));
+                    add(doc, EntityType::Surface(Box::new(surface)));
+                }),
+            ];
+
+            fn add_text(doc: &mut CadDocument, is_binary: bool) {
+                let mut solid = Solid3D::from_sat(make_sat_sample());
+                solid.acis_data.is_binary = is_binary;
+                assert!(solid.acis_data.sab_data.is_empty(), "the body is text alone");
+                add(doc, EntityType::Solid3D(solid));
+            }
+
+            type Case = (&'static Drawing, Change);
+
+            fn four_changes() -> Vec<Case> {
+                [ADDED, CHANGED, MOVED, ERASED].map(|change| (body_and_picture(), change)).into_iter()
+                    .chain([(two_bodies_and_picture(), ERASED)]).collect()
+            }
+
+            fn added_where_an_index_does_not_read() -> Vec<Case> {
+                unread_indexes().iter().map(|drawing| (drawing, ADDED)).collect()
+            }
+
+            fn beside_the_picture(changes: &[Change]) -> Vec<Case> {
+                changes.iter().map(|&change| (body_and_picture(), change)).collect()
+            }
+
+            /// What is wrong with the answer of a save or of a check that has
+            /// to say that the pictures would be lost.
+            fn fault_of_answer<T>(answer: Result<T>) -> Option<String> {
+                match answer {
+                    Ok(_) => Some("not refused".into()),
+                    Err(error) => {
+                        let text = error.to_string();
+                        (!(text.contains("picture") && text.contains("lost")))
+                            .then(|| format!("another error than the refusal: {text}"))
+                    }
+                }
+            }
+
+            /// What is wrong with the refusal of `doc` in each way of saving.
+            /// The file that stood at a path has to stay as it was, and a
+            /// caller's output has to get no byte. The ways without LZ77 have
+            /// no place for a data store and fail once they write, so there the
+            /// refusal has to come first.
+            pub(super) fn faults_of_refused_save(doc: &CadDocument) -> Vec<String> {
+                const BEFORE: &[u8] = b"the file that stood at the path";
+                static NEXT: AtomicUsize = AtomicUsize::new(0);
+                type Write = fn(&Path, &CadDocument) -> Result<()>;
+                let ways: [(&str, Write); 2] = [
+                    ("write_to_file", |path, doc| DwgWriter::write_to_file(path, doc)),
+                    ("write_to_file_no_lz77", |path, doc| DwgWriter::write_to_file_no_lz77(path, doc)),
+                ];
+                let mut faults = Vec::new();
+                for (way, write) in ways {
+                    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                    let file = TempFile(std::env::temp_dir().join(format!("dwg-store-refusal-{}-{id}", std::process::id())));
+                    std::fs::write(&file.0, BEFORE).expect("write the file that stands at the path");
+                    faults.extend(fault_of_answer(write(&file.0, doc)).map(|fault| format!("{way}: {fault}")));
+                    let left = std::fs::read(&file.0).expect("read the file at the path");
+                    if left != BEFORE {
+                        faults.push(format!("{way}: the file that stood at the path was emptied, {} bytes written since", left.len()));
+                    }
+                }
+
+                faults.extend(fault_of_answer(DwgWriter::write_to_vec(doc)).map(|fault| format!("write_to_vec: {fault}")));
+                type WriteOut = fn(&mut Cursor<Vec<u8>>, &CadDocument) -> Result<()>;
+                let ways: [(&str, WriteOut); 2] = [
+                    ("write_to_writer", |out, doc| DwgWriter::write_to_writer(out, doc)),
+                    ("write_to_writer_no_lz77", |out, doc| DwgWriter::write_to_writer_no_lz77(out, doc)),
+                ];
+                for (way, write) in ways {
+                    let mut out = Cursor::new(Vec::new());
+                    faults.extend(fault_of_answer(write(&mut out, doc)).map(|fault| format!("{way}: {fault}")));
+                    let written = out.into_inner().len();
+                    if written != 0 {
+                        faults.push(format!("{way}: {written} bytes written to the caller's output"));
+                    }
+                }
+                faults
+            }
+
+            fn assert_refused(cases: &[Case]) {
+                let mut faults = Vec::new();
+                for &(drawing, change) in cases {
+                    let doc = drawing.changed(true, change);
+                    faults.extend(faults_of_refused_save(&doc).into_iter()
+                        .map(|fault| format!("{}, {}, {fault}", drawing.name, change.0)));
+                }
+                assert_eq!(faults, NO_FAULTS, "a save that would lose the store's pictures must be refused");
+            }
+
+            fn assert_same_store(written: &[u8], expected: &[u8], case: &str) {
+                if written != expected {
+                    let at = written.iter().zip(expected).position(|(a, b)| a != b)
+                        .unwrap_or(written.len().min(expected.len()));
+                    panic!("{case}: byte {at:#X} is the first of the store that differs, {} bytes written for {}",
+                        written.len(), expected.len());
+                }
+            }
+
+            /// The save writes the store as it was read, and with it the lines
+            /// and the solid's colour as `change` left them.
+            fn assert_store_kept(drawing: &Drawing, stored: bool, change: Change) {
+                let doc = drawing.changed(stored, change);
+                let case = format!("{}, stored={stored}, {}", drawing.name, change.0);
+                let output = Written::read(&save(&doc, Route::Path));
+                assert_same_store(output.store(), &drawing.store, &case);
+                let color = doc.get_entity(drawing.solid).expect("solid").common().color;
+                assert_eq!(output.line_color(Record::entity(drawing.solid, OBJ_3DSOLID)), color,
+                    "{case}: colour of the written solid");
+                for line in doc.entities().filter(|entity| matches!(entity, EntityType::Line(_))) {
+                    let handle = line.common().handle;
+                    assert!(output.frames.offset_for(handle.value()).is_some(), "{case}: line {handle} is written");
+                    assert_eq!(output.open(handle).0, OBJ_LINE, "{case}: kind of the record {handle}");
+                }
+            }
+
+            /// The save makes the store anew, from the bodies of `doc` alone.
+            fn assert_store_made_anew(doc: &CadDocument, case: &str) {
+                let bytes = save(doc, Route::Path);
+                let store = Written::read(&bytes).store.unwrap_or_default();
+                let mut expected: Vec<_> = doc.entities()
+                    .filter(|entity| acis_of(entity).is_some_and(AcisData::contributes_sab))
+                    .map(|entity| (entity.common().handle, BODY_KIND.to_string())).collect();
+                expected.sort_unstable();
+                let mut written = kinds(&store);
+                written.sort_unstable();
+                assert_eq!(written, expected, "{case}: a record for each body and no other");
+
+                let again = read_document(&bytes, false);
+                let records: Vec<_> = kinds(&store).into_iter()
+                    .map(|(owner, _)| (owner, body_of(&again, owner).sab_data.clone())).collect();
+                for (owner, body) in &records {
+                    let acis = body_of(doc, *owner);
+                    if !acis.sab_data.is_empty() {
+                        assert!(*body == *acis.sab_for_save(), "{case}: {owner} has its body in the store");
+                    }
+                }
+                assert_same_store(&store, &build_acds_prototype(&records), case);
+            }
+
+            #[test]
+            fn body_added_changed_moved_or_erased_beside_a_picture_is_refused() {
+                assert_refused(&four_changes());
+            }
+
+            #[test]
+            fn body_changed_behind_its_end_is_refused() {
+                assert_refused(&beside_the_picture(&[CHANGED_BEHIND_ITS_END]));
+            }
+
+            #[test]
+            fn copied_solid_and_added_region_body_and_surface_are_refused() {
+                assert_refused(&beside_the_picture(&COPIED_OR_OF_ANOTHER_KIND));
+            }
+
+            #[test]
+            fn body_added_as_text_is_refused() {
+                assert_refused(&beside_the_picture(&ADDED_AS_TEXT[..1]));
+            }
+
+            #[test]
+            fn body_added_as_text_under_the_flag_for_binary_is_refused() {
+                assert_refused(&beside_the_picture(&ADDED_AS_TEXT[1..]));
+            }
+
+            #[test]
+            fn body_added_where_an_index_does_not_read_is_refused() {
+                assert_refused(&added_where_an_index_does_not_read());
+            }
+
+            /// The check that ends a read as stored asks what a save would
+            /// change; it is to refuse what the save refuses.
+            #[test]
+            fn check_of_a_read_refuses_what_the_save_refuses() {
+                let mut cases = four_changes();
+                cases.extend(beside_the_picture(&[CHANGED_BEHIND_ITS_END]));
+                cases.extend(beside_the_picture(&COPIED_OR_OF_ANOTHER_KIND));
+                cases.extend(beside_the_picture(&ADDED_AS_TEXT));
+                cases.extend(added_where_an_index_does_not_read());
+                let faults: Vec<_> = cases.into_iter().filter_map(|(drawing, change)| {
+                    let doc = drawing.changed(true, change);
+                    fault_of_answer(records_changed_by_a_save(&doc, Vec::new()))
+                        .map(|fault| format!("{}, {}: {fault}", drawing.name, change.0))
+                }).collect();
+                assert_eq!(faults, NO_FAULTS, "the check must say that the pictures would be lost");
+            }
+
+            #[test]
+            fn unchanged_drawing_keeps_its_store_where_a_body_is_encoded_otherwise() {
+                assert_store_kept(body_encoded_otherwise_and_picture(), true, NOTHING);
+            }
+
+            #[test]
+            fn unchanged_drawing_keeps_its_store_where_a_body_is_encoded_otherwise_and_no_picture_is() {
+                assert_store_kept(body_encoded_otherwise_alone(), true, NOTHING);
+            }
+
+            #[test]
+            fn harmless_change_keeps_the_store_where_a_body_is_encoded_otherwise() {
+                for &change in &HARMLESS[1..] {
+                    assert_store_kept(body_encoded_otherwise_and_picture(), true, change);
+                }
+            }
+
+            #[test]
+            fn control_sources_are_read_as_stored() {
+                let encoded = |body: Vec<u8>| AcisData::from_sab(body).sab_for_save().into_owned();
+                assert!(encoded(a_box(10.0)) == a_box(10.0), "the body is encoded as it is");
+                assert!(encoded(a_box_encoded_otherwise()) != a_box_encoded_otherwise(), "the body is encoded otherwise");
+                let sources = [
+                    (body_and_picture(), a_box(10.0), true),
+                    (body_alone(), a_box(10.0), false),
+                    (two_bodies_and_picture(), a_box(10.0), true),
+                    (two_bodies_alone(), a_box(10.0), false),
+                    (body_encoded_otherwise_and_picture(), a_box_encoded_otherwise(), true),
+                    (body_encoded_otherwise_alone(), a_box_encoded_otherwise(), false),
+                    (body_and_free_record(), a_box(10.0), false),
+                ];
+                for (drawing, body, picture) in sources {
+                    let name = &drawing.name;
+                    let wire = Written::read(&drawing.bytes);
+                    assert_same_store(wire.store(), &drawing.store, name);
+                    assert_eq!(wire.mark(Record::table(LAYOUT, OBJ_LAYOUT)), picture, "{name}: mark of the layout");
+                    let doc = drawing.read(true);
+                    assert!(doc.is_read_as_stored(), "{name}: read as stored");
+                    assert!(body_of(&doc, drawing.solid).sab_data == body, "{name}: the solid has its body");
+                }
+                for drawing in unread_indexes() {
+                    let name = &drawing.name;
+                    assert_same_store(Written::read(&drawing.bytes).store(), &drawing.store, name);
+                    let doc = drawing.read(true);
+                    assert!(doc.is_read_as_stored(), "{name}: read as stored");
+                    assert!(!body_of(&doc, drawing.solid).has_data(), "{name}: no body is found without the index");
+                }
+                let drawing = body_and_free_record();
+                let (_, index) = store_segment(&drawing.store, u32_at(&drawing.store, 40));
+                assert_eq!(u32_at(index, 48), 2, "the index lists two records");
+                assert_eq!(store_owners(&drawing.store), [drawing.solid], "one of the two records is free");
+                assert!(index.len() >= 80, "the index holds both rows whole");
+                let cut = unread_indexes().last().expect("the index cut short");
+                let (_, cut) = store_segment(&cut.store, u32_at(&cut.store, 40));
+                assert!(*cut == index[..72], "the same index, cut short in its second row");
+                assert_eq!(u32_at(cut, 68), 0, "what is left of the row says that it is free");
+                let moved = body_and_picture().changed(true, MOVED);
+                assert!(encoded(body_of(&moved, body_and_picture().solid).sab_data.clone()) != a_box(10.0),
+                    "a move changes the body");
+            }
+
+            #[test]
+            fn control_harmless_change_keeps_the_store() {
+                let drawings = [body_and_picture(), two_bodies_and_picture()].into_iter().chain(unread_indexes());
+                for drawing in drawings {
+                    for change in HARMLESS {
+                        for stored in [false, true] {
+                            assert_store_kept(drawing, stored, change);
+                        }
+                    }
+                }
+            }
+
+            #[test]
+            fn control_store_of_bodies_alone_is_made_anew() {
+                let cases = [
+                    (body_alone(), ADDED), (body_alone(), CHANGED), (body_alone(), MOVED),
+                    (two_bodies_alone(), ERASED), (body_and_free_record(), ADDED),
+                ];
+                for (drawing, change) in cases {
+                    for stored in [false, true] {
+                        let doc = drawing.changed(stored, change);
+                        assert_store_made_anew(&doc, &format!("{}, stored={stored}, {}", drawing.name, change.0));
+                    }
+                }
+            }
+
+            #[test]
+            fn control_ordinary_read_makes_the_store_anew_where_a_body_is_encoded_otherwise() {
+                let drawing = body_encoded_otherwise_alone();
+                let doc = drawing.changed(false, NOTHING);
+                assert_store_made_anew(&doc, &format!("{}, ordinary read, {}", drawing.name, NOTHING.0));
+            }
+
+            #[test]
+            fn control_ordinary_read_loses_the_picture() {
+                let mut cases = four_changes();
+                cases.extend(beside_the_picture(&COPIED_OR_OF_ANOTHER_KIND));
+                cases.extend(beside_the_picture(&ADDED_AS_TEXT));
+                cases.extend(added_where_an_index_does_not_read());
+                cases.extend(HARMLESS.map(|change| (body_encoded_otherwise_and_picture(), change)));
+                for (drawing, change) in cases {
+                    let doc = drawing.changed(false, change);
+                    assert_store_made_anew(&doc, &format!("{}, ordinary read, {}", drawing.name, change.0));
+                }
+                assert_store_kept(body_and_picture(), false, CHANGED_BEHIND_ITS_END);
+            }
+
+            #[test]
+            fn control_other_format_loses_the_picture() {
+                let drawing = body_and_picture();
+                for change in [NOTHING, ADDED, CHANGED, MOVED, ERASED] {
+                    for stored in [false, true] {
+                        let case = format!("{}, stored={stored}, {}, AC1027", drawing.name, change.0);
+                        let mut doc = drawing.changed(stored, change);
+                        doc.version = DxfVersion::AC1027;
+                        assert_store_made_anew(&doc, &case);
+                        let output = Written::read(&save(&doc, Route::Vector));
+                        assert_eq!(output.frames.dxf_version(), DxfVersion::AC1027, "{case}: target format");
+                        assert!(!output.mark(Record::table(LAYOUT, OBJ_LAYOUT)), "{case}: the layout's mark goes with its picture");
+                    }
+                }
+            }
+
+            /// A known limit, printed and asserted by nothing: with the last
+            /// body gone and no picture to refuse for, the store is written as
+            /// a part without a byte.
+            #[test]
+            fn known_limit_last_body_erased_where_no_picture_is() {
+                for stored in [false, true] {
+                    let doc = body_alone().changed(stored, ERASED);
+                    match DwgWriter::write_to_vec(&doc) {
+                        Ok(bytes) => {
+                            let length = DwgReader::from_stream(Cursor::new(bytes)).read()
+                                .map(|again| again.raw_acds_data.as_deref().map(Vec::len));
+                            println!("stored={stored}, last body erased: length of the written store {length:?}");
+                        }
+                        Err(error) => println!("stored={stored}, last body erased: refused: {error}"),
+                    }
                 }
             }
         }
