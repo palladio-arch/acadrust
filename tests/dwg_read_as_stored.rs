@@ -8592,3 +8592,2233 @@ mod points_beside_bodies {
         }
     }
 }
+
+// What becomes of a member of a record's lists that names nothing in the file
+// a drawing was read from, and of an empty slot. A read as stored and a save
+// in the same format write each back where it stood, a handle only as long as
+// no object has taken it. What a caller took away stays away, and a member
+// that a caller brings has to name something.
+//
+// The lists are read from the records of the two files, and held against each
+// other by member and place. A null member of a record's reactors or of a
+// block record's list goes as it always did, so the places are counted
+// without them.
+mod names_nothing {
+    use std::fmt::Debug;
+    use std::sync::Arc;
+
+    use super::*;
+
+    use acadrust::document::{HandleReservation, HandleReservationError};
+    use acadrust::entities::{EntityCommon, SubentityData, Table};
+    use acadrust::io::dwg::crc::{crc16, CRC16_SEED};
+    use acadrust::io::dwg::dwg_stream_readers::object_reader::entities::read_circle;
+    use acadrust::objects::{BreakData, DataObject, DataObjectData, ImageDefinition};
+    use acadrust::DxfWriter;
+    use acadrust::DxfVersion::{AC1012, AC1014, AC1015, AC1018, AC1021, AC1024, AC1027, AC1032};
+
+    const FORMATS: [DxfVersion; 8] = [AC1012, AC1014, AC1015, AC1018, AC1021, AC1024, AC1027, AC1032];
+    /// The formats in which a dictionary's empty slots are lost.
+    const OLDEST: &[DxfVersion] = &[AC1012, AC1014];
+    /// The formats in which every entity is written anew.
+    const BEFORE_AC1018: &[DxfVersion] = &[AC1012, AC1014, AC1015];
+    /// The formats in which an entity nobody changed is written from its
+    /// stored bytes.
+    const FROM_AC1018: &[DxfVersion] = &[AC1018, AC1021, AC1024, AC1027, AC1032];
+
+    // ── The drawing that is made ────────────────────────────────────────────
+
+    /// Three circles and three references to a block, which the lists name.
+    const LIVE: [u64; 3] = [0x61110, 0x61220, 0x61330];
+    const REFERENCES: [u64; 3] = [0x62110, 0x62220, 0x62330];
+    /// Circles that hold the places of the members that are to name nothing.
+    /// They stay in the drawing, and no list names them any more.
+    const STANDS_IN: [u64; 5] = [0x63110, 0x63220, 0x63330, 0x63440, 0x63550];
+    const STANDS_IN_ALONE: u64 = 0x63660;
+    /// Handles that nothing in the drawing has.
+    const NOTHING: [u64; 3] = [0x64110, 0x64220, 0x64330];
+    const NOTHING_ALONE: u64 = 0x64440;
+    const NEVER_SEEN: u64 = 0x64550;
+
+    const DIMENSION_STYLE: u64 = 0x65110;
+    const WATCHING: u64 = 0x65220;
+    const RECORD: u64 = 0x65330;
+    const LONE_RECORD: u64 = 0x65440;
+    const PART: u64 = 0x65550;
+    const PART_BEGIN: u64 = 0x65660;
+    const PART_END: u64 = 0x65770;
+    const ELSEWHERE: u64 = 0x65880;
+    const ELSEWHERE_BEGIN: u64 = 0x65990;
+    const ELSEWHERE_END: u64 = 0x65aa0;
+    /// A reference to that other block.
+    const TO_ELSEWHERE: u64 = 0x62440;
+    const PATH: u64 = 0x66110;
+    const PATH_VERTICES: [u64; 2] = [0x66220, 0x66330];
+    const PATH_END: u64 = 0x66440;
+    const NAMES: u64 = 0x67110;
+    const HOLDER: u64 = 0x67220;
+    const NAMED: [u64; 3] = [0x67330, 0x67440, 0x67550];
+    const HELD: [u64; 2] = [0x67660, 0x67770];
+
+    /// The watching circle's radius, by which it is found under any handle.
+    const RADIUS: f64 = 7.25;
+
+    fn handles(numbers: &[u64]) -> Vec<Handle> { numbers.iter().copied().map(Handle::new).collect() }
+
+    fn circle(handle: u64) -> EntityType {
+        let mut circle = Circle::new();
+        circle.common.handle = Handle::new(handle);
+        circle.center = Vector3::new((handle & 0xffff) as f64, 1.0, 0.0);
+        EntityType::Circle(circle)
+    }
+
+    fn reference(handle: u64) -> EntityType {
+        let mut insert = Insert::new("Part", Vector3::new((handle & 0xffff) as f64, 2.0, 0.0));
+        insert.common.handle = Handle::new(handle);
+        EntityType::Insert(insert)
+    }
+
+    /// Let a block reference stand for another block.
+    fn point_at(doc: &mut CadDocument, reference: u64, block: &str) {
+        let Some(EntityType::Insert(insert)) = doc.get_entity_mut(Handle::new(reference)) else {
+            panic!("{reference:X} is no block reference")
+        };
+        insert.block_name = block.into();
+    }
+
+    fn record(handle: u64, owner: Handle, reactors: Vec<Handle>) -> ObjectType {
+        let mut record = XRecord::new();
+        record.handle = Handle::new(handle);
+        record.owner = owner;
+        record.reactors = reactors;
+        record.entries.push(XRecordEntry::string(1, format!("record {handle:X}")));
+        ObjectType::XRecord(record)
+    }
+
+    fn dictionary(doc: &mut CadDocument, handle: Handle) -> &mut Dictionary {
+        let Some(ObjectType::Dictionary(dictionary)) = doc.objects.get_mut(&handle) else {
+            panic!("{handle:X} is no dictionary")
+        };
+        dictionary
+    }
+
+    fn xrecord(doc: &mut CadDocument, handle: u64) -> &mut XRecord {
+        let Some(ObjectType::XRecord(record)) = doc.objects.get_mut(&Handle::new(handle)) else {
+            panic!("{handle:X} is no XRECORD")
+        };
+        record
+    }
+
+    fn put_object(doc: &mut CadDocument, name: &str, object: ObjectType) {
+        let (root, handle) = (doc.header.named_objects_dict_handle, object.intrinsic_handle());
+        dictionary(doc, root).entries.push((name.into(), handle));
+        doc.objects.insert(handle, object);
+    }
+
+    /// A list of a record in the made drawing. Each has the same form: see
+    /// [`form`].
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum List {
+        /// The reactors of a dimension style, which the document holds beside
+        /// the style.
+        Style,
+        /// The reactors of an XRECORD, which are a field of its own.
+        Record,
+        /// The reactors of a circle.
+        Circle,
+        /// The list of the references to it that a block record holds.
+        Block,
+    }
+
+    const LISTS: [List; 4] = [List::Style, List::Record, List::Circle, List::Block];
+
+    impl List {
+        fn record(self) -> u64 {
+            match self {
+                Self::Style => DIMENSION_STYLE,
+                Self::Record => RECORD,
+                Self::Circle => WATCHING,
+                Self::Block => PART,
+            }
+        }
+
+        fn live(self) -> [u64; 3] { if self == Self::Block { REFERENCES } else { LIVE } }
+
+        fn is_in(self, version: DxfVersion) -> bool { self != Self::Block || version >= AC1015 }
+
+        /// The list as a file holds it, null members and all.
+        fn stored_in(self, file: &[u8]) -> Vec<u64> {
+            let raw = RawDrawing::read(file);
+            match self {
+                Self::Block => block_header(&raw, PART).0,
+                _ => reactors(&raw, self.record()),
+            }
+        }
+
+        /// The list in a document. A dimension style's can only be added to.
+        fn of(self, doc: &mut CadDocument) -> &mut Vec<Handle> {
+            match self {
+                Self::Record => &mut xrecord(doc, RECORD).reactors,
+                Self::Circle => &mut doc.get_entity_mut(Handle::new(WATCHING)).unwrap().common_mut().reactors,
+                Self::Block => &mut doc.block_records.get_mut("Part").unwrap().insert_handles,
+                Self::Style => panic!("the reactors of a dimension style cannot be reached"),
+            }
+        }
+    }
+
+    fn lists_of(version: DxfVersion) -> Vec<List> {
+        LISTS.into_iter().filter(|list| list.is_in(version)).collect()
+    }
+
+    /// Every format with every list it has.
+    fn each_list() -> impl Iterator<Item = (DxfVersion, List)> {
+        FORMATS.into_iter().flat_map(|version| lists_of(version).into_iter().map(move |list| (version, list)))
+    }
+
+    /// The list of references to it that a block record holds, and the bytes
+    /// that count them.
+    fn block_header(raw: &RawDrawing, handle: u64) -> (Vec<u64>, Vec<u8>) {
+        let (code, mut frame) = raw.record(handle);
+        raw.objects.read_common_non_entity_data(&mut frame, code);
+        let block = read_block_header(&mut frame, raw.dwg_version());
+        (block.insert_handles, block.insert_count_bytes)
+    }
+
+    fn reactors(raw: &RawDrawing, handle: u64) -> Vec<u64> {
+        let (code, mut frame) = raw.record(handle);
+        if fixed_type_name(code) == Some("CIRCLE") {
+            raw.objects.read_common_entity_data(&mut frame, code).reactors
+        } else {
+            raw.objects.read_common_non_entity_data(&mut frame, code).reactors
+        }
+    }
+
+    /// The entries of a dictionary in their order.
+    fn entries(raw: &RawDrawing, handle: u64) -> Vec<(String, u64)> {
+        let (code, mut frame) = raw.record(handle);
+        raw.objects.read_common_non_entity_data(&mut frame, code);
+        read_dictionary(&mut frame, raw.dwg_version()).entries.into_iter()
+            .map(|entry| (entry.name, entry.handle)).collect()
+    }
+
+    /// The members of each list: what names nothing stands before, between
+    /// and behind what names something, one handle twice, and a null member
+    /// among them.
+    fn form(live: [u64; 3]) -> Vec<u64> {
+        vec![NOTHING[0], live[0], 0, NOTHING[1], live[1], NOTHING[2], live[2], NOTHING[1]]
+    }
+
+    /// The same with every handle one that something has.
+    fn form_before(live: [u64; 3]) -> Vec<Handle> {
+        let [a, b, c, d, e] = STANDS_IN;
+        handles(&[a, live[0], b, c, live[1], d, live[2], e])
+    }
+
+    /// What each stand-in becomes in the lists.
+    const BECOMES: [(u64, u64); 5] = [
+        (STANDS_IN[0], NOTHING[0]), (STANDS_IN[1], 0), (STANDS_IN[2], NOTHING[1]),
+        (STANDS_IN[3], NOTHING[2]), (STANDS_IN[4], NOTHING[1]),
+    ];
+
+    fn version_of(file: &[u8]) -> DxfVersion {
+        DxfVersion::parse(std::str::from_utf8(&file[..6]).unwrap()).unwrap()
+    }
+
+    /// Let references in one record name other handles, in their places.
+    fn rename(file: &mut Vec<u8>, record: u64, names: &[(u64, u64)]) {
+        let mut objects = section_bytes(file, OBJECTS).unwrap();
+        let raw = RawDrawing::read(file);
+        let place = record_place(&raw, &objects, record);
+        for &(from, to) in names { set_reference(&mut objects[place.clone()], 2..=5, from, to); }
+        if raw.version < AC1015 {
+            // Stored plainly, as in AC1015.
+            let base = raw.base as usize;
+            file[base..base + objects.len()].copy_from_slice(&objects);
+        } else {
+            set_part(file, OBJECTS, &objects);
+        }
+        assert!(section_bytes(file, OBJECTS).unwrap() == objects, "{record:X}: the file holds the changed record");
+    }
+
+    /// The drawing before any member of its lists names nothing.
+    fn sound_document(version: DxfVersion) -> CadDocument {
+        let mut doc = CadDocument::with_version(version);
+        for handle in LIVE.into_iter().chain(STANDS_IN).chain([STANDS_IN_ALONE]) {
+            doc.add_entity(circle(handle)).unwrap();
+        }
+        let mut path = Polyline2D::new();
+        path.common.handle = Handle::new(PATH);
+        path.seqend_handle = Some(Handle::new(PATH_END));
+        path.vertices = PATH_VERTICES.map(|handle| {
+            let mut vertex = Vertex2D::new(Vector3::new((handle & 0xffff) as f64, 3.0, 0.0));
+            vertex.handle = Handle::new(handle);
+            vertex
+        }).into();
+        doc.add_entity(EntityType::Polyline2D(path)).unwrap();
+        let mut watching = circle(WATCHING);
+        let EntityType::Circle(shape) = &mut watching else { panic!("a circle was made") };
+        (shape.radius, shape.common.reactors) = (RADIUS, form_before(LIVE));
+        doc.add_entity(watching).unwrap();
+
+        let mut style = DimStyle::new("Own");
+        style.handle = Handle::new(DIMENSION_STYLE);
+        doc.dim_styles.add(style).unwrap();
+        for member in form_before(LIVE) { doc.add_object_reactor(Handle::new(DIMENSION_STYLE), member); }
+
+        let mut part = BlockRecord::new("Part");
+        part.handle = Handle::new(PART);
+        part.block_entity_handle = Handle::new(PART_BEGIN);
+        part.block_end_handle = Handle::new(PART_END);
+        part.insert_handles = form_before(REFERENCES);
+        doc.block_records.add(part).unwrap();
+        for handle in REFERENCES { doc.add_entity(reference(handle)).unwrap(); }
+        let mut elsewhere = BlockRecord::new("Elsewhere");
+        elsewhere.handle = Handle::new(ELSEWHERE);
+        (elsewhere.block_entity_handle, elsewhere.block_end_handle) =
+            (Handle::new(ELSEWHERE_BEGIN), Handle::new(ELSEWHERE_END));
+        doc.block_records.add(elsewhere).unwrap();
+        doc.add_entity(reference(TO_ELSEWHERE)).unwrap();
+        point_at(&mut doc, TO_ELSEWHERE, "Elsewhere");
+        for member in [LIVE[0], STANDS_IN_ALONE] {
+            doc.add_object_reactor(Handle::new(PART), Handle::new(member));
+        }
+
+        let root = doc.header.named_objects_dict_handle;
+        put_object(&mut doc, "OWN_RECORD", record(RECORD, root, form_before(LIVE)));
+        put_object(&mut doc, "OWN_LONE_RECORD", record(LONE_RECORD, root, handles(&[STANDS_IN_ALONE])));
+        // The second dictionary holds the two records that hold the places of
+        // the first one's empty slots.
+        let [a, b, c] = NAMED;
+        let [d, e] = HELD;
+        for (handle, name, named) in [
+            (NAMES, "OWN_NAMES", vec![("A", a), ("", d), ("B", b), ("EMPTY", e), ("C", c)]),
+            (HOLDER, "OWN_HOLDER", vec![("D", d), ("E", e)]),
+        ] {
+            let mut dictionary = Dictionary::new();
+            (dictionary.handle, dictionary.owner) = (Handle::new(handle), root);
+            dictionary.entries = named.into_iter().map(|(name, handle)| (name.into(), Handle::new(handle))).collect();
+            put_object(&mut doc, name, ObjectType::Dictionary(dictionary));
+        }
+        for (owner, held) in [(NAMES, &NAMED[..]), (HOLDER, &HELD)] {
+            for &handle in held {
+                doc.objects.insert(Handle::new(handle), record(handle, Handle::new(owner), Vec::new()));
+            }
+        }
+        doc
+    }
+
+    /// The drawing with its lists as [`form`] has them. It is shown here, by
+    /// its bytes, to hold them.
+    fn made(version: DxfVersion) -> Vec<u8> {
+        let mut file = write(&sound_document(version));
+        for list in lists_of(version) {
+            rename(&mut file, list.record(), &BECOMES);
+        }
+        rename(&mut file, LONE_RECORD, &[(STANDS_IN_ALONE, NOTHING_ALONE)]);
+        rename(&mut file, PART, &[(STANDS_IN_ALONE, NOTHING_ALONE)]);
+        rename(&mut file, NAMES, &HELD.map(|handle| (handle, 0)));
+        let raw = RawDrawing::read(&file);
+        let inventory = raw.inventory();
+        for list in lists_of(version) {
+            assert_eq!(list.stored_in(&file), form(list.live()), "{version:?}: the source's {list:?}");
+            for live in list.live() { assert!(inventory.contains_key(&live), "{version:?}: {live:X}"); }
+        }
+        for nothing in NOTHING.into_iter().chain([NOTHING_ALONE, NEVER_SEEN]) {
+            assert!(!inventory.contains_key(&nothing), "{version:?}: something is at {nothing:X}");
+        }
+        assert_eq!(reactors(&raw, LONE_RECORD), [NOTHING_ALONE], "{version:?}");
+        assert_eq!(reactors(&raw, PART), [LIVE[0], NOTHING_ALONE], "{version:?}");
+        assert_eq!(entries(&raw, NAMES), names(), "{version:?}: the source's dictionary");
+        file
+    }
+
+    fn names() -> Vec<(String, u64)> {
+        let [a, b, c] = NAMED;
+        [("A", a), ("", 0), ("B", b), ("EMPTY", 0), ("C", c)].map(|(name, handle)| (name.to_owned(), handle)).into()
+    }
+
+    fn read(source: &[u8]) -> CadDocument {
+        read_as_stored(source, ReadMode::Ordinary).unwrap_or_else(|error| panic!("the source is refused: {error}"))
+    }
+
+    // ── Two lists held against each other ───────────────────────────────────
+
+    fn without_nulls(list: &[u64]) -> Vec<u64> { list.iter().copied().filter(|member| *member != 0).collect() }
+
+    /// A list without what names nothing in the made drawing.
+    fn live_alone(list: &[u64]) -> Vec<u64> {
+        list.iter().copied().filter(|member| *member != 0 && !NOTHING.contains(member) && *member != NOTHING_ALONE).collect()
+    }
+
+    /// What differs between the lists of two files, over all that were looked at.
+    #[derive(Default)]
+    struct Found { gone: usize, moved: usize, another: usize, added: usize, lists: Vec<String> }
+
+    impl Found {
+        /// Hold a written list against the one that it has to be: each member
+        /// by its value, its occurrence and its place.
+        fn compare<T: PartialEq + Debug + Clone>(&mut self, what: &str, expected: &[T], written: &[T]) {
+            fn numbered<T: PartialEq + Clone>(list: &[T]) -> Vec<(T, usize)> {
+                list.iter().enumerate().map(|(at, member)| {
+                    (member.clone(), list[..at].iter().filter(|other| *other == member).count())
+                }).collect()
+            }
+            if expected == written { return; }
+            let (before, after) = (numbered(expected), numbered(written));
+            let mut told = Vec::new();
+            for (place, member) in before.iter().enumerate() {
+                match after.iter().position(|other| other == member) {
+                    Some(there) if there == place => {}
+                    Some(there) => { self.moved += 1; told.push(format!("{:X?} moved from {place} to {there}", member.0)) }
+                    None if after.get(place).is_some_and(|other| !before.contains(other)) => {
+                        self.another += 1;
+                        told.push(format!("{:X?} at {place} is another, {:X?}", member.0, after[place].0));
+                    }
+                    None => { self.gone += 1; told.push(format!("{:X?} at {place} is gone", member.0)) }
+                }
+            }
+            for (place, member) in after.iter().enumerate() {
+                let replaces = before.get(place).is_some_and(|other| !after.contains(other));
+                if !before.contains(member) && !replaces {
+                    self.added += 1;
+                    told.push(format!("{:X?} at {place} is added", member.0));
+                }
+            }
+            self.lists.push(format!("{what}: {expected:X?} -> {written:X?}: {}", told.join(", ")));
+        }
+
+        fn assert_none(self) {
+            let Self { gone, moved, another, added, lists } = self;
+            assert!(
+                lists.is_empty(),
+                "{gone} members gone, {moved} moved, {another} another, {added} added, in {} lists:\n{}",
+                lists.len(), lists.join("\n")
+            );
+        }
+    }
+
+    /// Read the made drawing in each format, let a caller change it, and hold
+    /// the lists of the written file against what `expected` makes of the
+    /// source's, without its null members.
+    fn check(
+        lists: &[List],
+        versions: &[DxfVersion],
+        change: impl Fn(List, &mut CadDocument),
+        expected: impl Fn(List, Vec<u64>) -> Vec<u64>,
+    ) {
+        let mut found = Found::default();
+        for &version in versions {
+            let source = made(version);
+            for &list in lists.iter().filter(|list| list.is_in(version)) {
+                let mut doc = read(&source);
+                change(list, &mut doc);
+                let written = write(&doc);
+                found.compare(
+                    &format!("{version:?} {list:?}"),
+                    &expected(list, without_nulls(&list.stored_in(&source))),
+                    &without_nulls(&list.stored_in(&written)),
+                );
+            }
+        }
+        found.assert_none();
+    }
+
+    /// Nobody changes the drawing: every way of saving it gives the lists back.
+    fn check_unchanged(list: List, versions: &[DxfVersion]) {
+        let mut found = Found::default();
+        for &version in versions {
+            let source = made(version);
+            let expected = without_nulls(&list.stored_in(&source));
+            for (save, written) in saves_of(&source) {
+                found.compare(&format!("{version:?} {save}"), &expected, &without_nulls(&list.stored_in(&written)));
+            }
+        }
+        found.assert_none();
+    }
+
+    // ── What names nothing comes back ───────────────────────────────────────
+
+    #[test]
+    fn a_dimension_styles_reactors_that_name_nothing_are_written_back() { check_unchanged(List::Style, &FORMATS); }
+
+    #[test]
+    fn an_objects_reactors_that_name_nothing_are_written_back() { check_unchanged(List::Record, &FORMATS); }
+
+    #[test]
+    fn an_entitys_reactors_that_name_nothing_are_written_back_before_ac1018() {
+        check_unchanged(List::Circle, BEFORE_AC1018);
+    }
+
+    /// From AC1018 on, an entity that a caller changed is written anew too.
+    #[test]
+    fn a_changed_entitys_reactors_that_name_nothing_are_written_back() {
+        check(&[List::Circle], FROM_AC1018, |_, doc| recolour(doc, WATCHING), |_, list| list);
+    }
+
+    fn recolour(doc: &mut CadDocument, handle: u64) {
+        doc.get_entity_mut(Handle::new(handle)).unwrap().common_mut().color = Color::from_index(3);
+    }
+
+    #[test]
+    fn a_block_records_references_that_name_nothing_are_written_back() {
+        check_unchanged(List::Block, &FORMATS[2..]);
+    }
+
+    /// Each member of a block record's list has a byte that counts it. The
+    /// list has no null member here, so that every byte has its member.
+    #[test]
+    fn a_block_records_count_bytes_stay_with_their_members() {
+        let mut found = Found::default();
+        for version in &FORMATS[2..] {
+            let mut doc = sound_document(*version);
+            let part = doc.block_records.get_mut("Part").unwrap();
+            part.insert_handles.remove(2);
+            part.insert_count_bytes = (11..18).collect();
+            let mut source = write(&doc);
+            rename(&mut source, PART, &[BECOMES[0], BECOMES[2], BECOMES[3], BECOMES[4]]);
+            let pairs = |file: &[u8]| -> Vec<(u64, u8)> {
+                let (members, counts) = block_header(&RawDrawing::read(file), PART);
+                assert_eq!(members.len(), counts.len());
+                members.into_iter().zip(counts).collect()
+            };
+            let expected = pairs(&source);
+            assert_eq!(expected.iter().map(|pair| pair.0).collect::<Vec<_>>(), without_nulls(&form(REFERENCES)));
+            assert!(expected.iter().map(|pair| pair.1).eq(11..18), "{expected:X?}");
+            for (save, written) in saves_of(&source) {
+                found.compare(&format!("{version:?} {save}"), &expected, &pairs(&written));
+            }
+        }
+        found.assert_none();
+    }
+
+    /// The byte of a null member goes with it, and no other is moved.
+    #[test]
+    fn a_null_members_count_byte_goes_with_it() {
+        let mut found = Found::default();
+        for version in &FORMATS[2..] {
+            let mut doc = sound_document(*version);
+            doc.block_records.get_mut("Part").unwrap().insert_count_bytes = (11..19).collect();
+            let mut source = write(&doc);
+            rename(&mut source, PART, &BECOMES);
+            let raw = RawDrawing::read(&source);
+            let (members, counts) = block_header(&raw, PART);
+            assert_eq!((members, counts), (form(REFERENCES), (11..19).collect()), "{version:?}: the source's list");
+            for (save, written) in saves_of(&source) {
+                let written = counted(&RawDrawing::read(&written), PART);
+                found.compare(&format!("{version:?} {save}"), &counted(&raw, PART), &written);
+            }
+        }
+        found.assert_none();
+    }
+
+    /// The document holds this object's reactors in the object alone, and not
+    /// beside it as well.
+    #[test]
+    fn an_image_definitions_reactors_that_name_nothing_are_written_back() {
+        const DEFINITION: u64 = 0x68660;
+        let mut found = Found::default();
+        for version in &FORMATS[2..] {
+            let mut doc = sound_document(*version);
+            let mut definition = ImageDefinition::with_dimensions("picture.png", 64, 32);
+            (definition.handle, definition.owner) = (Handle::new(DEFINITION), doc.header.named_objects_dict_handle);
+            definition.reactors = form_before(LIVE);
+            put_object(&mut doc, "OWN_DEFINITION", ObjectType::ImageDefinition(definition));
+            let mut source = write(&doc);
+            rename(&mut source, DEFINITION, &BECOMES);
+            let list = |file: &[u8]| reactors(&RawDrawing::read(file), DEFINITION);
+            assert_eq!(list(&source), form(LIVE), "{version:?}: the source's list");
+            for (save, written) in saves_of(&source) {
+                found.compare(&format!("{version:?} {save}"), &without_nulls(&form(LIVE)), &without_nulls(&list(&written)));
+            }
+        }
+        found.assert_none();
+    }
+
+    const BREAKS: u64 = 0x68550;
+    const WITH_BREAKS: [DxfVersion; 2] = [AC1018, AC1032];
+
+    /// A drawing with the breaks of a dimension, whose reactors have the form
+    /// of the others.
+    fn made_with_breaks(version: DxfVersion) -> Vec<u8> {
+        let mut doc = sound_document(version);
+        let mut breaks = DataObject::new(DataObjectData::BreakData(BreakData {
+            version: 1,
+            dimension_reference: Handle::new(LIVE[0]),
+            ..BreakData::default()
+        }));
+        (breaks.handle, breaks.owner) = (Handle::new(BREAKS), doc.header.named_objects_dict_handle);
+        breaks.reactors = form_before(LIVE);
+        put_object(&mut doc, "OWN_BREAKS", ObjectType::DataObject(breaks));
+        let mut source = write(&doc);
+        rename(&mut source, BREAKS, &BECOMES);
+        assert_eq!(reactors(&RawDrawing::read(&source), BREAKS), form(LIVE), "{version:?}: the source's list");
+        source
+    }
+
+    /// This object writes its references by a way of its own.
+    #[test]
+    fn a_dimension_breaks_reactors_that_name_nothing_are_written_back() {
+        let mut found = Found::default();
+        for version in WITH_BREAKS {
+            let source = made_with_breaks(version);
+            let list = |file: &[u8]| reactors(&RawDrawing::read(file), BREAKS);
+            let expected = without_nulls(&list(&source));
+            for (save, written) in saves_of(&source) {
+                found.compare(&format!("{version:?} {save}"), &expected, &without_nulls(&list(&written)));
+            }
+        }
+        found.assert_none();
+    }
+
+    #[test]
+    fn a_dictionarys_empty_slots_are_written_back_in_the_oldest_formats() {
+        let mut found = Found::default();
+        for version in OLDEST {
+            for (save, written) in saves_of(&made(*version)) {
+                found.compare(&format!("{version:?} {save}"), &names(), &entries(&RawDrawing::read(&written), NAMES));
+            }
+        }
+        found.assert_none();
+    }
+
+    /// The dictionaries of a drawing that have empty slots, with their entries.
+    fn dictionaries_with_empty_slots(file: &[u8]) -> BTreeMap<u64, Vec<(String, u64)>> {
+        let raw = RawDrawing::read(file);
+        raw.inventory().into_iter().filter(|(_, kind)| kind == "DICTIONARY")
+            .map(|(handle, _)| (handle, entries(&raw, handle)))
+            .filter(|(_, entries)| entries.iter().any(|(_, handle)| *handle == 0)).collect()
+    }
+
+    #[test]
+    fn the_empty_slots_of_two_drawings_of_the_oldest_formats_are_written_back() {
+        let mut found = Found::default();
+        for (name, source) in [
+            ("oda_r13.dwg", &include_bytes!("fixtures/proxy_r13_r14/oda_r13.dwg")[..]),
+            ("oda_r14.dwg", include_bytes!("fixtures/proxy_r13_r14/oda_r14.dwg")),
+        ] {
+            let expected = dictionaries_with_empty_slots(source);
+            let empty = expected.values().flatten().filter(|(_, handle)| *handle == 0).count();
+            assert_eq!(empty, 2, "{name}: empty slots in the source");
+            let written = RawDrawing::read(&rewrite_stored(source));
+            for (handle, slots) in expected {
+                found.compare(&format!("{name} {handle:X}"), &slots, &entries(&written, handle));
+            }
+        }
+        found.assert_none();
+    }
+
+    // ── What names nothing beside what a caller changed ─────────────────────
+
+    const CHANGEABLE: [List; 3] = [List::Record, List::Circle, List::Block];
+
+    /// A new reference to the block is behind the others, and so is a reactor
+    /// that a caller puts there.
+    #[test]
+    fn a_member_added_stands_behind_those_that_name_nothing() {
+        const NEW: u64 = 0x68110;
+        check(&CHANGEABLE, &FORMATS, |list, doc| {
+            if list == List::Block {
+                doc.add_entity(reference(NEW)).unwrap();
+            } else {
+                doc.add_entity(circle(NEW)).unwrap();
+                list.of(doc).push(Handle::new(NEW));
+            }
+        }, |_, mut list| { list.push(NEW); list });
+    }
+
+    /// What goes stands before members that name nothing, which are found all
+    /// the same.
+    #[test]
+    fn those_that_name_nothing_stay_where_an_object_is_erased() {
+        check(&LISTS, &FORMATS, |list, doc| {
+            // Else the circle is written from its stored bytes.
+            recolour(doc, WATCHING);
+            doc.remove_entity(Handle::new(list.live()[0])).unwrap();
+        }, |of, mut list| { list.retain(|member| *member != of.live()[0]); list });
+    }
+
+    #[test]
+    fn those_that_name_nothing_stay_where_a_caller_takes_a_member_out() {
+        check(&CHANGEABLE, &FORMATS, |list, doc| {
+            list.of(doc).retain(|member| member.value() != list.live()[0]);
+        }, |of, mut list| { list.retain(|member| *member != of.live()[0]); list });
+    }
+
+    /// One that names nothing goes too where a caller takes it out.
+    #[test]
+    fn a_member_that_names_nothing_goes_alone_where_a_caller_takes_it_out() {
+        check(&CHANGEABLE, &FORMATS, |list, doc| {
+            list.of(doc).retain(|member| member.value() != NOTHING[0]);
+        }, |_, mut list| { list.retain(|member| *member != NOTHING[0]); list });
+    }
+
+    #[test]
+    fn those_that_name_nothing_stand_in_a_callers_order() {
+        check(&CHANGEABLE, &FORMATS, |list, doc| list.of(doc).reverse(), |_, mut list| { list.reverse(); list });
+    }
+
+    #[test]
+    fn a_clone_of_the_document_writes_what_names_nothing() {
+        let mut found = Found::default();
+        for version in FORMATS {
+            let source = made(version);
+            let first = read(&source);
+            let mut second = first.clone();
+            recolour(&mut second, WATCHING);
+            second.remove_entity(Handle::new(LIVE[0])).unwrap();
+            second.remove_entity(Handle::new(REFERENCES[0])).unwrap();
+            for (which, doc, erased) in [("the clone", &second, true), ("the first", &first, false)] {
+                let written = write(doc);
+                for list in lists_of(version) {
+                    let mut expected = without_nulls(&list.stored_in(&source));
+                    expected.retain(|member| !erased || *member != list.live()[0]);
+                    let written = without_nulls(&list.stored_in(&written));
+                    found.compare(&format!("{version:?} {list:?} of {which}"), &expected, &written);
+                }
+            }
+        }
+        found.assert_none();
+    }
+
+    /// A block record has two such lists. A handle that named nothing in one
+    /// of them has no place in the other, where a caller puts it.
+    #[test]
+    fn a_handle_that_names_nothing_is_written_in_the_list_that_held_it_alone() {
+        let mut found = Found::default();
+        for version in &FORMATS[2..] {
+            let source = made(*version);
+            let (references, _) = block_header(&RawDrawing::read(&source), PART);
+            for into_reactors in [true, false] {
+                let mut doc = read(&source);
+                if into_reactors {
+                    doc.add_object_reactor(Handle::new(PART), Handle::new(NOTHING[0]));
+                } else {
+                    List::Block.of(&mut doc).push(Handle::new(NOTHING_ALONE));
+                }
+                let written = RawDrawing::read(&write(&doc));
+                let what = format!("{version:?}, into the reactors {into_reactors}");
+                let expected = without_nulls(&references);
+                found.compare(&format!("{what}: the references"), &expected, &without_nulls(&block_header(&written, PART).0));
+                found.compare(&format!("{what}: the reactors"), &[LIVE[0], NOTHING_ALONE], &reactors(&written, PART));
+            }
+        }
+        found.assert_none();
+    }
+
+    /// The document has the reactors as they were read beside the record too.
+    #[test]
+    fn a_list_that_a_caller_emptied_stays_empty() {
+        let mut back = Vec::new();
+        for version in FORMATS {
+            let mut doc = read(&made(version));
+            let list = List::Record.of(&mut doc);
+            assert!(list.contains(&Handle::new(LIVE[0])) && list.contains(&Handle::new(NOTHING[0])));
+            list.clear();
+            let written = List::Record.stored_in(&write(&doc));
+            if !written.is_empty() {
+                let live: Vec<_> = written.iter().filter(|member| LIVE.contains(member)).collect();
+                back.push(format!("{version:?}: {written:X?}, of which {live:X?} name something"));
+            }
+        }
+        assert!(back.is_empty(), "reactors that a caller took away came back:\n{}", back.join("\n"));
+    }
+
+    /// The same of the reactors of another kind of object, which `list` finds
+    /// with the object's handle.
+    fn check_emptied(
+        versions: &[DxfVersion],
+        made: impl Fn(DxfVersion) -> Vec<u8>,
+        list: impl Fn(&mut CadDocument) -> (Handle, &mut Vec<Handle>),
+    ) {
+        let mut back = Vec::new();
+        for &version in versions {
+            let mut doc = read(&made(version));
+            let (handle, reactors_read) = list(&mut doc);
+            assert_eq!(*reactors_read, handles(&form(LIVE)), "{version:?}: the document's list");
+            reactors_read.clear();
+            let written = reactors(&RawDrawing::read(&write(&doc)), handle.value());
+            if !written.is_empty() { back.push(format!("{version:?}: {written:X?}")); }
+        }
+        assert!(back.is_empty(), "reactors that a caller took away came back:\n{}", back.join("\n"));
+    }
+
+    fn model_layout(doc: &mut CadDocument) -> (Handle, &mut Vec<Handle>) {
+        doc.objects.values_mut().find_map(|object| match object {
+            ObjectType::Layout(layout) if layout.name == "Model" => Some((layout.handle, &mut layout.reactors)),
+            _ => None,
+        }).unwrap()
+    }
+
+    #[test]
+    fn a_layouts_reactors_that_a_caller_emptied_stay_empty() {
+        check_emptied(&FORMATS[2..], |version| {
+            let mut doc = sound_document(version);
+            let (handle, list) = model_layout(&mut doc);
+            *list = form_before(LIVE);
+            let mut source = write(&doc);
+            rename(&mut source, handle.value(), &BECOMES);
+            assert_eq!(reactors(&RawDrawing::read(&source), handle.value()), form(LIVE), "{version:?}: the source's list");
+            source
+        }, model_layout);
+    }
+
+    #[test]
+    fn a_dimension_breaks_reactors_that_a_caller_emptied_stay_empty() {
+        check_emptied(&WITH_BREAKS, made_with_breaks, |doc| {
+            let Some(ObjectType::DataObject(breaks)) = doc.objects.get_mut(&Handle::new(BREAKS)) else { panic!("breaks") };
+            (breaks.handle, &mut breaks.reactors)
+        });
+    }
+
+    // ── The reactors of the records that an entity owns ─────────────────────
+
+    const TAGGED: u64 = 0x6a110;
+    const TAG: u64 = 0x6a220;
+    const TAGGED_END: u64 = 0x6a330;
+    const SPACE_PATH: u64 = 0x6a440;
+    const SPACE_VERTICES: [u64; 2] = [0x6a550, 0x6a660];
+    const SPACE_END: u64 = 0x6a770;
+    /// The records of a block reference, a 2D and a 3D polyline that have
+    /// reactors: an attribute, a vertex of each and the three end markers.
+    const OWNED: [u64; 6] = [TAG, TAGGED_END, PATH_VERTICES[0], PATH_END, SPACE_VERTICES[0], SPACE_END];
+
+    fn owned_reactors(raw: &RawDrawing, handle: u64) -> Vec<u64> {
+        let (code, mut frame) = raw.record(handle);
+        raw.objects.read_common_entity_data(&mut frame, code).reactors
+    }
+
+    /// A drawing in which each of these records has two reactors, the first of
+    /// which names nothing.
+    fn made_with_owned_reactors(version: DxfVersion) -> Vec<u8> {
+        let two = || handles(&[STANDS_IN[0], LIVE[0]]);
+        let data = || Some(Box::new(SubentityData { reactors: two(), ..SubentityData::default() }));
+        let mut doc = sound_document(version);
+        let Some(EntityType::Polyline2D(path)) = doc.get_entity_mut(Handle::new(PATH)) else { panic!("polyline") };
+        path.vertices[0].subentity = data();
+        path.seqend_data = data();
+        let mut space = Polyline3D::new();
+        space.common.handle = Handle::new(SPACE_PATH);
+        space.vertices = SPACE_VERTICES.map(|handle| {
+            let mut vertex = Vertex3DPolyline::new(Vector3::new((handle & 0xffff) as f64, 4.0, 0.0));
+            vertex.handle = Handle::new(handle);
+            vertex
+        }).into();
+        space.vertices[0].subentity = data();
+        (space.seqend_handle, space.seqend_data) = (Some(Handle::new(SPACE_END)), data());
+        doc.add_entity(EntityType::Polyline3D(space)).unwrap();
+        let mut tagged = Insert::new("Elsewhere", Vector3::ZERO);
+        tagged.common.handle = Handle::new(TAGGED);
+        let mut attribute = AttributeEntity::simple("TAG", "text");
+        (attribute.common.handle, attribute.common.reactors) = (Handle::new(TAG), two());
+        tagged.attributes.push(attribute);
+        (tagged.seqend_handle, tagged.seqend_data) = (Some(Handle::new(TAGGED_END)), data());
+        doc.add_entity(EntityType::Insert(tagged)).unwrap();
+        let mut file = write(&doc);
+        for record in OWNED {
+            rename(&mut file, record, &[(STANDS_IN[0], NOTHING[0])]);
+            let members = owned_reactors(&RawDrawing::read(&file), record);
+            assert_eq!(members, [NOTHING[0], LIVE[0]], "{version:?}: the source's {record:X}");
+        }
+        file
+    }
+
+    #[test]
+    fn the_reactors_of_attributes_vertices_and_end_markers_that_name_nothing_are_written_back() {
+        let mut found = Found::default();
+        for version in FORMATS {
+            let source = made_with_owned_reactors(version);
+            for (save, written) in saves_of(&source) {
+                let written = RawDrawing::read(&written);
+                for record in OWNED {
+                    let (code, _) = written.record(record);
+                    found.compare(
+                        &format!("{version:?} {save}, {record:X} {:?}", fixed_type_name(code)),
+                        &[NOTHING[0], LIVE[0]], &owned_reactors(&written, record),
+                    );
+                }
+            }
+        }
+        found.assert_none();
+    }
+
+    // ── A block's reference that its list does not hold ─────────────────────
+
+    /// A member of a block record's list with the byte that counts it.
+    type Counted = (u64, u8);
+
+    /// A block record's list, without null members.
+    fn counted(raw: &RawDrawing, block: u64) -> Vec<Counted> {
+        let (members, counts) = block_header(raw, block);
+        assert_eq!(members.len(), counts.len(), "{block:X}: members and the bytes that count them");
+        members.into_iter().zip(counts).filter(|(member, _)| *member != 0).collect()
+    }
+
+    /// The made drawing with a block whose list lacks the second of its three
+    /// references. Every member names something, so that nothing else is lost.
+    fn made_with_one_unlisted(version: DxfVersion) -> Vec<u8> {
+        let mut doc = sound_document(version);
+        let part = doc.block_records.get_mut("Part").unwrap();
+        part.insert_handles = handles(&[REFERENCES[2], REFERENCES[0]]);
+        part.insert_count_bytes = vec![21, 22];
+        let mut file = write(&doc);
+        assert_eq!(List::Block.stored_in(&file), [REFERENCES[2], REFERENCES[0], REFERENCES[1]], "{version:?}");
+        // A null member is none, and is not written.
+        rename(&mut file, PART, &[(REFERENCES[1], 0)]);
+        let raw = RawDrawing::read(&file);
+        assert_eq!(counted(&raw, PART), [(REFERENCES[2], 21), (REFERENCES[0], 22)], "{version:?}: the source's list");
+        assert_eq!(unlisted(&raw), [(PART, REFERENCES[1])], "{version:?}: the source's reference");
+        file
+    }
+
+    /// The block references of a drawing that are not in the list of the
+    /// block they stand for, each behind that block.
+    fn unlisted(raw: &RawDrawing) -> Vec<(u64, u64)> {
+        raw.inventory().into_iter().filter(|(_, kind)| kind == "INSERT").filter_map(|(handle, _)| {
+            let block = block_named_by(raw, handle).unwrap();
+            (!block_header(raw, block).0.contains(&handle)).then_some((block, handle))
+        }).collect()
+    }
+
+    /// The block that a block reference stands for or that draws a table, whose
+    /// record begins as a reference's does; none where the file has no such
+    /// record.
+    fn block_named_by(raw: &RawDrawing, handle: u64) -> Option<u64> {
+        raw.pairs.iter().any(|(stated, _)| *stated == handle).then(|| {
+            let (code, mut frame) = raw.record(handle);
+            raw.objects.read_common_entity_data(&mut frame, code);
+            read_insert(&mut frame, raw.dwg_version()).block_handle
+        })
+    }
+
+    /// The references of the made drawing are in the written one, whatever the
+    /// list says, and stand for the same block.
+    fn assert_references_stay(what: &str, written: &RawDrawing) {
+        for handle in REFERENCES {
+            assert_eq!(block_named_by(written, handle), Some(PART), "{what}: the block that {handle:X} stands for");
+        }
+    }
+
+    /// Changes the made drawing in each format that has these lists, and
+    /// holds the block's list against what `expected` makes of the source's.
+    fn check_unlisted(change: impl Fn(&mut CadDocument), expected: impl Fn(Vec<Counted>) -> Vec<Counted>) {
+        let mut found = Found::default();
+        for version in &FORMATS[2..] {
+            let source = made_with_one_unlisted(*version);
+            let mut doc = read(&source);
+            change(&mut doc);
+            let expected = expected(counted(&RawDrawing::read(&source), PART));
+            let written = RawDrawing::read(&write(&doc));
+            assert_references_stay(&format!("{version:?}"), &written);
+            found.compare(&format!("{version:?}"), &expected, &counted(&written, PART));
+        }
+        found.assert_none();
+    }
+
+    #[test]
+    fn a_reference_that_its_blocks_list_did_not_hold_is_not_added() {
+        let mut found = Found::default();
+        for version in &FORMATS[2..] {
+            let source = made_with_one_unlisted(*version);
+            let expected = counted(&RawDrawing::read(&source), PART);
+            for (save, written) in saves_of(&source) {
+                let written = RawDrawing::read(&written);
+                assert_references_stay(&format!("{version:?} {save}"), &written);
+                found.compare(&format!("{version:?} {save}"), &expected, &counted(&written, PART));
+            }
+        }
+        found.assert_none();
+    }
+
+    /// It stays one that the list did not hold when a caller changes something
+    /// else of it.
+    #[test]
+    fn a_changed_reference_that_its_blocks_list_did_not_hold_is_not_added() {
+        check_unlisted(|doc| recolour(doc, REFERENCES[1]), |list| list);
+    }
+
+    const NEW_REFERENCE: u64 = 0x68110;
+
+    fn with_new_reference(doc: &mut CadDocument) { doc.add_entity(reference(NEW_REFERENCE)).unwrap(); }
+
+    #[test]
+    fn a_new_reference_brings_none_that_its_blocks_list_did_not_hold() {
+        check_unlisted(with_new_reference, |mut list| { list.push((NEW_REFERENCE, 1)); list });
+    }
+
+    #[test]
+    fn a_reference_pointed_at_a_block_brings_none_that_the_blocks_list_did_not_hold() {
+        check_unlisted(|doc| point_at(doc, TO_ELSEWHERE, "Part"), |mut list| { list.push((TO_ELSEWHERE, 1)); list });
+    }
+
+    /// The reference is still in the drawing.
+    #[test]
+    fn a_reference_that_a_caller_takes_off_its_blocks_list_stays_off() {
+        check_unlisted(|doc| {
+            doc.block_records.get_mut("Part").unwrap().insert_handles.retain(|member| member.value() != REFERENCES[0]);
+            assert!(doc.get_entity(Handle::new(REFERENCES[0])).is_some());
+        }, |mut list| { list.retain(|(member, _)| *member != REFERENCES[0]); list });
+    }
+
+    /// A table is drawn by a block of its own, whose list names it as it names
+    /// a block reference.
+    #[test]
+    fn a_table_that_its_blocks_list_did_not_hold_is_not_added() {
+        const TABLE: u64 = 0x6b110;
+        const TABLE_BLOCK: u64 = 0x6b220;
+        let mut found = Found::default();
+        for version in &FORMATS[2..] {
+            let mut doc = sound_document(*version);
+            let mut block = BlockRecord::new("*T1");
+            block.handle = Handle::new(TABLE_BLOCK);
+            (block.block_entity_handle, block.block_end_handle) =
+                (Handle::new(TABLE_BLOCK + 1), Handle::new(TABLE_BLOCK + 2));
+            block.flags.anonymous = true;
+            doc.block_records.add(block).unwrap();
+            let mut table = Table::new(Vector3::ZERO, 1, 1);
+            table.common.handle = Handle::new(TABLE);
+            table.block_record_handle = Some(Handle::new(TABLE_BLOCK));
+            table.block_name = "*T1".into();
+            doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
+            let mut source = write(&doc);
+            assert_eq!(block_header(&RawDrawing::read(&source), TABLE_BLOCK).0, [TABLE], "{version:?}");
+            // A null member is none, and is not written.
+            rename(&mut source, TABLE_BLOCK, &[(TABLE, 0)]);
+            let raw = RawDrawing::read(&source);
+            assert_eq!(counted(&raw, TABLE_BLOCK), [], "{version:?}: the source's list");
+            assert_eq!(block_named_by(&raw, TABLE), Some(TABLE_BLOCK), "{version:?}: the source's table");
+            for (save, written) in saves_of(&source) {
+                let written = RawDrawing::read(&written);
+                assert_eq!(block_named_by(&written, TABLE), Some(TABLE_BLOCK), "{version:?} {save}: the written table");
+                found.compare(&format!("{version:?} {save}"), &[], &counted(&written, TABLE_BLOCK));
+            }
+        }
+        found.assert_none();
+    }
+
+    /// Take an entity out and put it back, as a program does that undoes an
+    /// erasure.
+    fn undo_an_erasure(doc: &mut CadDocument, handle: u64) {
+        let entity = doc.remove_entity_arc(Handle::new(handle)).unwrap();
+        assert!(doc.get_entity(Handle::new(handle)).is_none());
+        assert_eq!(doc.restore_entity_arc(entity), Some(Handle::new(handle)));
+    }
+
+    #[test]
+    fn an_undone_erasure_keeps_an_entitys_reactors_that_name_nothing() {
+        check(&[List::Circle], &FORMATS, |_, doc| {
+            // Else the circle is written from its stored bytes.
+            recolour(doc, WATCHING);
+            undo_an_erasure(doc, WATCHING);
+        }, |_, list| list);
+    }
+
+    /// A program undoes a change so: it puts an image of the entity in its place.
+    #[test]
+    fn an_entity_replaced_by_an_image_of_itself_keeps_reactors_that_name_nothing() {
+        check(&[List::Circle], &FORMATS, |_, doc| {
+            let handle = Handle::new(WATCHING);
+            let mut image = doc.get_entity(handle).unwrap().clone();
+            image.common_mut().color = Color::from_index(3);
+            assert!(doc.replace_entity_arc(handle, Arc::new(image)).is_some());
+        }, |_, list| list);
+    }
+
+    #[test]
+    fn an_undone_erasure_adds_no_reference_that_its_blocks_list_did_not_hold() {
+        check_unlisted(|doc| undo_an_erasure(doc, REFERENCES[1]), |list| list);
+    }
+
+    /// Every drawing of the repository that is read as stored, in the formats
+    /// that have these lists. Four of them have references that the lists of
+    /// their blocks do not hold.
+    #[test]
+    fn the_block_records_lists_of_the_repositorys_drawings_are_written_as_read() {
+        fn collect(folder: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() { collect(&path, out) }
+                else if path.extension().is_some_and(|kind| kind.eq_ignore_ascii_case("dwg")) { out.push(path) }
+            }
+        }
+        let mut paths = Vec::new();
+        collect("tests".as_ref(), &mut paths);
+        paths.sort();
+        let (mut found, mut lacking, mut lists) = (Found::default(), Vec::new(), 0);
+        for path in paths {
+            let (name, source) = (path.display(), std::fs::read(&path).unwrap());
+            // A name of an old format may be one that the library gives no
+            // version; and one drawing is refused by a read as stored.
+            let version = std::str::from_utf8(&source[..6]).ok().and_then(DxfVersion::parse);
+            if version.is_none_or(|version| version < AC1015) || path.ends_with("r2004_short_header_trailer.dwg") { continue; }
+            let (before, after) = (RawDrawing::read(&source), RawDrawing::read(&rewrite_stored(&source)));
+            lacking.extend(unlisted(&before));
+            for (block, _) in before.inventory().into_iter().filter(|(_, kind)| kind == "BLOCK_RECORD") {
+                lists += 1;
+                found.compare(&format!("{name} {block:X}"), &counted(&before, block), &counted(&after, block));
+            }
+        }
+        println!("{lists} lists of block records, {} references that they lack", lacking.len());
+        assert_eq!(lacking.len(), 27, "references that the sources' lists lack");
+        found.assert_none();
+    }
+
+    #[test]
+    fn control_a_reference_that_a_caller_adds_stands_behind_the_list() {
+        for version in &FORMATS[2..] {
+            for source in [made(*version), made_with_one_unlisted(*version)] {
+                let mut doc = read(&source);
+                with_new_reference(&mut doc);
+                point_at(&mut doc, TO_ELSEWHERE, "Part");
+                let read_list = live_alone(&List::Block.stored_in(&source));
+                let written = live_alone(&List::Block.stored_in(&write(&doc)));
+                assert!(written.starts_with(&read_list), "{version:?}: {read_list:X?} -> {written:X?}");
+                // Behind it today the one that the list lacked stands too.
+                let mut added = written[read_list.len()..].to_vec();
+                added.retain(|member| *member != REFERENCES[1]);
+                added.sort_unstable();
+                assert_eq!(added, [TO_ELSEWHERE, NEW_REFERENCE], "{version:?}: {read_list:X?} -> {written:X?}");
+            }
+        }
+    }
+
+    #[test]
+    fn control_an_erased_reference_goes_from_a_list_that_lacks_another() {
+        for version in &FORMATS[2..] {
+            for erased in [REFERENCES[0], REFERENCES[1]] {
+                let mut doc = read(&made_with_one_unlisted(*version));
+                doc.remove_entity(Handle::new(erased)).unwrap();
+                let written = List::Block.stored_in(&write(&doc));
+                assert!(!written.contains(&erased), "{version:?}, {erased:X} erased: {written:X?}");
+                assert_eq!(written[0], REFERENCES[2], "{version:?}, {erased:X} erased: {written:X?}");
+            }
+        }
+    }
+
+    /// In another format the list gets every reference there is.
+    #[test]
+    fn control_a_save_in_another_format_adds_a_reference_that_the_list_did_not_hold() {
+        for (at, version) in FORMATS[2..].iter().enumerate() {
+            let other = FORMATS[2..][(at + 1) % 6];
+            let mut doc = read(&made_with_one_unlisted(*version));
+            doc.version = other;
+            let written = write(&doc);
+            assert_eq!(version_of(&written), other);
+            let members = without_nulls(&List::Block.stored_in(&written));
+            assert_eq!(members, [REFERENCES[2], REFERENCES[0], REFERENCES[1]], "{version:?} as {other:?}");
+        }
+    }
+
+    /// The first block's list did not hold this reference. Pointed at another
+    /// block it is that block's new one.
+    #[test]
+    fn control_a_reference_that_no_list_held_stands_in_that_of_the_block_it_is_pointed_at() {
+        for version in &FORMATS[2..] {
+            let source = made_with_one_unlisted(*version);
+            let of = |file: &[u8], block| counted(&RawDrawing::read(file), block);
+            assert_eq!(of(&source, ELSEWHERE), [(TO_ELSEWHERE, 1)], "{version:?}: the source's other list");
+            let mut doc = read(&source);
+            point_at(&mut doc, REFERENCES[1], "Elsewhere");
+            let written = write(&doc);
+            assert_eq!(of(&written, ELSEWHERE), [(TO_ELSEWHERE, 1), (REFERENCES[1], 1)], "{version:?}: the block's list");
+            assert_eq!(of(&written, PART), of(&source, PART), "{version:?}: the first block's");
+        }
+    }
+
+    /// The two ways in which an entity is taken out.
+    const TAKES_OUT: [fn(&mut CadDocument, Handle); 2] = [
+        |doc, handle| drop(doc.remove_entity(handle).unwrap()),
+        |doc, handle| drop(doc.remove_entity_arc(handle).unwrap()),
+    ];
+
+    /// What the read knew of an entity goes with it: a new one under its
+    /// handle is a caller's.
+    #[test]
+    fn control_a_new_entity_under_an_erased_ones_handle_loses_what_names_nothing() {
+        for (version, take_out) in FORMATS.into_iter().flat_map(|version| TAKES_OUT.map(|out| (version, out))) {
+            let mut doc = read(&made(version));
+            take_out(&mut doc, Handle::new(WATCHING));
+            let mut new = circle(WATCHING);
+            new.common_mut().reactors = handles(&form(LIVE));
+            doc.add_entity(new).unwrap();
+            assert_eq!(List::Circle.stored_in(&write(&doc)), LIVE, "{version:?}: the new circle's reactors");
+        }
+    }
+
+    #[test]
+    fn control_a_new_reference_under_an_erased_ones_handle_stands_behind_the_list() {
+        for (version, take_out) in FORMATS[2..].iter().flat_map(|version| TAKES_OUT.map(|out| (*version, out))) {
+            let source = made_with_one_unlisted(version);
+            let mut doc = read(&source);
+            take_out(&mut doc, Handle::new(REFERENCES[1]));
+            doc.add_entity(reference(REFERENCES[1])).unwrap();
+            let mut expected = counted(&RawDrawing::read(&source), PART);
+            expected.push((REFERENCES[1], 1));
+            assert_eq!(counted(&RawDrawing::read(&write(&doc)), PART), expected, "{version:?}");
+        }
+    }
+
+    /// The ordinary way of reading gives the list every reference there is.
+    #[test]
+    fn control_the_ordinary_way_adds_a_reference_that_the_list_did_not_hold() {
+        for version in &FORMATS[2..] {
+            let written = List::Block.stored_in(&rewrite_ordinary(&made_with_one_unlisted(*version)));
+            assert_eq!(written, [REFERENCES[2], REFERENCES[0], REFERENCES[1]], "{version:?}");
+        }
+    }
+
+    // ── A handle that an object has taken ───────────────────────────────────
+
+    /// A caller puts a circle under a handle that named nothing at the read,
+    /// one that the list held twice.
+    fn check_taken(list: List, versions: &[DxfVersion]) {
+        let (mut strangers, mut found) = (Vec::new(), Found::default());
+        for &version in versions {
+            let source = made(version);
+            let mut doc = read(&source);
+            doc.add_entity(circle(NOTHING[1])).unwrap();
+            let written = write(&doc);
+            let kind = RawDrawing::read(&written).inventory().remove(&NOTHING[1]);
+            assert_eq!(kind.as_deref(), Some("CIRCLE"), "{version:?}: the new circle under {:X}", NOTHING[1]);
+            let members = without_nulls(&list.stored_in(&written));
+            if members.contains(&NOTHING[1]) {
+                strangers.push(format!(
+                    "{version:?}: {list:?}, the list of {:X}, names the new circle {:X}: {members:X?}",
+                    list.record(), NOTHING[1]
+                ));
+            }
+            let mut expected = without_nulls(&list.stored_in(&source));
+            expected.retain(|member| *member != NOTHING[1]);
+            found.compare(&format!("{version:?} {list:?}"), &expected, &members);
+        }
+        assert!(strangers.is_empty(), "lists name an object that they never named:\n{}", strangers.join("\n"));
+        found.assert_none();
+    }
+
+    #[test]
+    fn a_block_records_list_does_not_come_to_name_a_new_object() { check_taken(List::Block, &FORMATS[2..]); }
+
+    #[test]
+    fn a_dimension_styles_reactors_do_not_come_to_name_a_new_object() { check_taken(List::Style, &FORMATS); }
+
+    #[test]
+    fn an_entitys_reactors_do_not_come_to_name_a_new_object_before_ac1018() {
+        check_taken(List::Circle, BEFORE_AC1018);
+    }
+
+    /// A new record of each of these kinds under the handle: the kind that the
+    /// file then states, and how a caller makes it.
+    type Taker = (&'static str, fn(&mut CadDocument, Handle));
+    const TAKERS: [Taker; 6] = [
+        ("XRECORD", |doc, handle| {
+            let root = doc.header.named_objects_dict_handle;
+            put_object(doc, "OWN_NEW", record(handle.value(), root, Vec::new()));
+        }),
+        ("LAYER", |doc, handle| {
+            let mut layer = Layer::new("New");
+            layer.handle = handle;
+            doc.layers.add(layer).unwrap();
+        }),
+        ("BLOCK_RECORD", |doc, handle| {
+            let mut block = BlockRecord::new("New");
+            block.handle = handle;
+            (block.block_entity_handle, block.block_end_handle) = (doc.allocate_handle(), doc.allocate_handle());
+            doc.block_records.add(block).unwrap();
+        }),
+        ("ATTRIB", |doc, handle| {
+            let mut insert = Insert::new("Elsewhere", Vector3::ZERO);
+            let mut attribute = AttributeEntity::simple("TAG", "text");
+            attribute.common.handle = handle;
+            insert.attributes.push(attribute);
+            doc.add_entity(EntityType::Insert(insert)).unwrap();
+        }),
+        ("VERTEX", |doc, handle| add_faces(doc, handle, Handle::NULL)),
+        ("VERTEX", |doc, handle| add_faces(doc, Handle::NULL, handle)),
+    ];
+
+    /// Add a polyface mesh whose first corner and whose face have these handles.
+    fn add_faces(doc: &mut CadDocument, corner: Handle, face: Handle) {
+        let mut faces = PolyfaceMesh::new();
+        for x in [1.0, 2.0, 3.0] { faces.add_vertex(PolyfaceVertex::new(Vector3::new(x, x * x, 0.0))); }
+        faces.vertices[0].common.handle = corner;
+        let mut triangle = PolyfaceFace::triangle(1, 2, 3);
+        triangle.common.handle = face;
+        faces.add_face(triangle);
+        doc.add_entity(EntityType::PolyfaceMesh(faces)).unwrap();
+    }
+
+    #[test]
+    fn no_list_comes_to_name_a_new_object_of_another_kind() {
+        let (mut strangers, mut found) = (Vec::new(), Found::default());
+        for version in FORMATS {
+            let source = made(version);
+            for (at, (kind, take)) in TAKERS.into_iter().enumerate() {
+                let mut doc = read(&source);
+                take(&mut doc, Handle::new(NOTHING[1]));
+                let written = write(&doc);
+                let stated = RawDrawing::read(&written).inventory().remove(&NOTHING[1]);
+                assert!(
+                    stated.as_ref().is_some_and(|stated| stated.starts_with(kind)),
+                    "{version:?}, taker {at}: {stated:?} under {:X} and no {kind}", NOTHING[1]
+                );
+                for list in lists_of(version) {
+                    let members = without_nulls(&list.stored_in(&written));
+                    if members.contains(&NOTHING[1]) {
+                        strangers.push(format!("{version:?}: {list:?} names the new {kind} of taker {at}: {members:X?}"));
+                    }
+                    let mut expected = without_nulls(&list.stored_in(&source));
+                    expected.retain(|member| *member != NOTHING[1]);
+                    found.compare(&format!("{version:?} {list:?}, taker {at}, {kind}"), &expected, &members);
+                }
+            }
+        }
+        assert!(strangers.is_empty(), "lists name an object that they never named:\n{}", strangers.join("\n"));
+        found.assert_none();
+    }
+
+    /// Everything that the watching circle's record says beside its reactors.
+    fn says_beside_its_reactors(file: &[u8]) -> String {
+        let raw = RawDrawing::read(file);
+        let (code, mut frame) = raw.record(WATCHING);
+        let mut common = raw.objects.read_common_entity_data(&mut frame, code);
+        common.reactors.clear();
+        format!("{common:?} {:?}", read_circle(&mut frame))
+    }
+
+    /// From AC1018 on such an entity is written from its stored bytes, which
+    /// name the handle.
+    #[test]
+    fn an_entity_nobody_changed_does_not_come_to_name_a_new_object() {
+        for version in FROM_AC1018 {
+            let (source, mut doc) = (made(*version), read(&made(*version)));
+            doc.add_entity(circle(NOTHING[1])).unwrap();
+            assert_eq!(says_beside_its_reactors(&write(&doc)), says_beside_its_reactors(&source), "{version:?}");
+        }
+        check_taken(List::Circle, FROM_AC1018);
+    }
+
+    /// The made drawing of which these lists hold, in the places of the first
+    /// two handles that name nothing, the next two that the document would
+    /// give out; and the first of the two. No other list holds them.
+    fn made_with_next(version: DxfVersion, lists: &[List]) -> (Vec<u8>, u64) {
+        let mut file = write(&sound_document(version));
+        let next = read(&file).next_handle();
+        let inventory = RawDrawing::read(&file).inventory();
+        assert!(!inventory.contains_key(&next) && !inventory.contains_key(&(next + 1)));
+        for list in lists {
+            rename(&mut file, list.record(), &[(STANDS_IN[0], next), (STANDS_IN[2], next + 1)]);
+            let members = list.stored_in(&file);
+            assert_eq!([members[0], members[3]], [next, next + 1], "{version:?}: the source's {list:?}");
+        }
+        (file, next)
+    }
+
+    /// Both of the document's counts stand at the handle.
+    fn assert_is_next(doc: &CadDocument, next: u64, version: DxfVersion) {
+        assert_eq!([doc.next_handle(), doc.header.handle_seed], [next; 2], "{version:?}: the document's two counts");
+    }
+
+    #[test]
+    fn the_library_gives_no_new_object_a_handle_that_a_list_holds() {
+        let (mut given, mut found) = (Vec::new(), Found::default());
+        for (version, list) in each_list() {
+            let (source, next) = made_with_next(version, &[list]);
+            let mut doc = read(&source);
+            assert_is_next(&doc, next, version);
+            let mut asked = doc.clone();
+            for _ in 0..2 {
+                let handle = asked.allocate_handle().value();
+                if [next, next + 1].contains(&handle) {
+                    given.push(format!("{version:?}: {handle:X}, which {list:?} alone holds, is given when asked for"));
+                }
+            }
+            let mut new = circle(0);
+            new.common_mut().handle = Handle::NULL;
+            let handle = doc.add_entity(new).unwrap().value();
+            if [next, next + 1].contains(&handle) {
+                given.push(format!("{version:?}: {handle:X}, which {list:?} alone holds, is given to a new circle"));
+            }
+            let written = write(&doc);
+            assert_eq!(RawDrawing::read(&written).inventory().get(&handle).map(String::as_str), Some("CIRCLE"));
+            found.compare(
+                &format!("{version:?} {list:?}"),
+                &without_nulls(&list.stored_in(&source)), &without_nulls(&list.stored_in(&written)),
+            );
+        }
+        assert!(given.is_empty(), "handles given that lists hold:\n{}", given.join("\n"));
+        found.assert_none();
+    }
+
+    /// The vertices of the polyline in a file.
+    fn path_vertices(raw: &RawDrawing) -> Vec<u64> {
+        raw.inventory().into_keys().filter(|handle| {
+            let (code, mut frame) = raw.record(*handle);
+            fixed_type_name(code).is_some_and(|name| name.starts_with("VERTEX"))
+                && raw.objects.read_common_entity_data(&mut frame, code).owner_handle == PATH
+        }).collect()
+    }
+
+    /// The writer gives a vertex without a handle one by itself, apart from
+    /// the document's counts.
+    #[test]
+    fn a_vertex_without_a_handle_is_not_written_under_one_that_a_list_holds() {
+        let (mut given, mut found) = (Vec::new(), Found::default());
+        for (version, list) in each_list() {
+            let (source, next) = made_with_next(version, &[list]);
+            let mut doc = read(&source);
+            assert_is_next(&doc, next, version);
+            let Some(EntityType::Polyline2D(path)) = doc.get_entity_mut(Handle::new(PATH)) else { panic!("polyline") };
+            assert_eq!(path.vertices.iter().map(|vertex| vertex.handle.value()).collect::<Vec<_>>(), PATH_VERTICES);
+            path.vertices.push(Vertex2D::new(Vector3::new(5.0, 6.0, 0.0)));
+            let written = write(&doc);
+            let vertices = path_vertices(&RawDrawing::read(&written));
+            assert_eq!(vertices.len(), 3, "{version:?}: {vertices:X?}");
+            for handle in [next, next + 1].into_iter().filter(|handle| vertices.contains(handle)) {
+                given.push(format!("{version:?}: {handle:X}, which {list:?} alone holds, is written as a new vertex's"));
+            }
+            found.compare(
+                &format!("{version:?} {list:?}"),
+                &without_nulls(&list.stored_in(&source)), &without_nulls(&list.stored_in(&written)),
+            );
+        }
+        assert!(given.is_empty(), "handles given that lists hold:\n{}", given.join("\n"));
+        found.assert_none();
+    }
+
+    // ── Controls: what a caller took away, and what he brings ───────────────
+
+    /// The lists of the written file hold no member of `gone`, and those that
+    /// name something stand in their order. What became of the members that
+    /// named nothing is for the tests above.
+    fn check_gone(lists: &[List], versions: &[DxfVersion], change: impl Fn(List, &mut CadDocument)) {
+        for &version in versions {
+            let source = made(version);
+            for &list in lists.iter().filter(|list| list.is_in(version)) {
+                let mut doc = read(&source);
+                change(list, &mut doc);
+                let written = live_alone(&list.stored_in(&write(&doc)));
+                assert_eq!(written, list.live()[1..], "{version:?} {list:?}: the members that name something");
+            }
+        }
+    }
+
+    #[test]
+    fn control_a_reference_that_is_erased_leaves_its_blocks_list() {
+        check_gone(&[List::Block], &FORMATS, |_, doc| drop(doc.remove_entity(Handle::new(REFERENCES[0])).unwrap()));
+    }
+
+    #[test]
+    fn control_an_object_that_is_erased_leaves_the_reactors_that_name_it() {
+        let erase = |_, doc: &mut CadDocument| drop(doc.remove_entity(Handle::new(LIVE[0])).unwrap());
+        check_gone(&[List::Style, List::Record], &FORMATS, erase);
+        check_gone(&[List::Circle], BEFORE_AC1018, erase);
+    }
+
+    #[test]
+    fn control_a_reactor_that_a_caller_takes_out_is_gone_with_its_object_still_there() {
+        check_gone(&[List::Record, List::Circle], &FORMATS, |list, doc| {
+            list.of(doc).retain(|member| member.value() != LIVE[0]);
+            assert!(doc.get_entity(Handle::new(LIVE[0])).is_some());
+        });
+    }
+
+    /// The document still has the list as it was read, beside the record.
+    #[test]
+    fn control_a_list_of_one_missing_member_that_a_caller_emptied_stays_empty() {
+        for version in FORMATS {
+            let mut doc = read(&made(version));
+            assert_eq!(xrecord(&mut doc, LONE_RECORD).reactors, handles(&[NOTHING_ALONE]), "{version:?}");
+            xrecord(&mut doc, LONE_RECORD).reactors.clear();
+            assert_eq!(doc.object_reactors(Handle::new(LONE_RECORD)), handles(&[NOTHING_ALONE]), "{version:?}");
+            let written = reactors(&RawDrawing::read(&write(&doc)), LONE_RECORD);
+            assert_eq!(written, [0; 0], "{version:?}: reactors that a caller took away: {written:X?}");
+        }
+    }
+
+    /// A handle that names nothing in one record's list is none that a caller
+    /// may put into another record's, by hand or by a copy of the list.
+    #[test]
+    fn control_a_callers_own_list_is_written_without_what_names_nothing() {
+        const STYLE_COPY: u64 = 0x68110;
+        const CIRCLE_COPY: u64 = 0x68220;
+        const RECORD_COPY: u64 = 0x68330;
+        const BLOCK_COPY: u64 = 0x68440;
+        for version in FORMATS {
+            let mut doc = read(&made(version));
+            let list = List::Record.of(&mut doc).clone();
+            let references = doc.block_records.get("Part").unwrap().insert_handles.clone();
+            let mut style = DimStyle::new("Copy");
+            style.handle = Handle::new(STYLE_COPY);
+            doc.dim_styles.add(style).unwrap();
+            for member in &list { doc.add_object_reactor(Handle::new(STYLE_COPY), *member); }
+            let mut copy = circle(CIRCLE_COPY);
+            copy.common_mut().reactors.clone_from(&list);
+            doc.add_entity(copy).unwrap();
+            let root = doc.header.named_objects_dict_handle;
+            put_object(&mut doc, "OWN_COPY", record(RECORD_COPY, root, list));
+            let mut block = BlockRecord::new("Copy");
+            block.handle = Handle::new(BLOCK_COPY);
+            (block.block_entity_handle, block.block_end_handle) = (Handle::new(BLOCK_COPY + 1), Handle::new(BLOCK_COPY + 2));
+            block.insert_handles = references;
+            doc.block_records.add(block).unwrap();
+            let written = RawDrawing::read(&write(&doc));
+            for copy in [STYLE_COPY, CIRCLE_COPY, RECORD_COPY] {
+                assert_eq!(reactors(&written, copy), LIVE, "{version:?}: the reactors of {copy:X}");
+            }
+            if version >= AC1015 {
+                assert_eq!(block_header(&written, BLOCK_COPY).0, REFERENCES, "{version:?}: the references to the copy");
+            }
+        }
+    }
+
+    /// A handle that nothing named at the read is none that a caller may add,
+    /// not even beside others that name nothing.
+    #[test]
+    fn control_a_handle_that_a_caller_brings_has_to_name_something() {
+        for version in FORMATS {
+            let source = made(version);
+            for list in CHANGEABLE.into_iter().filter(|list| list.is_in(version)) {
+                let mut doc = read(&source);
+                list.of(&mut doc).insert(0, Handle::new(NEVER_SEEN));
+                let written = list.stored_in(&write(&doc));
+                assert!(!written.contains(&NEVER_SEEN), "{version:?} {list:?}: {written:X?}");
+                assert_eq!(live_alone(&written), list.live(), "{version:?} {list:?}");
+            }
+        }
+    }
+
+    /// The repair gives an entity that has lost its handle another.
+    #[test]
+    fn control_an_entity_that_a_repair_gives_another_handle_loses_what_names_nothing() {
+        for version in FORMATS {
+            let mut doc = read(&made(version));
+            doc.get_entity_mut(Handle::new(WATCHING)).unwrap().common_mut().handle = Handle::NULL;
+            doc.repair();
+            let new = doc.entities().find_map(|entity| match entity {
+                EntityType::Circle(circle) if circle.radius == RADIUS => Some(circle.common.handle.value()),
+                _ => None,
+            }).unwrap();
+            assert!(new != 0 && new != WATCHING, "{version:?}: {new:X}");
+            assert_eq!(doc.get_entity(Handle::new(new)).unwrap().common().reactors.len(), form(LIVE).len());
+            let written = reactors(&RawDrawing::read(&write(&doc)), new);
+            assert_eq!(written, LIVE, "{version:?}: the reactors of {new:X}");
+        }
+    }
+
+    /// Two records under one handle: an entity that is put back keeps it, and
+    /// the object is given another.
+    #[test]
+    fn control_an_object_that_passes_its_handle_on_loses_what_names_nothing() {
+        for version in FORMATS {
+            let mut doc = read(&made(version));
+            let mut other = circle(RECORD);
+            other.common_mut().owner_handle = doc.header.model_space_block_handle;
+            doc.block_records.get_mut("*Model_Space").unwrap().entity_handles.push(Handle::new(RECORD));
+            doc.restore_entity_arc(Arc::new(other)).unwrap();
+            doc.resolve_references();
+            let root = doc.header.named_objects_dict_handle;
+            let new = dictionary(&mut doc, root).get("OWN_RECORD").unwrap().value();
+            assert!(new != 0 && new != RECORD, "{version:?}: {new:X}");
+            assert_eq!(xrecord(&mut doc, new).reactors.len(), form(LIVE).len());
+            let written = RawDrawing::read(&write(&doc));
+            assert_eq!(reactors(&written, new), LIVE, "{version:?}: the reactors of {new:X}");
+            assert_eq!(reactors(&written, RECORD), [0; 0], "{version:?}: the circle's");
+        }
+    }
+
+    // ── Controls: null members, other formats and other ways of reading ─────
+
+    /// Null members are not written, and the others keep their order.
+    #[test]
+    fn control_a_null_member_goes_as_ever() {
+        for version in FORMATS {
+            let source = made(version);
+            let mut doc = read(&source);
+            recolour(&mut doc, WATCHING);
+            let written = write(&doc);
+            for list in lists_of(version) {
+                assert!(list.stored_in(&source).contains(&0));
+                let members = list.stored_in(&written);
+                assert!(!members.contains(&0), "{version:?} {list:?}: a null member is written: {members:X?}");
+                assert_eq!(live_alone(&members), list.live(), "{version:?} {list:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn control_the_two_null_reactors_of_a_drawing_go_as_ever() {
+        let source = include_bytes!("fixtures/dynamic-blocks/constraints.dwg");
+        let written = RawDrawing::read(&rewrite_stored(source));
+        let raw = RawDrawing::read(source);
+        let mut nulls = 0;
+        for (handle, kind) in raw.inventory() {
+            if !kind.starts_with("PDFDEFINITION") { continue; }
+            let list = reactors(&raw, handle);
+            nulls += list.iter().filter(|member| **member == 0).count();
+            assert_eq!(reactors(&written, handle), without_nulls(&list), "the reactors of {handle:X}");
+        }
+        assert_eq!(nulls, 2, "null reactors in the source");
+    }
+
+    /// Lists that hold only what names something.
+    fn assert_live_alone(what: &str, file: &[u8]) {
+        for list in lists_of(version_of(file)) {
+            let mut members = list.stored_in(file);
+            // A format without this list has the references in an order of
+            // their own.
+            if list == List::Block { members.sort_unstable(); }
+            assert_eq!(members, list.live(), "{what} {list:?}");
+        }
+    }
+
+    fn assert_no_empty_slot(what: &str, file: &[u8]) {
+        let slots = entries(&RawDrawing::read(file), NAMES);
+        assert!(slots.iter().map(|slot| slot.1).eq(NAMED), "{what}: {slots:X?}");
+    }
+
+    #[test]
+    fn control_a_save_in_another_format_drops_what_names_nothing() {
+        for (at, version) in FORMATS.into_iter().enumerate() {
+            let source = made(version);
+            for other in [FORMATS[(at + 1) % 8], FORMATS[(at + 7) % 8]] {
+                let mut doc = read(&source);
+                doc.version = other;
+                // Without its stored bytes in any case.
+                recolour(&mut doc, WATCHING);
+                let (what, written) = (format!("{version:?} as {other:?}"), write(&doc));
+                assert_eq!(version_of(&written), other);
+                assert_live_alone(&what, &written);
+                assert_no_empty_slot(&what, &written);
+            }
+        }
+    }
+
+    /// The ordinary way of reading keeps a dictionary's empty slots from
+    /// AC1015 on, and nothing else of what names nothing.
+    #[test]
+    fn control_a_drawing_read_in_the_ordinary_way_is_written_as_ever() {
+        for version in FORMATS {
+            let source = made(version);
+            let mut doc = read_ordinary(&source);
+            recolour(&mut doc, WATCHING);
+            let (what, written) = (format!("{version:?}"), write(&doc));
+            assert_live_alone(&what, &written);
+            if OLDEST.contains(&version) {
+                assert_no_empty_slot(&what, &written);
+            } else {
+                assert_eq!(entries(&RawDrawing::read(&written), NAMES), names(), "{version:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn control_a_dictionarys_empty_slots_are_kept_from_ac1015_on() {
+        for version in &FORMATS[2..] {
+            let written = RawDrawing::read(&rewrite_stored(&made(*version)));
+            assert_eq!(entries(&written, NAMES), names(), "{version:?}");
+        }
+    }
+
+    /// The members of each list of reactors and of references to a block that
+    /// a DXF has, by the record that holds it.
+    fn dxf_lists(doc: &CadDocument) -> BTreeMap<String, Vec<String>> {
+        let text = String::from_utf8(DxfWriter::new(doc).write_to_vec().unwrap()).unwrap();
+        let (mut lists, mut record, mut open) = (BTreeMap::<_, Vec<_>>::new(), "", None);
+        let mut lines = text.lines().map(str::trim);
+        while let (Some(code), Some(value)) = (lines.next(), lines.next()) {
+            match (code, value) {
+                ("5" | "105", handle) => record = handle,
+                ("102", "}") => open = None,
+                ("102", "{ACAD_REACTORS" | "{BLKREFS") => open = Some(format!("{value} of {record}")),
+                (_, member) => if let Some(list) = &open {
+                    lists.entry(list.clone()).or_default().push(member.to_owned());
+                }
+            }
+        }
+        lists
+    }
+
+    #[test]
+    fn control_a_save_as_dxf_has_the_same_lists_for_both_ways_of_reading() {
+        for version in FORMATS {
+            let source = made(version);
+            let (stored, ordinary) = (dxf_lists(&read(&source)), dxf_lists(&read_ordinary(&source)));
+            assert_eq!(stored, ordinary, "{version:?}");
+            for list in lists_of(version) {
+                let at = |name| stored.get(&format!("{name} of {:X}", list.record()));
+                let members = at("{BLKREFS").or(at("{ACAD_REACTORS")).unwrap_or_else(|| panic!("{version:?} {list:?}: no list"));
+                let members: Vec<_> = members.iter().map(|member| u64::from_str_radix(member, 16).unwrap()).collect();
+                assert_eq!(live_alone(&members), list.live(), "{version:?} {list:?}");
+                // This list a DXF has as the document does, with all that
+                // names nothing in it.
+                if list == List::Record { assert_eq!(members, form(LIVE), "{version:?} {list:?}"); }
+            }
+        }
+    }
+
+    /// Nothing was read, so nothing named nothing at a read.
+    #[test]
+    fn control_a_document_made_from_nothing_is_written_without_what_names_nothing() {
+        for version in FORMATS {
+            let mut doc = sound_document(version);
+            for list in CHANGEABLE { *list.of(&mut doc) = handles(&form(list.live())); }
+            dictionary(&mut doc, Handle::new(NAMES)).entries =
+                names().into_iter().map(|(name, handle)| (name, Handle::new(handle))).collect();
+            for handle in STANDS_IN { doc.remove_entity(Handle::new(handle)).unwrap(); }
+            let written = write(&doc);
+            assert_live_alone(&format!("{version:?}"), &written);
+            assert_no_empty_slot(&format!("{version:?}"), &written);
+        }
+    }
+
+    // ── Controls: which handles are given out ───────────────────────────────
+
+    fn stated_next(file: &[u8]) -> u64 {
+        let info = DwgReader::from_stream(Cursor::new(file)).read_file_header().unwrap();
+        read_header_with_encoding(
+            &section_bytes(file, HEADER).unwrap(), version_of(file), info.acad_maintenance_version,
+            encoding_from_dwg_code_page(info.code_page),
+        ).unwrap().handle_seed
+    }
+
+    /// That a list holds the next handle changes nothing in a drawing that
+    /// nobody changed: the file states the same next handle.
+    #[test]
+    fn control_a_drawing_nobody_changed_states_the_next_handle_of_its_source() {
+        for version in FORMATS {
+            let (source, next) = made_with_next(version, &lists_of(version));
+            assert_eq!(stated_next(&source), next, "{version:?}: the source");
+            let doc = read(&source);
+            assert_is_next(&doc, next, version);
+            assert_eq!(stated_next(&write(&doc)), next, "{version:?}: the written file");
+        }
+    }
+
+    /// A caller who names such a handle may have it, though the library gives
+    /// it to nobody.
+    #[test]
+    fn control_a_caller_may_name_a_handle_that_a_list_holds() {
+        for version in FORMATS {
+            let mut doc = read(&made(version));
+            assert_eq!(doc.add_entity(circle(NOTHING[0])).unwrap().value(), NOTHING[0], "{version:?}");
+        }
+    }
+
+    /// A range is given above every handle that a list names. This is asked of
+    /// a drawing every record of which can be looked at.
+    #[test]
+    fn control_a_reserved_range_holds_no_handle_that_a_list_names() {
+        for list in [List::Style, List::Circle, List::Block] {
+            let mut doc = CadDocument::with_version(AC1032);
+            let mut part = BlockRecord::new("Part");
+            part.handle = doc.allocate_handle();
+            part.block_entity_handle = doc.allocate_handle();
+            part.block_end_handle = doc.allocate_handle();
+            let part_handle = part.handle;
+            doc.block_records.add(part).unwrap();
+            let watching = doc.add_entity(EntityType::Circle(Circle::new())).unwrap();
+            let next = doc.next_handle();
+            let held = Handle::new(next + 1);
+            match list {
+                List::Block => doc.block_records.get_mut("Part").unwrap().insert_handles.push(held),
+                List::Circle => doc.get_entity_mut(watching).unwrap().common_mut().reactors.push(held),
+                _ => doc.add_object_reactor(part_handle, held),
+            }
+            assert_is_next(&doc, next, AC1032);
+            let range = doc.try_reserve_handles(3).unwrap_or_else(|error| panic!("{list:?}: {error}"));
+            let range: Vec<_> = range.into_iter().collect();
+            assert_eq!(range.len(), 3);
+            assert!(!range.contains(&held), "{list:?} names {held:X}, which is in the range {range:X?}");
+        }
+    }
+
+    #[test]
+    fn control_no_range_is_reserved_in_a_drawing_with_an_entity_kept_as_stored_bytes() {
+        for version in FROM_AC1018 {
+            let mut doc = read(&made(*version));
+            let counts = [doc.next_handle(), doc.header.handle_seed];
+            doc.try_reserve_handles(3).unwrap_err();
+            assert_eq!([doc.next_handle(), doc.header.handle_seed], counts, "{version:?}");
+
+            // The bytes of one entity are enough, in a drawing whose other
+            // records can all be looked at.
+            let kept = doc.remove_entity_arc(Handle::new(WATCHING)).unwrap();
+            let mut plain = CadDocument::with_version(*version);
+            assert_eq!(kept.common().owner_handle, plain.header.model_space_block_handle, "{version:?}");
+            let mut with_bytes = plain.clone();
+            // An entity that is added loses its bytes, one that is put back
+            // has them.
+            plain.add_entity(kept.as_ref().clone()).unwrap();
+            let _range: HandleReservation =
+                plain.try_reserve_handles(3).unwrap_or_else(|error| panic!("{version:?}: {error}"));
+            with_bytes.block_records.get_mut("*Model_Space").unwrap().entity_handles.push(Handle::new(WATCHING));
+            with_bytes.restore_entity_arc(kept).unwrap();
+            let error = with_bytes.try_reserve_handles(3).unwrap_err();
+            assert!(matches!(error, HandleReservationError::UninspectableData { .. }), "{version:?}: {error}");
+        }
+    }
+
+    // ── The limit ───────────────────────────────────────────────────────────
+
+    /// A limit: from AC1018 on an entity that nobody changed is written from
+    /// its stored bytes, with the reactor whose object was erased.
+    #[test]
+    fn limit_an_entity_nobody_changed_keeps_the_reactor_whose_object_was_erased() {
+        for version in FROM_AC1018 {
+            let source = made(*version);
+            let mut doc = read(&source);
+            doc.remove_entity(Handle::new(LIVE[0])).unwrap();
+            let written = write(&doc);
+            assert!(!RawDrawing::read(&written).inventory().contains_key(&LIVE[0]));
+            assert_eq!(List::Circle.stored_in(&written), List::Circle.stored_in(&source), "{version:?}");
+        }
+    }
+
+    // ── The empty slot for a plot style ─────────────────────────────────────
+
+    /// The type numbers of an end marker and of a vertex of a 2D and of a 3D
+    /// polyline.
+    const END_MARKER: i16 = 6;
+    const POLYLINE_VERTICES: [i16; 2] = [10, 11];
+
+    /// What an entity's record says of its plot style: two bits, of which the
+    /// value 3 says that a handle follows, and the handle, if one is there in
+    /// a form that a handle has.
+    type PlotStyle = (u8, Option<u64>);
+    const EMPTY_SLOT: PlotStyle = (3, Some(0));
+    const NO_SLOT: PlotStyle = (0, None);
+
+    fn is_slotted_kind(code: i16) -> bool { code == END_MARKER || POLYLINE_VERTICES.contains(&code) }
+
+    /// The absolute reference behind `before` others, which begin at a bit
+    /// place; none where the record ends before it or its tag is no such one.
+    fn reference_at(bytes: &[u8], start: usize, before: usize) -> Option<u64> {
+        let mut at = start;
+        for n in 0..=before {
+            if at + 8 > bytes.len() * 8 { return None; }
+            let (code, length) = (bits(bytes, at, 4), usize::try_from(bits(bytes, at + 4, 4)).unwrap());
+            if length > 8 || at + 8 + 8 * length > bytes.len() * 8 { return None; }
+            if n == before { return matches!(code, 0 | 2..=5).then(|| bits(bytes, at + 8, 8 * length)); }
+            at += 8 + 8 * length;
+        }
+        None
+    }
+
+    /// The plot styles of the end markers and of the two polylines' vertices.
+    fn plot_styles(file: &[u8]) -> BTreeMap<u64, PlotStyle> {
+        let raw = RawDrawing::read(file);
+        raw.pairs.iter().filter_map(|&(handle, _)| {
+            let (code, mut frame) = raw.record(handle);
+            let common = is_slotted_kind(code).then(|| raw.objects.read_common_entity_data(&mut frame, code))?;
+            if common.plotstyle_flags != 3 { return Some((handle, (common.plotstyle_flags, None))); }
+            // The references before it: the owner, the reactors, the extension
+            // dictionary, the neighbours, the colour's book, the layer, the
+            // linetype and the material.
+            let early = raw.version < AC1018;
+            let before = usize::from(common.entity_mode == 0) + common.reactors.len()
+                + usize::from(early || common.xdictionary_handle.is_some())
+                + 2 * usize::from(common.prev_entity_handle.is_some())
+                + usize::from(common.color_book_handle.is_some()) + 1
+                + usize::from(common.linetype_flags == 3) + usize::from(common.material_flags == 3);
+            let start = usize::try_from(frame.handle_start()).unwrap();
+            Some((handle, (3, reference_at(&frame.raw_merged_data(), start, before))))
+        }).collect()
+    }
+
+    /// The record of such an entity, framed as a file holds it, encoded anew
+    /// with an empty slot or without.
+    fn encoded(raw: &RawDrawing, handle: u64, slot: bool) -> Vec<u8> {
+        let version = raw.version;
+        let (code, mut frame) = raw.record(handle);
+        let common = raw.objects.read_common_entity_data(&mut frame, code);
+        assert!(common.common.eed_raw.is_empty() && !common.has_graphic && common.reactors.is_empty());
+        assert!(common.xdictionary_handle.is_none_or(|handle| handle == 0) && common.linetype_flags != 3);
+        assert_eq!((common.entity_mode, common.plotstyle_flags, common.material_flags), (0, 0, 0));
+        let mut w = DwgMergedWriter::new(raw.dwg_version(), version);
+        w.write_object_type(code);
+        if version < AC1024 { w.save_position_for_size(); }
+        w.main_mut().write_handle_undefined(handle);
+        w.write_bit_short(0);
+        w.write_bit(false);
+        w.write_2bits(0);
+        w.write_handle(DwgReferenceType::SoftPointer, common.owner_handle);
+        w.write_bit_long(0);
+        if version < AC1018 {
+            w.write_handle(DwgReferenceType::HardOwnership, 0);
+        } else {
+            w.write_bit(true);
+        }
+        if version >= AC1027 { w.write_bit(common.has_ds_data); }
+        if version < AC1018 {
+            let links = [common.prev_entity_handle, common.next_entity_handle].map(Option::unwrap_or_default);
+            assert!(links != [handle - 1, handle + 1]);
+            w.write_bit(false);
+            for link in links { w.write_handle(DwgReferenceType::SoftPointer, link); }
+        }
+        w.write_en_color(&common.color, &common.transparency);
+        w.write_bit_double(common.linetype_scale);
+        w.write_handle(DwgReferenceType::HardPointer, common.layer_handle);
+        w.write_2bits(common.linetype_flags);
+        if version >= AC1021 {
+            w.write_2bits(0);
+            w.write_byte(common.shadow_flags);
+        }
+        w.write_2bits(if slot { 3 } else { 0 });
+        if slot { w.write_handle(DwgReferenceType::HardPointer, 0); }
+        if version >= AC1024 {
+            for _ in 0..3 { w.write_bit(false); }
+        }
+        w.write_bit_short(i16::from(common.invisible));
+        w.write_byte(common.line_weight);
+        // What is the entity's own, up to where its references begin; from
+        // AC1021 on, a bit before them says that no text follows.
+        let end = frame.handle_start() - i64::from(version >= AC1021);
+        while frame.position_in_bits() < end { w.write_bit(frame.read_bit()); }
+        let bytes = w.merge();
+        let mut record = u16::try_from(bytes.len()).unwrap().to_le_bytes().to_vec();
+        if version >= AC1024 {
+            let mut length = bytes.len() as i64 * 8 - w.handle_start_bits();
+            while length > 0x7f {
+                record.push(length as u8 & 0x7f | 0x80);
+                length >>= 7;
+            }
+            record.push(length as u8);
+        }
+        record.extend(bytes);
+        record.extend(crc16(CRC16_SEED, &record).to_le_bytes());
+        record
+    }
+
+    const OUTER: u64 = 0x69110;
+    const OUTER_BEGIN: u64 = 0x69220;
+    const OUTER_END: u64 = 0x69330;
+    const OUTER_REFERENCE: u64 = 0x69440;
+
+    /// Take the handles from an entity that owns records, and from them.
+    fn bare(mut entity: EntityType) -> EntityType {
+        entity.common_mut().handle = Handle::NULL;
+        match &mut entity {
+            EntityType::Insert(insert) => {
+                for attribute in &mut insert.attributes { attribute.common.handle = Handle::NULL; }
+                insert.seqend_handle = None;
+            }
+            EntityType::Polyline2D(polyline) => {
+                for vertex in &mut polyline.vertices { vertex.handle = Handle::NULL; }
+                polyline.seqend_handle = None;
+            }
+            EntityType::Polyline3D(polyline) => {
+                for vertex in &mut polyline.vertices { vertex.handle = Handle::NULL; }
+                polyline.seqend_handle = None;
+            }
+            EntityType::PolygonMesh(mesh) => {
+                for vertex in &mut mesh.vertices { vertex.common.handle = Handle::NULL; }
+                mesh.seqend_handle = None;
+            }
+            other => panic!("{} is not copied here", other.as_entity().entity_type()),
+        }
+        entity
+    }
+
+    /// The owners of the sequences that are copied and changed below.
+    const OWNERS: [u64; 4] = [INSERT, POLYLINE, POLYLINE_3D, MESH];
+
+    /// A drawing with a block reference with an attribute, a 2D and a 3D
+    /// polyline and two meshes, and in a block of its own one more of the
+    /// first three.
+    fn sequences(version: DxfVersion) -> Vec<u8> {
+        let mut doc = read_ordinary(&structured_source(version));
+        let mut block = BlockRecord::new("Outer");
+        block.handle = Handle::new(OUTER);
+        block.block_entity_handle = Handle::new(OUTER_BEGIN);
+        block.block_end_handle = Handle::new(OUTER_END);
+        doc.block_records.add(block).unwrap();
+        for owner in &OWNERS[..3] {
+            let mut inner = bare(doc.get_entity(Handle::new(*owner)).unwrap().clone());
+            inner.common_mut().owner_handle = Handle::new(OUTER);
+            doc.add_entity(inner).unwrap();
+        }
+        let mut reference = Insert::new("Outer", Vector3::ZERO);
+        reference.common.handle = Handle::new(OUTER_REFERENCE);
+        doc.add_entity(EntityType::Insert(reference)).unwrap();
+        write(&doc)
+    }
+
+    /// The same drawing with an empty slot for a plot style in every end
+    /// marker and in every vertex of the two kinds of polyline.
+    fn slotted(version: DxfVersion) -> Vec<u8> {
+        let mut file = sequences(version);
+        let raw = RawDrawing::read(&file);
+        let plain = plot_styles(&file);
+        assert!(plain.values().all(|style| *style == NO_SLOT), "{version:?}: {plain:X?}");
+        let count = |code| raw.pairs.iter().filter(|(handle, _)| raw.record(*handle).0 == code).count();
+        assert_eq!([END_MARKER, 10, 11].map(count), [8, 4, 4], "{version:?}: end markers and vertices");
+        for handle in plain.into_keys() {
+            assert!(encoded(&raw, handle, false) == record_bytes(&file, handle), "{version:?}: {handle:X} is encoded as it is");
+            put_record(&mut file, handle, &encoded(&raw, handle, true));
+        }
+        assert_eq!(RawDrawing::read(&file).inventory(), raw.inventory());
+        let slots = plot_styles(&file);
+        assert!(slots.values().all(|style| *style == EMPTY_SLOT), "{version:?}: the source's slots: {slots:X?}");
+        file
+    }
+
+    /// The end markers and vertices of `expected` have what it says in the
+    /// written file, and are there.
+    fn lost_slots(what: &str, expected: &BTreeMap<u64, PlotStyle>, written: &[u8]) -> Vec<String> {
+        let written = plot_styles(written);
+        expected.iter().filter(|(handle, style)| written.get(handle) != Some(style)).map(|(handle, style)| {
+            format!("{what}: {handle:X} {style:X?} -> {:X?}", written.get(handle))
+        }).collect()
+    }
+
+    fn assert_no_slot_lost(lost: &[String]) {
+        assert!(lost.is_empty(), "{} empty slots for a plot style gone:\n{}", lost.len(), lost.join("\n"));
+    }
+
+    const ANONYMOUS_NAMES: &[u8] = include_bytes!("anonymous-names.dwg");
+
+    #[test]
+    fn the_empty_slots_of_a_drawings_end_markers_are_written_back() {
+        let mut slots = plot_styles(ANONYMOUS_NAMES);
+        slots.retain(|_, style| *style == EMPTY_SLOT);
+        let raw = RawDrawing::read(ANONYMOUS_NAMES);
+        assert_eq!(slots.len(), 5);
+        assert!(slots.keys().all(|handle| raw.record(*handle).0 == END_MARKER));
+        let lost: Vec<_> = saves_of(ANONYMOUS_NAMES).into_iter()
+            .flat_map(|(save, written)| lost_slots(save, &slots, &written)).collect();
+        assert_no_slot_lost(&lost);
+    }
+
+    fn check_slots(vertices: bool) {
+        let mut lost = Vec::new();
+        for version in STRUCTURED {
+            let source = slotted(version);
+            let raw = RawDrawing::read(&source);
+            let mut slots = plot_styles(&source);
+            slots.retain(|handle, _| vertices == POLYLINE_VERTICES.contains(&raw.record(*handle).0));
+            for (save, written) in saves_of(&source) {
+                lost.extend(lost_slots(&format!("{version:?} {save}"), &slots, &written));
+            }
+        }
+        assert_no_slot_lost(&lost);
+    }
+
+    #[test]
+    fn an_end_markers_empty_slot_is_written_back() { check_slots(false); }
+
+    #[test]
+    fn a_polyline_vertexs_empty_slot_is_written_back() { check_slots(true); }
+
+    /// The slot is the record's own and says nothing of its owner.
+    #[test]
+    fn an_empty_slot_stays_where_a_caller_changes_the_owner() {
+        let changes: [(&str, fn(&mut EntityCommon)); 3] = [
+            ("plot style", |common| (common.plotstyle_flags, common.plotstyle_handle) = (1, None)),
+            ("layer", |common| common.layer = "Another".into()),
+            ("colour", |common| common.color = Color::from_index(3)),
+        ];
+        let mut lost = Vec::new();
+        for version in STRUCTURED {
+            let source = slotted(version);
+            for (what, change) in changes {
+                let mut doc = read(&source);
+                let mut layer = Layer::new("Another");
+                layer.handle = doc.allocate_handle();
+                doc.layers.add(layer).unwrap();
+                for owner in OWNERS.into_iter().chain([FACES]) {
+                    change(doc.get_entity_mut(Handle::new(owner)).unwrap().common_mut());
+                }
+                lost.extend(lost_slots(&format!("{version:?}, another {what}"), &plot_styles(&source), &write(&doc)));
+            }
+        }
+        assert_no_slot_lost(&lost);
+    }
+
+    #[test]
+    fn an_undone_erasure_of_the_owner_keeps_the_empty_slots() {
+        let mut lost = Vec::new();
+        for version in STRUCTURED {
+            let source = slotted(version);
+            let mut doc = read(&source);
+            for owner in OWNERS.into_iter().chain([FACES]) { undo_an_erasure(&mut doc, owner); }
+            lost.extend(lost_slots(&format!("{version:?}"), &plot_styles(&source), &write(&doc)));
+        }
+        assert_no_slot_lost(&lost);
+    }
+
+    /// New end markers and vertices under the handles of erased ones.
+    #[test]
+    fn control_a_new_owner_under_an_erased_ones_handles_has_no_empty_slot() {
+        for (version, take_out) in STRUCTURED.into_iter().flat_map(|version| TAKES_OUT.map(|out| (version, out))) {
+            let source = slotted(version);
+            let raw = RawDrawing::read(&source);
+            let mut doc = read(&source);
+            for owner in OWNERS {
+                let new = doc.get_entity(Handle::new(owner)).unwrap().clone();
+                take_out(&mut doc, Handle::new(owner));
+                doc.add_entity(new).unwrap();
+            }
+            let written = write(&doc);
+            for (handle, style) in plot_styles(&written) {
+                let (code, mut frame) = raw.record(handle);
+                let owner = raw.objects.read_common_entity_data(&mut frame, code).owner_handle;
+                if OWNERS.contains(&owner) { assert_eq!(style, NO_SLOT, "{version:?}: {handle:X} of {owner:X}"); }
+            }
+            assert_eq!(plot_styles(&written).len(), plot_styles(&source).len(), "{version:?}");
+        }
+    }
+
+    /// The handle of an owner that is given the number of an erased end marker.
+    const FRESH: u64 = 0x6c110;
+
+    /// Erase the block reference and give its end marker's number to that of a
+    /// new one.
+    fn use_a_markers_number_again(doc: &mut CadDocument, take_out: fn(&mut CadDocument, Handle)) {
+        take_out(doc, Handle::new(INSERT));
+        let mut fresh = Insert::new("Tagged", Vector3::ZERO);
+        fresh.common.handle = Handle::new(FRESH);
+        fresh.attributes.push(AttributeEntity::simple("TAG", "text"));
+        fresh.seqend_handle = Some(Handle::new(INSERT_END));
+        doc.add_entity(EntityType::Insert(fresh)).unwrap();
+    }
+
+    /// Those of the owners that nobody touched.
+    #[test]
+    fn the_other_empty_slots_stay_when_an_erased_end_markers_number_is_used_again() {
+        let mut lost = Vec::new();
+        for (version, take_out) in STRUCTURED.into_iter().flat_map(|version| TAKES_OUT.map(|out| (version, out))) {
+            let source = slotted(version);
+            let mut others = plot_styles(&source);
+            assert_eq!(others.remove(&INSERT_END), Some(EMPTY_SLOT), "{version:?}: the source's end marker");
+            assert!(others.contains_key(&POLYLINE_END), "{version:?}: the source's others: {others:X?}");
+            let mut doc = read(&source);
+            use_a_markers_number_again(&mut doc, take_out);
+            lost.extend(lost_slots(&format!("{version:?}"), &others, &write(&doc)));
+        }
+        assert_no_slot_lost(&lost);
+    }
+
+    #[test]
+    fn control_an_erased_end_markers_number_brings_no_empty_slot() {
+        for (version, take_out) in STRUCTURED.into_iter().flat_map(|version| TAKES_OUT.map(|out| (version, out))) {
+            let mut doc = read(&slotted(version));
+            use_a_markers_number_again(&mut doc, take_out);
+            let written = write(&doc);
+            assert_eq!(entity_owner(&written, INSERT_END), FRESH, "{version:?}: the end marker's owner");
+            assert_eq!(plot_styles(&written)[&INSERT_END], NO_SLOT, "{version:?}: the end marker");
+        }
+    }
+
+    fn clear_attributes(doc: &mut CadDocument) -> &mut Insert {
+        let Some(EntityType::Insert(insert)) = doc.get_entity_mut(Handle::new(INSERT)) else { panic!("reference") };
+        assert_eq!((insert.attributes.len(), insert.seqend_handle), (1, Some(Handle::new(INSERT_END))));
+        insert.attributes.clear();
+        insert
+    }
+
+    #[test]
+    fn an_end_markers_empty_slot_stays_when_the_attributes_are_cleared() {
+        let mut lost = Vec::new();
+        for version in STRUCTURED {
+            let mut doc = read(&slotted(version));
+            clear_attributes(&mut doc);
+            let slot = BTreeMap::from([(INSERT_END, EMPTY_SLOT)]);
+            lost.extend(lost_slots(&format!("{version:?}"), &slot, &write(&doc)));
+        }
+        assert_no_slot_lost(&lost);
+    }
+
+    #[test]
+    fn control_an_end_marker_stays_when_the_attributes_are_cleared() {
+        for version in STRUCTURED {
+            let mut doc = read(&slotted(version));
+            assert!(clear_attributes(&mut doc).seqend_data.is_none(), "{version:?}: the marker has data of its own");
+            let written = RawDrawing::read(&write(&doc)).inventory();
+            assert_eq!(written.get(&INSERT_END).map(String::as_str), Some("SEQEND"), "{version:?}");
+            assert!(!written.contains_key(&ATTRIBUTE), "{version:?}");
+        }
+    }
+
+    #[test]
+    fn control_an_end_marker_goes_with_its_sequence_or_its_owner() {
+        for version in STRUCTURED {
+            let source = slotted(version);
+            for owner_too in [false, true] {
+                let mut doc = read(&source);
+                if owner_too {
+                    doc.remove_entity(Handle::new(INSERT)).unwrap();
+                } else {
+                    clear_attributes(&mut doc).seqend_handle = None;
+                }
+                let written = plot_styles(&write(&doc));
+                assert!(!written.contains_key(&INSERT_END), "{version:?}, the owner too {owner_too}: {written:X?}");
+            }
+        }
+    }
+
+    /// The end markers and vertices that the source does not have say nothing
+    /// of a plot style.
+    fn assert_new_ones_have_no_slot(what: &str, source: &[u8], doc: &CadDocument, at_least: usize) {
+        let (before, mut new) = (plot_styles(source), plot_styles(&write(doc)));
+        new.retain(|handle, _| !before.contains_key(handle));
+        assert!(new.len() >= at_least, "{what}: {} new end markers and vertices", new.len());
+        assert!(new.values().all(|style| *style == NO_SLOT), "{what}: {new:X?}");
+    }
+
+    #[test]
+    fn control_a_copy_has_an_end_marker_and_vertices_without_the_slot() {
+        for version in STRUCTURED {
+            let source = slotted(version);
+            let mut doc = read(&source);
+            for owner in OWNERS {
+                let copy = bare(doc.get_entity(Handle::new(owner)).unwrap().clone());
+                doc.add_entity(copy).unwrap();
+            }
+            assert_new_ones_have_no_slot(&format!("{version:?}, copied"), &source, &doc, 8);
+        }
+    }
+
+    #[test]
+    fn control_the_parts_of_an_exploded_reference_have_no_slot() {
+        for version in STRUCTURED {
+            let source = slotted(version);
+            let mut doc = read(&source);
+            let reference = doc.get_entity(Handle::new(OUTER_REFERENCE)).unwrap().clone();
+            let parts = doc.explode_entity(&reference);
+            assert_eq!(parts.len(), 3, "{version:?}");
+            for part in parts { doc.add_entity(part).unwrap(); }
+            assert_new_ones_have_no_slot(&format!("{version:?}, exploded"), &source, &doc, 1);
+        }
+    }
+
+    #[test]
+    fn control_a_save_in_another_format_has_no_empty_slot() {
+        for (version, other) in [(AC1015, AC1018), (AC1018, AC1032), (AC1032, AC1015)] {
+            let mut doc = read(&slotted(version));
+            doc.version = other;
+            let written = write(&doc);
+            assert_eq!(version_of(&written), other);
+            let styles = plot_styles(&written);
+            assert!(styles.values().all(|style| *style == NO_SLOT), "{version:?} as {other:?}: {styles:X?}");
+        }
+    }
+
+    /// Neither an end marker without a slot nor the ordinary way of reading
+    /// gets one.
+    #[test]
+    fn control_an_end_marker_gets_no_slot_that_its_file_does_not_hold() {
+        for version in STRUCTURED {
+            let plain = sequences(version);
+            let ordinary = rewrite_ordinary(&slotted(version));
+            for (what, written) in [("without a slot", rewrite_stored(&plain)), ("in the ordinary way", ordinary)] {
+                let styles = plot_styles(&written);
+                assert!(styles.values().all(|style| *style == NO_SLOT), "{version:?} {what}: {styles:X?}");
+            }
+        }
+        // One drawing that has both kinds of end marker keeps them apart.
+        let (before, after) = (plot_styles(ANONYMOUS_NAMES), plot_styles(&rewrite_stored(ANONYMOUS_NAMES)));
+        for (handle, style) in before.iter().filter(|(_, style)| **style != EMPTY_SLOT) {
+            assert_eq!(after.get(handle), Some(style), "{handle:X}");
+        }
+        assert!(plot_styles(&rewrite_ordinary(ANONYMOUS_NAMES)).values().all(|style| *style != EMPTY_SLOT));
+    }
+}
