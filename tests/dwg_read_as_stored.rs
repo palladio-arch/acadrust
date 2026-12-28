@@ -6725,3 +6725,1124 @@ mod added {
         assert!(differs.is_empty() && found.len() == ORDINARY.len(), "{} drawings: {differs:?}", found.len());
     }
 }
+
+// Two things that a record states in one of two forms. The number of its line
+// weight: 28 and 29 both say "by the layer". And the kind of the reference by
+// which a solid holds its history: as its own, or softly. The library knows
+// one form of each, so its document cannot show which one a file has. Both are
+// read here from the bits of the records.
+mod one_of_two_forms {
+    use super::*;
+
+    use acadrust::entities::{acis::primitives::build_box, EntityCommon, Line, Solid3D};
+    use acadrust::io::dwg::dwg_stream_readers::object_reader::entities::read_acis_entity;
+    use acadrust::objects::{SolidHistoryBox, SolidHistoryNodeBase, SolidHistoryOperation};
+    use acadrust::types::LineWeight;
+    use acadrust::DxfVersion::{AC1015, AC1018, AC1021, AC1024, AC1027, AC1032};
+
+    // ── The number of a line weight ─────────────────────────────────────────
+
+    const FORMATS: [DxfVersion; 3] = [AC1015, AC1021, AC1032];
+
+    /// Two sets of the same records, each at its place behind the set's own.
+    const SETS: [u64; 2] = [0x5a000, 0x5b000];
+    const BEGIN_AT: u64 = 0x110;
+    const END_AT: u64 = 0x120;
+    const POLYLINE_AT: u64 = 0x210;
+    const VERTICES_AT: [u64; 2] = [0x220, 0x230];
+    const POLYLINE_END_AT: u64 = 0x240;
+    const INSERT_AT: u64 = 0x310;
+    const ATTRIBUTE_AT: u64 = 0x320;
+    const INSERT_END_AT: u64 = 0x330;
+    const LINE_AT: u64 = 0x410;
+    const POLYLINE_3D_AT: u64 = 0x510;
+    const VERTICES_3D_AT: [u64; 2] = [0x520, 0x530];
+    const MESH_AT: u64 = 0x610;
+    const MESH_VERTICES_AT: [u64; 2] = [0x620, 0x630];
+    const FACES_AT: u64 = 0x710;
+    const FACES_VERTICES_AT: [u64; 2] = [0x720, 0x730];
+    const FACE_AT: u64 = 0x740;
+
+    const LINE_KIND: &str = "line";
+    const KINDS: [(&str, u64); 20] = [
+        ("beginning of a block", BEGIN_AT),
+        ("end of a block", END_AT),
+        ("2D polyline", POLYLINE_AT),
+        ("vertex of a 2D polyline", VERTICES_AT[0]),
+        ("vertex of a 2D polyline", VERTICES_AT[1]),
+        ("end marker of a 2D polyline", POLYLINE_END_AT),
+        ("block reference", INSERT_AT),
+        ("attribute", ATTRIBUTE_AT),
+        ("end marker of a block reference", INSERT_END_AT),
+        (LINE_KIND, LINE_AT),
+        ("3D polyline", POLYLINE_3D_AT),
+        ("vertex of a 3D polyline", VERTICES_3D_AT[0]),
+        ("vertex of a 3D polyline", VERTICES_3D_AT[1]),
+        ("polygon mesh", MESH_AT),
+        ("vertex of a polygon mesh", MESH_VERTICES_AT[0]),
+        ("vertex of a polygon mesh", MESH_VERTICES_AT[1]),
+        ("polyface mesh", FACES_AT),
+        ("vertex of a polyface mesh", FACES_VERTICES_AT[0]),
+        ("vertex of a polyface mesh", FACES_VERTICES_AT[1]),
+        ("face of a polyface mesh", FACE_AT),
+    ];
+
+    /// A record's kind and the number it is to state, by its handle.
+    type Numbers = BTreeMap<u64, (&'static str, u64)>;
+
+    /// The records of the first set state 28 and those of the second 29, but
+    /// of two vertices of one owner the second states the other number: what
+    /// one record states says nothing of its owner or of its neighbour.
+    fn stated() -> Numbers {
+        SETS.into_iter().flat_map(|set| KINDS.map(|(kind, at)| {
+            let second = [VERTICES_AT, VERTICES_3D_AT, MESH_VERTICES_AT, FACES_VERTICES_AT].iter().any(|v| v[1] == at);
+            (set + at, (kind, if (set == SETS[0]) != second { 28 } else { 29 }))
+        })).collect()
+    }
+
+    fn that_state(number: u64) -> Numbers {
+        stated().into_iter().filter(|(_, (_, stated))| *stated == number).collect()
+    }
+
+    fn all_state(number: u64) -> Numbers {
+        stated().into_iter().map(|(handle, (kind, _))| (handle, (kind, number))).collect()
+    }
+
+    /// The record's bytes in the part that holds the objects, and the bit
+    /// place there at which the record's own data begins.
+    fn framed(raw: &RawDrawing, objects: &[u8], handle: u64) -> (std::ops::Range<usize>, usize) {
+        let place = record_place(raw, objects, handle);
+        let size = usize::from(u16::from_le_bytes([objects[place.start], objects[place.start + 1]]));
+        let begin = (place.end - 2 - size) * 8;
+        (place, begin)
+    }
+
+    /// The bit place of a record's line weight: the byte that ends the data
+    /// which every entity has.
+    fn weight_place(raw: &RawDrawing, objects: &[u8], handle: u64) -> usize {
+        let (code, mut frame) = raw.record(handle);
+        let common = raw.objects.read_common_entity_data(&mut frame, code);
+        frame.check_error().expect("common data of an entity");
+        let place = framed(raw, objects, handle).1 + frame.position_in_bits() as usize - 8;
+        assert_eq!(bits(objects, place, 8), u64::from(common.line_weight), "the place of {handle:X}'s line weight");
+        place
+    }
+
+    fn numbers_in(file: &[u8], handles: impl IntoIterator<Item = u64>) -> BTreeMap<u64, u64> {
+        let raw = RawDrawing::read(file);
+        let objects = section_bytes(file, OBJECTS).unwrap();
+        handles.into_iter().map(|handle| (handle, bits(&objects, weight_place(&raw, &objects, handle), 8))).collect()
+    }
+
+    /// A line for each kind of record of which one states another number than
+    /// it is to.
+    fn wrong_numbers(what: &str, file: &[u8], wanted: &Numbers) -> Vec<String> {
+        let mut wrong: BTreeMap<_, Vec<String>> = BTreeMap::new();
+        for (handle, stated) in numbers_in(file, wanted.keys().copied()) {
+            let (kind, number) = wanted[&handle];
+            if stated != number {
+                wrong.entry((kind, stated, number)).or_default().push(hex(handle));
+            }
+        }
+        wrong.into_iter().map(|((kind, stated, number), handles)| {
+            format!("{what}, {kind}: {} of the records state {stated} and not {number}: {handles:?}", handles.len())
+        }).collect()
+    }
+
+    fn assert_right(what: &str, wrong: &[String]) {
+        assert!(wrong.is_empty(), "{what}, by the bits of the written records:\n{}", wrong.join("\n"));
+    }
+
+    const OTHER_LAYER: &str = "Other";
+
+    fn drawing_of_two_sets(version: DxfVersion) -> CadDocument {
+        let mut doc = CadDocument::with_version(version);
+        let mut layer = Layer::new(OTHER_LAYER);
+        layer.handle = doc.allocate_handle();
+        doc.layers.add(layer).unwrap();
+        for set in SETS {
+            let at = |place: u64| Handle::new(set + place);
+            let point = |place: u64| Vector3::new((set + place) as f64, 1.0, 0.0);
+            let name = format!("Tagged{set:X}");
+            let mut block = BlockRecord::new(&name);
+            block.handle = at(0x100);
+            block.block_entity_handle = at(BEGIN_AT);
+            block.block_end_handle = at(END_AT);
+            doc.block_records.add(block).unwrap();
+            doc.add_entity(EntityType::Polyline2D(polyline(set))).unwrap();
+            doc.add_entity(EntityType::Insert(reference(set, &name))).unwrap();
+            doc.add_entity(EntityType::Line(line(set))).unwrap();
+            let mut polyline = Polyline3D::new();
+            polyline.common.handle = at(POLYLINE_3D_AT);
+            polyline.vertices = VERTICES_3D_AT.map(|place| {
+                let mut vertex = Vertex3DPolyline::new(point(place));
+                vertex.handle = at(place);
+                vertex
+            }).into();
+            doc.add_entity(EntityType::Polyline3D(polyline)).unwrap();
+            let mut mesh = PolygonMeshEntity::new();
+            mesh.common.handle = at(MESH_AT);
+            (mesh.m_vertex_count, mesh.n_vertex_count) = (1, 2);
+            mesh.vertices = MESH_VERTICES_AT.map(|place| {
+                let mut vertex = PolygonMeshVertex::new();
+                vertex.common.handle = at(place);
+                vertex.location = point(place);
+                vertex
+            }).into();
+            doc.add_entity(EntityType::PolygonMesh(mesh)).unwrap();
+            let mut faces = PolyfaceMesh::new();
+            faces.common.handle = at(FACES_AT);
+            for place in FACES_VERTICES_AT {
+                let mut vertex = PolyfaceVertex::new(point(place));
+                vertex.common.handle = at(place);
+                faces.add_vertex(vertex);
+            }
+            let mut face = PolyfaceFace::triangle(1, 2, 1);
+            face.common.handle = at(FACE_AT);
+            faces.add_face(face);
+            doc.add_entity(EntityType::PolyfaceMesh(faces)).unwrap();
+        }
+        doc
+    }
+
+    fn polyline(set: u64) -> Polyline2D {
+        let mut polyline = Polyline2D::new();
+        polyline.common.handle = Handle::new(set + POLYLINE_AT);
+        polyline.seqend_handle = Some(Handle::new(set + POLYLINE_END_AT));
+        polyline.vertices = VERTICES_AT.map(|place| {
+            let mut vertex = Vertex2D::new(Vector3::new(place as f64, 1.0, 0.0));
+            vertex.handle = Handle::new(set + place);
+            vertex
+        }).into();
+        polyline
+    }
+
+    fn reference(set: u64, block: &str) -> Insert {
+        let mut insert = Insert::new(block, Vector3::ZERO);
+        insert.common.handle = Handle::new(set + INSERT_AT);
+        insert.seqend_handle = Some(Handle::new(set + INSERT_END_AT));
+        let mut attribute = AttributeEntity::simple("TAG", "text");
+        attribute.common.handle = Handle::new(set + ATTRIBUTE_AT);
+        insert.attributes.push(attribute);
+        insert
+    }
+
+    fn line(set: u64) -> Line {
+        let mut line = Line::from_coords(0.0, 0.0, 0.0, 1.0, 1.0, 0.0);
+        line.common.handle = Handle::new(set + LINE_AT);
+        line
+    }
+
+    /// The library writes the drawing with 29 in every record, and then the
+    /// bits of those that are to state 28 are changed.
+    fn source_of_numbers(version: DxfVersion) -> Vec<u8> {
+        let mut file = write(&drawing_of_two_sets(version));
+        assert_eq!(wrong_numbers("made", &file, &all_state(29)), [""; 0]);
+        let raw = RawDrawing::read(&file);
+        let mut objects = section_bytes(&file, OBJECTS).unwrap();
+        for handle in that_state(28).into_keys() {
+            let place = weight_place(&raw, &objects, handle);
+            set_bits(&mut objects, place, 8, 28);
+            let record = record_place(&raw, &objects, handle);
+            close_record(&mut objects[record]);
+        }
+        set_part(&mut file, OBJECTS, &objects);
+        assert_eq!(wrong_numbers("source", &file, &stated()), [""; 0], "{version:?}: what the source states");
+        file
+    }
+
+    fn read_source(source: &[u8]) -> CadDocument {
+        read_as_stored(source, ReadMode::Ordinary).expect("the source is read as it is stored")
+    }
+
+    /// Change what every entity has on each record of the two sets that a
+    /// caller can reach.
+    fn change_each(doc: &mut CadDocument, change: impl Fn(&mut EntityCommon)) {
+        for set in SETS {
+            for place in [BEGIN_AT, END_AT, POLYLINE_AT, INSERT_AT, LINE_AT, POLYLINE_3D_AT, MESH_AT, FACES_AT] {
+                let entity = doc.get_entity_mut(Handle::new(set + place)).unwrap_or_else(|| panic!("{:X}", set + place));
+                change(entity.common_mut());
+                if let EntityType::Insert(insert) = entity {
+                    insert.attributes.iter_mut().for_each(|attribute| change(&mut attribute.common));
+                }
+            }
+        }
+    }
+
+    /// Each file that `make` gives in one of the formats states `wanted`.
+    fn check_numbers(what: &str, wanted: &Numbers, make: impl Fn(&[u8]) -> Vec<(&'static str, Vec<u8>)>) {
+        let wrong: Vec<_> = FORMATS.into_iter().flat_map(|version| {
+            make(&source_of_numbers(version)).into_iter()
+                .flat_map(move |(way, file)| wrong_numbers(&format!("{version:?} {way}"), &file, wanted))
+        }).collect();
+        assert_right(what, &wrong);
+    }
+
+    fn saves_after(source: &[u8], change: impl Fn(&mut CadDocument)) -> Vec<(&'static str, Vec<u8>)> {
+        let mut doc = read_source(source);
+        change(&mut doc);
+        write_each_way(&doc)
+    }
+
+    fn give_a_colour(doc: &mut CadDocument) { change_each(doc, |common| common.color = Color::Index(3)); }
+
+    fn give_a_layer(doc: &mut CadDocument) {
+        change_each(doc, |common| {
+            common.layer = OTHER_LAYER.into();
+            common.layer_handle = None;
+        });
+    }
+
+    #[test]
+    fn a_record_that_states_28_for_its_line_weight_keeps_it() {
+        check_numbers("the number of a line weight", &that_state(28), saves_of);
+    }
+
+    #[test]
+    fn a_record_of_a_cloned_document_keeps_28_for_its_line_weight() {
+        check_numbers("the number of a line weight in a clone", &that_state(28), |source| {
+            let clone = read_source(source).clone();
+            write_each_way(&clone)
+        });
+    }
+
+    #[test]
+    fn a_record_that_is_given_another_colour_keeps_28_for_its_line_weight() {
+        check_numbers("the number of a line weight after a change of colour", &that_state(28), |source| {
+            saves_after(source, give_a_colour)
+        });
+    }
+
+    #[test]
+    fn a_record_that_is_given_another_layer_keeps_28_for_its_line_weight() {
+        check_numbers("the number of a line weight after a change of layer", &that_state(28), |source| {
+            saves_after(source, give_a_layer)
+        });
+    }
+
+    /// An entity that owns no other records is copied from its stored bytes
+    /// from AC1018 on while nobody changes it. A change has it written anew,
+    /// and AC1015 writes every one anew.
+    #[test]
+    fn a_line_that_is_written_anew_keeps_28_for_its_line_weight() {
+        let line = SETS[0] + LINE_AT;
+        let wanted = Numbers::from([(line, (LINE_KIND, 28))]);
+        check_numbers("the number of a line's weight", &wanted, |source| {
+            let changed = saves_after(source, |doc| {
+                doc.get_entity_mut(Handle::new(line)).unwrap().common_mut().color = Color::Index(3);
+            });
+            for (way, file) in &changed {
+                assert_ne!(record_bytes(source, line), record_bytes(file, line), "{way}: the line is written anew");
+            }
+            changed
+        });
+        let wrong: Vec<_> = write_each_way(&read_source(&source_of_numbers(AC1015))).into_iter()
+            .flat_map(|(way, file)| wrong_numbers(way, &file, &wanted)).collect();
+        assert_right("the number of an unchanged line's weight in AC1015", &wrong);
+    }
+
+    /// What was taken out and put back as an undo does is what was read. Each
+    /// entity is given a colour after that, since a copy of its stored bytes
+    /// would state 28 in any case.
+    #[test]
+    fn a_record_that_is_taken_out_and_put_back_keeps_28_for_its_line_weight() {
+        let entities = [BEGIN_AT, END_AT, LINE_AT, POLYLINE_AT, INSERT_AT].map(|at| SETS[0] + at);
+        let put_back = [
+            BEGIN_AT, END_AT, LINE_AT, POLYLINE_AT, VERTICES_AT[0], POLYLINE_END_AT, INSERT_AT, ATTRIBUTE_AT,
+            INSERT_END_AT,
+        ];
+        let mut wanted = that_state(28);
+        wanted.retain(|handle, _| handle & !0xfff == SETS[0] && put_back.contains(&(handle & 0xfff)));
+        assert_eq!(wanted.len(), put_back.len());
+        check_numbers("the number of a line weight after an undo", &wanted, |source| {
+            save_put_back_and_recoloured(source, &entities)
+        });
+    }
+
+    /// The files after an undo and a change of colour, which all state it.
+    fn save_put_back_and_recoloured(source: &[u8], entities: &[u64]) -> Vec<(&'static str, Vec<u8>)> {
+        let files = saves_after(source, |doc| {
+            let handles = || entities.iter().map(|handle| Handle::new(*handle));
+            let images: Vec<_> = handles().map(|handle| doc.remove_entity_arc(handle).expect("an entity")).collect();
+            assert!(handles().all(|handle| doc.get_entity(handle).is_none()));
+            for (handle, image) in handles().zip(images) {
+                assert_eq!(doc.restore_entity_arc(image), Some(handle));
+                doc.get_entity_mut(handle).unwrap().common_mut().color = Color::Index(3);
+            }
+        });
+        for (way, file) in &files {
+            for handle in entities {
+                assert_eq!(colour_and_layer_in(file, *handle).0, Color::Index(3), "{way}, {handle:X}: its new colour");
+            }
+        }
+        files
+    }
+
+    /// The two ways in which an entity is taken out of a document.
+    #[derive(Clone, Copy, Debug)]
+    enum Removal {
+        ForGood,
+        /// As for an undo, which leaves the handle in its block's list. It is
+        /// taken off there, since another entity is to have it.
+        ForAnUndo,
+    }
+
+    const REMOVALS: [Removal; 2] = [Removal::ForGood, Removal::ForAnUndo];
+
+    fn take_out(doc: &mut CadDocument, handle: u64, removal: Removal) {
+        let handle = Handle::new(handle);
+        let is_out = match removal {
+            Removal::ForGood => doc.remove_entity(handle).is_some(),
+            Removal::ForAnUndo => {
+                let is_out = doc.remove_entity_arc(handle).is_some();
+                doc.block_records.iter_mut().for_each(|block| block.entity_handles.retain(|held| *held != handle));
+                is_out
+            }
+        };
+        assert!(is_out, "{:X}: an entity to take out", handle.value());
+    }
+
+    /// What is taken out says nothing of the records that stay. Of these the
+    /// line alone would be copied, and so it is given a colour.
+    #[test]
+    fn a_record_that_stays_when_others_are_taken_out_keeps_28_for_its_line_weight() {
+        let gone = [SETS[1] + LINE_AT, SETS[0] + MESH_AT];
+        let mut wanted = that_state(28);
+        for of_the_mesh in [MESH_AT, MESH_VERTICES_AT[0]] {
+            assert!(wanted.remove(&(SETS[0] + of_the_mesh)).is_some());
+        }
+        check_numbers("the number of a line weight beside what was taken out", &wanted, |source| {
+            REMOVALS.into_iter().flat_map(|removal| saves_after(source, |doc| {
+                gone.into_iter().for_each(|handle| take_out(doc, handle, removal));
+                doc.get_entity_mut(Handle::new(SETS[0] + LINE_AT)).unwrap().common_mut().color = Color::Index(3);
+            })).collect()
+        });
+    }
+
+    /// Control. Both numbers stand in each source, and it is read as stored.
+    #[test]
+    fn control_the_sources_state_both_numbers() {
+        for version in FORMATS {
+            let source = source_of_numbers(version);
+            let numbers = numbers_in(&source, stated().into_keys());
+            for (kind, _) in KINDS {
+                for number in [28, 29] {
+                    assert!(stated().iter().any(|(h, (k, _))| *k == kind && numbers[h] == number), "{kind} {number}");
+                }
+            }
+            check_index_is_kept(&source);
+        }
+    }
+
+    /// Control.
+    #[test]
+    fn control_a_record_that_states_29_for_its_line_weight_keeps_it() {
+        check_numbers("the number of a line weight", &that_state(29), |source| {
+            let mut files = saves_of(source);
+            files.extend(saves_after(source, give_a_colour));
+            files.extend(saves_after(source, give_a_layer));
+            files.extend(write_each_way(&read_source(source).clone()));
+            files
+        });
+    }
+
+    /// Control.
+    #[test]
+    fn control_a_line_copied_from_its_stored_bytes_keeps_its_number() {
+        for version in [AC1021, AC1032] {
+            let source = source_of_numbers(version);
+            for (way, file) in saves_of(&source) {
+                for (line, number) in [(SETS[0] + LINE_AT, 28), (SETS[1] + LINE_AT, 29)] {
+                    assert_eq!(record_bytes(&source, line), record_bytes(&file, line), "{version:?} {way}: copied");
+                    assert_eq!(numbers_in(&file, [line])[&line], number, "{version:?} {way}: the line's number");
+                }
+            }
+        }
+    }
+
+    /// Control. A caller's weight is written, whichever number the record had.
+    #[test]
+    fn control_a_line_weight_that_a_caller_sets_is_written() {
+        for (weight, number) in [(LineWeight::W0_25, 7), (LineWeight::ByBlock, 30), (LineWeight::Default, 31)] {
+            let reached: Numbers = all_state(number).into_iter().filter(|(handle, _)| {
+                [BEGIN_AT, END_AT, POLYLINE_AT, INSERT_AT, ATTRIBUTE_AT, LINE_AT, POLYLINE_3D_AT, MESH_AT, FACES_AT]
+                    .contains(&(handle & 0xfff))
+            }).collect();
+            assert_eq!(reached.len(), 18);
+            check_numbers(&format!("{weight:?} set by a caller"), &reached, |source| {
+                saves_after(source, |doc| change_each(doc, |common| common.line_weight = weight))
+            });
+        }
+    }
+
+    const ENTITIES: [&str; 6] = ["LINE", "INSERT", "ATTRIB", "SEQEND", "BLOCK", "ENDBLK"];
+
+    /// The numbers of the entities that `file` has and `source` has not.
+    fn added_numbers(source: &[u8], file: &[u8]) -> BTreeMap<u64, (String, u64)> {
+        let before = RawDrawing::read(source).inventory();
+        let mut added = RawDrawing::read(file).inventory();
+        added.retain(|handle, kind| {
+            !before.contains_key(handle)
+                && (ENTITIES.contains(&kind.as_str()) || kind.starts_with("VERTEX") || kind.starts_with("POLYLINE"))
+        });
+        let numbers = numbers_in(file, added.keys().copied());
+        added.into_iter().map(|(handle, kind)| (handle, (kind, numbers[&handle]))).collect()
+    }
+
+    /// Control. A new record states 29, and so does a copy of one that states 28.
+    #[test]
+    fn control_new_records_and_copies_state_29() {
+        let set = SETS[0];
+        let add_new = |doc: &mut CadDocument| {
+            let mut block = BlockRecord::new("New");
+            block.handle = doc.allocate_handle();
+            block.block_entity_handle = doc.allocate_handle();
+            block.block_end_handle = doc.allocate_handle();
+            doc.block_records.add(block).unwrap();
+            vec![EntityType::Line(line(set)), EntityType::Polyline2D(polyline(set)),
+                EntityType::Insert(reference(set, "New"))]
+        };
+        let copy = |doc: &mut CadDocument| -> Vec<EntityType> {
+            [LINE_AT, POLYLINE_AT, INSERT_AT].map(|at| doc.get_entity(Handle::new(set + at)).unwrap().clone()).into()
+        };
+        let ways: [(&str, &dyn Fn(&mut CadDocument) -> Vec<EntityType>, usize); 2] =
+            [("new", &add_new, 10), ("copied", &copy, 8)];
+        for version in FORMATS {
+            let source = source_of_numbers(version);
+            for (what, entities, count) in ways {
+                for (way, file) in saves_after(&source, |doc| {
+                    for mut entity in entities(doc) {
+                        without_handles(&mut entity);
+                        doc.add_entity(entity).unwrap();
+                    }
+                }) {
+                    let added = added_numbers(&source, &file);
+                    assert_eq!(added.len(), count, "{version:?} {way}, {what} records: {added:?}");
+                    assert!(added.values().all(|(_, number)| *number == 29), "{version:?} {way}, {what}: {added:?}");
+                }
+            }
+        }
+    }
+
+    /// The records of the first set's polyline and block reference, as read.
+    fn records_of_the_copied() -> Numbers {
+        let copied = [
+            POLYLINE_AT, VERTICES_AT[0], VERTICES_AT[1], POLYLINE_END_AT, INSERT_AT, ATTRIBUTE_AT, INSERT_END_AT,
+        ];
+        let mut wanted = stated();
+        wanted.retain(|handle, _| handle & !0xfff == SETS[0] && copied.contains(&(handle & 0xfff)));
+        assert_eq!(wanted.len(), copied.len());
+        wanted
+    }
+
+    /// Add a copy of the polyline and one of the reference. Only the copy's
+    /// own handle is cleared, and where it is asked those of its attributes:
+    /// it still brings the handles of the other records the original owns.
+    fn add_copies(doc: &mut CadDocument, clear_attributes: bool) -> [Handle; 2] {
+        [POLYLINE_AT, INSERT_AT].map(|at| {
+            let mut copy = doc.get_entity(Handle::new(SETS[0] + at)).unwrap().clone();
+            copy.common_mut().handle = Handle::NULL;
+            if let (EntityType::Insert(insert), true) = (&mut copy, clear_attributes) {
+                insert.attributes.iter_mut().for_each(|attribute| attribute.common.handle = Handle::NULL);
+            }
+            doc.add_entity(copy).unwrap()
+        })
+    }
+
+    /// A copy takes nothing from the original, and states 29 itself. Of an
+    /// attribute that keeps the original's handle the library writes no second
+    /// record.
+    #[test]
+    fn a_record_of_an_entity_that_is_copied_keeps_28_for_its_line_weight() {
+        for (clear_attributes, count) in [(false, 6), (true, 7)] {
+            let what = format!("the number of a line weight beside a copy, attributes cleared: {clear_attributes}");
+            check_numbers(&what, &records_of_the_copied(), |source| {
+                let files = saves_after(source, |doc| { add_copies(doc, clear_attributes); });
+                for (way, file) in &files {
+                    let added = added_numbers(source, file);
+                    assert_eq!(added.len(), count, "{way}, records of the copies: {added:?}");
+                    assert!(added.values().all(|(_, number)| *number == 29), "{way}, the copies: {added:?}");
+                }
+                files
+            });
+        }
+    }
+
+    #[test]
+    fn a_record_of_an_entity_whose_copy_is_taken_out_keeps_28_for_its_line_weight() {
+        for clear_attributes in [false, true] {
+            let what = format!("the number of a line weight after a copy, attributes cleared: {clear_attributes}");
+            check_numbers(&what, &records_of_the_copied(), |source| {
+                let files = saves_after(source, |doc| {
+                    for copy in add_copies(doc, clear_attributes) {
+                        take_out(doc, copy.value(), Removal::ForGood);
+                    }
+                });
+                for (way, file) in &files {
+                    assert_eq!(added_numbers(source, file), BTreeMap::new(), "{way}: the copies are out");
+                }
+                files
+            });
+        }
+    }
+
+    /// A new polyline may bring a corner under the handle of an entity that
+    /// stands: the save gives the corner another. The line is given a colour,
+    /// since a copy of its stored bytes would state 28 in any case.
+    #[test]
+    fn a_line_whose_handle_a_new_corner_brings_keeps_28_for_its_line_weight() {
+        let line = SETS[0] + LINE_AT;
+        let wanted = Numbers::from([(line, (LINE_KIND, 28))]);
+        check_numbers("the number of a line's weight beside a corner under its handle", &wanted, |source| {
+            let files = saves_after(source, |doc| {
+                doc.get_entity_mut(Handle::new(line)).unwrap().common_mut().color = Color::Index(3);
+                let mut added = EntityType::Polyline2D(polyline(SETS[0]));
+                without_handles(&mut added);
+                if let EntityType::Polyline2D(added) = &mut added {
+                    added.vertices[0].handle = Handle::new(line);
+                }
+                doc.add_entity(added).unwrap();
+            });
+            for (way, file) in &files {
+                assert_eq!(RawDrawing::read(file).inventory()[&line], "LINE", "{way}: what has the line's handle");
+                assert_eq!(colour_and_layer_in(file, line).0, Color::Index(3), "{way}: the line's new colour");
+                let added = added_numbers(source, file);
+                assert_eq!(added.len(), 4, "{way}, records of the new polyline: {added:?}");
+                assert!(added.values().all(|(_, number)| *number == 29), "{way}, the new polyline: {added:?}");
+            }
+            files
+        });
+    }
+
+    /// The document gives each record of the entity a handle.
+    fn without_handles(entity: &mut EntityType) {
+        entity.common_mut().handle = Handle::NULL;
+        match entity {
+            EntityType::Polyline2D(polyline) => {
+                polyline.seqend_handle = None;
+                polyline.vertices.iter_mut().for_each(|vertex| vertex.handle = Handle::NULL);
+            }
+            EntityType::Insert(insert) => {
+                insert.seqend_handle = None;
+                insert.attributes.iter_mut().for_each(|attribute| attribute.common.handle = Handle::NULL);
+            }
+            _ => {}
+        }
+    }
+
+    /// Control. A new record under a handle that another had, which stated 28,
+    /// in whichever way that one was taken out.
+    #[test]
+    fn control_a_new_record_under_a_freed_handle_states_29() {
+        for removal in REMOVALS {
+            check_freed_handles(removal);
+        }
+    }
+
+    /// Control. The same for the two markers of a new block. No caller adds
+    /// them as entities: the writer makes them, since the document has none.
+    #[test]
+    fn control_a_new_block_with_the_markers_handles_of_another_states_29() {
+        let [begin, end] = [BEGIN_AT, END_AT].map(|at| SETS[0] + at);
+        let mut wanted = all_state(29);
+        wanted.retain(|handle, _| [begin, end].contains(handle));
+        assert_eq!(wanted.len(), 2);
+        for removal in REMOVALS {
+            check_numbers(&format!("the markers of a new block, {removal:?}"), &wanted, |source| {
+                saves_after(source, |doc| {
+                    for marker in [begin, end] {
+                        take_out(doc, marker, removal);
+                    }
+                    let name = format!("Tagged{:X}", SETS[0]);
+                    let old = doc.block_records.remove(&name).expect("the block to take out");
+                    let markers = [old.block_entity_handle, old.block_end_handle].map(|marker| marker.value());
+                    assert_eq!(markers, [begin, end]);
+                    let mut block = BlockRecord::new(&name);
+                    block.handle = old.handle;
+                    block.block_entity_handle = Handle::new(begin);
+                    block.block_end_handle = Handle::new(end);
+                    doc.block_records.add(block).unwrap();
+                    assert!(markers.iter().all(|marker| doc.get_entity(Handle::new(*marker)).is_none()));
+                })
+            });
+        }
+    }
+
+    fn check_freed_handles(removal: Removal) {
+        let set = SETS[0];
+        let freed = [LINE_AT, POLYLINE_AT, VERTICES_AT[0], POLYLINE_END_AT, INSERT_AT, ATTRIBUTE_AT, INSERT_END_AT];
+        let wanted = all_state(29).into_iter()
+            .filter(|(handle, _)| handle & !0xfff == set && freed.contains(&(handle & 0xfff))).collect();
+        let take_all_out = |doc: &mut CadDocument| {
+            for at in [LINE_AT, POLYLINE_AT, INSERT_AT] {
+                take_out(doc, set + at, removal);
+            }
+        };
+        check_numbers(&format!("new records of the same kinds, {removal:?}"), &wanted, |source| {
+            saves_after(source, |doc| {
+                take_all_out(doc);
+                for entity in [EntityType::Line(line(set)), EntityType::Polyline2D(polyline(set)),
+                    EntityType::Insert(reference(set, &format!("Tagged{set:X}")))] {
+                    doc.add_entity(entity).unwrap();
+                }
+            })
+        });
+        // An entity of another kind under the handle of a record that an
+        // entity owned.
+        let owned: Vec<_> = [VERTICES_AT[0], POLYLINE_END_AT, ATTRIBUTE_AT].map(|at| set + at).into();
+        let wanted = owned.iter().map(|handle| (*handle, ("circle", 29))).collect();
+        check_numbers(&format!("circles, {removal:?}"), &wanted, |source| {
+            saves_after(source, |doc| {
+                take_all_out(doc);
+                for handle in &owned {
+                    let mut circle = Circle::new();
+                    circle.common.handle = Handle::new(*handle);
+                    doc.add_entity(EntityType::Circle(circle)).unwrap();
+                }
+            })
+        });
+    }
+
+    /// Control. The ordinary way of reading gives 29 for a record that is
+    /// written anew, and copies a line from its stored bytes from AC1018 on.
+    #[test]
+    fn control_an_ordinary_read_folds_the_two_numbers() {
+        for version in FORMATS {
+            let source = source_of_numbers(version);
+            let mut wanted = all_state(29);
+            if version >= AC1018 {
+                wanted.insert(SETS[0] + LINE_AT, (LINE_KIND, 28));
+            }
+            for (way, file) in write_each_way(&read_ordinary(&source)) {
+                assert_right("an ordinary read", &wrong_numbers(&format!("{version:?} {way}"), &file, &wanted));
+            }
+        }
+    }
+
+    /// Control.
+    #[test]
+    fn control_a_save_in_another_format_states_29() {
+        for from in FORMATS {
+            let mut doc = read_source(&source_of_numbers(from));
+            for to in [AC1015, AC1018, AC1021, AC1024, AC1027, AC1032].into_iter().filter(|to| *to != from) {
+                doc.version = to;
+                for (way, file) in write_each_way(&doc) {
+                    assert_eq!(RawDrawing::read(&file).version, to);
+                    let what = format!("{from:?} to {to:?} {way}");
+                    assert_right("another format", &wrong_numbers(&what, &file, &all_state(29)));
+                }
+            }
+        }
+    }
+
+    // ── How a solid holds its history ───────────────────────────────────────
+
+    /// The formats in which a solid's record names a history.
+    const SOLID_FORMATS: [DxfVersion; 4] = [AC1021, AC1024, AC1027, AC1032];
+    /// Those of them in which a solid is never copied from its stored bytes.
+    const WRITTEN_ANEW: [DxfVersion; 2] = [AC1027, AC1032];
+
+    const HOLDS_AS_ITS_OWN: u64 = 0x5c100;
+    const HOLDS_SOFTLY: u64 = 0x5c200;
+    const WITHOUT_HISTORY: u64 = 0x5c300;
+    const SOLIDS: [u64; 3] = [HOLDS_AS_ITS_OWN, HOLDS_SOFTLY, WITHOUT_HISTORY];
+
+    /// The codes by which a reference states its kind.
+    const AS_ITS_OWN: u64 = 3;
+    const SOFTLY: u64 = 4;
+    const BY_A_HARD_POINTER: u64 = 5;
+
+    /// The code of the reference by which a solid's record names its history,
+    /// the handle it gives, and the bit place of the code in the part that
+    /// holds the objects. It is the record's last reference.
+    fn history_in(file: &[u8], solid: u64) -> (u64, u64, usize) {
+        let raw = RawDrawing::read(file);
+        let objects = section_bytes(file, OBJECTS).unwrap();
+        let (code, mut frame) = raw.record(solid);
+        assert_eq!(fixed_type_name(code), Some("3DSOLID"), "{solid:X}");
+        let common = raw.objects.read_common_entity_data(&mut frame, code);
+        read_acis_entity(&mut frame, raw.dwg_version(), raw.version, common.has_ds_data);
+        frame.check_error().expect("a solid's data");
+        let end = (record_place(&raw, &objects, solid).end - 2) * 8;
+        let place = end - frame.handle_remaining_bits() as usize;
+        let length = bits(&objects, place + 4, 4) as usize;
+        let behind = end - (place + 8 + 8 * length);
+        assert!(behind < 8, "{solid:X}: {behind} bits behind the reference to the history");
+        (bits(&objects, place, 4), bits(&objects, place + 8, 8 * length), place)
+    }
+
+    fn history_of(doc: &CadDocument, solid: u64) -> Option<Handle> {
+        match doc.get_entity(Handle::new(solid)) {
+            Some(EntityType::Solid3D(solid)) => solid.history_handle,
+            other => panic!("{solid:X}: {other:?}"),
+        }
+    }
+
+    fn solid_mut(doc: &mut CadDocument, solid: u64) -> &mut Solid3D {
+        match doc.get_entity_mut(Handle::new(solid)) {
+            Some(EntityType::Solid3D(solid)) => solid,
+            other => panic!("{solid:X}: {other:?}"),
+        }
+    }
+
+    fn boxed(handle: u64) -> EntityType {
+        let mut solid = Solid3D::from_sat(&build_box([0.0; 3], 2.0, 3.0, 4.0).to_sat_string());
+        solid.common.handle = Handle::new(handle);
+        EntityType::Solid3D(solid)
+    }
+
+    fn make_history(doc: &mut CadDocument, solid: u64) -> u64 {
+        doc.create_solid_history(Handle::new(solid), SolidHistoryOperation::Box(Box::new(SolidHistoryBox {
+            base: SolidHistoryNodeBase::new(1), ..Default::default()
+        }))).expect("a history for the solid");
+        history_of(doc, solid).unwrap().value()
+    }
+
+    struct Solids {
+        file: Vec<u8>,
+        /// The histories of the first two solids.
+        histories: [u64; 2],
+    }
+
+    fn source_of_solids(version: DxfVersion) -> Solids { source_of_solids_held(version, AS_ITS_OWN) }
+
+    /// Two solids with a history and one without. The library writes both
+    /// references softly, and the code of the first is made `held` in its bits.
+    fn source_of_solids_held(version: DxfVersion, held: u64) -> Solids {
+        let mut doc = CadDocument::with_version(version);
+        let mut layer = Layer::new(OTHER_LAYER);
+        layer.handle = doc.allocate_handle();
+        doc.layers.add(layer).unwrap();
+        for solid in SOLIDS {
+            doc.add_entity(boxed(solid)).unwrap();
+        }
+        let histories = [HOLDS_AS_ITS_OWN, HOLDS_SOFTLY].map(|solid| make_history(&mut doc, solid));
+        let mut file = write(&doc);
+        let (kind, history, place) = history_in(&file, HOLDS_AS_ITS_OWN);
+        assert_eq!((kind, history), (SOFTLY, histories[0]), "{version:?}: as the library writes it");
+        let raw = RawDrawing::read(&file);
+        let mut objects = section_bytes(&file, OBJECTS).unwrap();
+        set_bits(&mut objects, place, 4, held);
+        let record = record_place(&raw, &objects, HOLDS_AS_ITS_OWN);
+        close_record(&mut objects[record]);
+        set_part(&mut file, OBJECTS, &objects);
+        let source = Solids { file, histories };
+        assert_eq!(wrong_history("source", &source.file, HOLDS_AS_ITS_OWN, held, histories[0]), None);
+        assert_eq!(wrong_history("source", &source.file, HOLDS_SOFTLY, SOFTLY, histories[1]), None);
+        source
+    }
+
+    fn wrong_history(what: &str, file: &[u8], solid: u64, kind: u64, history: u64) -> Option<String> {
+        let (stated, named, _) = history_in(file, solid);
+        ((stated, named) != (kind, history)).then(|| format!(
+            "{what}, solid {solid:X}: its history {named:X} is held by a reference of code {stated}, \
+             and not {history:X} by one of code {kind}"
+        ))
+    }
+
+    /// In each file that `make` gives, the solid holds its history as `kind`.
+    fn check_held(
+        what: &str, formats: &[DxfVersion], kinds: &[(usize, u64)],
+        make: impl Fn(&[u8]) -> Vec<(&'static str, Vec<u8>)>,
+    ) {
+        check_held_in(what, formats, source_of_solids, kinds, make);
+    }
+
+    fn check_held_in(
+        what: &str, formats: &[DxfVersion], source: impl Fn(DxfVersion) -> Solids, kinds: &[(usize, u64)],
+        make: impl Fn(&[u8]) -> Vec<(&'static str, Vec<u8>)>,
+    ) {
+        let mut wrong = Vec::new();
+        for version in formats {
+            let source = source(*version);
+            for (way, file) in make(&source.file) {
+                wrong.extend(kinds.iter().filter_map(|&(at, kind)| {
+                    wrong_history(&format!("{version:?} {way}"), &file, SOLIDS[at], kind, source.histories[at])
+                }));
+            }
+        }
+        assert_right(what, &wrong);
+    }
+
+    fn give_solids_a_colour(doc: &mut CadDocument) {
+        for solid in SOLIDS {
+            solid_mut(doc, solid).common.color = Color::Index(3);
+        }
+    }
+
+    fn give_solids_a_layer(doc: &mut CadDocument) {
+        for solid in SOLIDS {
+            let common = &mut solid_mut(doc, solid).common;
+            common.layer = OTHER_LAYER.into();
+            common.layer_handle = None;
+        }
+    }
+
+    /// The colour and the layer's handle that a written record states.
+    fn colour_and_layer_in(file: &[u8], handle: u64) -> (Color, u64) {
+        let raw = RawDrawing::read(file);
+        let (code, mut frame) = raw.record(handle);
+        let common = raw.objects.read_common_entity_data(&mut frame, code);
+        frame.check_error().expect("common data of an entity");
+        (common.color, common.layer_handle)
+    }
+
+    /// The files of `doc` with its solids recoloured, which all state it.
+    fn save_recoloured_solids(mut doc: CadDocument) -> Vec<(&'static str, Vec<u8>)> {
+        give_solids_a_colour(&mut doc);
+        let files = write_each_way(&doc);
+        for (way, file) in &files {
+            for solid in SOLIDS {
+                assert_eq!(colour_and_layer_in(file, solid).0, Color::Index(3), "{way}, solid {solid:X}: its new colour");
+            }
+        }
+        files
+    }
+
+    /// The same with its solids on the other layer.
+    fn save_solids_on_another_layer(mut doc: CadDocument) -> Vec<(&'static str, Vec<u8>)> {
+        give_solids_a_layer(&mut doc);
+        let layer = doc.layers.get(OTHER_LAYER).expect("the other layer").handle.value();
+        let files = write_each_way(&doc);
+        for (way, file) in &files {
+            for solid in SOLIDS {
+                assert_eq!(colour_and_layer_in(file, solid).1, layer, "{way}, solid {solid:X}: its new layer");
+            }
+        }
+        files
+    }
+
+    #[test]
+    fn a_solid_that_holds_its_history_as_its_own_keeps_it_so() {
+        check_held("how a solid holds its history", &WRITTEN_ANEW, &[(0, AS_ITS_OWN)], saves_of);
+    }
+
+    #[test]
+    fn a_solid_of_a_cloned_document_holds_its_history_as_its_own() {
+        check_held("how a solid holds its history in a clone", &WRITTEN_ANEW, &[(0, AS_ITS_OWN)], |source| {
+            write_each_way(&read_source(source).clone())
+        });
+    }
+
+    #[test]
+    fn a_recoloured_solid_of_a_cloned_document_holds_its_history_as_its_own() {
+        let kinds = [(0, AS_ITS_OWN)];
+        check_held("how a recoloured solid of a clone holds its history", &SOLID_FORMATS, &kinds, |source| {
+            save_recoloured_solids(read_source(source).clone())
+        });
+    }
+
+    /// Also in the two formats in which an unchanged solid is copied.
+    #[test]
+    fn a_solid_that_is_given_another_colour_holds_its_history_as_its_own() {
+        check_held("how a recoloured solid holds its history", &SOLID_FORMATS, &[(0, AS_ITS_OWN)], |source| {
+            save_recoloured_solids(read_source(source))
+        });
+    }
+
+    #[test]
+    fn a_solid_that_is_given_another_layer_holds_its_history_as_its_own() {
+        check_held("how a solid on another layer holds its history", &SOLID_FORMATS, &[(0, AS_ITS_OWN)], |source| {
+            save_solids_on_another_layer(read_source(source))
+        });
+    }
+
+    #[test]
+    fn a_solid_that_stays_when_others_are_taken_out_holds_its_history_as_its_own() {
+        let kinds = [(0, AS_ITS_OWN)];
+        check_held("how a solid beside what was taken out holds its history", &SOLID_FORMATS, &kinds, |source| {
+            REMOVALS.into_iter().flat_map(|removal| {
+                let files = saves_after(source, |doc| {
+                    [HOLDS_SOFTLY, WITHOUT_HISTORY].into_iter().for_each(|solid| take_out(doc, solid, removal));
+                    solid_mut(doc, HOLDS_AS_ITS_OWN).common.color = Color::Index(3);
+                });
+                for (way, file) in &files {
+                    assert_eq!(colour_and_layer_in(file, HOLDS_AS_ITS_OWN).0, Color::Index(3), "{way}: its new colour");
+                }
+                files
+            }).collect()
+        });
+    }
+
+    #[test]
+    fn a_solid_that_is_taken_out_and_put_back_holds_its_history_as_its_own() {
+        check_held("how a solid holds its history after an undo", &SOLID_FORMATS, &[(0, AS_ITS_OWN)], |source| {
+            save_put_back_and_recoloured(source, &[HOLDS_AS_ITS_OWN])
+        });
+    }
+
+    /// The kind that was read comes back, and not only the one of code 3.
+    #[test]
+    fn a_solid_that_holds_its_history_by_a_hard_pointer_keeps_it_so() {
+        let held = |version| source_of_solids_held(version, BY_A_HARD_POINTER);
+        for version in SOLID_FORMATS {
+            check_index_is_kept(&held(version).file);
+        }
+        check_held_in("a hard pointer to a history", &WRITTEN_ANEW, held, &[(0, BY_A_HARD_POINTER)], saves_of);
+    }
+
+    #[test]
+    fn a_recoloured_solid_holds_its_history_by_a_hard_pointer() {
+        let held = |version| source_of_solids_held(version, BY_A_HARD_POINTER);
+        let kinds = [(0, BY_A_HARD_POINTER)];
+        check_held_in("a recoloured solid's hard pointer", &SOLID_FORMATS, held, &kinds, |source| {
+            save_recoloured_solids(read_source(source))
+        });
+    }
+
+    /// Control. Both kinds stand in each source, and it is read as stored.
+    #[test]
+    fn control_the_sources_hold_a_history_in_both_ways() {
+        for version in SOLID_FORMATS {
+            let source = source_of_solids(version);
+            let found = SOLIDS.map(|solid| history_in(&source.file, solid)).map(|(kind, history, _)| (kind, history));
+            let [own, soft] = source.histories;
+            assert_eq!(found, [(AS_ITS_OWN, own), (SOFTLY, soft), (SOFTLY, 0)], "{version:?}");
+            check_index_is_kept(&source.file);
+        }
+    }
+
+    /// Control.
+    #[test]
+    fn control_a_solid_that_holds_its_history_softly_keeps_it_so() {
+        check_held("how a solid holds its history", &SOLID_FORMATS, &[(1, SOFTLY)], |source| {
+            let mut files = saves_of(source);
+            files.extend(saves_after(source, give_solids_a_colour));
+            files.extend(saves_after(source, give_solids_a_layer));
+            files.extend(write_each_way(&read_source(source).clone()));
+            files
+        });
+    }
+
+    /// Control.
+    #[test]
+    fn control_a_solid_copied_from_its_stored_bytes_keeps_how_it_holds_its_history() {
+        check_held("a copied solid", &[AC1021, AC1024], &[(0, AS_ITS_OWN), (1, SOFTLY)], |source| {
+            let files = saves_of(source);
+            for (way, file) in &files {
+                assert_eq!(record_bytes(source, SOLIDS[0]), record_bytes(file, SOLIDS[0]), "{way}: copied");
+            }
+            files
+        });
+    }
+
+    /// What `change` leaves of the first solid's reference: softly, by the
+    /// handle that it gives.
+    fn check_soft_after(what: &str, change: impl Fn(&mut CadDocument, [u64; 2]) -> (u64, u64)) {
+        let mut wrong = Vec::new();
+        for version in SOLID_FORMATS {
+            let source = source_of_solids(version);
+            let mut doc = read_source(&source.file);
+            let (solid, history) = change(&mut doc, source.histories);
+            for (way, file) in write_each_way(&doc) {
+                wrong.extend(wrong_history(&format!("{version:?} {way}"), &file, solid, SOFTLY, history));
+            }
+        }
+        assert_right(what, &wrong);
+    }
+
+    /// Control. As the library writes it today, for the solid that held its
+    /// first history as its own.
+    #[test]
+    fn control_another_history_is_held_softly() {
+        check_soft_after("a new history", |doc, histories| {
+            let history = make_history(doc, HOLDS_AS_ITS_OWN);
+            assert!(!histories.contains(&history));
+            (HOLDS_AS_ITS_OWN, history)
+        });
+        check_soft_after("the history of another solid", |doc, [_, other]| {
+            solid_mut(doc, HOLDS_SOFTLY).history_handle = None;
+            solid_mut(doc, HOLDS_AS_ITS_OWN).history_handle = Some(Handle::new(other));
+            (HOLDS_AS_ITS_OWN, other)
+        });
+        check_soft_after("no history", |doc, _| {
+            assert!(!doc.delete_solid_history(Handle::new(HOLDS_AS_ITS_OWN)).is_empty());
+            (HOLDS_AS_ITS_OWN, 0)
+        });
+    }
+
+    /// Control. A new solid and a copy hold a history softly.
+    #[test]
+    fn control_new_solids_and_copies_hold_a_history_softly() {
+        const NEW: u64 = 0x5d100;
+        check_soft_after("a new solid", |doc, _| {
+            doc.add_entity(boxed(NEW)).unwrap();
+            (NEW, make_history(doc, NEW))
+        });
+        let copy = |doc: &mut CadDocument| {
+            let mut solid = doc.get_entity(Handle::new(HOLDS_AS_ITS_OWN)).unwrap().clone();
+            solid.common_mut().handle = Handle::new(NEW);
+            doc.add_entity(solid).unwrap();
+        };
+        check_soft_after("a copy that names the same history", |doc, [own, _]| {
+            copy(doc);
+            (NEW, own)
+        });
+        check_soft_after("a copy with a history of its own", |doc, [own, _]| {
+            copy(doc);
+            doc.copy_solid_history(Handle::new(HOLDS_AS_ITS_OWN), Handle::new(NEW)).expect("a copy of the history");
+            let history = history_of(doc, NEW).unwrap().value();
+            assert_ne!(history, own);
+            (NEW, history)
+        });
+    }
+
+    /// Control. A new solid at the handle of one that was taken out, in
+    /// whichever way, naming a history at the handle of the old one's.
+    #[test]
+    fn control_a_new_solid_under_a_freed_handle_holds_its_history_softly() {
+        for removal in REMOVALS {
+            check_freed_solid(removal);
+        }
+    }
+
+    fn check_freed_solid(removal: Removal) {
+        check_soft_after(&format!("a new solid under a freed handle, {removal:?}"), |doc, [own, _]| {
+            let objects = doc.objects.clone();
+            take_out(doc, HOLDS_AS_ITS_OWN, removal);
+            for (handle, object) in objects {
+                doc.objects.entry(handle).or_insert(object);
+            }
+            let mut solid = boxed(HOLDS_AS_ITS_OWN);
+            if let EntityType::Solid3D(solid) = &mut solid {
+                solid.history_handle = Some(Handle::new(own));
+            }
+            doc.add_entity(solid).unwrap();
+            (HOLDS_AS_ITS_OWN, own)
+        });
+    }
+
+    /// Control. The ordinary way of reading, in which AC1021 and AC1024 copy
+    /// an unchanged solid.
+    #[test]
+    fn control_an_ordinary_read_holds_a_history_softly() {
+        let ordinary = |source: &[u8]| write_each_way(&read_ordinary(source));
+        check_held("an ordinary read", &WRITTEN_ANEW, &[(0, SOFTLY), (1, SOFTLY)], ordinary);
+        check_held("an ordinary read", &[AC1021, AC1024], &[(0, AS_ITS_OWN), (1, SOFTLY)], ordinary);
+        check_held("an ordinary read, recoloured", &SOLID_FORMATS, &[(0, SOFTLY), (1, SOFTLY)], |source| {
+            let mut doc = read_ordinary(source);
+            give_solids_a_colour(&mut doc);
+            write_each_way(&doc)
+        });
+    }
+
+    /// Control.
+    #[test]
+    fn control_a_save_in_another_format_holds_a_history_softly() {
+        for from in SOLID_FORMATS {
+            let source = source_of_solids(from);
+            let mut doc = read_source(&source.file);
+            for to in SOLID_FORMATS.into_iter().filter(|to| *to != from) {
+                doc.version = to;
+                for (way, file) in write_each_way(&doc) {
+                    assert_eq!(RawDrawing::read(&file).version, to);
+                    let what = format!("{from:?} to {to:?} {way}");
+                    let wrong = [0, 1].into_iter().filter_map(|at| {
+                        wrong_history(&what, &file, SOLIDS[at], SOFTLY, source.histories[at])
+                    }).collect::<Vec<_>>();
+                    assert_right("another format", &wrong);
+                }
+            }
+        }
+    }
+}
