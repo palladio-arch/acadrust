@@ -7800,9 +7800,9 @@ mod one_of_two_forms {
         check_soft_after(&format!("a new solid under a freed handle, {removal:?}"), |doc, [own, _]| {
             let objects = doc.objects.clone();
             take_out(doc, HOLDS_AS_ITS_OWN, removal);
-            for (handle, object) in objects {
+            objects.into_iter().for_each(|(handle, object)| {
                 doc.objects.entry(handle).or_insert(object);
-            }
+            });
             let mut solid = boxed(HOLDS_AS_ITS_OWN);
             if let EntityType::Solid3D(solid) = &mut solid {
                 solid.history_handle = Some(Handle::new(own));
@@ -8076,7 +8076,7 @@ mod points_beside_bodies {
             EntityType::Region(entity) => parts!(entity),
             EntityType::Body(entity) => parts!(entity),
             EntityType::Surface(entity) => parts!(entity),
-            entity => panic!("no entity with a body: {entity:?}"),
+            other => panic!("no entity with a body: {other:?}"),
         }
     }
 
@@ -10094,7 +10094,7 @@ mod names_nothing {
             doc.get_entity_mut(Handle::new(WATCHING)).unwrap().common_mut().handle = Handle::NULL;
             doc.repair();
             let new = doc.entities().find_map(|entity| match entity {
-                EntityType::Circle(circle) if circle.radius == RADIUS => Some(circle.common.handle.value()),
+                EntityType::Circle(circle) if circle.radius.to_bits() == RADIUS.to_bits() => Some(circle.common.handle.value()),
                 _ => None,
             }).unwrap();
             assert!(new != 0 && new != WATCHING, "{version:?}: {new:X}");
