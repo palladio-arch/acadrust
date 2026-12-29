@@ -181,16 +181,24 @@ impl<T: TableEntry> Table<T> {
         }
     }
 
-    /// Forget the note under the handle of `new`, which is added and was not
-    /// read, and that of an entry whose place it takes. One put in the place of
+    /// Forget the note under the handle of `new`, which was added and was not
+    /// read, and that of an entry whose place it took. One put in the place of
     /// an entry with the same handle is that entry, changed.
-    fn forget_for(notes: &mut RecordNotes, new: Handle, replaced: Option<&T>) {
-        let replaced = replaced.map(TableEntry::handle);
+    fn forget_for(&mut self, new: Handle, replaced: Option<Handle>) {
         if replaced != Some(new) {
-            notes.0.remove(&new);
+            self.notes.0.remove(&new);
             if let Some(replaced) = replaced {
-                notes.0.remove(&replaced);
+                self.forget_gone(replaced);
             }
+        }
+    }
+
+    /// Forget the note of an entry that is no longer here. While a file is
+    /// read, one of its records can have the handle of an entry that a new
+    /// document begins with: the note is that record's then, and stays.
+    fn forget_gone(&mut self, handle: Handle) {
+        if self.notes.0.contains_key(&handle) && !self.entries.values().any(|entry| entry.handle() == handle) {
+            self.notes.0.remove(&handle);
         }
     }
 
@@ -215,7 +223,7 @@ impl<T: TableEntry> Table<T> {
         if self.entries.contains_key(&name) {
             return Err(format!("Entry '{}' already exists in table", entry.name()).into());
         }
-        Self::forget_for(&mut self.notes, entry.handle(), None);
+        self.forget_for(entry.handle(), None);
         self.entries.insert(name, entry);
         Ok(())
     }
@@ -225,7 +233,7 @@ impl<T: TableEntry> Table<T> {
         let name = normalize_name(entry.name());
         let handle = entry.handle();
         let replaced = self.entries.insert(name, entry);
-        Self::forget_for(&mut self.notes, handle, replaced.as_ref());
+        self.forget_for(handle, replaced.map(|entry| entry.handle()));
     }
 
     /// Add an entry the caller knows is absent; an entry of the same name
@@ -233,7 +241,7 @@ impl<T: TableEntry> Table<T> {
     pub(crate) fn add_missing(&mut self, entry: T) {
         let name = normalize_name(entry.name());
         if let indexmap::map::Entry::Vacant(place) = self.entries.entry(name) {
-            Self::forget_for(&mut self.notes, entry.handle(), None);
+            self.notes.0.remove(&entry.handle());
             place.insert(entry);
         }
     }
@@ -243,7 +251,7 @@ impl<T: TableEntry> Table<T> {
     pub(crate) fn add_last(&mut self, entry: T) {
         let name = normalize_name(entry.name());
         let replaced = self.entries.shift_remove(&name);
-        Self::forget_for(&mut self.notes, entry.handle(), replaced.as_ref());
+        self.forget_for(entry.handle(), replaced.map(|entry| entry.handle()));
         self.entries.insert(name, entry);
     }
 
@@ -252,7 +260,7 @@ impl<T: TableEntry> Table<T> {
     /// viewports can all be named "*Active".
     pub fn add_allow_duplicate(&mut self, entry: T) {
         let name = normalize_name(entry.name());
-        Self::forget_for(&mut self.notes, entry.handle(), None);
+        self.forget_for(entry.handle(), None);
         if !self.entries.contains_key(&name) {
             self.entries.insert(name, entry);
             return;
@@ -297,7 +305,7 @@ impl<T: TableEntry> Table<T> {
     #[inline]
     pub fn remove(&mut self, name: &str) -> Option<T> {
         let removed = with_normalized_name(name, |key| self.entries.shift_remove(key))?;
-        self.notes.0.remove(&removed.handle());
+        self.forget_gone(removed.handle());
         Some(removed)
     }
 
