@@ -12,7 +12,7 @@ mod dwg_records;
 #[path = "support/own_bits.rs"]
 mod own_bits;
 
-use acadrust::count::{block_counts, block_instances};
+use acadrust::count::{block_counts, block_instances, evaluate, single_json};
 use acadrust::entities::{Insert, Line, Viewport};
 use acadrust::io::dwg::dwg_stream_writers::handle_writer::write_handles;
 use acadrust::objects::{Dictionary, Material, ObjectType, VisualStyle};
@@ -205,6 +205,19 @@ fn with_hidden_names(version: DxfVersion) -> Vec<u8> {
     write(&doc)
 }
 
+/// Give the block `*U0`, whose hidden name is "Door", the name "Gate".
+fn name_the_first_block(doc: &mut CadDocument) {
+    doc.block_records.rename("*U0", "Gate").unwrap();
+    for entity in doc.entities_mut() {
+        if let EntityType::Insert(insert) = entity {
+            if insert.block_name == "*U0" {
+                insert.block_name = "Gate".into();
+            }
+        }
+    }
+    doc.block_records.get_mut("Gate").unwrap().flags.anonymous = false;
+}
+
 /// The count of the blocks is by the names their authors gave them.
 #[test]
 fn a_drawing_read_as_stored_has_the_same_count_of_blocks() {
@@ -219,18 +232,40 @@ fn a_drawing_read_as_stored_has_the_same_count_of_blocks() {
 
         // A caller's own name goes before the hidden one.
         let mut doc = read(&source, Reading::Stored);
-        doc.block_records.rename("*U0", "Gate").unwrap();
-        for entity in doc.entities_mut() {
-            if let EntityType::Insert(insert) = entity {
-                if insert.block_name == "*U0" {
-                    insert.block_name = "Gate".into();
-                }
-            }
-        }
-        doc.block_records.get_mut("Gate").unwrap().flags.anonymous = false;
+        name_the_first_block(&mut doc);
         let names: Vec<String> =
             block_counts(&block_instances(&doc, None)).into_iter().map(|block| block.name).collect();
         assert_eq!(names, ["Gate", "Plain", "Window"], "{version:?}");
+    }
+}
+
+/// The count of one reference's block, as a field asks for it, for each block of
+/// [`with_hidden_names`]. The unnamed ones without a name of their author's
+/// count nothing.
+#[test]
+fn a_reference_in_a_drawing_read_as_stored_has_the_same_count_of_its_block() {
+    let wanted = [2, 0, 2, 0, 0, 2];
+    let check = |doc: &CadDocument, what: &str| {
+        let mut asked = 0;
+        for entity in doc.model_space_entities() {
+            let EntityType::Insert(insert) = entity else { continue };
+            let code = format!("%<\\AcCount2 {} >%", single_json(&[insert.common.handle]));
+            let block = insert.insert_point.y as usize;
+            assert_eq!(evaluate(doc, &code), wanted[block].to_string(), "{what}: a reference to block {block}");
+            asked += 1;
+        }
+        assert_eq!(asked, 12, "{what}");
+    };
+    for version in FORMATS {
+        let source = with_hidden_names(version);
+        for reading in READINGS {
+            check(&read(&source, reading), &format!("{version:?}, {reading:?}"));
+        }
+
+        // A caller's own name goes before the hidden one.
+        let mut doc = read(&source, Reading::Stored);
+        name_the_first_block(&mut doc);
+        check(&doc, &format!("{version:?}, a block that a caller named"));
     }
 }
 
