@@ -151,8 +151,23 @@ fn a_later_dxf_has_no_parameter_based_body() {
 
 #[test]
 fn a_body_written_in_the_other_layout_keeps_its_version_and_dependency() {
-    // An older body written to a 2018 DWG.
+    // An older body written to a 2018 DWG. In the later layout the list of
+    // parameters belongs to the action that owns the body. This body has none,
+    // so no place in the file would hold the parameter, and the write is refused
+    // rather than made without it.
     let (mut doc, handle) = document(DxfVersion::AC1015, older);
+    doc.version = DxfVersion::AC1032;
+    let refusal = DwgWriter::write_to_vec(&doc).expect_err("a parameter without a place").to_string();
+    for part in [format!("object {handle} "), "AC1032".into(), "1 parameter ".into()] {
+        assert!(refusal.contains(&part), "{part}: {refusal}");
+    }
+
+    // The same body without a parameter.
+    let (mut doc, handle) = document(DxfVersion::AC1015, |param, dependency| {
+        let mut base = older(param, dependency);
+        base.parameter_body.dependencies.clear();
+        base
+    });
     let dependency = body(&doc, handle).annotation.parameter_body.dependency;
     doc.version = DxfVersion::AC1032;
     let back = body(&dwg_roundtrip(&doc), handle).annotation;
