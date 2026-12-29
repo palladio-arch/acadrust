@@ -43,7 +43,7 @@ use std::hash::BuildHasher;
 /// Maps the read path fills on every record, keyed by values from the file.
 /// See [`SeededState`].
 pub(crate) type SeededMap<K, V> = HashMap<K, V, SeededState>;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 /// The entries of `map`, lowest key first. A map iterates in an order of its
 /// own, different on every run: walk it this way when the order reaches a
@@ -2493,8 +2493,8 @@ enum DrawnRecord {
     Entity(Arc<EntityType>),
     /// The same of an entity that has its record no more, since the reading
     /// filled in what the record does not say, with that record. It is always
-    /// made anew.
-    Filled(Box<(Arc<EntityType>, Arc<RawRecord>)>),
+    /// made anew, so this does not hold it: whoever takes it out has it alone.
+    Filled(Box<(Weak<EntityType>, Arc<RawRecord>)>),
     /// Its record alone, once the entity was handed out to be changed or is
     /// gone. It never counts as unchanged then.
     Bytes(Arc<RawRecord>),
@@ -2542,9 +2542,10 @@ impl AsRead {
     /// an image for an undo for one, it is copied in any case and the note
     /// stays: the image may be put back.
     fn release_drawn(this: &mut Arc<Self>, entity: &Arc<EntityType>) {
-        let has_note =
-            entity.common().raw_record.is_some() || !this.records.filled_in_read.is_empty();
-        if !has_note || Arc::strong_count(entity) != 2 {
+        let Some(record) = entity.common().raw_record.as_ref() else {
+            return;
+        };
+        if Arc::strong_count(entity) != 2 {
             return;
         }
         let drawn = Arc::get_mut(this).and_then(|read| read.records.drawn.as_mut()).and_then(Arc::get_mut);
@@ -2553,17 +2554,8 @@ impl AsRead {
         };
         let range = drawn_range(drawn, entity.common().handle);
         for (_, note) in &mut drawn[range] {
-            let record = match note {
-                DrawnRecord::Entity(read) if Arc::ptr_eq(read, entity) => {
-                    read.common().raw_record.clone()
-                }
-                DrawnRecord::Filled(read) if Arc::ptr_eq(&read.0, entity) => {
-                    Some(Arc::clone(&read.1))
-                }
-                _ => None,
-            };
-            if let Some(record) = record {
-                *note = DrawnRecord::Bytes(record);
+            if matches!(note, DrawnRecord::Entity(read) if Arc::ptr_eq(read, entity)) {
+                *note = DrawnRecord::Bytes(Arc::clone(record));
             }
         }
     }
@@ -7485,7 +7477,7 @@ impl CadDocument {
                     Some(_) => DrawnRecord::Entity(Arc::clone(entity)),
                     None => {
                         let record = filled.get(&common.handle)?;
-                        DrawnRecord::Filled(Box::new((Arc::clone(entity), Arc::clone(record))))
+                        DrawnRecord::Filled(Box::new((Arc::downgrade(entity), Arc::clone(record))))
                     }
                 };
                 Some((common.handle, note))

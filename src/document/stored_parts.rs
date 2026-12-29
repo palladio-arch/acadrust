@@ -622,15 +622,15 @@ impl CadDocument {
         match self.as_read.drawn_record(handle)? {
             DrawnRecord::Bytes(record) => Some((record, false)),
             DrawnRecord::Entity(read) => {
-                Some((read.common().raw_record.as_deref()?, self.is_held(handle, read)))
+                Some((read.common().raw_record.as_deref()?, self.is_held(handle, Arc::as_ptr(read))))
             }
-            DrawnRecord::Filled(read) => Some((&read.1, self.is_held(handle, &read.0))),
+            DrawnRecord::Filled(read) => Some((&read.1, self.is_held(handle, read.0.as_ptr()))),
         }
     }
 
     /// Whether the document holds this very entity under the handle.
-    fn is_held(&self, handle: Handle, entity: &Arc<EntityType>) -> bool {
-        self.get_entity(handle).is_some_and(|now| std::ptr::eq(Arc::as_ptr(entity), now))
+    fn is_held(&self, handle: Handle, entity: *const EntityType) -> bool {
+        self.get_entity(handle).is_some_and(|now| std::ptr::eq(entity, now))
     }
 
     /// Something new is added under the handle of `entity`: what was read under
