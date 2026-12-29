@@ -3330,16 +3330,15 @@ impl<'a> DwgObjectWriter<'a> {
         self.register_object(common.handle);
     }
 
-    /// What a block's begin or end was read from, if a caller changed it or the
-    /// block. These are written with their block and not by
-    /// [`Self::write_entity`]. One that still has its record counts here as if a
-    /// caller had changed it, whether or not one did: made anew, it takes the
-    /// numbers of its record whatever the reason, also where it was not fit to
-    /// go back by that record at the end of the read.
+    /// What a block's begin or end was read from. These are written with their
+    /// block and not by [`Self::write_entity`]. Each counts here as if a caller
+    /// had changed it, whether or not one did: made anew, it takes the numbers of
+    /// its record whatever the reason, also where the read gave its block another
+    /// name and where it was not fit to go back by the record at the end of the
+    /// read.
     fn find_marker_read(&self, marker: Handle) -> Option<std::sync::Arc<stored_values::RecordsRead>> {
         let marker = self.document.get_entity(marker)?;
-        let is_changed = marker.common().raw_record.is_some();
-        self.find_records_read(marker, is_changed).map(std::sync::Arc::new)
+        self.find_records_read(marker, true).map(std::sync::Arc::new)
     }
 
     /// Write ENDBLK entity (block end).
