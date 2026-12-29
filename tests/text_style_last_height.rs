@@ -127,6 +127,29 @@ fn a_last_height_of_zero_under_the_handle_of_the_librarys_own_style_is_written_a
     assert_none(&faults);
 }
 
+/// The short form of 0 has no sign, so a negative one is stored whole.
+#[test]
+fn a_last_height_of_negative_zero_is_written_as_read() {
+    let stored = [vec![false; 2], bits_of(&(-0.0_f64).to_le_bytes())].concat();
+    let mut faults = Vec::new();
+    for version in FORMATS {
+        let (file, handle) = with_height(version, 0.0);
+        let source = Stored::open(&file).with_changed(|record| {
+            if record.handle == handle {
+                record.replace(place(version, record), &stored);
+            }
+        });
+        assert_eq!(height_of(&source, handle), stored, "{version:?}: the source has it");
+        for way in WAYS {
+            let now = height_of(&write(&read(&source, way)), handle);
+            if now != stored {
+                faults.push(format!("{version:?} {way:?}: -0 became the bits {}", shown(&now)));
+            }
+        }
+    }
+    assert_none(&faults);
+}
+
 /// Nobody can say what it means, and it was read.
 #[test]
 fn a_last_height_below_zero_is_written_as_read() {

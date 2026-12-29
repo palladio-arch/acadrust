@@ -9,8 +9,9 @@
 mod stored_records;
 
 use acadrust::classes::DxfClass;
-use acadrust::entities::{EntityType, Wipeout};
+use acadrust::entities::{AttributeEntity, EntityType, Insert, Wipeout};
 use acadrust::objects::{Dictionary, DictionaryVariable, ObjectType};
+use acadrust::tables::BlockRecord;
 use acadrust::types::DxfVersion::{self, AC1018, AC1021, AC1024, AC1027, AC1032};
 use acadrust::types::{Color, Vector3};
 use acadrust::{CadDocument, Handle};
@@ -297,6 +298,71 @@ fn a_class_whose_objects_are_left_out_states_none() {
             if (now.stated, now.held) != (0, 0) {
                 faults.push(format!("{version:?} {way:?}: {now:?}"));
             }
+        }
+    }
+    assert_none(&faults);
+}
+
+/// None is as many as none: a class of placeholders of which the file holds no
+/// object keeps the source's number too.
+#[test]
+fn a_number_of_placeholders_stays_where_the_file_has_none() {
+    const PLACEHOLDERS: (&str, &str) = ("ACDBPLACEHOLDER", "AcDbPlaceHolder");
+    let expected = Class { stated: 7, held: 0, not_loaded: false };
+    let mut faults = Vec::new();
+    for version in FORMATS {
+        let mut document = CadDocument::with_version(version);
+        // Each gives its place to an empty dictionary: what names it stays right.
+        for object in document.objects.values_mut() {
+            if let ObjectType::PlaceHolder(placeholder) = object {
+                let mut dictionary = Dictionary::new();
+                (dictionary.handle, dictionary.owner) = (placeholder.handle, placeholder.owner);
+                *object = ObjectType::Dictionary(dictionary);
+            }
+        }
+        let source = stating(&write(&document), PLACEHOLDERS, 7, false);
+        assert_eq!(class(&source, PLACEHOLDERS.1), expected, "{version:?}: the source");
+        for way in WAYS {
+            let now = class(&write(&read(&source, way)), PLACEHOLDERS.1);
+            if now != expected {
+                faults.push(format!("{version:?} {way:?}: {now:?}"));
+            }
+        }
+    }
+    assert_none(&faults);
+}
+
+/// A block reference that goes back with its attributes by the bytes of them all
+/// is not encoded anew either. That its class's program was not loaded is told
+/// for it as for one that is encoded.
+#[test]
+fn a_class_whose_block_reference_is_copied_with_its_attributes_keeps_the_sources_number() {
+    const VIEW: (&str, &str) = ("ACDBVIEWREPBLOCKREFERENCE", "AcDbViewRepBlockReference");
+    let expected = Class { stated: 7, held: 1, not_loaded: false };
+    let mut faults = Vec::new();
+    for version in FORMATS {
+        let mut document = CadDocument::with_version(version);
+        // The library declares no such class, and without one it writes the
+        // reference as a plain one.
+        document.classes.add_or_update(DxfClass::new_entity(VIEW.0, VIEW.1));
+        let mut block = BlockRecord::new("Tagged");
+        block.handle = document.allocate_handle();
+        block.block_entity_handle = document.allocate_handle();
+        block.block_end_handle = document.allocate_handle();
+        // Any entity serves for the viewport that the reference names.
+        let mut insert = Insert::new("Tagged", Vector3::ZERO);
+        insert.view_rep_handle = Some(block.block_entity_handle);
+        insert.attributes.push(AttributeEntity::simple("TAG", "text"));
+        document.block_records.add(block).unwrap();
+        let reference = document.add_entity(EntityType::Insert(insert)).unwrap().value();
+        let source = stating(&write(&document), VIEW, 7, true);
+        assert_eq!(class(&source, VIEW.1), Class { not_loaded: true, ..expected }, "{version:?}: the source");
+        let written = write(&read(&source, Way::Stored));
+        let [before, after] = [&source, &written].map(|file| Stored::open(file).record(reference));
+        assert_eq!(before, after, "{version:?}: the reference is copied");
+        let now = class(&written, VIEW.1);
+        if now != expected {
+            faults.push(format!("{version:?}: {now:?}"));
         }
     }
     assert_none(&faults);
