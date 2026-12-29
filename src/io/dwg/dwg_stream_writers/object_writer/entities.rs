@@ -4334,17 +4334,17 @@ impl<'a> DwgObjectWriter<'a> {
         let read = self
             .document
             .read_reference_underlay(e, self.dxf_version)
-            .map(|read| (read.type_code, read.unknown_flags));
+            .map(|read| read.type_code);
         let fallback = match e.underlay_type {
             UnderlayType::Dwf => common::OBJ_DWFUNDERLAY,
             UnderlayType::Dgn => common::OBJ_DGNUNDERLAY,
             UnderlayType::Pdf => common::OBJ_PDFUNDERLAY,
         };
         let type_code = match read {
-            Some((source, _)) => self.source_class_type_code(e.underlay_type.reference_name(), source),
+            Some(source) => self.source_class_type_code(e.underlay_type.reference_name(), source),
             None => self.class_type_code(e.entity_name(), fallback),
         };
-        let unknown_flags = read.map_or(0, |(_, flags)| flags);
+        let unknown_flags = self.document.read_underlay_flags(e, self.dxf_version);
         self.entity_preamble(type_code, &e.common);
 
         self.writer.write_3bit_double(e.normal);

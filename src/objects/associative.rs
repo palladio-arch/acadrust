@@ -964,6 +964,14 @@ impl AssociativeObject {
         associative_at(document, above.owner).filter(|object| action_in(object).is_some())
     }
 
+    /// The ids of the nodes of a constraint group, in their order.
+    pub(crate) fn node_ids(&self) -> Option<impl Iterator<Item = i32> + '_> {
+        match &self.data {
+            AssociativeData::ConstraintGroup(group) => Some(group.nodes.iter().map(|node| node.node_id)),
+            _ => None,
+        }
+    }
+
     /// Whether a DWG file of `version` holds the object in the form it has:
     /// its action was read from that format. The one exception is a parameter
     /// or a value that a caller gave a body from R2013 on, where only the

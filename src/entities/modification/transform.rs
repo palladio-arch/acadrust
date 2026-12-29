@@ -362,8 +362,18 @@ pub(crate) fn transform_text(e: &mut Text, transform: &Transform) {
 
 // ── MText ────────────────────────────────────────────────────────────────────
 
+/// Whether `transform` moves and enlarges alone, alike in every direction.
+fn turns_nothing(transform: &Transform) -> bool {
+    let m = transform.matrix.m;
+    let factor = m[0][0];
+    factor > 0.0
+        && (0..3).all(|row| (0..3).all(|column| m[row][column] == if row == column { factor } else { 0.0 }))
+}
+
 pub(crate) fn transform_mtext(e: &mut MText, transform: &Transform) {
     e.common.raw_record = None;
+    // A text without a direction has none after a move.
+    let has_no_direction = e.has_read_no_direction() && turns_nothing(transform);
     let old_normal = e.normal;
     let old_direction = e.x_direction();
     e.insertion_point = transform.apply(e.insertion_point);
@@ -384,7 +394,9 @@ pub(crate) fn transform_mtext(e: &mut MText, transform: &Transform) {
         direction = direction.normalize();
     }
     e.normal = new_normal;
-    e.set_x_direction(direction);
+    if !has_no_direction {
+        e.set_x_direction(direction);
+    }
 }
 
 /// Multiplies every absolute `\H<h>;` height code in MTEXT `contents` by

@@ -242,7 +242,8 @@ impl PartialEq for ReadFrameForm {
 }
 
 /// The bytes that the record of an MTEXT in a DWG before R2007 held for its
-/// text, where the writer would write others for the same text.
+/// text, where the writer would write others for the same text, and whether
+/// the record of one of any version stated a direction of (0,0,0).
 ///
 /// Set by the DWG reader alone, and written in the format they were read in
 /// while they still say the text. As [`ReadFrameForm`], they stay with a copy
@@ -250,15 +251,18 @@ impl PartialEq for ReadFrameForm {
 /// comparing two texts.
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct ReadTextBytes(Option<Box<[u8]>>);
+pub struct ReadTextBytes {
+    bytes: Option<Box<[u8]>>,
+    has_no_direction: bool,
+}
 
 impl ReadTextBytes {
-    pub(crate) fn of_record(bytes: Option<Vec<u8>>) -> Self {
-        Self(bytes.map(Vec::into_boxed_slice))
+    pub(crate) fn of_record(bytes: Option<Vec<u8>>, direction: Vector3) -> Self {
+        Self { bytes: bytes.map(Vec::into_boxed_slice), has_no_direction: direction == Vector3::ZERO }
     }
 
     pub(crate) fn bytes(&self) -> Option<&[u8]> {
-        self.0.as_deref()
+        self.bytes.as_deref()
     }
 }
 
@@ -374,7 +378,7 @@ impl MText {
     /// Whether the text was read with a direction of (0,0,0), which says none,
     /// and is not turned since.
     pub(crate) fn has_read_no_direction(&self) -> bool {
-        self.dwg_x_direction == Some(Vector3::ZERO) && self.rotation == 0.0
+        self.dwg_text_bytes.has_no_direction && self.dwg_x_direction == Some(Vector3::ZERO) && self.rotation == 0.0
     }
 
     /// Forget what the record of the text held beside what the text says.

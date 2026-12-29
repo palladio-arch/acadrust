@@ -2435,6 +2435,8 @@ pub(crate) struct AsRead {
     /// Each of those reactors, and whether it named something at the end of
     /// the read.
     reactor_standing: SeededMap<Handle, bool>,
+    /// The ids of the nodes of the constraint groups, in their order.
+    group_nodes: SeededMap<Handle, Box<[i32]>>,
     /// The vertex ids of the polylines for which the file has a record of ids,
     /// or which the read numbered.
     vertex_ids: SeededMap<Handle, vertex_ids::ReadVertexIds>,
@@ -3411,6 +3413,13 @@ impl CadDocument {
             && read.definition == underlay.definition_handle
             && self.classes.get_by_name(read.underlay_type.reference_name()).is_some())
         .then_some(read)
+    }
+
+    /// The bits without a name that this underlay was read with, for a save in
+    /// the format of the file. They are its own, whatever it shows.
+    pub(crate) fn read_underlay_flags(&self, underlay: &crate::entities::Underlay, version: DxfVersion) -> u8 {
+        let read = self.dwg_stated_forms.underlays.get(&underlay.common.handle);
+        read.filter(|_| self.is_format_read(version)).map_or(0, |read| read.unknown_flags)
     }
 
     /// Whether this record was read, and is of a kind whose form depends on
@@ -6043,6 +6052,7 @@ impl CadDocument {
         };
         self.record_entity_before(handle, None);
         self.forget_solid_point(handle);
+        self.forget_second_points(&entity);
         self.dwg_read_notes.forget_before(&entity, &self.entities);
         self.forget_stored_loft(handle);
 
@@ -6464,6 +6474,7 @@ impl CadDocument {
         };
         self.record_entity_before(handle, None);
         self.forget_solid_point(handle);
+        self.forget_second_points(&entity);
         self.dwg_read_notes.forget_before(&entity, &self.entities);
         self.forget_stored_loft(handle);
 
@@ -6589,6 +6600,8 @@ impl CadDocument {
             self.forget_stored_loft(handle);
             AsRead::release_drawn(&mut self.as_read, &entity);
             let entity = Arc::try_unwrap(entity).unwrap_or_else(|arc| (*arc).clone());
+            // One read from AC1009 does not say where it is from.
+            self.forget_second_points(&entity);
             // Of a new one nothing is kept: what is there under its handles is
             // of the record that was read, which can come back.
             if self.is_from_reading(entity.common()) {
@@ -7552,6 +7565,16 @@ impl CadDocument {
             .collect();
         let named = kept_reactors.values().flatten().filter(|reactor| !reactor.is_null());
         let reactor_standing = self.standing_now(&named.map(|reactor| (*reactor, false)).collect());
+        let group_nodes: SeededMap<Handle, Box<[i32]>> = self
+            .objects
+            .iter()
+            .filter_map(|(handle, object)| {
+                let ObjectType::Associative(object) = object else {
+                    return None;
+                };
+                Some((*handle, object.node_ids()?.collect()))
+            })
+            .collect();
         let layer_names = self.layers.iter().map(|layer| (layer.handle, layer.name.clone())).collect();
         let as_read = Arc::make_mut(&mut self.as_read);
         as_read.layer_names = layer_names;
@@ -7560,6 +7583,7 @@ impl CadDocument {
         as_read.formed = formed;
         as_read.kept_reactors = kept_reactors;
         as_read.reactor_standing = reactor_standing;
+        as_read.group_nodes = group_nodes;
     }
 
     /// The other part: the notes of the entities and of the records beside
@@ -7702,6 +7726,11 @@ impl CadDocument {
         read.iter().filter(|(reactor, stood)| now.get(*reactor) != Some(*stood)).map(|(reactor, _)| *reactor).collect()
     }
 
+    /// The ids of the nodes that this constraint group was read with.
+    pub(crate) fn read_node_ids(&self, group: Handle) -> Option<&[i32]> {
+        self.as_read.group_nodes.get(&group).map(|ids| &**ids)
+    }
+
     /// The number of this record in [`AsRead::bodies`].
     pub(crate) fn body_record(&self, record: Handle) -> Option<u64> {
         self.as_read.bodies.0.get(&record).copied()
@@ -7770,6 +7799,24 @@ impl CadDocument {
         }
     }
 
+    /// The attributes of this block reference are new, or gone for good. One
+    /// whose handle another reference still uses is that one's.
+    fn forget_second_points(&mut self, entity: &EntityType) {
+        let EntityType::Insert(insert) = entity else {
+            return;
+        };
+        for attribute in &insert.attributes {
+            let handle = attribute.common.handle;
+            let is_held = |other: &Arc<EntityType>| {
+                matches!(other.as_ref(), EntityType::Insert(other)
+                    if other.attributes.iter().any(|attribute| attribute.common.handle == handle))
+            };
+            if self.as_read.r12_second_points.contains(&handle) && !self.entities.iter().any(is_held) {
+                Arc::make_mut(&mut self.as_read).r12_second_points.remove(&handle);
+            }
+        }
+    }
+
     /// The record read under this handle is gone for good. One that an undo can
     /// put back is not.
     fn forget_solid_point(&mut self, handle: Handle) {
@@ -7787,6 +7834,9 @@ impl CadDocument {
         }
         if self.as_read.bodies.0.contains_key(&handle) {
             Arc::make_mut(&mut self.as_read).bodies.0.remove(&handle);
+        }
+        if self.as_read.r12_second_points.contains(&handle) {
+            Arc::make_mut(&mut self.as_read).r12_second_points.remove(&handle);
         }
         if self.as_read.substituted.contains(&handle) {
             Arc::make_mut(&mut self.as_read).substituted.remove(&handle);
@@ -7916,6 +7966,7 @@ impl CadDocument {
             bodies: _,
             kept_reactors: _,
             reactor_standing: _,
+            group_nodes: _,
             substituted: _,
             vertex_ids: _,
             r12_second_points: _,
@@ -8008,6 +8059,12 @@ impl CadDocument {
             let ids = self.as_read.vertex_ids.get(&old).cloned();
             if let Some(bodies) = self.body_record(old) {
                 Arc::make_mut(&mut self.as_read).bodies.0.insert(new, bodies);
+            }
+            if self.as_read.group_nodes.contains_key(&old) {
+                let nodes = &mut Arc::make_mut(&mut self.as_read).group_nodes;
+                if let Some(ids) = nodes.remove(&old) {
+                    nodes.insert(new, ids);
+                }
             }
             self.forget_solid_point(old);
             if let Some(ids) = ids {
@@ -10682,6 +10739,10 @@ impl CadDocument {
                 remap_object_handle(&mut vport.visual_style_handle);
                 remap_object_handle(&mut vport.sun_handle);
             }
+            // What the file stated of a reference goes with what it names.
+            let stated = &mut self.dwg_stated_forms;
+            stated.underlays.values_mut().for_each(|read| remap_object_handle(&mut read.definition));
+            stated.materials.values_mut().for_each(|(target, _)| remap_object_handle(target));
 
             // Update entity -> object references so a genuinely remapped
             // definition object stays linked (RasterImage/Underlay renderers

@@ -143,6 +143,9 @@ impl CadDocument {
                     return None;
                 };
                 let handle = polyline.common.handle;
+                if self.as_read.substituted.contains(&handle) {
+                    return None;
+                }
                 let from_record = match sources.get(&handle) {
                     Some(from_record) => *from_record,
                     None if older => return None,
@@ -176,6 +179,14 @@ impl CadDocument {
                 .is_some_and(|ids| *ids == *read.ids)
     }
 
+    /// Whether the polyline had ids at the read and has none now. The next read
+    /// would give it those of its record again.
+    fn has_cleared_vertex_ids(&self, polyline: &LwPolyline) -> bool {
+        let read = self.as_read.vertex_ids.get(&polyline.common.handle);
+        read.is_some_and(|read| read.ids.iter().any(|id| *id != 0))
+            && polyline.vertices.iter().all(|vertex| vertex.vertex_id == 0)
+    }
+
     /// Whether a save in the format of the file leaves the round-trip record of
     /// a polyline as it is. `entries` is what it holds of the ids, and
     /// `has_others` says whether it holds anything beside them.
@@ -188,6 +199,9 @@ impl CadDocument {
         let Some(read) = self.as_read.vertex_ids.get(&polyline.common.handle) else {
             return false;
         };
+        if self.has_cleared_vertex_ids(polyline) {
+            return false;
+        }
         if self.version < DxfVersion::AC1024 {
             return read.are_those_of(polyline);
         }
@@ -251,10 +265,11 @@ fn prepare(document: &mut Cow<'_, CadDocument>, version: DxfVersion, keeps_recor
             let handle = polyline.common.handle;
             let mut ids: Vec<i32> = Vec::new();
             if older {
-                if polyline.vertices.iter().all(|vertex| vertex.vertex_id == 0) {
+                if polyline.vertices.iter().any(|vertex| vertex.vertex_id != 0) {
+                    ids.extend(polyline.vertices.iter().map(|vertex| vertex.vertex_id));
+                } else if !(keeps_records && document.has_cleared_vertex_ids(polyline)) {
                     return None; // a record it has stays
                 }
-                ids.extend(polyline.vertices.iter().map(|vertex| vertex.vertex_id));
             }
             let entries = document
                 .round_trip_entries(handle, &owned)

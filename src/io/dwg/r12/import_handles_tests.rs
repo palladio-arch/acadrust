@@ -848,3 +848,37 @@ fn a_damaged_appid_table_does_not_lose_the_drawing() {
     assert!(outcome.stats.record_stream_read);
     assert_eq!(outcome.stats.skipped_source_records, 1);
 }
+
+/// The first point states a handle above the file's next free one, just where
+/// the count of the import stands when the REPEAT is given its own.
+#[test]
+fn a_repeat_without_a_handle_takes_none_that_a_record_states() {
+    let mut tables: [Vec<EntityRecord>; 10] = std::array::from_fn(|_| Vec::new());
+    tables[1] = vec![record("LAYER", &[(2, "0"), (62, "7"), (6, "CONTINUOUS")])];
+    tables[3] = vec![record("LTYPE", &[(2, "CONTINUOUS")])];
+    let entities = [
+        record("POINT", &[(5, "1079"), (8, "0"), (10, "1"), (20, "2"), (30, "3")]),
+        record("REPEAT", &[(8, "0")]),
+        record("POINT", &[(8, "0"), (10, "4"), (20, "5"), (30, "6")]),
+        record("ENDREP", &[(8, "0"), (70, "2"), (71, "3"), (40, "7"), (41, "8")]),
+    ];
+    let held = |bytes: &[u8]| {
+        let doc = read_document(bytes, None, None).unwrap();
+        let handles: Vec<u64> = doc.entities().map(|entity| entity.common().handle.value()).collect();
+        let points: Vec<(u64, f64)> = doc
+            .entities()
+            .filter_map(|entity| match entity {
+                EntityType::Point(point) => Some((point.common.handle.value(), point.location.x)),
+                _ => None,
+            })
+            .collect();
+        (handles, points, write_document(&doc).unwrap())
+    };
+    let (handles, points, written) = held(&fixture(0x1000, &tables, &entities, &[]));
+    assert_eq!(handles, [0x1079, 0x107A, 0x1077, 0x1078]);
+    assert_eq!(points, [(0x1079, 1.0), (0x1077, 4.0)]);
+    let (handles, points, _) = held(&written);
+    assert_eq!(points, [(0x1079, 1.0), (0x1077, 4.0)], "written");
+    let distinct: std::collections::HashSet<u64> = handles.iter().copied().collect();
+    assert_eq!((handles.len(), distinct.len()), (4, 4), "written: {handles:X?}");
+}

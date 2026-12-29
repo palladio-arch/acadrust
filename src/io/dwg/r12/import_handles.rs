@@ -131,6 +131,30 @@ impl ImportHandles {
                 }
             }
         }
+        // A REPEAT has none of these identities. In the document it takes one
+        // behind all of them: the next free one there could be that of a part.
+        // Nor does it take one that a record states, which can lie above what
+        // the file gives as its next free handle.
+        let is_open = |record: &EntityRecord| record.kind == "REPEAT" && matches!(record.string(5), "" | "0");
+        if blocks.iter().chain(entities.iter()).any(is_open) {
+            let taken: std::collections::HashSet<u64> = blocks
+                .iter()
+                .chain(entities.iter())
+                .filter_map(|record| u64::from_str_radix(record.string(5).trim(), 16).ok())
+                .collect();
+            for record in blocks.iter_mut().chain(entities.iter_mut()).filter(|record| is_open(record)) {
+                loop {
+                    let handle = next;
+                    next = next.checked_add(1).ok_or_else(|| {
+                        DxfError::InvalidFormat("AC1009 import handle overflow".into())
+                    })?;
+                    if !taken.contains(&handle) {
+                        set(record, 5, handle);
+                        break;
+                    }
+                }
+            }
+        }
         for (name, offset, layout) in [("*Model_Space", 110, 113), ("*Paper_Space", 106, 109)] {
             let mut record = EntityRecord::new("BLOCK_RECORD");
             record.pairs.push((2, name.into()));

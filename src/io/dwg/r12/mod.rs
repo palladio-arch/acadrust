@@ -971,12 +971,16 @@ fn header_references(
 /// down-save before it can be represented in the byte-aligned DWG stream.
 /// Native AC1009 records are deliberately kept on the handle-preserving bridge
 /// so ordinary legacy edits retain their identities, those of the kinds that
-/// only such a file has among them.
+/// only such a file has among them. A JUMP is not: it names a place in the file
+/// it is from.
 fn needs_r12_downsave(document: &CadDocument) -> bool {
-    use crate::entities::ExtendedEntityData;
+    use crate::entities::{ExtendedEntityData, LegacyEntityData};
     document.entities().any(|entity| {
         if let EntityType::Extended(entity) = entity {
-            return !matches!(entity.data, ExtendedEntityData::Legacy(_));
+            return match &entity.data {
+                ExtendedEntityData::Legacy(data) => matches!(data, LegacyEntityData::Jump { .. }),
+                _ => true,
+            };
         }
         !matches!(
             entity,
@@ -1035,6 +1039,12 @@ pub(crate) fn write_document(document: &CadDocument) -> Result<Vec<u8>> {
     prepare_viewport_xdata(document, &mut records.entities)?;
     prepare_viewport_xdata(document, &mut records.blocks)?;
     stated::restore(document, &mut records)?;
+    // A REPEAT has no handle in such a file; it only takes one in a document.
+    for record in records.entities.iter_mut().chain(&mut records.blocks) {
+        if record.kind == "REPEAT" {
+            record.pairs.retain(|(code, _)| *code != 5);
+        }
+    }
     let mut variables = document.header.clone();
     for record in records.entities.iter().chain(records.blocks.iter()) {
         if let Ok(handle) = u64::from_str_radix(record.string(5), 16) {

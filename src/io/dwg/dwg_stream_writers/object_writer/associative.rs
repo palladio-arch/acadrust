@@ -851,13 +851,7 @@ impl DwgObjectWriter<'_> {
             return;
         };
         let ids = |nodes: &[AssocConstraintNode]| nodes.iter().map(|node| node.node_id).collect::<Vec<_>>();
-        let is_read = match self.document.original_objects.get(&object.handle) {
-            Some(ObjectType::Associative(AssociativeObject {
-                data: AssociativeData::ConstraintGroup(read),
-                ..
-            })) => ids(&read.nodes) == ids(&group.nodes),
-            _ => false,
-        };
+        let is_read = self.document.read_node_ids(object.handle) == Some(&ids(&group.nodes)[..]);
         let mut nodes = group.nodes.clone();
         if let Some((_, below)) = nodes.split_first_mut() {
             if !(is_read && self.document.is_read_as_stored()) {
