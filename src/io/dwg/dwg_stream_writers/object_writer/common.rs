@@ -652,6 +652,15 @@ impl DwgObjectWriter<'_> {
                 stated_line_type = Some((*flags, *named));
                 (linetype, linetype_handle)
             }
+            // A field with the number of a line type that is gone. A mesh's
+            // corner then has the one of its mesh, any other the layer's.
+            (_, Some(records)) if self.is_line_type_gone(linetype, *linetype_handle) => {
+                if type_code == OBJ_VERTEX_MESH {
+                    (records.line_type.0.as_str(), &records.line_type.1)
+                } else {
+                    ("", &None)
+                }
+            }
             _ => (linetype, linetype_handle),
         };
 

@@ -6,6 +6,14 @@
 //! own, but for a layer, a colour and a line type that were the owner's: those
 //! follow the owner. A value that a caller can set wins over the stored one.
 //!
+//! The other records have a field for every common value, but for three
+//! numbers: the bits of a true colour beside its red, green and blue, the full
+//! number for the visibility, and the one of two that says the line weight.
+//! Each is taken only while the value it belongs to is what the record says.
+//!
+//! What a field or a stored record names and is gone is not written, whichever
+//! of the two it comes from.
+//!
 //! Nothing is taken for a new entity, in another format than the one read or
 //! before R2004, after a read without the stored bytes, for a corner that got
 //! another handle, or for a row whose records the read did not keep. What stays
@@ -13,7 +21,7 @@
 //! and a reference to an object that a repair gave another number.
 
 use super::common::{
-    OBJ_INSERT, OBJ_MINSERT, OBJ_POLYLINE_2D, OBJ_SEQEND, OBJ_VERTEX_2D, OBJ_VERTEX_3D,
+    OBJ_ATTRIB, OBJ_INSERT, OBJ_MINSERT, OBJ_POLYLINE_2D, OBJ_SEQEND, OBJ_VERTEX_2D, OBJ_VERTEX_3D,
 };
 use super::DwgObjectWriter;
 use crate::document::{NameTable, Named};
@@ -94,7 +102,7 @@ impl RecordsRead {
         handle: Handle,
         owner: Handle,
     ) -> Option<&StoredRecord> {
-        if !matches!(type_code, OBJ_VERTEX_2D | OBJ_VERTEX_3D | OBJ_SEQEND) {
+        if matches!(type_code, OBJ_INSERT | OBJ_MINSERT | OBJ_ATTRIB) || type_code >= FIRST_CLASS {
             return None;
         }
         let own = Handle::new(self.owner.data.common.handle);
@@ -182,14 +190,19 @@ impl DwgObjectWriter<'_> {
                             Some(ObjectType::BookColor(of_book)) if of_book.color == common.color))
             }
         };
-        let is_line_type_gone = common.linetype_handle.is_some_and(|number| self.is_broken(number))
-            && self.document.line_types.get(&common.linetype).is_none();
-        let line_type = if is_line_type_gone {
+        let line_type = if self.is_line_type_gone(&common.linetype, common.linetype_handle) {
             (String::new(), None)
         } else {
             (common.linetype.clone(), common.linetype_handle)
         };
         Some(RecordsRead { owner, parts, color: common.color, book, has_color_read, line_type })
+    }
+
+    /// Whether an entity's line type is one that its record names and that is
+    /// gone, and none has its name.
+    pub(super) fn is_line_type_gone(&self, name: &str, number: Option<Handle>) -> bool {
+        number.is_some_and(|number| self.is_broken(number))
+            && self.document.line_types.get(name).is_none()
     }
 
     /// Those of the numbers in a stored record that no longer stand for what
