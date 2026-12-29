@@ -25,9 +25,10 @@ use acadrust::objects::{Material, ObjectType};
 use acadrust::tables::{AppId, BlockRecord, Layer, LineType};
 use acadrust::types::{Color, Vector3};
 use acadrust::{CadDocument, DxfVersion, EntityType, Handle};
-use dwg_records::{assert_none, read, with_records, write, Reading, Records, READINGS};
+use dwg_records::{assert_none, read, read_visiting, with_records, write, Reading, Records, READINGS};
 use old_sequences::record_bits::{reference, target, Bits, Common, Record, StoredColor, Written};
 use old_sequences::{edit, on_the_shown_sheet, renumber_object, Saved};
+use std::sync::Arc;
 
 const VERSION: DxfVersion = DxfVersion::AC1032;
 
@@ -815,6 +816,157 @@ fn a_text_inside_keeps_its_values_when_another_sheet_is_shown() {
             if has.behind != wanted.behind {
                 wrong.push(format!("{what} has behind it {:X?} and not {:X?}", has.behind, wanted.behind));
             }
+        }
+    }
+    assert_none(&wrong);
+}
+
+type Change<'a> = &'a dyn Fn(&mut EntityType);
+
+/// The drawing as `change` leaves the reference in it, and beside it a document
+/// that nobody changed, where the way has one.
+type Way = fn(&[u8], Reading, Change<'_>) -> (CadDocument, Option<CadDocument>);
+
+/// The ways by which a caller comes to change an entity, but for the ordinary
+/// call.
+const WAYS: &[(&str, Way)] = &[
+    ("entities_mut", |file, reading, change| {
+        let mut doc = read(file, reading);
+        let owner = Handle::new(REFERENCE);
+        change(doc.entities_mut().find(|entity| entity.common().handle == owner).expect("the reference"));
+        (doc, None)
+    }),
+    ("remove_entity, restore_entity_arc", |file, reading, change| {
+        let mut doc = read(file, reading);
+        let blocks = doc.block_records.clone();
+        let mut taken = doc.remove_entity(Handle::new(REFERENCE)).expect("take out");
+        change(&mut taken);
+        doc.restore_entity_arc(Arc::new(taken)).expect("put back");
+        doc.block_records = blocks;
+        (doc, None)
+    }),
+    ("get_entity_arc, replace_entity_arc", |file, reading, change| {
+        let mut doc = read(file, reading);
+        let kept = doc.get_entity_arc(Handle::new(REFERENCE)).expect("the reference");
+        let mut copy = (*kept).clone();
+        change(&mut copy);
+        doc.replace_entity_arc(Handle::new(REFERENCE), Arc::new(copy)).expect("replace");
+        (doc, None)
+    }),
+    ("remove_entity_arc, restore_entity_arc", |file, reading, change| {
+        let mut doc = read(file, reading);
+        let taken = doc.remove_entity_arc(Handle::new(REFERENCE)).expect("take out");
+        let mut copy = (*taken).clone();
+        change(&mut copy);
+        doc.restore_entity_arc(Arc::new(copy)).expect("put back");
+        (doc, None)
+    }),
+    ("a clone of the document changed", |file, reading, change| {
+        let first = read(file, reading);
+        let mut doc = first.clone();
+        edit(&mut doc, REFERENCE, change);
+        (doc, Some(first))
+    }),
+    ("the document changed beside its clone", |file, reading, change| {
+        let mut doc = read(file, reading);
+        let clone = doc.clone();
+        edit(&mut doc, REFERENCE, change);
+        (doc, Some(clone))
+    }),
+    #[cfg(feature = "serde")]
+    ("the serialized form, assigned in place", |file, reading, change| {
+        let mut doc = read(file, reading);
+        let form = serde_json::to_value(doc.get_entity(Handle::new(REFERENCE)).expect("the reference"));
+        let mut entity: EntityType = serde_json::from_value(form.expect("the form")).expect("the reference from its form");
+        change(&mut entity);
+        edit(&mut doc, REFERENCE, |held| *held = entity);
+        (doc, None)
+    }),
+    ("the reference moved by a first call, the attribute by a second", |file, reading, change| {
+        let mut doc = read(file, reading);
+        edit(&mut doc, REFERENCE, |entity| {
+            let EntityType::Insert(reference) = entity else { panic!("a block reference") };
+            reference.insert_point.x += 1.0;
+        });
+        edit(&mut doc, REFERENCE, change);
+        (doc, None)
+    }),
+];
+
+/// What the text inside this attribute states otherwise than in the source.
+fn wrong_untouched(what: &str, written: &Records, before: &Records, handle: u64) -> Vec<String> {
+    let [has, wanted] = [written, before].map(|records| inside(&Record::of(records, handle)).0);
+    let mut wrong = has.common.other_than(&wanted.common);
+    if (&has.behind, has.flags) != (&wanted.behind, wanted.flags) {
+        wrong.push(format!("{:X?}, {:?} behind it and not {:X?}, {:?}", has.behind, has.flags, wanted.behind, wanted.flags));
+    }
+    wrong.iter().map(|other| format!("{what}: the untouched text in {handle:X} states {other}")).collect()
+}
+
+/// One attribute of several lines gets other words, by each way that a caller
+/// has. The text inside it keeps the line type and the material that the file
+/// states and has nothing behind it; the other attribute of several lines, which
+/// nobody changed, keeps all. A document beside the changed one is saved as
+/// stored. This passes today, and fails where what is kept of the attributes is
+/// taken after the change, or not for each way.
+#[test]
+fn an_attribute_changed_by_any_way_keeps_what_was_read_of_its_text() {
+    let file = source();
+    let before = Records::of(&file);
+    let mut wrong = Vec::new();
+    for reading in READINGS {
+        for (way, make) in WAYS {
+            for (changed, untouched) in [(WITH_DATA, WITHOUT_DATA), (WITHOUT_DATA, WITH_DATA)] {
+                let what = format!("{reading:?}, {way}");
+                let change = |entity: &mut EntityType| attribute(entity, changed).set_value("first\\Pas changed");
+                let (doc, beside) = make(&file, reading, &change);
+                let file = write(&doc);
+                let written = Records::of(&file);
+                let text = inside(&Record::of(&written, changed)).0;
+                let has = (text.common.line_type, text.common.material, text.behind);
+                if has != ((3, LINE_TYPE), (3, MATERIAL), None) {
+                    wrong.push(format!("{what}: the changed text in {changed:X} has {has:X?}"));
+                }
+                wrong.extend(wrong_untouched(&what, &written, &before, untouched));
+                let mut saved = read(&file, Reading::Ordinary);
+                let saved = saved.get_entity_mut(Handle::new(REFERENCE)).expect("the reference");
+                assert_eq!(attribute(saved, changed).value, "first\\Pas changed", "{what}: the change is in the file");
+                if let Some(beside) = beside {
+                    let written = Records::of(&write(&beside));
+                    for record in [REFERENCE, SINGLE, WITH_DATA, WITHOUT_DATA, 0x62990] {
+                        if written.bytes(record) != before.bytes(record) {
+                            wrong.push(format!("{what}: {record:X} has other bytes in the document beside it"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// A reading's visitor gets the reference before its attributes, so it can
+/// change none of them there. It moves the reference, and the texts inside its
+/// attributes keep all. This passes today.
+#[test]
+fn a_reference_that_a_readings_visitor_moved_keeps_the_texts_of_its_attributes() {
+    let file = source();
+    let before = Records::of(&file);
+    let mut wrong = Vec::new();
+    for reading in READINGS {
+        let mut attributes = None;
+        let doc = read_visiting(&file, reading, |_, mut entity| {
+            if let EntityType::Insert(reference) = &mut entity {
+                attributes = Some(reference.attributes.len());
+                reference.insert_point.x += 1.0;
+            }
+            Some(entity)
+        });
+        assert_eq!(attributes, Some(0), "{reading:?}: what the visitor gets");
+        let written = Records::of(&write(&doc));
+        assert_ne!(written.bytes(REFERENCE), before.bytes(REFERENCE), "{reading:?}: the reference is moved");
+        for handle in [WITH_DATA, WITHOUT_DATA] {
+            wrong.extend(wrong_untouched(&format!("{reading:?}"), &written, &before, handle));
         }
     }
     assert_none(&wrong);
