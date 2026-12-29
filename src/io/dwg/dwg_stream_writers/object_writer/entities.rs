@@ -5005,6 +5005,27 @@ impl<'a> DwgObjectWriter<'a> {
 
     /// The common values of a text inside an attribute by its fields.
     fn write_new_embedded_common(&mut self, common: &EntityCommon) {
+        let has_line_type = common.linetype_handle.is_some_and(|line_type| !line_type.is_null());
+        let line_type_flags = match common.linetype.to_ascii_lowercase().as_str() {
+            _ if has_line_type => 0b11,
+            "" | "bylayer" => 0b00,
+            "byblock" => 0b01,
+            "continuous" => 0b10,
+            _ => 0b11,
+        };
+        // One that is not in the drawing is none, as the reader gives it.
+        let line_type = Some(line_type_flags)
+            .filter(|flags| *flags == 0b11)
+            .and_then(|_| self.entity_linetype(&common.linetype, common.linetype_handle))
+            .filter(|line_type| self.document.line_types.iter().any(|known| known.handle == *line_type));
+        let line_type_flags =
+            if line_type_flags == 0b11 && line_type.is_none() { 0b00 } else { line_type_flags };
+        let material = common
+            .material_handle
+            .filter(|material| common.material_flags == 0b11 && self.is_writable_object(material));
+        let material_flags =
+            if common.material_flags == 0b11 && material.is_none() { 0b00 } else { common.material_flags };
+
         // AcDbMTextObjectEmbedded starts at the common entity's Entmode.
         // Embedded MTEXT is a payload, not a model/paper-space entity.  Mode
         // zero still requires its (nullable) owner slot in the handle stream.
@@ -5016,8 +5037,8 @@ impl<'a> DwgObjectWriter<'a> {
         self.writer.write_bit(false);
         self.writer.write_en_color(&common.color, &common.transparency);
         self.writer.write_bit_double(common.linetype_scale);
-        self.writer.write_2bits(0);
-        self.writer.write_2bits(0);
+        self.writer.write_2bits(line_type_flags);
+        self.writer.write_2bits(material_flags);
         self.writer.write_byte(common.shadow_flags);
         self.writer.write_2bits(0);
         self.writer.write_bit(false);
@@ -5032,8 +5053,10 @@ impl<'a> DwgObjectWriter<'a> {
             .get(&common.layer)
             .map(|layer| layer.handle)
             .unwrap_or(Handle::NULL);
-        self.writer
-            .write_handle(DwgReferenceType::HardPointer, layer_handle.value());
+        // The references stand in a stream of their own, in this order.
+        for named in [Some(layer_handle), line_type, material].into_iter().flatten() {
+            self.writer.write_handle(DwgReferenceType::HardPointer, named.value());
+        }
     }
 
     /// The text inside an attribute behind its common values.

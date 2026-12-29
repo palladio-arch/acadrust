@@ -263,7 +263,7 @@ impl DwgObjectWriter<'_> {
         }
     }
 
-    fn entity_linetype(&self, name: &str, original: Option<Handle>) -> Option<Handle> {
+    pub(super) fn entity_linetype(&self, name: &str, original: Option<Handle>) -> Option<Handle> {
         let table = &self.document.line_types;
         let original = original.filter(|h| !h.is_null());
         let Some(named) = table.get(name) else {
