@@ -181,6 +181,7 @@ impl DwgWriter {
         let in_dictionary = prepared.version < DxfVersion::AC1024;
         held.prepare_table_style_templates(&mut prepared, in_dictionary);
         prepare_book_colors(&mut prepared)?;
+        keep_standing(&mut prepared, document);
         if depends_on_marks {
             records::validate_stored_entities_with(document, &prepared)?;
         }
@@ -260,10 +261,16 @@ impl DwgWriter {
 /// the save has to complete, repair or take out something.
 fn prepared_for_save(document: &CadDocument) -> Result<std::borrow::Cow<'_, CadDocument>> {
     let mut prepared = with_steps_of_save(document)?;
-    if let std::borrow::Cow::Owned(prepared) = &mut prepared {
+    keep_standing(&mut prepared, document);
+    Ok(prepared)
+}
+
+/// Hold the copy for the save against the caller's document, once every step is
+/// taken.
+fn keep_standing(prepared: &mut std::borrow::Cow<'_, CadDocument>, document: &CadDocument) {
+    if let std::borrow::Cow::Owned(prepared) = prepared {
         prepared.keep_standing_of(document);
     }
-    Ok(prepared)
 }
 
 fn with_steps_of_save(document: &CadDocument) -> Result<std::borrow::Cow<'_, CadDocument>> {
