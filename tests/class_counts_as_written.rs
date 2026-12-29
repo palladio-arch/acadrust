@@ -10,6 +10,7 @@ mod stored_records;
 
 use acadrust::classes::DxfClass;
 use acadrust::entities::{EntityType, Wipeout};
+use acadrust::objects::{Dictionary, DictionaryVariable, ObjectType};
 use acadrust::types::DxfVersion::{self, AC1018, AC1021, AC1024, AC1027, AC1032};
 use acadrust::types::{Color, Vector3};
 use acadrust::{CadDocument, Handle};
@@ -203,4 +204,100 @@ fn control_the_classes_of_layouts_and_placeholders_keep_whether_their_program_wa
             }
         }
     }
+}
+
+/// A source that states another number of its layouts and its placeholders than
+/// it holds.
+fn wrongly_numbered(version: DxfVersion) -> Vec<u8> {
+    let mut file = with_numbered(version, false);
+    for (dxf, name, _) in NUMBERED {
+        let held = class(&file, name).held;
+        file = stating(&file, (dxf, name), held + 4, false);
+        assert_eq!(class(&file, name), Class { stated: held + 4, held, not_loaded: false }, "{version:?}: the source");
+    }
+    file
+}
+
+#[test]
+fn a_wrong_number_of_layouts_and_placeholders_stays_while_there_are_as_many() {
+    for version in FORMATS {
+        let source = wrongly_numbered(version);
+        for way in WAYS {
+            let written = write(&read(&source, way));
+            for (_, name, _) in NUMBERED {
+                assert_eq!(class(&written, name), class(&source, name), "{version:?} {way:?}: {name}");
+            }
+        }
+    }
+}
+
+/// The source's number belongs to the file that was read. One in another format
+/// states what it holds.
+#[test]
+fn a_wrong_number_of_layouts_and_placeholders_does_not_go_into_another_format() {
+    let mut faults = Vec::new();
+    for version in FORMATS {
+        let source = wrongly_numbered(version);
+        for way in WAYS {
+            for target in FORMATS.into_iter().filter(|&target| target != version) {
+                let written = saved_as(&source, way, target);
+                for (_, name, _) in NUMBERED {
+                    let now = class(&written, name);
+                    if now.held == 0 || now.stated != now.held {
+                        faults.push(format!("{version:?} {way:?} as {target:?}: {name}: {now:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert_none(&faults);
+}
+
+/// The cache that a program keeps of where the entities lie is not written, for
+/// it is made anew when the drawing is opened. Its class then states none, also
+/// beside a record that is copied. Two objects of another class serve as such
+/// caches here, under its name: nothing of them is read.
+#[test]
+fn a_class_whose_objects_are_left_out_states_none() {
+    const CACHE: (&str, &str) = ("SPATIAL_INDEX", "AcDbSpatialIndex");
+    let mut faults = Vec::new();
+    for version in FORMATS {
+        let mut document = CadDocument::with_version(version);
+        document.add_entity(wipeout()).unwrap();
+        let mut dictionary = Dictionary::new();
+        dictionary.handle = document.allocate_handle();
+        dictionary.owner = document.header.named_objects_dict_handle;
+        for name in ["First", "Second"] {
+            let mut object = DictionaryVariable::new(name, "1");
+            object.handle = document.allocate_handle();
+            object.owner_handle = dictionary.handle;
+            dictionary.add_entry(name, object.handle);
+            document.objects.insert(object.handle, ObjectType::DictionaryVariable(object));
+        }
+        document.named_objects_dictionary_mut().unwrap().add_entry("CACHES", dictionary.handle);
+        document.objects.insert(dictionary.handle, ObjectType::Dictionary(dictionary));
+        let stored = Stored::open(&write(&document));
+        let mut classes = stored.classes();
+        // From AC1027 on a new drawing's list has the class of the caches too:
+        // that entry takes the other name, so that each name is there once.
+        let place = |name: &str| classes.iter().position(|class| class.dxf_name == name);
+        let (objects, caches) = (place("DICTIONARYVAR").expect("the class"), place(CACHE.0));
+        let object = classes[objects].clone();
+        (classes[objects].dxf_name, classes[objects].cpp_class_name) = (CACHE.0.into(), CACHE.1.into());
+        if let Some(caches) = caches {
+            (classes[caches].dxf_name, classes[caches].cpp_class_name) = (object.dxf_name, object.cpp_class_name);
+        }
+        let source = stored.with_classes(&classes);
+        let Class { stated, held, .. } = class(&source, CACHE.1);
+        assert!(stated == held && held >= 2, "{version:?}: the source states {stated} and holds {held}");
+        for way in WAYS {
+            let written = write(&read(&source, way));
+            assert_eq!(class(&written, COPIED).held, 1, "{version:?} {way:?}: the record that is copied");
+            let now = class(&written, CACHE.1);
+            if (now.stated, now.held) != (0, 0) {
+                faults.push(format!("{version:?} {way:?}: {now:?}"));
+            }
+        }
+    }
+    assert_none(&faults);
 }
