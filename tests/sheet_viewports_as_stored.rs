@@ -145,6 +145,11 @@ fn is_as_stored(before: &Records, after: &Records, handle: Handle) -> bool {
 
 /// The viewports of drawings that other programs wrote. Each sheet of a drawing
 /// begins with number 1.
+///
+/// The ordinary reading puts the copies of an annotative object together again
+/// and takes their layers out of the drawing, also out of what a viewport
+/// freezes. A viewport whose record names such a layer was changed by the
+/// reading itself, and it alone is made anew.
 #[test]
 fn viewports_of_drawings_nobody_changed_go_back_as_stored() {
     const DRAWINGS: [(&str, &[u8], usize); 5] = [
@@ -157,8 +162,12 @@ fn viewports_of_drawings_nobody_changed_go_back_as_stored() {
     let mut wrong = Vec::new();
     for (name, file, count) in DRAWINGS {
         let before = Records::of(file);
+        let source = read(file, Reading::Stored);
         for reading in READINGS {
             let doc = read(file, reading);
+            let gone = doc.recomposed_layer_handles();
+            let freezes_gone =
+                |doc: &CadDocument, handle| viewport(doc, handle).frozen_layers.iter().any(|layer| gone.contains(layer));
             let numbers = |doc: &CadDocument| -> BTreeMap<Handle, i16> {
                 doc.entities()
                     .filter_map(|entity| match entity {
@@ -175,9 +184,15 @@ fn viewports_of_drawings_nobody_changed_go_back_as_stored() {
             assert_eq!(sorted, wanted, "{name} {reading:?}: the numbers of its one sheet");
             let saved = write(&doc);
             let after = Records::of(&saved);
+            let written = read(&saved, Reading::Stored);
             for handle in given.keys() {
-                if !is_as_stored(&before, &after, *handle) {
-                    wrong.push(format!("{name} {reading:?}: {handle:X} is another"));
+                let is_changed = freezes_gone(&source, *handle);
+                if is_as_stored(&before, &after, *handle) == is_changed {
+                    let what = if is_changed { "the source's" } else { "another" };
+                    wrong.push(format!("{name} {reading:?}: {handle:X} is {what}"));
+                }
+                if freezes_gone(&written, *handle) {
+                    wrong.push(format!("{name} {reading:?}: {handle:X} names a layer that is gone"));
                 }
             }
             assert_eq!(numbers(&read(&saved, reading)), given, "{name} {reading:?}: the numbers of the saved drawing");
