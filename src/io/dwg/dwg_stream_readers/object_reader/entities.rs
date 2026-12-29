@@ -4597,8 +4597,9 @@ fn read_embedded_mtext_with_common(
     let height = reader.read_bit_double();
     let attachment_point = reader.read_bit_short();
     let drawing_direction = reader.read_bit_short();
-    let extents_width = reader.read_bit_double();
+    // The height first here, the width first where they are repeated below.
     let extents_height = reader.read_bit_double();
+    let extents_width = reader.read_bit_double();
     let value = reader.read_variable_text();
     let style_handle = reader.read_handle();
     let linespacing_style = reader.read_bit_short();
@@ -6898,8 +6899,8 @@ mod tests {
                     }
                     w.write_bit_short(1); // attachment
                     w.write_bit_short(1); // direction
-                    w.write_bit_double(18.0);
-                    w.write_bit_double(8.0);
+                    w.write_bit_double(8.0); // extents height
+                    w.write_bit_double(18.0); // extents width
                     w.write_variable_text("first line\\Psecond line");
                     w.write_handle(HardPointer, 0x6ae1); // embedded style
                     w.write_bit_short(1); // spacing style

@@ -1214,10 +1214,10 @@ impl<'a> DwgObjectWriter<'a> {
                 // Rect height BD
                 self.writer
                     .write_bit_double(e.rectangle_height.unwrap_or(0.0));
-                // Extents width BD
-                self.writer.write_bit_double(0.0);
+                // Extents width BD (the first time the height comes first)
+                self.writer.write_bit_double(e.extents_width);
                 // Extents height BD
-                self.writer.write_bit_double(0.0);
+                self.writer.write_bit_double(e.extents_height);
                 // ── END redundant fields ──
 
                 let col = &e.column_data;
@@ -5098,8 +5098,9 @@ impl<'a> DwgObjectWriter<'a> {
         self.writer.write_bit_double(mtext.height);
         self.writer.write_bit_short(mtext.attachment_point as i16);
         self.writer.write_bit_short(mtext.drawing_direction as i16);
-        self.writer.write_bit_double(mtext.extents_width);
+        // The height first here, the width first where they are repeated below.
         self.writer.write_bit_double(mtext.extents_height);
+        self.writer.write_bit_double(mtext.extents_width);
         self.writer.write_variable_text(&mtext.value);
 
         let style_handle = self
