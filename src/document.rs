@@ -328,7 +328,7 @@ fn take_handle(count: &mut u64, seed: &mut u64, notes: &DwgReadNotes, if_left: b
     if if_left {
         return take_handle_if_left(count, seed, notes);
     }
-    let next = if notes.held.contains(&Handle::new(*count)) { notes.free_handle(*count)? } else { *count };
+    let next = if notes.is_held(Handle::new(*count)) { notes.free_handle(*count)? } else { *count };
     *count = next + 1;
     Some(Handle::new(next))
 }
@@ -2847,6 +2847,11 @@ pub(crate) struct DwgReadNotes {
     pub missing: HashMap<(Handle, DwgList), HashSet<Handle>>,
     /// All of those members. The library gives them to no new object.
     pub held: HashSet<Handle>,
+    /// The numbers without a record in the file that the stored records of a
+    /// polyline, a mesh or a block reference and of its parts name, in either
+    /// way of reading. The library gives them to no new object, and a save
+    /// asks them for nothing else.
+    pub missing_in_rows: HashSet<Handle>,
     /// The references of the drawing, each with the block it named. The list of
     /// that block says which of them it holds; a save adds none to it.
     pub references: HashMap<Handle, Handle>,
@@ -2898,14 +2903,20 @@ impl DwgReadNotes {
         });
     }
 
-    /// `count`, or the next number that is a handle and that no list held;
+    /// `count`, or the next number that is a handle and that is not held;
     /// `None` where there is none above it.
     pub(crate) fn free_handle(&self, count: u64) -> Option<u64> {
         let mut free = usable_handle(count);
-        while self.held.contains(&Handle::new(free)) {
+        while self.is_held(Handle::new(free)) {
             free = usable_handle(free.checked_add(1)?);
         }
         Some(free)
+    }
+
+    /// Whether the drawing names this number for something it does not have, so
+    /// that a new object with it would be taken for that.
+    fn is_held(&self, number: Handle) -> bool {
+        self.held.contains(&number) || self.missing_in_rows.contains(&number)
     }
 }
 

@@ -338,6 +338,7 @@ impl CadDocument {
     /// Hold the kept records against the entities that the read left, let go of
     /// those that cannot stand for them, and list what the others name.
     pub(crate) fn settle_stored_parts(&mut self, is_in_file: impl Fn(Handle) -> bool) {
+        self.dwg_read_notes.missing_in_rows.clear();
         if self.as_read.records.stored_parts.is_empty() {
             return;
         }
@@ -366,6 +367,8 @@ impl CadDocument {
                 });
             }
         }
+        let missing = named.iter().filter(|(_, named)| **named == Named::Nothing);
+        self.dwg_read_notes.missing_in_rows = missing.map(|(number, _)| *number).collect();
         let as_read = Arc::make_mut(&mut self.as_read);
         as_read.records.stored_parts = stored_parts;
         as_read.records.named = named;
