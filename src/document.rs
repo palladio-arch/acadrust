@@ -8122,6 +8122,12 @@ impl CadDocument {
             if let Some(bodies) = self.body_record(old) {
                 Arc::make_mut(&mut self.as_read).bodies.0.insert(new, bodies);
             }
+            if self.as_read.kept_reactors.contains_key(&old) {
+                let kept = &mut Arc::make_mut(&mut self.as_read).kept_reactors;
+                if let Some(reactors) = kept.remove(&old) {
+                    kept.insert(new, reactors);
+                }
+            }
             if self.as_read.group_nodes.contains_key(&old) {
                 let nodes = &mut Arc::make_mut(&mut self.as_read).group_nodes;
                 if let Some(ids) = nodes.remove(&old) {
