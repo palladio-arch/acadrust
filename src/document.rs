@@ -26,6 +26,7 @@ use crate::entities::{
 use crate::io::dwg::dwg_document_builder::{viewport_override_base_layer, DECOMPOSITION_APP};
 use crate::io::dwg::dwg_reference_type::DwgReferenceType;
 use crate::io::dwg::dwg_stream_writers::object_writer::{are_same_items, paper_space_block_handle};
+use crate::io::dwg::dwg_stream_writers::object_writer::common::is_of_class;
 use crate::io::dwg::dwg_stream_writers::DwgObjectWriter;
 use crate::objects::{
     AssociativeData, BlockEvaluationEdge, BlockEvaluationGraph, BlockEvaluationNode,
@@ -2515,6 +2516,9 @@ struct RecordNotes {
     /// their records state of the text inside is in no field, and belongs to
     /// an attribute that nobody changed alone.
     multiline_attributes: SeededMap<Handle, stored_parts::AttributeNote>,
+    /// How many records the file has of each type code that is of a class.
+    /// `None` where its list of classes states no such numbers.
+    classes: Option<HashMap<i16, i32>>,
 }
 
 impl PartialEq for RecordNotes {
@@ -7662,6 +7666,22 @@ impl CadDocument {
         as_read.records.names = names;
         as_read.records.hidden_line_types = hidden_line_types;
         as_read.records.multiline_attributes = multiline_attributes;
+    }
+
+    /// Keep how many records of each class the file has, from the type codes of
+    /// all its records.
+    pub(crate) fn keep_class_records(&mut self, type_codes: impl Iterator<Item = i16>) {
+        let mut records: HashMap<i16, i32> = HashMap::new();
+        for code in type_codes.filter(|code| is_of_class(*code)) {
+            *records.entry(code).or_default() += 1;
+        }
+        Arc::make_mut(&mut self.as_read).records.classes = Some(records);
+    }
+
+    /// How many records of each class the file had, by their type codes, where
+    /// its list of classes states a number for each.
+    pub(crate) fn class_records_read(&self) -> Option<&HashMap<i16, i32>> {
+        self.as_read.records.classes.as_ref()
     }
 
     /// Let go of the notes that [`Self::keep_as_read`] took of the drawn

@@ -181,15 +181,24 @@ impl RefusedEed {
     }
 }
 
+/// How many records with one type code a save has written.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ClassRecords {
+    /// Those that were encoded.
+    pub(crate) anew: i32,
+    /// Those that went back by the bytes they were read from.
+    pub(crate) copied: i32,
+}
+
 /// What [`DwgObjectWriter::write_with_class_metadata`] gives: the records, the
 /// place of each, the extents of model space, the bodies for a section of their
-/// own, the number of records of each class and whether it is known of all.
+/// own, the number of records of each class and whether all were encoded.
 pub(crate) type WrittenRecords = (
     Vec<u8>,
     Vec<(u64, u32)>,
     Option<BoundingBox3D>,
     Vec<(Handle, Vec<u8>)>,
-    HashMap<i16, i32>,
+    HashMap<i16, ClassRecords>,
     bool,
 );
 
@@ -298,11 +307,11 @@ pub struct DwgObjectWriter<'a> {
     pub(super) pending_stored_header: Option<StoredHeader>,
     /// Tracks which object handles have already been written to prevent duplicates.
     pub(super) visited_objects: HashSet<Handle>,
-    /// Number of emitted records for every class-based type code.
-    pub(super) class_instance_counts: HashMap<i16, i32>,
+    /// Number of emitted records for every type code that is of a class.
+    pub(super) class_instance_counts: HashMap<i16, ClassRecords>,
     /// Type code belonging to the record currently being assembled.
     pub(super) pending_type_code: Option<i16>,
-    /// False when an opaque record prevents an exact class census.
+    /// False once a record was copied by its stored bytes.
     pub(super) class_counts_complete: bool,
     /// Every handle actually emitted to the object map. Central guard against
     /// writing the same handle twice (e.g. an xdictionary XRECORD reachable
@@ -373,7 +382,7 @@ struct ParallelEntityBatch {
     handle_map: Vec<(u64, u32)>,
     object_queue: VecDeque<Handle>,
     registered_handles: HashSet<u64>,
-    class_instance_counts: HashMap<i16, i32>,
+    class_instance_counts: HashMap<i16, ClassRecords>,
     class_counts_complete: bool,
     refused_eed: Vec<RefusedEed>,
 }
@@ -2925,8 +2934,10 @@ impl<'a> DwgObjectWriter<'a> {
         self.object_queue.extend(batch.object_queue);
         self.registered_handles.extend(batch.registered_handles);
         #[expect(clippy::iter_over_hash_type, reason = "each class has its own sum")]
-        for (class_number, count) in batch.class_instance_counts {
-            *self.class_instance_counts.entry(class_number).or_default() += count;
+        for (type_code, count) in batch.class_instance_counts {
+            let sum = self.class_instance_counts.entry(type_code).or_default();
+            sum.anew += count.anew;
+            sum.copied += count.copied;
         }
         self.class_counts_complete &= batch.class_counts_complete;
         self.refused_eed.extend(batch.refused_eed);

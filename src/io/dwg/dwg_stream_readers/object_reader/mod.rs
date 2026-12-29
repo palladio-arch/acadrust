@@ -931,6 +931,11 @@ impl DwgObjectReader {
 //  Modular encoding readers (byte-level, for record framing)
 // ════════════════════════════════════════════════════════════════════════════
 
+/// The type code at the beginning of a record's data, which has no framing.
+pub(crate) fn record_type_code(data: &[u8], version: DxfVersion) -> i16 {
+    PrefixBitReader::new(data).read_object_type(version)
+}
+
 /// Allocation-free reader for the few leading bits that encode an object type.
 /// A full `DwgBitReader` owns its backing bytes, which is useful for persistent
 /// merged streams but wasteful for the pass-1 type catalog.

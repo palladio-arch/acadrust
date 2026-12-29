@@ -103,7 +103,9 @@ impl DwgObjectWriter<'_> {
                 .and_then(|objects| objects.read_raw_record(own.data, own.handle_bits))
                 .map(|(code, _)| code);
             if let Some(code) = code.ok().filter(|code| *code >= 500) {
-                *self.class_instance_counts.entry(code).or_default() += 1;
+                let count = self.class_instance_counts.entry(code).or_default();
+                count.copied -= 1;
+                count.anew += 1;
             }
         }
         true

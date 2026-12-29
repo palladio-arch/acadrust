@@ -30,7 +30,8 @@ use crate::document::{
 use crate::error::{DxfError, Result};
 use crate::types::{DxfVersion, Handle};
 
-use super::dwg_stream_writers::object_writer::WrittenRecords;
+use super::dwg_stream_writers::object_writer::common::fixed_code_of_class;
+use super::dwg_stream_writers::object_writer::{ClassRecords, WrittenRecords};
 use super::dwg_stream_writers::{
     app_info_writer, aux_header_writer, classes_writer, handle_writer, header_writer,
     DwgObjectWriter,
@@ -1988,9 +1989,15 @@ fn validate_version(version: DxfVersion) -> Result<()> {
 /// not a live runtime class. Describing it as live leaves class dictionary
 /// slots that a database audit has to replace with dummy entries. Fixed object
 /// classes remain registered even when their records use fixed type codes.
+///
+/// A class states how many records of it the file holds, encoded or copied. If
+/// none was encoded and there are as many as the drawing was read with, the
+/// number that its file states stays, whatever it is. That goes for layouts and
+/// placeholders too, which are always encoded, under type codes of the
+/// format's own.
 fn reconciled_classes(
     document: &CadDocument,
-    instance_counts: &std::collections::HashMap<i16, i32>,
+    instance_counts: &std::collections::HashMap<i16, ClassRecords>,
     counts_complete: bool,
 ) -> Vec<crate::classes::DxfClass> {
     const FIXED_CLASSES: &[&str] = &[
@@ -2002,15 +2009,29 @@ fn reconciled_classes(
         "SCALE",
     ];
 
+    let read_records = document.class_records_read();
     document
         .classes
         .iter()
         .cloned()
         .map(|mut class| {
-            if let Some(&count) = instance_counts.get(&class.class_number) {
-                class.instance_count = count;
+            let own = instance_counts.get(&class.class_number).copied().unwrap_or_default();
+            // Only a list that was read states how many of these there are.
+            let fixed = read_records.and_then(|_| fixed_code_of_class(&class.dxf_name));
+            let under_fixed = fixed.and_then(|code| instance_counts.get(&code)).map_or(0, |fixed| fixed.anew + fixed.copied);
+            let held = own.anew + own.copied + under_fixed;
+            let read = read_records.map(|records| {
+                let codes = std::iter::once(class.class_number).chain(fixed);
+                codes.filter_map(|code| records.get(&code)).sum::<i32>()
+            });
+            if own.anew > 0 {
+                class.instance_count = held;
                 class.was_zombie = false;
-            } else if counts_complete {
+            } else if held > 0 || !counts_complete {
+                if read.map_or(held > 0, |read| read != held) {
+                    class.instance_count = held;
+                }
+            } else {
                 class.instance_count = 0;
                 if class.dwg_version == 0
                     && class.maintenance_version == 0

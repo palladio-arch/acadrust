@@ -9,12 +9,27 @@ use std::borrow::Cow;
 use crate::document::DwgStatedForms;
 use crate::io::dwg::crc;
 use crate::io::dwg::dwg_reference_type::{DwgReferenceType, HandleRefForm};
+use crate::io::dwg::dwg_stream_readers::object_reader::record_type_code;
 use crate::io::dwg::library_eed;
 use crate::io::dwg::standing_eed::{self, Standing, Unclaimed};
 use crate::types::{Color, Handle, Transparency};
 
 use super::stored_values::PartLineType;
 use super::{DwgObjectWriter, EedCut, StoredHeader};
+
+/// The type code of the format's own under which a save writes the records of
+/// a class that the list of classes can have an entry for.
+pub(crate) fn fixed_code_of_class(dxf_name: &str) -> Option<i16> {
+    [("LAYOUT", OBJ_LAYOUT), ("ACDBPLACEHOLDER", OBJ_PLACEHOLDER)]
+        .into_iter()
+        .find_map(|(name, code)| dxf_name.eq_ignore_ascii_case(name).then_some(code))
+}
+
+/// Whether the list of classes can state the number of the records with this
+/// type code.
+pub(crate) fn is_of_class(type_code: i16) -> bool {
+    type_code >= 500 || matches!(type_code, OBJ_LAYOUT | OBJ_PLACEHOLDER)
+}
 
 struct ObjectEedSource<'a> {
     raw: &'a [(u64, Vec<u8>)],
@@ -378,8 +393,8 @@ impl DwgObjectWriter<'_> {
             self.handle_map.push((handle.value(), pos));
         }
 
-        if let Some(type_code) = self.pending_type_code.take().filter(|code| *code >= 500) {
-            *self.class_instance_counts.entry(type_code).or_default() += 1;
+        if let Some(type_code) = self.pending_type_code.take().filter(|code| is_of_class(*code)) {
+            self.class_instance_counts.entry(type_code).or_default().anew += 1;
         }
 
         // 6. Reset per-object writer for the next object
@@ -421,6 +436,11 @@ impl DwgObjectWriter<'_> {
         // Handle → offset mapping
         if !handle.is_null() {
             self.handle_map.push((handle.value(), pos));
+        }
+
+        let type_code = record_type_code(raw_data, self.dxf_version);
+        if is_of_class(type_code) {
+            self.class_instance_counts.entry(type_code).or_default().copied += 1;
         }
 
         // No need to reset writer — we didn't use it

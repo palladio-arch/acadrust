@@ -1787,6 +1787,9 @@ impl DwgDocumentBuilder {
                 }
             }
         }
+        if self.obj_reader.version().r2004_plus() {
+            document.keep_class_records(record_catalog.iter().map(|(_, _, raw_type_code, _)| *raw_type_code));
+        }
         self.report_progress(75);
         if perf {
             diagnostic!(
