@@ -1150,6 +1150,46 @@ pub fn source_without_rows(version: DxfVersion) -> Vec<u8> {
     write(&doc)
 }
 
+/// `file` with each of these entities moved from model space to the sheet that
+/// the drawing shows, and with a second sheet beside that. `rows` has the
+/// records of each entity, its own first; they state what they did, but for
+/// their owner, which an entity's own record says by the number for the shown
+/// sheet. The second value is the block of the second sheet.
+pub fn on_the_shown_sheet(file: &[u8], rows: &[Vec<u64>]) -> (Vec<u8>, Handle) {
+    let before = Records::of(file);
+    let mut doc = read(file, Reading::Ordinary);
+    let layout = doc.add_layout("Another sheet").expect("a second sheet");
+    let owners: Vec<Handle> = rows.iter().map(|row| Handle::new(row[0])).collect();
+    for owner in &owners {
+        let mut entity = (*doc.remove_entity_arc(*owner).expect("the entity is in the drawing")).clone();
+        entity.common_mut().owner_handle = Handle::NULL;
+        entity.common_mut().entity_mode = None;
+        doc.add_paper_space_entity(entity).expect("on the shown sheet");
+    }
+    let model = doc.block_records.get_mut("*Model_Space").expect("model space");
+    model.entity_handles.retain(|entity| !owners.contains(entity));
+    let made = write(&doc);
+    let placed = Records::of(&made);
+    let stated: Vec<(u64, Vec<u8>)> = rows
+        .iter()
+        .flatten()
+        .map(|record| {
+            let mut stated = Record::of(&before, *record);
+            let place = Record::of(&placed, *record).common;
+            (stated.common.mode, stated.common.owner) = (place.mode, place.owner);
+            (*record, stated.encoded())
+        })
+        .collect();
+    let file = with_records(&made, &stated);
+    let held = Records::of(&file);
+    for owner in &owners {
+        let common = Record::of(&held, owner.value()).common;
+        assert_eq!((common.mode, common.owner), (1, 0), "{owner:X} is on the sheet that is shown");
+    }
+    let Some(ObjectType::Layout(layout)) = doc.objects.get(&layout) else { panic!("the second sheet") };
+    (file, layout.block_record)
+}
+
 /// A new entity of the kind of the row at `owner`, with new parts, all under
 /// the numbers that the row had. It has the row's layer, line type and colour,
 /// and so has each part that can: only a number of the file's can be other.

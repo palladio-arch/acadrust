@@ -27,7 +27,7 @@ use acadrust::types::{Color, Vector3};
 use acadrust::{CadDocument, DxfVersion, EntityType, Handle};
 use dwg_records::{assert_none, read, with_records, write, Reading, Records, READINGS};
 use old_sequences::record_bits::{reference, target, Bits, Common, Record, StoredColor, Written};
-use old_sequences::{edit, renumber_object, Saved};
+use old_sequences::{edit, on_the_shown_sheet, renumber_object, Saved};
 
 const VERSION: DxfVersion = DxfVersion::AC1032;
 
@@ -791,5 +791,31 @@ fn limit_the_default_takes_no_line_type_or_material_from_an_inner_text() {
     ];
     let wrong: Vec<String> =
         changes.into_iter().flat_map(|(what, wanted, act)| wrong_inner_styles(what, wanted, act)).collect();
+    assert_none(&wrong);
+}
+
+/// The block reference stands on the sheet that the drawing shows. A caller
+/// shows another sheet and touches nothing else. The reference is made anew,
+/// since its record says "the shown sheet", and the texts inside its attributes
+/// keep what they state and what stands behind them.
+#[test]
+fn a_text_inside_keeps_its_values_when_another_sheet_is_shown() {
+    let (file, other) = on_the_shown_sheet(&source(), &[vec![REFERENCE, SINGLE, WITH_DATA, WITHOUT_DATA, 0x62990]]);
+    let before = Records::of(&file);
+    let mut wrong = Vec::new();
+    for reading in READINGS {
+        let mut doc = read(&file, reading);
+        doc.header.paper_space_block_handle = other;
+        let written = Records::of(&write(&doc));
+        assert_eq!(Record::of(&written, REFERENCE).common.mode, 0, "{reading:?}: the reference is made anew");
+        for handle in [WITH_DATA, WITHOUT_DATA] {
+            let [has, wanted] = [&written, &before].map(|records| inside(&Record::of(records, handle)).0);
+            let what = format!("{reading:?}: the text in {handle:X}");
+            wrong.extend(has.common.other_than(&wanted.common).iter().map(|other| format!("{what} states {other}")));
+            if has.behind != wanted.behind {
+                wrong.push(format!("{what} has behind it {:X?} and not {:X?}", has.behind, wanted.behind));
+            }
+        }
+    }
     assert_none(&wrong);
 }
