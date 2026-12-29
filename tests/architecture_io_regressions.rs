@@ -294,7 +294,7 @@ fn dxf_export_omits_an_arch_entity_without_graphics_or_body_and_keeps_the_rest()
     for binary in [false, true] {
         let mut writer = DxfWriter::new(&doc);
         writer.set_binary(binary);
-        let omitted = writer.omitted_architecture_records();
+        let omitted = writer.omitted_aec_records();
         assert_eq!(omitted.len(), 1);
         assert_eq!(omitted[0].handle, wall);
         assert_eq!(omitted[0].name, "AEC_WALL");
@@ -326,7 +326,7 @@ fn dxf_export_carries_an_arch_body_that_dwg_writes_back_as_its_class() {
         panic!()
     };
     let writer = DxfWriter::new(&doc);
-    assert!(writer.omitted_architecture_records().is_empty());
+    assert!(writer.omitted_aec_records().is_empty());
     let text = String::from_utf8(writer.write_to_vec().unwrap()).unwrap();
     assert!(text.contains("ACAD_PROXY_ENTITY"));
     let saved = DxfReader::from_reader(Cursor::new(text.into_bytes()))
@@ -360,7 +360,7 @@ fn dxf_export_writes_arch_proxy_graphics_as_a_proxy_entity() {
     };
     entity.common.graphic_data = Some(vec![1, 2, 3, 4, 5, 6, 7, 8]);
     let writer = DxfWriter::new(&doc);
-    assert!(writer.omitted_architecture_records().is_empty());
+    assert!(writer.omitted_aec_records().is_empty());
     let bytes = writer.write_to_vec().unwrap();
     let text = String::from_utf8(bytes).unwrap();
     assert!(text.contains("ACAD_PROXY_ENTITY"));
@@ -389,7 +389,7 @@ fn dxf_export_omits_arch_objects_without_a_dxf_body() {
     };
     dictionary.add_entry("AEC test style", handle);
     let writer = DxfWriter::new(&doc);
-    let omitted = writer.omitted_architecture_records();
+    let omitted = writer.omitted_aec_records();
     assert_eq!(omitted.len(), 1);
     assert_eq!(omitted[0].name, "AEC_WALL_STYLE");
     let output = writer.write_to_vec().unwrap();
@@ -400,7 +400,7 @@ fn dxf_export_omits_arch_objects_without_a_dxf_body() {
         .unwrap()
         .read()
         .unwrap();
-    assert!(saved.objects.get(&handle).is_none());
+    assert!(!saved.objects.contains_key(&handle));
     let ObjectType::Dictionary(dictionary) = &saved.objects[&root] else {
         panic!()
     };
@@ -440,7 +440,7 @@ fn dxf_export_drops_xdata_handles_that_point_at_omitted_arch_objects() {
         .map(|pair| pair[1])
         .collect();
     assert!(
-        !handles.iter().any(|value| *value == "1000"),
+        !handles.contains(&"1000"),
         "omitted Arch handle was written: {handles:?}"
     );
     assert!(

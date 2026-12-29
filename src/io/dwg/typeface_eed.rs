@@ -23,56 +23,8 @@ pub(crate) fn encode(wide: bool, typeface: &str, flags: i32, code_page: u16) -> 
 }
 
 pub(crate) fn decode(bytes: &[u8], wide: bool) -> Option<(String, i32)> {
-    let mut i = 0usize;
-    let mut typeface: Option<String> = None;
-    let mut flags = DEFAULT_FONT_FLAGS;
-    while i < bytes.len() {
-        let code = bytes[i];
-        i += 1;
-        match code {
-            0 => {
-                let text = if wide {
-                    let n = u16::from_le_bytes([*bytes.get(i)?, *bytes.get(i + 1)?]) as usize;
-                    let units: Vec<u16> = bytes
-                        .get(i + 2..i + 2 + n * 2)?
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                        .collect();
-                    i += 2 + n * 2;
-                    String::from_utf16_lossy(&units)
-                } else {
-                    // Bytes in the string's own code page, read as every EED
-                    // string is (`eed_codec`).
-                    let n = *bytes.get(i)? as usize;
-                    let raw = [*bytes.get(i + 1)?, *bytes.get(i + 2)?];
-                    let mut code_page = u16::from_be_bytes(raw);
-                    if code_page > 44 && u16::from_le_bytes(raw) <= 44 {
-                        code_page = u16::from_le_bytes(raw);
-                    }
-                    let encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(code_page);
-                    let decoded = encoding.decode(bytes.get(i + 3..i + 3 + n)?).0.into_owned();
-                    i += 3 + n;
-                    crate::io::dxf::code_page::decode_legacy_escapes_in(&decoded, encoding)
-                };
-                typeface.get_or_insert(text);
-            }
-            2 => i += 1,
-            4 => {
-                let n = *bytes.get(i)? as usize;
-                i += 1 + n;
-            }
-            3 | 5 => i += 8,
-            10..=13 => i += 24,
-            40..=42 => i += 8,
-            70 => i += 2,
-            71 => {
-                flags = i32::from_le_bytes(bytes.get(i..i + 4)?.try_into().ok()?);
-                i += 4;
-            }
-            _ => return None,
-        }
-    }
-    typeface.map(|t| (t, flags))
+    let values = super::eed_codec::decode_values(bytes, wide, |_| None)?;
+    super::library_eed::typeface_in(&values).map(|(typeface, flags)| (typeface.to_string(), flags))
 }
 
 #[cfg(test)]

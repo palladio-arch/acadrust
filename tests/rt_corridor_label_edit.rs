@@ -22,7 +22,7 @@
 //!   surviving record of the drawing is byte-identical.
 #![cfg(feature = "civil")]
 
-use acadrust::classes::civil::{
+use acadrust::classes::aec::civil::{
     auto_corridor_feature_line_vertices, remove_general_segment_label,
     set_general_segment_label_position, ClassRun, FeatureLineVertex, GeneralSegmentBody,
     GeneralSegmentPosition,
@@ -431,7 +431,7 @@ fn the_delete_writer_removes_the_label_and_nothing_else() {
 
     remove_general_segment_label(&mut doc, removed).expect("the label removes");
     assert!(
-        matches!(doc.get_entity(removed), None),
+        doc.get_entity(removed).is_none(),
         "the record is gone"
     );
 
@@ -496,7 +496,7 @@ fn the_edit_writers_refuse_by_name() {
     assert!(remove_general_segment_label(&mut doc, feature_line).is_err(), "a non-label refuses");
 
     // a missing handle
-    let missing = Handle::new(0xDEAD_0);
+    let missing = Handle::new(0x000D_EAD0);
     assert!(
         set_general_segment_label_position(&mut doc, missing, GeneralSegmentPosition::Ratio(1.5)).is_err(),
         "a missing handle refuses"

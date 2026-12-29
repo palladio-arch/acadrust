@@ -14,7 +14,7 @@
 #![cfg(feature = "civil")]
 
 use acadrust::classes::ToolsetObject;
-use acadrust::classes::civil::{add_cogo_point, cogo_points, ensure_civil};
+use acadrust::classes::aec::civil::{add_cogo_point, cogo_points, ensure_civil};
 use acadrust::objects::ObjectType;
 use acadrust::types::{DxfVersion, Vector3};
 use acadrust::{CadDocument, DwgReader, DwgWriter};
@@ -30,7 +30,7 @@ fn roundtrip(doc: &CadDocument, tag: &str) -> CadDocument {
     back
 }
 
-fn object<'a>(doc: &'a CadDocument, handle: acadrust::types::Handle) -> &'a ToolsetObject {
+fn object(doc: &CadDocument, handle: acadrust::types::Handle) -> &ToolsetObject {
     match doc.objects.get(&handle) {
         Some(ObjectType::Civil(a)) => a,
         _ => panic!("no Arch object at {:#x}", handle.value()),

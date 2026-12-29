@@ -2,6 +2,9 @@
 //! a polyline that has no numbers. These tests show what becomes of the
 //! stored records of the drawing's entities when it does.
 
+#[path = "support/dwg_records.rs"]
+mod dwg_records;
+
 use acadrust::entities::{Entity, Line, LwPolyline, LwVertex, RawRecord};
 use acadrust::io::dwg::{
     dwg_stream_readers::{
@@ -23,6 +26,7 @@ use acadrust::objects::{
     AssociativeObject, ObjectType,
 };
 use acadrust::{CadDocument, DwgReadOptions, DwgReader, DwgWriter, DxfVersion, EntityType, Handle};
+use dwg_records::stating_28;
 use std::{collections::BTreeMap, io::Cursor, sync::Arc};
 
 const MODERN: &[u8] = include_bytes!("fixtures/issue234/poly_self_intersection.dwg");
@@ -403,21 +407,19 @@ fn twins() -> Twins {
     assert!(dependencies.iter().all(|(handle, ..)| *handle < tail));
 
     // Indices 28 and 29 decode alike. Mark a model-space line's record with
-    // 28, so losing the record is visible as a 29 after re-encoding.
-    let seed = Wire::file(&write(&doc));
-    let (kind, common, bits) = seed.entity(marker);
-    assert_eq!((kind, common.line_weight), (OBJ_LINE, 29));
-    let last_bit = usize::try_from(bits.position_in_bits() - 1).unwrap();
-    let mut raw = seed.raw(marker);
-    raw.data[last_bit / 8] &= !(0x80 >> (last_bit % 8));
-    doc.get_entity_mut(marker).unwrap().common_mut().raw_record = Some(Arc::new(raw));
-
-    let constrained = write(&doc);
+    // 28 in both files, so losing the record is visible as a 29 after
+    // re-encoding.
+    let marked = |doc: &CadDocument| {
+        let file = write(doc);
+        assert_eq!(Wire::file(&file).entity(marker).0, OBJ_LINE);
+        stating_28(&file, marker.value())
+    };
+    let constrained = marked(&doc);
     let mut plain_doc = doc.clone();
     for (handle, ..) in &dependencies { assert!(plain_doc.objects.remove(handle).is_some()); }
     assert!(qualifying_edges(&plain_doc).is_empty());
     assert_eq!(doc.next_handle(), plain_doc.next_handle());
-    let plain = write(&plain_doc);
+    let plain = marked(&plain_doc);
     assert_eq!(handseed(&constrained), handseed(&plain), "twins' stored next handle");
 
     let constrained_wire = Wire::file(&constrained);

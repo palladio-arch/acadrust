@@ -18,7 +18,7 @@
 //! - **Automatic code-page handling** for older drawings.
 //! - Optional Serde serialization and 3D import support.
 //! - **Toolset classes** behind opt-in features: each vertical toolset's
-//!   records (Arch, MEP, Civil, Mechanical, Plant, Map, Raster) get their own
+//!   records (AEC, Arch, MEP, Civil, Mechanical, Plant, Map, Raster) get their own
 //!   variant. With a feature off, its records stay
 //!   unknown objects and are written back as stored. See [`classes::Toolset`].
 //!
@@ -29,12 +29,14 @@
 //! | `parallel` | Yes | Rayon parallelism for native DWG reading and writing. |
 //! | `serde` | No | Enables `serde::Serialize` and `serde::Deserialize` implementations. |
 //! | `import` | No | Enables STL, COLLADA, OBJ, glTF/GLB, and FBX importers. |
-//! | `render` | No | Enables the display compiler (`render`), which has no GPU dependency. |
+//! | `render-compile` | No | Enables the display compiler (`render`) with SHX fonts only. |
+//! | `render` | No | Adds TrueType fonts and image decoding to the display compiler, with no GPU dependency; implies `render-compile`. |
 //! | `gpu` | No | Adds the wgpu draw path (`Renderer`, `render_rgba`); implies `render`. |
-//! | `export` | No | Enables GLB export of 3D solids and meshes (`io::export`); implies `render`. |
-//! | `arch` | No | Architecture (AEC) records, constructors, and edits (`classes::arch`). |
-//! | `mep` | No | MEP (building systems) records; implies `arch`. |
-//! | `civil` | No | Civil records and their decoders (`classes::civil`); implies `arch`. |
+//! | `export` | No | Enables GLB export of 3D solids and meshes (`io::export`); implies `render-compile`. |
+//! | `aec` | No | Shared AEC platform records, property sets, multi-view blocks, and native record edits (`classes::aec`). |
+//! | `arch` | No | Architecture records, constructors, and edits (`classes::aec::arch`); implies `aec`. |
+//! | `mep` | No | MEP (building systems) records; implies `aec`. |
+//! | `civil` | No | Civil records and their decoders (`classes::aec::civil`); implies `aec`. |
 //! | `mechanical` | No | Mechanical records. |
 //! | `plant` | No | Plant (piping) records. |
 //! | `map` | No | Map records (`classes::map3d`). |
@@ -43,7 +45,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! acadrust = { version = "0.6.9", features = ["serde", "import"] }
+//! acadrust = { version = "0.7.0", features = ["serde", "import"] }
 //! ```
 //!
 //! Use `default-features = false` to omit acadrust's Rayon dependency and run
@@ -51,7 +53,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! acadrust = { version = "0.6.9", default-features = false }
+//! acadrust = { version = "0.7.0", default-features = false }
 //! ```
 //!
 //! Cargo features are additive, so another dependency can enable `parallel`.
@@ -197,14 +199,17 @@
 //! back into its record, and reads its definition and the source of its
 //! pixels.
 //!
-//! ## ACAD Arch
+//! ## AEC
 //!
-//! With the `arch` feature, `classes::arch` recognizes AEC and structural classes.
+//! With the `aec` feature, `classes::aec` provides the shared AEC platform
+//! model (envelope decoding, field-level record reading/writing, property sets,
+//! and multi-view blocks). With the `arch` feature (which implies `aec`),
+//! `classes::aec::arch` recognizes Architecture and structural classes.
 //! A same-version DWG save preserves the native class body. `wall`, `door`,
 //! and `window` build an AC1032 drawing from parameters. `decode` reads any
-//! Arch class, and supported setters update native parameters together with
+//! AEC class, and supported setters update native parameters together with
 //! cached graphics. The calling guide is
-//! [src/classes/arch/API.md](https://github.com/hakanaktt/acadrust/blob/main/src/classes/arch/API.md).
+//! [src/classes/aec/API.md](https://github.com/hakanaktt/acadrust/blob/main/src/classes/aec/API.md).
 //!
 //! ## Module Overview
 //!
@@ -220,8 +225,9 @@
 //! | [`entities::acis`] | ACIS/SAT/SAB parsing, writing, and primitive builders |
 //! | [`notification`] | Structured parse notifications and recovery counts |
 //! | [`classes::toolset`] | Toolset of a registered class and the stored record every toolset shares |
-//! | `classes::arch` | ACAD Arch entities, objects, constructors, and edits (`arch`) |
-//! | `classes::civil` | Civil class catalog and TIN surface geometry (`civil`) |
+//! | `classes::aec` | Shared AEC platform records, property sets, multi-view blocks, and field edits (`aec`) |
+//! | `classes::aec::arch` | ACAD Arch entities, objects, constructors, and edits (`arch`) |
+//! | `classes::aec::civil` | Civil class catalog and TIN surface geometry (`civil`) |
 //!
 //! ## File Version Support
 //!
@@ -336,7 +342,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod audit;
 
-#[cfg(feature = "render")]
+#[cfg(feature = "render-compile")]
 pub mod render;
 
 #[cfg(test)]

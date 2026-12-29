@@ -9,9 +9,11 @@ use std::borrow::Cow;
 use crate::document::DwgStatedForms;
 use crate::io::dwg::crc;
 use crate::io::dwg::dwg_reference_type::{DwgReferenceType, HandleRefForm};
+use crate::io::dwg::library_eed;
+use crate::io::dwg::standing_eed::{self, Standing, Unclaimed};
 use crate::types::{Color, Handle, Transparency};
 
-use super::{DwgObjectWriter, StoredHeader};
+use super::{DwgObjectWriter, EedCut, StoredHeader};
 
 struct ObjectEedSource<'a> {
     raw: &'a [(u64, Vec<u8>)],
@@ -19,10 +21,27 @@ struct ObjectEedSource<'a> {
 }
 
 impl ObjectEedSource<'_> {
+    /// For each of `read`, some of the raw blocks in their order, the index it
+    /// has among them.
+    fn places_of(&self, read: &[(u64, &[u8])]) -> Vec<Option<usize>> {
+        let mut raw = self.raw.iter().enumerate();
+        read.iter()
+            .map(|(app, bytes)| {
+                raw.find(|(_, (raw_app, raw_bytes))| raw_app == app && raw_bytes == bytes)
+                    .map(|(index, _)| index)
+            })
+            .collect()
+    }
+
+    /// `places` are the indices among the raw blocks that `blocks` stand for,
+    /// where known, and `is_known` says of which applications they are. A block
+    /// of any other application goes to the first free place of its own.
     fn restore_order(
         &self,
         document: &crate::document::CadDocument,
         blocks: &mut [(u64, Cow<'_, [u8]>)],
+        places: &mut [Option<usize>],
+        is_known: impl Fn(u64) -> bool,
     ) {
         let decoded_handle = |record: &crate::xdata::ExtendedDataRecord| {
             document
@@ -35,12 +54,14 @@ impl ObjectEedSource<'_> {
         // Move one selected block per slot, leaving blocks that occur in
         // neither source list last in their existing writer order.
         let mut placed = 0;
-        let mut place = |app| {
-            if let Some(index) = blocks[placed..]
+        let mut place = |app: u64, raw_place: Option<usize>| {
+            let index = blocks[placed..]
                 .iter()
-                .position(|(candidate, _)| *candidate == app)
-            {
+                .zip(&places[placed..])
+                .position(|((candidate, _), held)| *candidate == app && *held == raw_place);
+            if let Some(index) = index {
                 blocks[placed..=placed + index].rotate_right(1);
+                places[placed..=placed + index].rotate_right(1);
                 placed += 1;
             }
         };
@@ -72,7 +93,7 @@ impl ObjectEedSource<'_> {
                             defer_decoded = true;
                             break;
                         } else {
-                            place(candidate);
+                            place(candidate, None);
                         }
                     }
                     if !defer_decoded {
@@ -80,12 +101,12 @@ impl ObjectEedSource<'_> {
                     }
                 }
             }
-            place(*app);
+            place(*app, is_known(*app).then_some(raw_index));
         }
 
         for app in decoded.iter().filter_map(decoded_handle) {
             if !is_raw(app) {
-                place(app);
+                place(app, None);
             }
         }
     }
@@ -241,6 +262,26 @@ impl DwgObjectWriter<'_> {
         }
     }
 
+    fn entity_linetype(&self, name: &str, original: Option<Handle>) -> Option<Handle> {
+        let table = &self.document.line_types;
+        let original = original.filter(|h| !h.is_null());
+        let Some(named) = table.get(name) else {
+            return original;
+        };
+        // An explicit handle can select another record of the same name.
+        // A changed name still takes precedence over a stale handle.
+        if let Some(h) = original.filter(|h| *h != named.handle) {
+            if table.iter().any(|lt| {
+                lt.handle == h
+                    && crate::tables::normalize_name(&lt.name)
+                        == crate::tables::normalize_name(&named.name)
+            }) {
+                return Some(h);
+            }
+        }
+        (!named.handle.is_null()).then_some(named.handle)
+    }
+
     // ── register_object ─────────────────────────────────────────────
     /// Finalise the current object record in `self.writer` and append it
     /// to the output stream, recording the handle→offset mapping.
@@ -264,10 +305,13 @@ impl DwgObjectWriter<'_> {
         // reached from two paths), drop this repeat — duplicate handles are a
         // hard integrity error ACAD's audit rejects.
         if !handle.is_null() && !self.registered_handles.insert(handle.value()) {
+            self.eed_cut.take();
             self.writer.reset();
             self.pending_type_code = None;
             return;
         }
+
+        self.refuse_cut_eed(handle);
 
         // 1. Merge all sub-streams → single byte buffer
         //    (handle_start_bits is recorded during merge by the merged writer)
@@ -349,8 +393,11 @@ impl DwgObjectWriter<'_> {
         self.class_counts_complete = false;
         // Duplicate-handle guard (see register_object).
         if !handle.is_null() && !self.registered_handles.insert(handle.value()) {
+            self.eed_cut.take();
             return;
         }
+        // Its data can have been put into the form of another version.
+        self.refuse_cut_eed(handle);
         let pos = self.output.len() as u32;
 
         // MS (size)
@@ -395,14 +442,19 @@ impl DwgObjectWriter<'_> {
     }
 
     /// The bytes and handle-stream bit count of the record `write` registers
-    /// for `handle`, `None` when it registers none.
+    /// for `handle`, `None` when it registers none or a record that it writes
+    /// cannot hold its extended data.
     pub(crate) fn encode_record(
         &mut self,
         handle: Handle,
         write: impl FnOnce(&mut Self),
     ) -> Option<(Vec<u8>, i64)> {
         let known = self.handle_map.len();
+        self.refused_eed.clear();
         write(self);
+        if !self.refused_eed.is_empty() {
+            return None;
+        }
         let (_, start) = *(self.handle_map.get(known..)?.iter())
             .find(|(written, _)| *written == handle.value())?;
         let mut record = self.output.get(start as usize..)?;
@@ -527,6 +579,34 @@ impl DwgObjectWriter<'_> {
         face_visual_style_handle: &Option<Handle>,
         edge_visual_style_handle: &Option<Handle>,
     ) {
+        // Folded child records keep independent display or stroke overrides in
+        // `folded_records` only where they differed from the parent on read.
+        // New children, reused handles, edited parents and cross-version writes
+        // fall through to the caller's derived values.
+        let folded = if matches!(type_code, OBJ_VERTEX_2D | OBJ_VERTEX_3D | OBJ_SEQEND)
+            && self.document.dwg_source_version == Some(self.dxf_version)
+            && !handle.is_null()
+        {
+            self.document
+                .folded_records
+                .get(&handle)
+                .filter(|record| record.owner == owner_handle && record.kind == type_code)
+        } else {
+            None
+        };
+        let color = folded.and_then(|record| record.color.as_ref()).unwrap_or(color);
+        let line_weight = folded
+            .and_then(|record| record.line_weight.as_ref())
+            .unwrap_or(line_weight);
+        let invisible = folded.and_then(|record| record.invisible).unwrap_or(invisible);
+        let linetype_scale = folded
+            .and_then(|record| record.linetype_scale)
+            .unwrap_or(linetype_scale);
+        let (linetype, linetype_handle) = match folded.and_then(|record| record.linetype.as_ref()) {
+            Some((name, lt_handle)) if type_code == OBJ_SEQEND => (name.as_str(), lt_handle),
+            _ => (linetype, linetype_handle),
+        };
+
         // ── MAIN + HANDLE: shared preamble (type + handle + xdata) ──
         self.write_common_data(type_code, handle, xdata);
 
@@ -635,13 +715,7 @@ impl DwgObjectWriter<'_> {
             self.write_header_handle(DwgReferenceType::HardPointer, handle, layer_h.value(), &mut stored);
 
             let lt_lower = linetype.to_ascii_lowercase();
-            let resolved_linetype = self
-                .document
-                .line_types
-                .get(linetype)
-                .map(|lt| lt.handle)
-                .or(*linetype_handle)
-                .filter(|handle| !handle.is_null());
+            let resolved_linetype = self.entity_linetype(linetype, *linetype_handle);
             let has_preserved_handle = linetype_handle.filter(|handle| !handle.is_null()).is_some();
             let is_bylayer =
                 (lt_lower == "bylayer" || lt_lower.is_empty()) && !has_preserved_handle;
@@ -724,24 +798,18 @@ impl DwgObjectWriter<'_> {
         // ── MAIN: Linetype flags ──
         // 00 = bylayer, 01 = byblock, 10 = continuous, 11 = handle present
         let lt_lower = linetype.to_ascii_lowercase();
-        let resolved_linetype = self
-            .document
-            .line_types
-            .get(linetype)
-            .map(|lt| lt.handle)
-            .or(*linetype_handle)
-            .filter(|handle| !handle.is_null());
+        let resolved_linetype = self.entity_linetype(linetype, *linetype_handle);
         let has_preserved_handle = linetype_handle.filter(|handle| !handle.is_null()).is_some();
         let is_builtin = lt_lower == "bylayer"
             || lt_lower.is_empty()
             || lt_lower == "byblock"
             || lt_lower == "continuous";
-        if resolved_linetype.is_some() && (has_preserved_handle || !is_builtin) {
+        if let Some(resolved) = resolved_linetype.filter(|_| has_preserved_handle || !is_builtin) {
             self.writer.write_2bits(0b11);
             self.write_header_handle(
                 DwgReferenceType::HardPointer,
                 handle,
-                resolved_linetype.unwrap().value(),
+                resolved.value(),
                 &mut stored,
             );
         } else if lt_lower == "bylayer" || lt_lower.is_empty() {
@@ -868,19 +936,112 @@ impl DwgObjectWriter<'_> {
         handle: Handle,
         annotative: bool,
     ) -> Option<(u64, Vec<u8>)> {
-        let had_marker = self
-            .existing_xdata_values(handle, "AcadAnnotative")
-            .is_some_and(|values| {
-                values.iter().any(|value| {
-                    matches!(value, crate::xdata::XDataValue::String(label) if label == "AnnotativeData")
-                })
-            });
-        if !annotative && !had_marker {
+        let stored = self.existing_xdata_records(handle, "AcadAnnotative");
+        let stored = library_eed::annotative_among(stored.iter().map(AsRef::as_ref));
+        // A caller's own data gives way to the style's mark in any case.
+        if stored.unwrap_or(false) == annotative
+            && (stored.is_none() || self.has_stored_eed(handle, "AcadAnnotative"))
+        {
             return None;
         }
         let app = self.document.app_ids.get("AcadAnnotative")?;
         let bytes = crate::io::dwg::annotative_eed::encode(self.version.r2007_plus(), annotative);
         Some((app.handle.value(), bytes))
+    }
+
+    /// The ACAD data of an object with the pair of `mark_object_version`, or
+    /// without it, encoded; nothing when there is none to take out, and where
+    /// the data stays as it was read.
+    pub(super) fn object_version_mark(&self, handle: Handle, older: bool) -> Vec<(u64, Vec<u8>)> {
+        let data = self.document.object_xdata(handle);
+        if self.document.keeps_version_mark(self.dxf_version, handle, data) {
+            return Vec::new();
+        }
+        let marked = data.and_then(|data| {
+            crate::xdata::version_mark(data).map(|(index, _)| data.records()[index].values.clone())
+        });
+        let own = marked
+            .or_else(|| self.existing_xdata_values(handle, "ACAD"))
+            .unwrap_or_default();
+        let mut acad = crate::xdata::ExtendedDataRecord::new("ACAD");
+        acad.values = own.clone();
+        crate::xdata::mark_object_version(&mut acad.values, older);
+        if !older && standing_eed::are_same_values(&acad.values, &own) {
+            return Vec::new();
+        }
+        self.encode_xdata_record(&acad).into_iter().collect()
+    }
+
+    /// As `object_version_mark`, for the common data of an entity.
+    pub(super) fn entity_version_mark<'c>(
+        &self,
+        common: &'c crate::entities::EntityCommon,
+        older: bool,
+    ) -> Cow<'c, crate::entities::EntityCommon> {
+        let data = &common.extended_data;
+        if self.document.keeps_version_mark(self.dxf_version, common.handle, Some(data)) {
+            return Cow::Borrowed(common);
+        }
+        let index = crate::xdata::version_mark(data)
+            .map(|(index, _)| index)
+            .or_else(|| data.indices_of("ACAD").next());
+        let own = match index {
+            Some(index) => data.records()[index].values.clone(),
+            None => self
+                .decoded_raw_eed(&data.raw_dwg_eed, "ACAD")
+                .unwrap_or_default(),
+        };
+        let mut acad = crate::xdata::ExtendedDataRecord::new("ACAD");
+        acad.values = own.clone();
+        crate::xdata::mark_object_version(&mut acad.values, older);
+        if !older && standing_eed::are_same_values(&acad.values, &own) {
+            return Cow::Borrowed(common);
+        }
+        // The other blocks of the application stay.
+        let mut made = common.clone();
+        match index {
+            Some(index) => made.extended_data.records_mut()[index] = acad,
+            None => made.extended_data.add_record(acad),
+        }
+        Cow::Owned(made)
+    }
+
+    /// Whether an application has a block on an object as read from a file.
+    pub(super) fn has_stored_eed(&self, handle: Handle, application: &str) -> bool {
+        let apps = standing_eed::registrations(self.document, application);
+        let mut blocks = self.document.eed_by_handle.get(&handle).into_iter().flatten();
+        blocks.any(|(owner, _)| apps.contains(owner))
+    }
+
+    /// The values of each record or, without one, of each block that an
+    /// application has on an object.
+    pub(super) fn existing_xdata_records(
+        &self,
+        handle: Handle,
+        application: &str,
+    ) -> Vec<Cow<'_, [crate::xdata::XDataValue]>> {
+        if let Some(data) = self.document.object_xdata.get(&handle) {
+            if data.get_record(application).is_some() || data.taken_out(application).next().is_some() {
+                let records = data.records();
+                let own: Vec<usize> = data.indices_of(application).collect();
+                return own
+                    .into_iter()
+                    .map(|index| Cow::Borrowed(records[index].values.as_slice()))
+                    .collect();
+            }
+        }
+        let Some(app) = self.document.app_ids.get(application) else {
+            return Vec::new();
+        };
+        self.document
+            .eed_by_handle
+            .get(&handle)
+            .into_iter()
+            .flatten()
+            .filter(|(owner, _)| *owner == app.handle.value())
+            .filter_map(|(_, bytes)| self.decoded_eed(bytes))
+            .map(Cow::Owned)
+            .collect()
     }
 
     pub(super) fn existing_xdata_values(
@@ -896,11 +1057,17 @@ impl DwgObjectWriter<'_> {
         {
             return Some(record.values.clone());
         }
+        self.decoded_raw_eed(self.document.eed_by_handle.get(&handle)?, application)
+    }
+
+    /// The values of an application in extended data kept as the bytes read.
+    fn decoded_raw_eed(
+        &self,
+        blocks: &[(u64, Vec<u8>)],
+        application: &str,
+    ) -> Option<Vec<crate::xdata::XDataValue>> {
         let app = self.document.app_ids.get(application)?;
-        let (_, raw) = self
-            .document
-            .eed_by_handle
-            .get(&handle)?
+        let (_, raw) = blocks
             .iter()
             .find(|(app_handle, _)| *app_handle == app.handle.value())?;
         let source_version = self.document.dwg_source_version.unwrap_or(self.dxf_version);
@@ -1127,31 +1294,54 @@ impl DwgObjectWriter<'_> {
         // Only a file-derived raw entry establishes source order, even when
         // its blocks have all been moved or edited since reading.
         let raw = self.document.eed_by_handle.get(&handle);
-        let decoded = self
+        let held = self
             .document
             .object_xdata(handle)
             .map_or(&[][..], |data| data.records());
+        let object = self.document.objects.get(&handle);
+        // A FIELD keeps the data it was read with itself.
+        let own = match object {
+            Some(crate::objects::ObjectType::Field(field)) => field.xdata.records(),
+            _ => &[],
+        };
         let source = raw
             .filter(|_| self.document.has_read_eed(handle))
-            .filter(|_| match self.document.objects.get(&handle) {
-                // FIELD keeps decoded EED separately; an unloaded underlay's
-                // marker was removed outright. Neither holds a combined order.
-                Some(crate::objects::ObjectType::Field(_)) => false,
-                Some(crate::objects::ObjectType::UnderlayDefinition(def)) => !def.unloaded,
-                _ => true,
-            })
-            .map(|raw| ObjectEedSource { raw, decoded });
+            .map(|raw| ObjectEedSource {
+                raw,
+                decoded: if own.is_empty() { held } else { own },
+            });
 
-        let mut eed = crate::xdata::ExtendedData::default();
-        if let Some(raw) = raw {
-            eed.raw_dwg_eed = raw.clone();
-        }
-        for record in decoded {
-            eed.add_record(record.clone());
-        }
+        // A collection says as well which records were taken out of it.
+        let mut eed = match object {
+            Some(crate::objects::ObjectType::Field(field)) => {
+                let mut eed = field.xdata.clone();
+                for record in held {
+                    eed.add_record(record.clone());
+                }
+                eed
+            }
+            _ => self.document.object_xdata(handle).cloned().unwrap_or_default(),
+        };
+        eed.raw_dwg_eed = raw.cloned().unwrap_or_default();
         eed.raw_dwg_eed
             .retain(|(app, _)| !stored_eed.iter().any(|(stored, _)| stored == app));
+        // The data a caller took out of a FIELD takes its blocks along, also
+        // where another collection was put in its place.
+        let unclaimed_goes =
+            source.is_some() && matches!(object, Some(crate::objects::ObjectType::Field(_)));
+        // The mark a caller took off by loading the file again.
+        if matches!(object, Some(crate::objects::ObjectType::UnderlayDefinition(def)) if !def.unloaded) {
+            let acad = self.document.app_ids.get("ACAD").map(|app| app.handle.value());
+            eed.raw_dwg_eed.retain(|(app, bytes)| {
+                Some(*app) != acad
+                    || !self
+                        .decoded_eed(bytes)
+                        .is_some_and(|values| crate::xdata::is_unloaded_mark(&values))
+            });
+        }
         let mut merged = 0;
+        // Applications whose modeled values stand among the blocks read.
+        let mut modeled = Vec::new();
         let mut opaque_extra = Vec::new();
         for (app_handle, bytes) in extra_eed {
             let application = self
@@ -1170,7 +1360,64 @@ impl DwgObjectWriter<'_> {
                         .map(|layer| layer.name.clone())
                 },
             );
+            let has_blocks = eed.raw_dwg_eed.iter().any(|(app, _)| *app == app_handle);
             if let (Some(application), Some(values)) = (application, values) {
+                let mut replacement = crate::xdata::ExtendedDataRecord::new(&application.name);
+                replacement.values = values;
+                // The mark is a block of its own, never a value of another one
+                // that was read. Each that was read goes out as it was.
+                if has_blocks
+                    && matches!(object, Some(crate::objects::ObjectType::UnderlayDefinition(_)))
+                    && crate::xdata::is_unloaded_mark(&replacement.values)
+                {
+                    let marks: Vec<_> = eed
+                        .raw_dwg_eed
+                        .iter()
+                        .filter(|(app, _)| *app == app_handle)
+                        .filter_map(|(_, bytes)| self.decoded_eed(bytes))
+                        .enumerate()
+                        .filter(|(_, values)| crate::xdata::is_unloaded_mark(values))
+                        .collect();
+                    if marks.is_empty() {
+                        eed.add_record(replacement);
+                    }
+                    for (place, values) in marks {
+                        let mut mark = crate::xdata::ExtendedDataRecord::new(&application.name);
+                        mark.values = values;
+                        eed.insert_record_of_application(mark, place);
+                    }
+                    modeled.push(app_handle);
+                    continue;
+                }
+                if source.is_some() && has_blocks {
+                    // The other blocks of the application stay, each in its
+                    // place, and those that do not decode.
+                    if eed.get_record(&application.name).is_none()
+                        && eed.taken_out(&application.name).next().is_none()
+                    {
+                        let values: Vec<_> = eed
+                            .raw_dwg_eed
+                            .iter()
+                            .filter(|(app, _)| *app == app_handle)
+                            .filter_map(|(_, bytes)| self.decoded_eed(bytes))
+                            .collect();
+                        for values in values {
+                            let mut record = crate::xdata::ExtendedDataRecord::new(&application.name);
+                            record.values = values;
+                            eed.add_record(record);
+                        }
+                    }
+                    if replace_extra {
+                        eed.replace_in_place(replacement);
+                    } else {
+                        let written = replacement.values.clone();
+                        eed.merge_modeled_in_place(replacement, |values| {
+                            library_eed::holds(&written, values)
+                        });
+                    }
+                    modeled.push(app_handle);
+                    continue;
+                }
                 if replace_extra {
                     // The block is the application's whole record.
                     eed.remove_record(&application.name);
@@ -1181,8 +1428,6 @@ impl DwgObjectWriter<'_> {
                         eed.add_record(source);
                     }
                 }
-                let mut replacement = crate::xdata::ExtendedDataRecord::new(&application.name);
-                replacement.values = values;
                 eed.merge_modeled_record(&replacement);
                 merged += 1;
                 eed.raw_dwg_eed.retain(|(app, _)| *app != app_handle);
@@ -1191,7 +1436,9 @@ impl DwgObjectWriter<'_> {
                 opaque_extra.push((app_handle, bytes));
             }
         }
-        self.write_extended_data_with_source(&eed, &opaque_extra, source, stored_eed, merged);
+        let unclaimed =
+            Unclaimed { beside_opaque: Some(&modeled), goes: unclaimed_goes, is_apart: false };
+        self.write_extended_data_with_source(&eed, &opaque_extra, source, stored_eed, merged, unclaimed);
 
         // ── R13-R14 Only: size placeholder (after xdata, before owner) ──
         if self.version.r13_14_only() {
@@ -1240,8 +1487,36 @@ impl DwgObjectWriter<'_> {
             reactors
         };
 
-        // Dangling reactors dropped (see `live_handles`)
-        let reactors_to_write = self.written_members(handle, super::DwgList::ObjectReactors, reactors_to_write);
+        // Only the original orphan case, never a deleted or newly added link.
+        // Where the read noted which reactors named nothing, the note decides.
+        let list = (handle, super::DwgList::ObjectReactors);
+        let source_orphan = !self.document.dwg_read_notes.missing.contains_key(&list)
+            && reactors_to_write == [owner_handle]
+            && !owner_handle.is_null()
+            && matches!(
+                (
+                    self.document.source_orphan_xrecords.get(&handle),
+                    self.document.objects.get(&handle),
+                ),
+                (Some(orig), Some(crate::objects::ObjectType::XRecord(cur)))
+                    if orig.owner == owner_handle
+                        && orig.reactors == reactors_to_write
+                        && orig.raw_dwg_version == Some(self.dxf_version)
+                        && {
+                            let mut current = cur.clone();
+                            if current.entries_complete && current.raw_data.is_empty() {
+                                current.raw_dwg_data = None;
+                                current.raw_dwg_handle_bits = 0;
+                            }
+                            orig == &current
+                        }
+            );
+        let reactors_to_write = if source_orphan {
+            reactors_to_write.to_vec()
+        } else {
+            // Dangling reactors dropped (see `live_handles`)
+            self.written_members(handle, super::DwgList::ObjectReactors, reactors_to_write)
+        };
         // MAIN: Reactor count
         self.writer.write_bit_long(reactors_to_write.len() as i32);
 
@@ -1294,7 +1569,7 @@ impl DwgObjectWriter<'_> {
     }
 
     /// Whether the record read under `handle` has data in a data store that this save keeps.
-    fn has_kept_store_data(&self, handle: Handle) -> bool {
+    pub(super) fn has_kept_store_data(&self, handle: Handle) -> bool {
         self.document.dwg_source_version == Some(self.dxf_version)
             && self.document.dwg_data_store_handles.contains(&handle)
     }
@@ -1350,11 +1625,17 @@ impl DwgObjectWriter<'_> {
         rec: &crate::xdata::ExtendedDataRecord,
     ) -> Option<(u64, Vec<u8>)> {
         let app = self.document.app_ids.get(&rec.application_name)?;
-        let bytes = self.encode_xdata_values(&rec.values)?;
+        let bytes = self.encode_xdata_values(&rec.application_name, &rec.values)?;
         Some((app.handle.value(), bytes))
     }
 
-    fn encode_xdata_values(&self, values: &[crate::xdata::XDataValue]) -> Option<Vec<u8>> {
+    /// The bytes of a block that is put together anew. What has no room in it
+    /// is told to [`Self::cut_eed`]: a text behind one byte that holds its
+    /// length, or the whole, which is then `None`.
+    fn encode_xdata_values(&self, application: &str, values: &[crate::xdata::XDataValue]) -> Option<Vec<u8>> {
+        if let Some(bytes) = self.text_too_long(values) {
+            self.cut_eed(application, EedCut::Text(bytes));
+        }
         let code_page =
             crate::io::dxf::code_page::dwg_code_page_index(&self.document.header.code_page);
         // The declared DWG page decides the bytes, including its fallback for
@@ -1369,11 +1650,16 @@ impl DwgObjectWriter<'_> {
                 self.document
                     .layers
                     .get(name)
-                    .map(|l| l.handle.value())
-                    .unwrap_or(0)
+                    .map(|l| l.handle)
+                    .or_else(|| self.document.layer_read_as(name))
+                    .map_or(0, |handle| handle.value())
             },
         );
-        (bytes.len() <= i16::MAX as usize).then_some(bytes)
+        if bytes.len() > i16::MAX as usize {
+            self.cut_eed(application, EedCut::Whole(bytes.len()));
+            return None;
+        }
+        Some(bytes)
     }
 
     pub fn write_extended_data(&mut self, xdata: &crate::xdata::ExtendedData) {
@@ -1385,7 +1671,18 @@ impl DwgObjectWriter<'_> {
         xdata: &crate::xdata::ExtendedData,
         extra: &[(u64, Vec<u8>)],
     ) {
-        self.write_extended_data_with_source(xdata, extra, None, &[], 0);
+        // Nothing refuses a caller's data on an entity, so it is written also
+        // beside a block that does not decode.
+        let is_apart = self.document.dwg_source_version.is_some() && !xdata.is_decoded();
+        let unclaimed = Unclaimed { beside_opaque: None, goes: false, is_apart };
+        self.write_extended_data_with_source(xdata, extra, None, &[], 0, unclaimed);
+    }
+
+    /// The values of a stored block of extended data, in the text form of the
+    /// format it was read from.
+    fn decoded_eed(&self, bytes: &[u8]) -> Option<Vec<crate::xdata::XDataValue>> {
+        let source_version = self.document.dwg_source_version.unwrap_or(self.dxf_version);
+        standing_eed::decode(self.document, source_version >= crate::types::DxfVersion::AC1021, bytes)
     }
 
     /// `stored` blocks are the whole data of their applications and are written
@@ -1397,6 +1694,7 @@ impl DwgObjectWriter<'_> {
         source: Option<ObjectEedSource<'_>>,
         stored: &[(u64, Vec<u8>)],
         merged: usize,
+        unclaimed: Unclaimed<'_>,
     ) {
         // EED string entries (code 0) are code-page encoded pre-R2007 and
         // UTF-16 in R2007+, so verbatim `raw_dwg_eed` bytes captured from a
@@ -1423,48 +1721,56 @@ impl DwgObjectWriter<'_> {
                 .iter()
                 .any(|a| a.handle.value() == app)
         };
-        // A blob whose decoded record has been edited since (an XDATA point
-        // moved with its entity, a plugin rewrite) gives way to the record.
-        let wide = self.dxf_version >= crate::types::DxfVersion::AC1021;
-        let edited = |app: u64, bytes: &[u8]| {
-            let Some(name) = self
-                .document
-                .app_ids
+        let read: Vec<(u64, &[u8])> = if eed_compatible {
+            xdata
+                .raw_dwg_eed
                 .iter()
-                .find(|a| a.handle.value() == app)
-                .map(|a| a.name.as_str())
-            else {
-                return false;
-            };
-            let Some(record) = xdata.get_record(name) else {
-                return false;
-            };
-            crate::io::dwg::eed_codec::decode_values(bytes, wide, |handle| {
-                self.document
-                    .layers
-                    .iter()
-                    .find(|layer| layer.handle.value() == handle)
-                    .map(|layer| layer.name.clone())
-            })
-            .is_some_and(|values| values != record.values)
+                // Size 0 is the EED terminator, not a block (#597).
+                .filter(|(app, bytes)| !bytes.is_empty() && registered(*app))
+                .map(|(app, bytes)| (*app, bytes.as_slice()))
+                .collect()
+        } else {
+            Vec::new()
         };
-        let mut blocks: Vec<(u64, Cow<'_, [u8]>)> = Vec::new();
-        if eed_compatible {
-            blocks.extend(
-                xdata
-                    .raw_dwg_eed
-                    .iter()
-                    // Size 0 is the EED terminator, not a block (#597).
-                    .filter(|(app, bytes)| {
-                        !bytes.is_empty() && registered(*app) && !edited(*app, bytes)
-                    })
-                    .map(|(app, bytes)| (*app, Cow::Borrowed(bytes.as_slice()))),
-            );
+        // A blob whose decoded record has been edited since (an XDATA point
+        // moved with its entity, a plugin rewrite) gives its place to the
+        // record.
+        let standing =
+            standing_eed::stand(self.document, self.version.r2007_plus(), xdata, &read, unclaimed);
+        let encoded = |record: usize| {
+            let record = &xdata.records()[record];
+            self.encode_xdata_values(&record.application_name, &record.values)
+                .filter(|bytes| !bytes.is_empty())
+                .map(Cow::Owned)
+        };
+        let read_places = source.as_ref().map_or_else(Vec::new, |source| source.places_of(&read));
+        let mut places = Vec::new();
+        let mut blocks: Vec<(u64, Cow<'_, [u8]>)> = Vec::with_capacity(read.len());
+        for (index, (app, bytes)) in read.iter().enumerate() {
+            let bytes = match standing.blocks[index] {
+                Standing::AsRead => Some(Cow::Borrowed(*bytes)),
+                Standing::Record(record) => encoded(record),
+                Standing::Gone => None,
+            };
+            if let Some(bytes) = bytes {
+                blocks.push((*app, bytes));
+                places.push(read_places.get(index).copied().flatten());
+            }
         }
-        let raw_count = blocks.len();
+        let placed_count = blocks.len();
 
-        // Only registered applications can be encoded. A verbatim block or
-        // an explicit extra block for the same application takes precedence.
+        // Only registered applications can be encoded. An explicit extra block
+        // for the same application takes precedence, and stored ones under
+        // whichever of its registrations.
+        let stored_names: Vec<&str> = self
+            .document
+            .app_ids
+            .iter()
+            .filter(|entry| stored.iter().any(|(app, _)| *app == entry.handle.value()))
+            .map(|entry| entry.name.as_str())
+            .collect();
+        let is_stored =
+            |name: &str| stored_names.iter().any(|stored| crate::xdata::same_application(stored, name));
         let mut stored_at = None;
         for (index, record) in xdata.records().iter().enumerate() {
             if !stored.is_empty() && index + merged == xdata.len() {
@@ -1474,13 +1780,14 @@ impl DwgObjectWriter<'_> {
                 continue;
             };
             let app = app.handle.value();
-            if blocks[..raw_count].iter().any(|(a, _)| *a == app)
-                || extra.iter().chain(stored).any(|(a, _)| *a == app)
+            if standing.placed[index]
+                || is_stored(&record.application_name)
+                || extra.iter().any(|(a, _)| *a == app)
             {
                 continue;
             }
             if let Some(bytes) = self
-                .encode_xdata_values(&record.values)
+                .encode_xdata_values(&record.application_name, &record.values)
                 .filter(|bytes| !bytes.is_empty())
             {
                 blocks.push((app, Cow::Owned(bytes)));
@@ -1500,13 +1807,20 @@ impl DwgObjectWriter<'_> {
                 .map(|(app, bytes)| (*app, Cow::Borrowed(bytes.as_slice()))),
         );
 
-        if blocks.len() > 1 && blocks.len() > raw_count {
+        if blocks.len() > 1 && blocks.len() > placed_count {
             if let Some(source) = source {
-                source.restore_order(self.document, &mut blocks);
+                places.resize(blocks.len(), None);
+                let is_known = |app| read.iter().any(|(owner, _)| *owner == app);
+                source.restore_order(self.document, &mut blocks, &mut places, is_known);
             }
         }
         if let Some(kept) = &mut self.kept_xdata {
             kept.extend(blocks.iter().map(|(app, bytes)| (*app, bytes.to_vec())));
+        }
+        // A block that comes put together for a value of the record's own.
+        if let Some((app, bytes)) = blocks.iter().find(|(_, bytes)| bytes.len() > i16::MAX as usize) {
+            let name = self.document.app_ids.iter().find(|entry| entry.handle.value() == *app);
+            self.cut_eed(name.map_or("", |entry| entry.name.as_str()), EedCut::Whole(bytes.len()));
         }
         for (app_handle, raw_bytes) in &blocks {
             // An empty stored block only held a place in the order.
@@ -1609,7 +1923,7 @@ impl DwgObjectWriter<'_> {
     // ── entity-mode helper ──────────────────────────────────────────
     /// Returns the 2-bit entity-mode value (per ODA spec §19.4.4):
     /// - 0 = owned (owner handle present) — VERTEX, ATTRIB, SEQEND,
-    ///       or entity inside a named block
+    ///   or entity inside a named block
     /// - 1 = paper-space entity (BB 01 -> the active paper-space block)
     /// - 2 = model-space entity (BB 10 → *Model_Space)
     ///

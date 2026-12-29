@@ -15,7 +15,7 @@
 #![cfg(feature = "civil")]
 
 use acadrust::classes::ToolsetEntity;
-use acadrust::classes::civil::{
+use acadrust::classes::aec::civil::{
     add_pipe, add_pipe_network, add_pipe_of_family, add_pressure_appurtenance,
     add_pressure_arc_pipe, add_pressure_cross, add_pressure_fitting, add_pressure_network,
     add_pressure_pipe, add_pressure_pipe_of_size, add_pressure_tee,
@@ -246,7 +246,7 @@ fn pressure_network_ports_and_connections_survive() {
     let sized = add_pressure_pipe_of_size(
         &mut doc,
         net,
-        &pressure_part_descriptions()[0],
+        pressure_part_descriptions()[0],
         v(400.0, 0.0, 8.0),
         v(500.0, 0.0, 8.0),
         0.0,
@@ -305,7 +305,7 @@ fn pressure_network_ports_and_connections_survive() {
         .decode()
         .strings
         .iter()
-        .any(|s| s == &pressure_part_descriptions()[0]));
+        .any(|s| s == pressure_part_descriptions()[0]));
 
     // The recorded connection: each side holds the other's port index and
     // names the other part (§3n).

@@ -622,7 +622,7 @@ fn conceptual_faces_use_the_entity_palette_color() {
 
     let mut green_pixels = 0;
     let mut pure_green = 0;
-    for pixel in image.pixels.chunks_exact(4) {
+    for pixel in image.pixels.as_chunks::<4>().0 {
         let (r, g, b) = (pixel[0], pixel[1], pixel[2]);
         if g <= 120 || g <= r {
             continue;
@@ -683,7 +683,7 @@ fn offscreen_frame_draws_a_red_line() {
         Ok(image) => image,
     };
     let mut red_pixels = 0u32;
-    for pixel in image.pixels.chunks_exact(4) {
+    for pixel in image.pixels.as_chunks::<4>().0 {
         if pixel[0] > 80 && pixel[1] < 80 {
             red_pixels += 1;
         }
@@ -733,7 +733,7 @@ fn offscreen_frame_draws_a_zero_length_point() {
     };
     let red_pixels = image
         .pixels
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .filter(|pixel| pixel[0] > 80 && pixel[1] < 80 && pixel[2] < 80)
         .count();
     assert!(red_pixels > 0, "zero-length point produced no red pixels");
@@ -1120,7 +1120,7 @@ fn ring(points: &[(f64, f64)]) -> BoundaryPath {
 }
 
 fn covered(fill: &super::Fill, x: f64, y: f64) -> bool {
-    fill.triangles.chunks_exact(3).any(|triangle| {
+    fill.triangles.as_chunks::<3>().0.iter().any(|triangle| {
         let a = triangle[0];
         let b = triangle[1];
         let c = triangle[2];
@@ -1206,7 +1206,7 @@ fn open_chains_in_one_hatch_path_are_closed_each_on_itself() {
     let area: f64 = scene
         .fills
         .iter()
-        .flat_map(|fill| fill.triangles.chunks_exact(3))
+        .flat_map(|fill| fill.triangles.as_chunks::<3>().0.iter())
         .map(|t| ((t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y)).abs() / 2.0)
         .sum();
     assert!((area - 200.0).abs() < 1e-6, "filled {area}, the two squares are 200");
@@ -1705,6 +1705,7 @@ fn truetype_text_run_carries_the_decoded_string() {
     assert_eq!(scene.glyphs[0].text, "Ø25");
 }
 
+#[cfg(feature = "render")]
 #[test]
 fn truetype_text_underline_is_a_stroke_under_the_span() {
     // The glyphs stay a TrueType run; the underline is a scene stroke beside
@@ -2128,7 +2129,7 @@ fn ttf_style_becomes_a_glyph_run() {
     };
     let ink = image
         .pixels
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .filter(|pixel| pixel[0] > 200)
         .count();
     assert!(
@@ -2745,7 +2746,7 @@ fn cylinder_side_stays_on_the_surface_and_matches_the_cap() {
     );
     let mut cap_tops = Vec::new();
     let mut side_tops = Vec::new();
-    for corner in tess.triangles.chunks_exact(3) {
+    for corner in tess.triangles.as_chunks::<3>().0 {
         let on_top = corner
             .iter()
             .filter(|point| (point.z - 12.0).abs() < 1e-6)
@@ -2777,7 +2778,7 @@ fn cylinder_side_stays_on_the_surface_and_matches_the_cap() {
             "side vertex {side:?} is not on the cap"
         );
     }
-    for triangle in tess.triangles.chunks_exact(3).filter(|triangle| {
+    for triangle in tess.triangles.as_chunks::<3>().0.iter().filter(|triangle| {
         triangle.iter().any(|point| point.z.abs() < 1e-5)
             && triangle.iter().any(|point| (point.z - 12.0).abs() < 1e-5)
     }) {
@@ -2979,8 +2980,8 @@ fn sphere_mesh_area_and_centroid(
     let mut centroid = Vector3::ZERO;
     for (triangle, normals) in tess
         .triangles
-        .chunks_exact(3)
-        .zip(tess.normals.chunks_exact(3))
+        .as_chunks::<3>().0.iter()
+        .zip(tess.normals.as_chunks::<3>().0.iter())
     {
         let cross = (triangle[1] - triangle[0]).cross(&(triangle[2] - triangle[0]));
         assert!(cross.dot(&(normals[0] + normals[1] + normals[2])) > 0.0);
@@ -3076,7 +3077,7 @@ fn trimmed_sphere_band_and_cap_hole_leave_the_removed_regions_empty() {
             (area - expected).abs() < expected * 0.025,
             "trim area {area}, expected {expected}"
         );
-        for triangle in tess.triangles.chunks_exact(3) {
+        for triangle in tess.triangles.as_chunks::<3>().0 {
             let p = ((triangle[0] + triangle[1] + triangle[2]) / 3.0).normalize() * 4.0;
             if band {
                 assert!(
@@ -3119,7 +3120,7 @@ fn trimmed_sphere_large_cap_with_an_off_axis_hole_selects_the_retained_region() 
             (area - expected).abs() < expected * 0.025,
             "large cap with hole area {area}, expected {expected}"
         );
-        for triangle in tess.triangles.chunks_exact(3) {
+        for triangle in tess.triangles.as_chunks::<3>().0 {
             let point = (triangle[0] + triangle[1] + triangle[2]).normalize() * 4.0;
             assert!(
                 point.z >= -2.4 - 0.02 && point.x <= 3.85 + 0.02,
@@ -3173,7 +3174,7 @@ fn trimmed_sphere_concave_patch_crosses_the_longitude_seam() {
         (area - expected).abs() < expected * 0.03,
         "concave patch area {area}, expected {expected}"
     );
-    for triangle in tess.triangles.chunks_exact(3) {
+    for triangle in tess.triangles.as_chunks::<3>().0 {
         let p = (triangle[0] + triangle[1] + triangle[2]).normalize();
         let u = p.y.atan2(p.x).rem_euclid(std::f64::consts::TAU);
         let v = p.z.asin();
@@ -3226,8 +3227,8 @@ fn full_and_trimmed_spheres_follow_affine_body_placement() {
             }
             for (triangle, normals) in tess
                 .triangles
-                .chunks_exact(3)
-                .zip(tess.normals.chunks_exact(3))
+                .as_chunks::<3>().0.iter()
+                .zip(tess.normals.as_chunks::<3>().0.iter())
             {
                 assert!(
                     (triangle[1] - triangle[0])
@@ -3532,8 +3533,8 @@ fn assert_trimmed_torus_mesh(
     let mut area = 0.0;
     for (triangle, normals) in tess
         .triangles
-        .chunks_exact(3)
-        .zip(tess.normals.chunks_exact(3))
+        .as_chunks::<3>().0.iter()
+        .zip(tess.normals.as_chunks::<3>().0.iter())
     {
         let cross = (triangle[1] - triangle[0]).cross(&(triangle[2] - triangle[0]));
         assert!(
@@ -3849,6 +3850,7 @@ fn arc_text_characters_follow_the_circle() {
     assert!((anchors[1].position.y - anchors[0].position.x).abs() < 1e-5);
 }
 
+#[cfg(feature = "render")]
 #[test]
 fn a_bmp_image_keeps_its_pixel_and_its_frame() {
     let dir = std::env::temp_dir().join(format!("acadrust-image-{}", std::process::id()));
@@ -4140,7 +4142,7 @@ fn arch_profile_and_proxy_polyline_are_dedicated() {
 #[cfg(feature = "arch")]
 #[test]
 fn constructed_aec_door_draws_the_opening_and_leaf() {
-    let doc = crate::classes::arch::door(900.0, 2100.0, None).expect("door");
+    let doc = crate::classes::aec::arch::door(900.0, 2100.0, None).expect("door");
     let scene = compile(&doc, &CompileOptions::default());
     assert!(scene.fallbacks.is_empty());
     assert!(scene.strokes.len() >= 9);
@@ -4152,7 +4154,7 @@ fn constructed_aec_door_draws_the_opening_and_leaf() {
 #[cfg(feature = "arch")]
 #[test]
 fn constructed_aec_window_draws_the_frame_and_glazing() {
-    let doc = crate::classes::arch::window(1200.0, 1500.0, None).expect("window");
+    let doc = crate::classes::aec::arch::window(1200.0, 1500.0, None).expect("window");
     let scene = compile(&doc, &CompileOptions::default());
     assert!(scene.fallbacks.is_empty());
     assert!(scene.strokes.len() >= 8);
@@ -5949,7 +5951,7 @@ fn shape_mark_in_a_truetype_style_emits_no_empty_glyph_run() {
 fn formatted_mtext_wraps_at_its_width() {
     let mut doc = doc();
     let words = "word ".repeat(40);
-    let mut mtext = MText::with_value(&format!(r"{{\C8;{words}}}"), Vector3::ZERO).with_height(1.0);
+    let mut mtext = MText::with_value(format!(r"{{\C8;{words}}}"), Vector3::ZERO).with_height(1.0);
     mtext.rectangle_width = 20.0;
     doc.add_entity(EntityType::MText(Box::new(mtext))).unwrap();
     let scene = compile(&doc, &CompileOptions::default());
@@ -5977,6 +5979,65 @@ fn mtext_background_mask_and_frame_are_drawn() {
     let framed = compile_with(19);
     assert_eq!(framed.fills.len(), 1);
     assert_eq!(framed.strokes.len(), plain.strokes.len() + 1);
+}
+
+/// The strokes of a paragraph are those of the level one carried to its plane, with its slanted run and its frame.
+#[test]
+fn an_mtext_is_drawn_in_the_plane_it_stands_in() {
+    let front = Vector3::new(0.0, -1.0, 0.0);
+    let paragraph = |at: Vector3, direction: Vector3, normal: Vector3| {
+        let mut text = MText::with_value("AB {\\Q15;C}\\PDE", at);
+        text.height = 2.0;
+        text.background_fill_flags = 16;
+        text.normal = normal;
+        text.dwg_x_direction = Some(direction);
+        text.rotation = if direction.z == 1.0 { 0.0 } else { direction.y.atan2(direction.x) };
+        text
+    };
+    let strokes = |text: MText| label_strokes(EntityType::MText(Box::new(text)));
+    let level = strokes(paragraph(Vector3::ZERO, Vector3::UNIT_X, Vector3::UNIT_Z));
+    let carried = |at: Vector3, direction: Vector3, normal: Vector3| -> Vec<Vec<Vector3>> {
+        let up = normal.cross(&direction);
+        let place = |p: &Vector3| at + direction * p.x + up * p.y;
+        level.iter().map(|stroke| stroke.iter().map(place).collect()).collect()
+    };
+    let at = Vector3::new(10.0, 20.0, 30.0);
+    for (name, direction, normal) in [
+        ("on a front wall", Vector3::UNIT_X, front),
+        ("up a front wall", Vector3::UNIT_Z, front),
+        ("climbing a front wall", Vector3::new(0.8, 0.0, 0.6), front),
+        ("on a side wall", Vector3::UNIT_Y, Vector3::UNIT_X),
+        ("seen from below", Vector3::UNIT_X, -Vector3::UNIT_Z),
+    ] {
+        assert_same_strokes(name, &strokes(paragraph(at, direction, normal)), &carried(at, direction, normal));
+    }
+    // An angle set after reading: the direction that came from the file no longer holds.
+    let mut turned = paragraph(at, Vector3::UNIT_X, Vector3::UNIT_Z);
+    turned.rotation = FRAC_PI_2;
+    assert_same_strokes("turned", &strokes(turned), &carried(at, Vector3::UNIT_Y, Vector3::UNIT_Z));
+}
+
+/// A leader whose content is a block draws the block, with the values it holds for it.
+#[test]
+fn a_leader_draws_the_block_it_shows() {
+    use crate::entities::{BlockAttribute, MultiLeader};
+    let mut doc = doc();
+    let block = add_block_line(&mut doc, "BALLOON", Line::from_coords(0.0, 0.0, 0.0, 6.0, 0.0, 0.0));
+    let mut number = AttributeDefinition::new("NUM".into(), String::new(), "7".into());
+    (number.height, number.common.owner_handle) = (2.0, block);
+    let number = doc.add_entity(EntityType::AttributeDefinition(number)).unwrap();
+    let mut leader = MultiLeader::new();
+    let at = Vector3::new(30.0, 10.0, 0.0);
+    leader.set_block_content(block, at);
+    let mut value = BlockAttribute::new("12");
+    value.attribute_definition_handle = Some(number);
+    leader.block_attributes.push(value);
+    doc.add_entity(EntityType::MultiLeader(Box::new(leader))).unwrap();
+    let scene = compile(&doc, &CompileOptions::default());
+    let drawn = |stroke: &[Vector3]| scene.strokes.iter().any(|other| same_stroke(&other.points, stroke));
+    assert!(drawn(&[at, at + Vector3::new(6.0, 0.0, 0.0)]), "the line of the block");
+    let text = label_strokes(EntityType::Text(Text::with_value("12", at).with_height(2.0)));
+    assert!(!text.is_empty() && text.iter().all(|stroke| drawn(stroke)), "the number");
 }
 
 #[test]
@@ -6049,7 +6110,7 @@ fn over_dense_outer_hatch_fill_keeps_to_its_contours() {
     assert_eq!(scene.fallbacks.len(), 1);
     assert_eq!(scene.fills.len(), 1);
     let painted = |x: f64, y: f64| {
-        scene.fills[0].triangles.chunks_exact(3).any(|t| {
+        scene.fills[0].triangles.as_chunks::<3>().0.iter().any(|t| {
             let side = |a: Vector3, b: Vector3| (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
             let (d1, d2, d3) = (side(t[0], t[1]), side(t[1], t[2]), side(t[2], t[0]));
             !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
@@ -6099,7 +6160,7 @@ fn over_dense_hatch_fill_ignores_a_text_box_crossing_its_ring() {
     let scene = compile(&doc, &options);
     assert_eq!(scene.fills.len(), 1);
     let painted = |x: f64, y: f64| {
-        scene.fills[0].triangles.chunks_exact(3).any(|t| {
+        scene.fills[0].triangles.as_chunks::<3>().0.iter().any(|t| {
             let side = |a: Vector3, b: Vector3| (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
             let (d1, d2, d3) = (side(t[0], t[1]), side(t[1], t[2]), side(t[2], t[0]));
             !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
@@ -6111,7 +6172,7 @@ fn over_dense_hatch_fill_ignores_a_text_box_crossing_its_ring() {
     }
     let area: f64 = scene.fills[0]
         .triangles
-        .chunks_exact(3)
+        .as_chunks::<3>().0.iter()
         .map(|t| ((t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y)).abs() / 2.0)
         .sum();
     assert!((area - 1200.0).abs() < 1e-6, "the fill covers {area}, the L 1200");
@@ -6163,7 +6224,7 @@ fn over_dense_hatch_fill_ignores_a_text_box_overlapping_another_hole() {
         assert_eq!(scene.fills.len(), 1);
         let triangles = &scene.fills[0].triangles;
         let painted = |x: f64, y: f64| {
-            triangles.chunks_exact(3).any(|t| {
+            triangles.as_chunks::<3>().0.iter().any(|t| {
                 let side = |a: Vector3, b: Vector3| (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
                 let (d1, d2, d3) = (side(t[0], t[1]), side(t[1], t[2]), side(t[2], t[0]));
                 !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
@@ -6180,7 +6241,7 @@ fn over_dense_hatch_fill_ignores_a_text_box_overlapping_another_hole() {
         assert!(painted(26.0, 6.0), "{style:?}: the dropped text box is not painted");
         assert!(painted(10.0, 22.0), "{style:?}: the box over the island is not painted");
         let area: f64 = triangles
-            .chunks_exact(3)
+            .as_chunks::<3>().0.iter()
             .map(|t| ((t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y)).abs() / 2.0)
             .sum();
         // The L (1200) less the island (96) and the kept box (64).

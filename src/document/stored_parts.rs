@@ -1,0 +1,434 @@
+//! The records that a polyline, a mesh or a block reference was read from, its
+//! own and those of its corners, faces, attributes and end marker, and what
+//! they name. A save writes them back together, or makes all of them anew.
+
+use super::{
+    for_each_owned_handle, part_commons, subentity_records, AsRead, CadDocument, OwnedRecord,
+    SeededMap,
+};
+use crate::entities::EntityType;
+use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
+use crate::io::dwg::parallel::map_slice;
+use crate::objects::ObjectType;
+use crate::tables::{normalize_name, Table, TableEntry};
+use crate::types::Handle;
+use crate::xdata::{ExtendedData, XDataValue};
+use std::collections::{HashMap, HashSet};
+use std::mem::Discriminant;
+use std::sync::Arc;
+
+/// A record's bytes as [`crate::entities::RawRecord`] has them.
+#[derive(Clone)]
+pub(crate) struct PartRecord {
+    pub(crate) data: Vec<u8>,
+    pub(crate) handle_bits: i64,
+    /// Whether the record says that it has data in the data store.
+    pub(crate) has_store_data: bool,
+}
+
+#[derive(Debug, PartialEq)]
+struct StoredPart {
+    /// Where its bytes end; they begin where those of the part before end.
+    end: usize,
+    handle_bits: i64,
+    has_store_data: bool,
+}
+
+/// The records of the parts that an entity holds without a record of their
+/// own: the corners of a 2D and of a 3D polyline in the order of the entity,
+/// and the end marker of every kind, last. In one buffer, since a drawing can
+/// have very many corners.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct StoredParts {
+    bytes: Vec<u8>,
+    parts: Vec<StoredPart>,
+    /// Whether a part came without its record.
+    lacks_one: bool,
+}
+
+impl StoredParts {
+    pub(crate) fn push(&mut self, record: Option<PartRecord>) {
+        let Some(record) = record else {
+            self.lacks_one = true;
+            return;
+        };
+        self.bytes.extend_from_slice(&record.data);
+        self.parts.push(StoredPart {
+            end: self.bytes.len(),
+            handle_bits: record.handle_bits,
+            has_store_data: record.has_store_data,
+        });
+    }
+
+    /// Each record: its bytes, the size of its row of references in bits and
+    /// whether it says that it has data in the data store.
+    pub(crate) fn records(&self) -> impl Iterator<Item = (&[u8], i64, bool)> {
+        let mut start = 0;
+        self.parts.iter().map(move |part| {
+            let data = &self.bytes[start..part.end];
+            start = part.end;
+            (data, part.handle_bits, part.has_store_data)
+        })
+    }
+}
+
+/// The kind of what a number stands for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum NamedKind {
+    TableControl,
+    Layer,
+    LineType,
+    TextStyle,
+    DimStyle,
+    Application,
+    Block,
+    BlockMark,
+    View,
+    Viewport,
+    Ucs,
+    ViewportEntityHeader,
+    Object(Discriminant<ObjectType>),
+    Entity(Discriminant<EntityType>),
+    Part(OwnedRecord),
+}
+
+/// What a number that one of these records names stood for at the read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Named {
+    /// The file has no record under it.
+    Nothing,
+    /// A record of this kind; `None` where the document does not hold it.
+    Record(Option<NamedKind>),
+}
+
+impl Named {
+    /// Whether the number still stands for what it did, given what it stands
+    /// for `now`.
+    pub(crate) fn holds(self, now: Option<NamedKind>) -> bool {
+        match self {
+            Self::Nothing => now.is_none(),
+            Self::Record(read) => read.is_some() && read == now,
+        }
+    }
+}
+
+/// A table that an entity names a record of by its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum NameTable {
+    Layers,
+    LineTypes,
+    TextStyles,
+    Blocks,
+    Applications,
+}
+
+/// Whether a line type is one of the table. Without a number these are said by
+/// a mark in the record and name none.
+fn names_line_type(name: &str, number: Option<Handle>) -> bool {
+    number.is_some_and(|number| !number.is_null())
+        || !["", "ByLayer", "ByBlock", "Continuous"].iter().any(|mark| name.eq_ignore_ascii_case(mark))
+}
+
+/// Give `note` every name that `entity` and its parts carry. A record made
+/// anew goes by these, where a stored one has numbers.
+fn each_carried_name(entity: &EntityType, note: &mut impl FnMut(NameTable, &str)) {
+    fn of_xdata(data: &ExtendedData, note: &mut impl FnMut(NameTable, &str)) {
+        for record in data.records() {
+            note(NameTable::Applications, &record.application_name);
+            for value in &record.values {
+                if let XDataValue::LayerName(layer) = value {
+                    note(NameTable::Layers, layer);
+                }
+            }
+        }
+    }
+
+    for common in std::iter::once(entity.common()).chain(part_commons(entity)) {
+        note(NameTable::Layers, &common.layer);
+        if names_line_type(&common.linetype, common.linetype_handle) {
+            note(NameTable::LineTypes, &common.linetype);
+        }
+        of_xdata(&common.extended_data, note);
+    }
+    for (_, data) in subentity_records(entity) {
+        if let Some(data) = data {
+            of_xdata(&data.extended_data, note);
+        }
+    }
+    match entity {
+        EntityType::Polyline3D(polyline) => {
+            polyline.vertices.iter().for_each(|vertex| note(NameTable::Layers, &vertex.layer));
+        }
+        EntityType::Insert(insert) => {
+            note(NameTable::Blocks, &insert.block_name);
+            for attribute in &insert.attributes {
+                note(NameTable::TextStyles, &attribute.text_style);
+                if let Some(text) = &attribute.embedded_mtext {
+                    note(NameTable::TextStyles, &text.style);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The handles of the records that `entity` owns, sorted; `None` where one has
+/// none or two have the same.
+fn owned_handles(entity: &EntityType) -> Option<Vec<u64>> {
+    let mut owned = Vec::new();
+    for_each_owned_handle(entity, |handle, _| owned.push(handle.value()));
+    let records = part_commons(entity).count() + subentity_records(entity).count();
+    let given = owned.len();
+    owned.sort_unstable();
+    owned.dedup();
+    (given == records && owned.len() == records).then_some(owned)
+}
+
+/// The numbers that the records of `entity` name, but for those of the entity
+/// itself and of its parts, which are held against the entity. `None` where the
+/// records cannot stand for the whole entity: one is missing or cannot be read
+/// to its end, or the entity's own lists other parts than the entity has.
+///
+/// The list is taken as a set. The order of its parts in the document is what
+/// the read made of it, and nobody changed that where the entity is as read.
+fn names_of(entity: &EntityType, parts: &StoredParts) -> Option<Vec<u64>> {
+    let own = entity.common().raw_record.as_deref()?;
+    let handle = entity.common().handle.value();
+    let owned = owned_handles(entity)?;
+    let has_end = subentity_records(entity).last().is_some_and(|(end, _)| !end.is_null());
+    if parts.lacks_one || !has_end || parts.parts.len() != subentity_records(entity).count() {
+        return None;
+    }
+    let objects = DwgObjectReader::new(Vec::new(), own.version, Default::default()).ok()?;
+
+    // The list of the parts closes the entity's row of references.
+    let (mut names, xdata) = objects.record_references(&own.data, own.handle_bits)?;
+    let mut listed = names.get(names.len().checked_sub(owned.len())?..)?.to_vec();
+    listed.sort_unstable();
+    if listed != owned {
+        return None;
+    }
+    names.extend(xdata);
+    for part in part_commons(entity) {
+        let record = part.raw_record.as_deref()?;
+        let (named, xdata) = objects.record_references(&record.data, record.handle_bits)?;
+        names.extend(named.into_iter().chain(xdata));
+    }
+    for (data, handle_bits, _) in parts.records() {
+        let (named, xdata) = objects.record_references(data, handle_bits)?;
+        names.extend(named.into_iter().chain(xdata));
+    }
+    names.sort_unstable();
+    names.dedup();
+    names.retain(|name| *name != 0 && *name != handle && owned.binary_search(name).is_err());
+    Some(names)
+}
+
+impl CadDocument {
+    /// Keep the records of the parts that `owner` took in, if it is in the
+    /// document with a record of its own.
+    pub(crate) fn keep_stored_parts(&mut self, owner: Handle, mut parts: StoredParts) {
+        let has_record =
+            self.get_entity(owner).is_some_and(|entity| entity.common().raw_record.is_some());
+        if has_record && !parts.lacks_one {
+            parts.bytes.shrink_to_fit();
+            parts.parts.shrink_to_fit();
+            Arc::make_mut(&mut self.as_read).records.stored_parts.insert(owner, Arc::new(parts));
+        }
+    }
+
+    /// Hold the kept records against the entities that the read left, let go of
+    /// those that cannot stand for them, and list what the others name.
+    pub(crate) fn settle_stored_parts(&mut self, is_in_file: impl Fn(Handle) -> bool) {
+        if self.as_read.records.stored_parts.is_empty() {
+            return;
+        }
+        let kept: Vec<(Handle, Arc<StoredParts>)> = self
+            .as_read
+            .records
+            .stored_parts
+            .iter()
+            .map(|(owner, parts)| (*owner, Arc::clone(parts)))
+            .collect();
+        let names = map_slice(&kept, |(owner, parts)| names_of(self.get_entity(*owner)?, parts));
+        let mut named = SeededMap::default();
+        let mut stored_parts = SeededMap::default();
+        for ((owner, parts), names) in kept.into_iter().zip(names) {
+            let Some(names) = names else { continue };
+            stored_parts.insert(owner, parts);
+            for name in names.into_iter().map(Handle::new) {
+                named.entry(name).or_insert_with(|| {
+                    if is_in_file(name) { Named::Record(None) } else { Named::Nothing }
+                });
+            }
+        }
+        let as_read = Arc::make_mut(&mut self.as_read);
+        as_read.records.stored_parts = stored_parts;
+        as_read.records.named = named;
+    }
+
+    /// `named` with the kinds that the numbers stand for now, for the numbers
+    /// that the file has a record for.
+    pub(super) fn named_now(&self) -> SeededMap<Handle, Named> {
+        let kinds = self.kinds_of_named();
+        let now = |(name, named): (&Handle, &Named)| match named {
+            Named::Nothing => (*name, Named::Nothing),
+            Named::Record(_) => (*name, Named::Record(kinds.get(name).copied())),
+        };
+        self.as_read.records.named.iter().map(now).collect()
+    }
+
+    /// Give `note` every name in the tables that an entity can carry, as the
+    /// tables look names up, and the record it leads to.
+    fn each_table_name(&self, mut note: impl FnMut(NameTable, String, Handle)) {
+        fn table<T: TableEntry>(
+            note: &mut impl FnMut(NameTable, String, Handle),
+            table: &Table<T>,
+            kind: NameTable,
+        ) {
+            for entry in table.iter() {
+                // Of several of one name the table finds one.
+                if let Some(found) = table.get(entry.name()) {
+                    note(kind, normalize_name(entry.name()), found.handle());
+                }
+            }
+        }
+
+        table(&mut note, &self.layers, NameTable::Layers);
+        table(&mut note, &self.line_types, NameTable::LineTypes);
+        table(&mut note, &self.text_styles, NameTable::TextStyles);
+        table(&mut note, &self.block_records, NameTable::Blocks);
+        table(&mut note, &self.app_ids, NameTable::Applications);
+    }
+
+    /// What each name leads to now, if there are kept records to ask it for.
+    pub(super) fn names_now(&self) -> SeededMap<(NameTable, String), Handle> {
+        let mut names = SeededMap::default();
+        if !self.as_read.records.stored_parts.is_empty() {
+            self.each_table_name(|table, name, handle| {
+                names.insert((table, name), handle);
+            });
+        }
+        names
+    }
+
+    /// The names that lead to another record now than at the read, or to one
+    /// where they led to none. One that leads nowhere any more is not among
+    /// them: its record was renamed, and the number in the bytes is right, or
+    /// taken out, and [`Self::kinds_of_named`] lacks the number.
+    pub(crate) fn moved_names(&self) -> HashSet<(NameTable, String)> {
+        let mut moved = HashSet::new();
+        if !self.as_read.records.stored_parts.is_empty() {
+            let read = &self.as_read.records.names;
+            self.each_table_name(|table, name, handle| {
+                let name = (table, name);
+                if read.get(&name) != Some(&handle) {
+                    moved.insert(name);
+                }
+            });
+        }
+        moved
+    }
+
+    /// The numbers that the kept records name, with what each stood for.
+    pub(crate) fn named_as_read(&self) -> &SeededMap<Handle, Named> {
+        &self.as_read.records.named
+    }
+
+    /// What each number of [`Self::named_as_read`] stands for now. One that
+    /// stands for nothing is not listed.
+    pub(crate) fn kinds_of_named(&self) -> HashMap<Handle, NamedKind> {
+        fn table<T: TableEntry>(
+            note: &mut impl FnMut(Handle, NamedKind),
+            table: &Table<T>,
+            kind: NamedKind,
+        ) {
+            note(table.handle(), NamedKind::TableControl);
+            for entry in table.iter() {
+                note(entry.handle(), kind);
+            }
+        }
+
+        let named = &self.as_read.records.named;
+        let mut kinds = HashMap::with_capacity(named.len());
+        if named.is_empty() {
+            return kinds;
+        }
+        let mut note = |handle: Handle, kind| {
+            if named.contains_key(&handle) {
+                kinds.entry(handle).or_insert(kind);
+            }
+        };
+        table(&mut note, &self.layers, NamedKind::Layer);
+        table(&mut note, &self.line_types, NamedKind::LineType);
+        table(&mut note, &self.text_styles, NamedKind::TextStyle);
+        table(&mut note, &self.dim_styles, NamedKind::DimStyle);
+        table(&mut note, &self.app_ids, NamedKind::Application);
+        table(&mut note, &self.block_records, NamedKind::Block);
+        table(&mut note, &self.views, NamedKind::View);
+        table(&mut note, &self.vports, NamedKind::Viewport);
+        table(&mut note, &self.ucss, NamedKind::Ucs);
+        table(&mut note, &self.vx_table, NamedKind::ViewportEntityHeader);
+        for block in self.block_records.iter() {
+            note(block.block_entity_handle, NamedKind::BlockMark);
+            note(block.block_end_handle, NamedKind::BlockMark);
+        }
+        #[expect(clippy::iter_over_hash_type, reason = "each number is looked up on its own")]
+        for name in named.keys() {
+            if let Some(object) = self.objects.get(name) {
+                note(*name, NamedKind::Object(std::mem::discriminant(object)));
+            } else if let Some(entity) = self.get_entity(*name) {
+                note(*name, NamedKind::Entity(std::mem::discriminant(entity)));
+            }
+        }
+        // Only a part of an entity is not found by its number.
+        if kinds.len() < named.len() {
+            for entity in self.entities() {
+                for_each_owned_handle(entity, |handle, record| {
+                    if named.contains_key(&handle) {
+                        kinds.entry(handle).or_insert(NamedKind::Part(record));
+                    }
+                });
+            }
+        }
+        kinds
+    }
+
+    /// Whether `entity` or one of its parts carries one of the names in `moved`.
+    pub(crate) fn carries_any(&self, entity: &EntityType, moved: &HashSet<(NameTable, String)>) -> bool {
+        let mut is_moved = false;
+        let mut ask = |table, name: &str| {
+            is_moved = is_moved || moved.contains(&(table, normalize_name(name)));
+        };
+        each_carried_name(entity, &mut ask);
+        // The line type of an end marker, which the entity has no field for.
+        let end = subentity_records(entity).last().and_then(|(end, _)| self.folded_records.get(&end));
+        if let Some((line_type, number)) = end.and_then(|end| end.linetype.as_ref()) {
+            if names_line_type(line_type, *number) {
+                ask(NameTable::LineTypes, line_type);
+            }
+        }
+        is_moved
+    }
+
+    /// The entity as it was read and the records of its parts, where `entity`
+    /// is still what was read and all of its records were kept.
+    pub(crate) fn stored_sequence(
+        &self,
+        entity: &EntityType,
+    ) -> Option<(&EntityType, &StoredParts)> {
+        let parts = self.as_read.records.stored_parts.get(&entity.common().handle)?;
+        Some((self.as_read.unchanged(entity)?.as_ref(), parts.as_ref()))
+    }
+}
+
+impl AsRead {
+    /// The object under this number has another one now. Something else has the
+    /// old number, perhaps of the same kind, so no kept record that names it is
+    /// to be written.
+    pub(super) fn forget_name(this: &mut Arc<Self>, moved: Handle) {
+        if this.records.named.contains_key(&moved) {
+            Arc::make_mut(this).records.named.insert(moved, Named::Record(None));
+        }
+    }
+}

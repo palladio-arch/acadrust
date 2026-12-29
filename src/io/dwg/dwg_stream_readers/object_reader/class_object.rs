@@ -349,6 +349,25 @@ fn read_object_data_payload(reader: &mut DwgMergedReader) -> Option<Vec<u8>> {
     Some(reader.read_bytes(length))
 }
 
+/// The numbers, the values and the bytes of the text of a `VLO-VL` record, 8-bit
+/// text in every version. `None` for one with another kind of value: the record
+/// stays as it is.
+pub(crate) fn read_visual_lisp_data(
+    reader: &mut DwgMergedReader,
+) -> Option<(i32, Vec<VisualLispValue>, Vec<u8>)> {
+    let flags = reader.read_bit_long();
+    let length = reader.read_bit_long().max(0) as usize;
+    let mut values = Vec::new();
+    for _ in 0..count(reader.read_bit_long(), reader) {
+        values.push(match reader.read_byte() {
+            1 => VisualLispValue::Object(Handle::from(reader.read_handle())),
+            2 => VisualLispValue::Real(reader.read_bit_double()),
+            _ => return None,
+        });
+    }
+    (length <= reader.remaining_bytes()).then(|| (flags, values, reader.read_bytes(length)))
+}
+
 pub fn read_class_object_data(
     reader: &mut DwgMergedReader,
     dxf_name: &str,
@@ -474,6 +493,15 @@ pub fn read_class_object_data(
         // re-written object made ACAD reject the drawing (issue #80). Leave it
         // to the opaque path, which carries the record through verbatim.
         "SPATIAL_INDEX" => return None,
+        "VLO-VL" => {
+            let (flags, values, bytes) = read_visual_lisp_data(reader)?;
+            let text = reader.decode_legacy_text(&bytes);
+            ClassObjectData::VisualLispData(VisualLispData {
+                flags,
+                values,
+                text,
+            })
+        }
         "LAYERFILTER" => {
             let mut names = Vec::new();
             for _ in 0..count(reader.read_bit_long(), reader) {

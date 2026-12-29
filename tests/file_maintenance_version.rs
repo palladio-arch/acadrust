@@ -325,7 +325,7 @@ fn control_ac1021_to_ac1032_uses_target_container_defaults_and_frame_layout() {
     assert_eq!(read(&written).version, AC1032);
     let actual = stored_text(&written, AC1032, handle);
     println!("converted AC1032 frame: {actual:?}");
-    assert_eq!(actual, (FRAME, None));
+    assert_eq!(actual, (FRAME, Some(FILL)));
 }
 
 const VALUE: &str = "Maintenance version frame";
@@ -510,8 +510,15 @@ fn annotative_2018_frame_words_427_one_with_payload() {
     frame_case(427, 1, Some(FILL));
 }
 
+/// A drawing read from a file with zero at 0x3C, by which a frame added to it
+/// is written without fill properties: a source for a test of the short form.
+fn short_form_seed() -> CadDocument {
+    let fresh = write(&CadDocument::with_version(AC1032));
+    read(&patched_head(&fresh, head(0, 0, 0, 0)))
+}
+
 fn generated_frame(with_payload: bool) -> (Vec<u8>, Handle) {
-    let mut doc = CadDocument::with_version(AC1032);
+    let mut doc = short_form_seed();
     let handle = add_text(&mut doc, frame());
     let handles = [handle];
     let payloads = if with_payload { handles.as_slice() } else { &[] };
@@ -572,12 +579,18 @@ fn frame_seed(doc: &mut CadDocument, long_frames: &[Handle]) -> Vec<u8> {
     output.into_inner()
 }
 
+fn fresh_frame() -> (Vec<u8>, Handle) {
+    let mut doc = CadDocument::with_version(AC1032);
+    let handle = add_text(&mut doc, frame());
+    (write(&doc), handle)
+}
+
 #[test]
-fn control_fresh_ac1032_frame_does_not_write_fill_properties() {
-    let (written, handle) = generated_frame(false);
-    assert_eq!(stored_text(&written, AC1032, handle), (FRAME, None));
-    assert_decoded_frame(&read(&written), handle, None);
-    println!("fresh frame: flags {FRAME:#x}, no payload, decoded default fill values");
+fn control_fresh_ac1032_frame_writes_its_fill_properties() {
+    let (written, handle) = fresh_frame();
+    assert_eq!(stored_text(&written, AC1032, handle), (FRAME, Some(FILL)));
+    assert_decoded_frame(&read(&written), handle, Some(FILL));
+    println!("fresh frame: flags {FRAME:#x}, payload and decoded values are the text's own");
 }
 
 #[test]
@@ -749,6 +762,12 @@ fn fixed_release(version: DxfVersion) -> u8 {
     }
 }
 
+/// The long word that this library gives a file it makes new or converts, at
+/// 0x3C and at 0x40.
+fn fixed_word(version: DxfVersion) -> u32 {
+    if version == AC1032 { 328 } else { 0 }
+}
+
 fn expected_header(version: DxfVersion, origin: Origin) -> Head {
     let fixed = fixed_release(version);
     let (source_release, read_places) = match origin {
@@ -762,10 +781,11 @@ fn expected_header(version: DxfVersion, origin: Origin) -> Head {
     } else {
         source_release
     };
-    let original_word = read_places.map_or(0, |stored| stored.at_3c);
-    // The saver fields identify this writer, regardless of the source.
-    let (saver_byte, saver_word) = (fixed, 0);
-    head(release, saver_byte, original_word, saver_word)
+    // The saver byte identifies this writer, regardless of the source. The
+    // saver word is zero beside a word that was read.
+    let (original_word, saver_word) = read_places
+        .map_or((fixed_word(version), fixed_word(version)), |stored| (stored.at_3c, 0));
+    head(release, fixed, original_word, saver_word)
 }
 
 const BYTE_CASES: [u8; 6] = [0, 1, 3, 4, 197, 255];
@@ -996,7 +1016,7 @@ fn sweep_text_case(
     original_words: &[u32],
     expectation: impl Fn(Head) -> (Head, Option<Fill>),
 ) {
-    let mut seed = CadDocument::with_version(AC1032);
+    let mut seed = short_form_seed();
     let mut existing = [Handle::NULL; 2];
     if !case.origin.added() {
         for (i, handle) in existing[..case.count].iter_mut().enumerate() {
@@ -1141,7 +1161,7 @@ fn existing_long_standalone_frames_at_word_one_keep_word_and_payload() {
 fn control_fresh_frame_after_preserved_write_uses_fresh_header_and_layout() {
     let source = patched_head(ANNOTATIVE_2018, head(23, 85, 427, 1));
     let preserved = write(&read(&source));
-    let (fresh, handle) = generated_frame(false);
+    let (fresh, handle) = fresh_frame();
     let actual = (stored_head(&fresh), stored_text(&fresh, AC1032, handle));
     println!(
         "previous header {:?}; fresh header and frame {actual:?}",
@@ -1149,7 +1169,7 @@ fn control_fresh_frame_after_preserved_write_uses_fresh_header_and_layout() {
     );
     assert_eq!(
         actual,
-        (expected_header(AC1032, Origin::New), (FRAME, None)),
+        (expected_header(AC1032, Origin::New), (FRAME, Some(FILL))),
         "fresh write after a same-format write with source maintenance metadata",
     );
 }
@@ -1177,7 +1197,7 @@ fn mixed_read_and_added_frames_follow_their_own_provenance() {
         let original_fill = (existing == TextOrigin::ReadWith).then_some(FILL);
         for annotative in [false, true] {
             let original = standalone(existing, annotative, 1);
-            let mut seed = CadDocument::with_version(AC1032);
+            let mut seed = short_form_seed();
             let read_handle = add_sweep_text(&mut seed, original, 0);
             let long_frames = [read_handle];
             let generated = frame_seed(&mut seed, if original_fill.is_some() { &long_frames } else { &[] });
@@ -1206,7 +1226,7 @@ fn mixed_read_and_added_frames_follow_their_own_provenance() {
 }
 
 #[test]
-fn fresh_and_converted_frames_use_short_form_even_with_the_flag() {
+fn fresh_and_converted_frames_use_long_form_even_without_the_flag() {
     let mut sweep = Sweep::default();
     let cross_container = patched_head(COLUMNS_2007, head(50, 255, 427, 2));
     let same_container = patched_head(&write(&CadDocument::with_version(AC1027)), head(29, 29, 427, 2));
@@ -1240,7 +1260,7 @@ fn fresh_and_converted_frames_use_short_form_even_with_the_flag() {
                             text_fill(text),
                         ));
                     }
-                    let expected = [Some((Ok((FRAME, None)), FRAME, false, DEFAULT_FILL)); 2];
+                    let expected = [Some((Ok((FRAME, Some(FILL))), FRAME, true, FILL)); 2];
                     let provenance = match source {
                         Some((AC1021, _)) => "converted AC1021 at 427",
                         Some((AC1027, _)) => "converted AC1027 at 427",
@@ -1249,7 +1269,7 @@ fn fresh_and_converted_frames_use_short_form_even_with_the_flag() {
                     sweep.check(
                         format_args!("{provenance}, {case:?}"),
                         (written_words(&output), &observations[..count]),
-                        ((0, 0), &expected[..count]),
+                        ((328, 328), &expected[..count]),
                     );
                 }
             }
@@ -1414,7 +1434,7 @@ fn each_frame_has_its_own_layout_and_fill_at_independent_header_releases() {
         let long = standalone(TextOrigin::ReadWith, annotative, 1);
         let short = standalone(TextOrigin::ReadWithout, annotative, 1);
         let added = standalone(TextOrigin::Added, annotative, 1);
-        let mut seed = CadDocument::with_version(AC1032);
+        let mut seed = short_form_seed();
         let long_handle = add_sweep_text(&mut seed, long, 0);
         let short_handle = add_sweep_text(&mut seed, short, 1);
         let generated = frame_seed(&mut seed, &[long_handle]);
@@ -1464,18 +1484,19 @@ fn control_reopened_frame_uses_its_latest_files_form_after_conversion() {
     assert!(!decoded_text(&older, handle).is_annotative);
     older.version = AC1032;
     // The earlier format has no inline annotative bit. The next AC1032
-    // record therefore has the non-annotative tail as well as the short form.
-    let case = standalone(TextOrigin::ReadWithout, false, 1);
-    let check = |step: &str, bytes: &[u8]| {
+    // record therefore has the non-annotative tail as well as the long form,
+    // with the default values, since the earlier format holds none either.
+    let case = standalone(TextOrigin::ReadWith, false, 1);
+    let check = |step: &str, bytes: &[u8], words: (u32, u32)| {
         let actual = (written_words(bytes), swept_text(bytes, case, handle));
         println!("AC1032 -> AC1027 -> AC1032, {step}: {actual:?}");
-        assert_eq!(actual, ((0, 0), Ok((FRAME, None))));
+        assert_eq!(actual, (words, Ok((FRAME, Some(DEFAULT_FILL)))));
     };
     let modern = write(&older);
-    check("converted", &modern);
+    check("converted", &modern, (328, 328));
     let reopened = read(&modern);
-    assert_decoded_frame(&reopened, handle, None);
-    check("rewritten", &write(&reopened));
+    assert_decoded_frame(&reopened, handle, Some(DEFAULT_FILL));
+    check("rewritten", &write(&reopened), (328, 0));
 }
 
 #[test]
@@ -1488,7 +1509,7 @@ fn control_fresh_filled_text_keeps_its_payload_with_or_without_a_frame() {
         add_text(&mut doc, text)
     });
     let output = write(&doc);
-    assert_eq!(written_words(&output), (0, 0));
+    assert_eq!(written_words(&output), (328, 328));
     for (handle, flag) in handles.into_iter().zip(flags) {
         let actual = stored_text(&output, AC1032, handle);
         println!("fresh text with fill or window colour flags {flag:#x}: {actual:?}");
@@ -1581,7 +1602,7 @@ fn control_unchanged_window_colour_frame_keeps_fill_properties_at_word_zero() {
     let mut text = frame();
     text.background_fill_flags = 0x12;
     let handle = add_text(&mut seed, text);
-    let source = write(&seed);
+    let source = patched_head(&write(&seed), head(0, 0, 0, 0));
     let expected = ((0, 0), (0x12, Some(FILL)));
     assert_eq!((written_words(&source), stored_text(&source, AC1032, handle)), expected);
     let doc = read(&source);

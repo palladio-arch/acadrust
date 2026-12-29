@@ -1581,6 +1581,8 @@ fn ac1021_page_with_one_wrong_sum_gives_no_second_header() {
             ("CRC, no checksum", ac21_stating(&part, form, |(_, crc)| (0, crc ^ 1))),
         ] {
             let what = format!("{form:?}, wrong {what}");
+            let drawing = read(&sound.file, false).expect("read the sound file");
+            faults.unless_told(&what, &made.file, &drawing, (&[part.len()], FRESH, ORDINARY));
             faults.unless_fresh(&what, &made.file, &sound.file);
             faults.unless_refused(&what, &made.file);
         }
@@ -1793,6 +1795,8 @@ fn ac1021_page_before_the_first_gives_no_second_header() {
         assert!(others.all(|(other, record)| new.page_records[other] == *record));
 
         let what = format!("{form:?}, page at -1");
+        let drawing = read(&sound.file, false).expect("read the sound file");
+        faults.unless_told(&what, &file, &drawing, (&[part.len()], FRESH, ORDINARY));
         faults.unless_fresh(&what, &file, &sound.file);
         faults.unless_refused(&what, &file);
     }
@@ -2217,6 +2221,8 @@ fn ac1021_page_number_that_is_not_mapped_gives_no_second_header() {
         for (mapped, listed) in [(own, other), (other, own), (-own, own)] {
             let file = ac21_numbered(&sound, mapped, listed);
             let what = format!("{form:?}, page {listed} listed, {mapped} mapped");
+            let drawing = read(&sound.file, false).expect("read the sound file");
+            faults.unless_told(&what, &file, &drawing, (&[part.len()], FRESH, ORDINARY));
             faults.unless_fresh(&what, &file, &sound.file);
             faults.unless_refused(&what, &file);
         }

@@ -119,6 +119,13 @@ pub struct Vector3 {
 }
 
 impl Vector3 {
+    /// Whether both have the same coordinates. One that is no number is the
+    /// same as itself.
+    pub(crate) fn is_same(self, other: Self) -> bool {
+        let is_same = super::is_same_real;
+        is_same(self.x, other.x) && is_same(self.y, other.y) && is_same(self.z, other.z)
+    }
+
     /// Create a new 3D vector
     pub const fn new(x: f64, y: f64, z: f64) -> Self {
         Vector3 { x, y, z }

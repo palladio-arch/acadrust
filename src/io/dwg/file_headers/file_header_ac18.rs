@@ -38,6 +38,20 @@ use crate::types::DxfVersion;
 /// File header/metadata size in bytes for AC18 format.
 const FILE_HEADER_SIZE: usize = 0x100;
 
+/// The maintenance version AutoCAD 2025 gives its R2018 files (`$ACADMAINTVER`).
+const R2018_MAINTENANCE_VERSION: u32 = 328;
+
+/// The maintenance version as a long word that this library gives a file it
+/// makes new or converts, at 0x3C and at 0x40: zero but in an R2018 file.
+/// AutoCAD goes by the one at 0x3C for the layout of a framed MTEXT.
+pub(crate) fn own_maintenance_word(version: DxfVersion) -> u32 {
+    if version >= DxfVersion::AC1032 {
+        R2018_MAINTENANCE_VERSION
+    } else {
+        0
+    }
+}
+
 /// Maximum decompressed page size (default for `add_section`).
 pub const DEFAULT_DECOMP_SIZE: usize = 0x7400;
 
@@ -56,6 +70,8 @@ pub struct DwgFileHeaderWriterAC18 {
     maintenance_version: u8,
     /// The same as a long word of its own, at 0x3C.
     maintenance_word: u32,
+    /// That of the program that saved last as a long word, at 0x40.
+    saver_word: u32,
     /// Compact DWG code-page index.
     code_page: u16,
     /// Section descriptors, keyed by section name.
@@ -105,7 +121,8 @@ impl DwgFileHeaderWriterAC18 {
         Ok(Self {
             version,
             maintenance_version,
-            maintenance_word: 0,
+            maintenance_word: own_maintenance_word(version),
+            saver_word: own_maintenance_word(version),
             code_page: 30,
             descriptors: IndexMap::new(),
             local_section_maps: Vec::new(),
@@ -129,9 +146,12 @@ impl DwgFileHeaderWriterAC18 {
         self.code_page = code_page;
     }
 
-    /// Set the long word at 0x3C, which is zero otherwise.
+    /// Set the long word at 0x3C to the one the drawing was read with, where it
+    /// is written in the format it was read in. The one at 0x40, of the program
+    /// that saved last, is then zero. Without it both are this library's own.
     pub fn set_maintenance_word(&mut self, maintenance_word: u32) {
         self.maintenance_word = maintenance_word;
+        self.saver_word = 0;
     }
 
     /// Get the file offset where the AcDbObjects section starts.
@@ -164,7 +184,12 @@ impl DwgFileHeaderWriterAC18 {
         decomp_size: usize,
     ) -> Result<(), DxfError> {
         // Every full page is stored, and the rest where it is not all zeros.
-        let paged_to = data.len() - data.len() % decomp_size;
+        // A last page of zeros can be left out, but not the only one: other
+        // readers take a section without pages as missing.
+        let paged_to = match data.len() - data.len() % decomp_size {
+            0 => data.len(),
+            full_pages => full_pages,
+        };
         self.add_section_paged_to(output, name, data, compressed, decomp_size, paged_to, 0)
     }
 
@@ -282,7 +307,7 @@ impl DwgFileHeaderWriterAC18 {
         self.write_magic_number(output)?;
 
         // Record page position
-        let position = output.seek(SeekFrom::Current(0))? as i64;
+        let position = output.stream_position()? as i64;
 
         let mut local_map = DwgLocalSectionMap::new();
         local_map.offset = offset as u64;
@@ -333,7 +358,7 @@ impl DwgFileHeaderWriterAC18 {
         if local_map.page_number > 0 {
             descriptor.page_count += 1;
         }
-        local_map.size = output.seek(SeekFrom::Current(0))? as i64 - position;
+        local_map.size = output.stream_position()? as i64 - position;
 
         descriptor.local_sections.push(local_map.clone());
         self.local_section_maps.push(local_map);
@@ -435,13 +460,13 @@ impl DwgFileHeaderWriterAC18 {
         // Write as section map page (0x4163003B)
         let section_holder = self.set_seeker(output, PAGE_TYPE_SECTION_MAP, &stream)?;
         let padding = compression_padding(
-            (output.seek(SeekFrom::Current(0))? as i64 - section_holder.seeker) as usize,
+            (output.stream_position()? as i64 - section_holder.seeker) as usize,
         );
         let magic = magic_sequence();
         output.write_all(&magic[..padding])?;
 
         let mut holder = section_holder;
-        holder.size = output.seek(SeekFrom::Current(0))? as i64 - holder.seeker;
+        holder.size = output.stream_position()? as i64 - holder.seeker;
 
         self.add_local_section(holder);
 
@@ -457,7 +482,7 @@ impl DwgFileHeaderWriterAC18 {
         self.add_local_section(section.clone());
 
         let counter = self.local_section_maps.len() * 8;
-        section.seeker = output.seek(SeekFrom::Current(0))? as i64;
+        section.seeker = output.stream_position()? as i64;
         let size = counter + compression_padding(counter);
         section.size = size as i64;
 
@@ -498,7 +523,7 @@ impl DwgFileHeaderWriterAC18 {
     /// Write the file metadata at offset 0 and append the second file header.
     fn write_file_metadata<W: Write + Seek>(&mut self, output: &mut W) -> Result<(), DxfError> {
         // Second header address = current end of file
-        self.second_header_addr = output.seek(SeekFrom::Current(0))?;
+        self.second_header_addr = output.stream_position()?;
 
         // Build and write inner file header
         let inner_header = self.build_inner_file_header()?;
@@ -558,7 +583,12 @@ impl DwgFileHeaderWriterAC18 {
         output.write_u32::<LittleEndian>(summary_addr)?;
 
         // 0x24: VBA Project address (4 bytes, 0 if not present)
-        output.write_u32::<LittleEndian>(0)?;
+        let vba_addr = self
+            .descriptors
+            .get(names::VBA_PROJECT)
+            .and_then(|d| d.local_sections.first())
+            .map_or(0u32, |s| (s.seeker as u32) + 0x20);
+        output.write_u32::<LittleEndian>(vba_addr)?;
 
         // 0x28: 0x00000080 (4 bytes)
         output.write_i32::<LittleEndian>(0x80)?;
@@ -577,9 +607,10 @@ impl DwgFileHeaderWriterAC18 {
         // 0x3C: Maintenance release version (4 bytes)
         output.write_u32::<LittleEndian>(self.maintenance_word)?;
 
-        // 0x40: Maintenance release of the program that saved last (4 bytes),
-        // zero for this library, and 60 zero bytes
-        output.write_all(&[0u8; 64])?;
+        // 0x40: Maintenance release of the program that saved last (4 bytes)
+        // and 60 zero bytes
+        output.write_u32::<LittleEndian>(self.saver_word)?;
+        output.write_all(&[0u8; 60])?;
 
         // 0x80: Inner file header copy (0x6C bytes + the rest up to 0x100)
         output.write_all(&inner_header)?;
@@ -672,7 +703,7 @@ impl DwgFileHeaderWriterAC18 {
 
     /// Write magic sequence bytes to align the stream to a 0x20-byte boundary.
     fn write_magic_number<W: Write + Seek>(&self, output: &mut W) -> Result<(), DxfError> {
-        let pos = output.seek(SeekFrom::Current(0))? as usize;
+        let pos = output.stream_position()? as usize;
         let padding = pos % 0x20;
         if padding > 0 {
             let magic = magic_sequence();
@@ -697,7 +728,7 @@ impl DwgFileHeaderWriterAC18 {
         let mut holder = DwgLocalSectionMap::with_section_map(section_map_type);
 
         self.write_magic_number(output)?;
-        holder.seeker = output.seek(SeekFrom::Current(0))? as i64;
+        holder.seeker = output.stream_position()? as i64;
 
         self.compress_checksum(output, &mut holder, data)?;
 
@@ -841,7 +872,7 @@ mod tests {
             .add_section(
                 &mut output,
                 names::HEADER,
-                &vec![0xAA; 100],
+                &[0xAA; 100],
                 true,
                 DEFAULT_DECOMP_SIZE,
             )
@@ -850,7 +881,7 @@ mod tests {
             .add_section(
                 &mut output,
                 names::CLASSES,
-                &vec![0xBB; 200],
+                &[0xBB; 200],
                 true,
                 DEFAULT_DECOMP_SIZE,
             )
@@ -894,7 +925,7 @@ mod tests {
             .add_section(
                 &mut output,
                 names::HEADER,
-                &vec![0xAA; 100],
+                &[0xAA; 100],
                 true,
                 DEFAULT_DECOMP_SIZE,
             )
@@ -903,7 +934,7 @@ mod tests {
             .add_section(
                 &mut output,
                 names::CLASSES,
-                &vec![0xBB; 50],
+                &[0xBB; 50],
                 true,
                 DEFAULT_DECOMP_SIZE,
             )
@@ -912,7 +943,7 @@ mod tests {
             .add_section(
                 &mut output,
                 names::SUMMARY_INFO,
-                &vec![0; 10],
+                &[0; 10],
                 true,
                 DEFAULT_DECOMP_SIZE,
             )
@@ -921,7 +952,7 @@ mod tests {
             .add_section(
                 &mut output,
                 names::PREVIEW,
-                &vec![0xCC; 20],
+                &[0xCC; 20],
                 true,
                 DEFAULT_DECOMP_SIZE,
             )
@@ -930,7 +961,7 @@ mod tests {
             .add_section(
                 &mut output,
                 names::APP_INFO,
-                &vec![0xDD; 30],
+                &[0xDD; 30],
                 true,
                 DEFAULT_DECOMP_SIZE,
             )
@@ -939,7 +970,7 @@ mod tests {
             .add_section(
                 &mut output,
                 names::AUX_HEADER,
-                &vec![0; 50],
+                &[0; 50],
                 true,
                 DEFAULT_DECOMP_SIZE,
             )
@@ -957,7 +988,7 @@ mod tests {
             .add_section(
                 &mut output,
                 names::HANDLES,
-                &vec![0xFF; 100],
+                &[0xFF; 100],
                 true,
                 DEFAULT_DECOMP_SIZE,
             )
@@ -990,7 +1021,7 @@ mod tests {
                 .add_section(
                     &mut output,
                     names::HEADER,
-                    &vec![0; 10],
+                    &[0; 10],
                     true,
                     DEFAULT_DECOMP_SIZE,
                 )
@@ -999,7 +1030,7 @@ mod tests {
                 .add_section(
                     &mut output,
                     names::CLASSES,
-                    &vec![0; 10],
+                    &[0; 10],
                     true,
                     DEFAULT_DECOMP_SIZE,
                 )
@@ -1008,7 +1039,7 @@ mod tests {
                 .add_section(
                     &mut output,
                     names::SUMMARY_INFO,
-                    &vec![0; 10],
+                    &[0; 10],
                     true,
                     DEFAULT_DECOMP_SIZE,
                 )
@@ -1017,7 +1048,7 @@ mod tests {
                 .add_section(
                     &mut output,
                     names::PREVIEW,
-                    &vec![0; 10],
+                    &[0; 10],
                     true,
                     DEFAULT_DECOMP_SIZE,
                 )
@@ -1026,7 +1057,7 @@ mod tests {
                 .add_section(
                     &mut output,
                     names::APP_INFO,
-                    &vec![0; 10],
+                    &[0; 10],
                     true,
                     DEFAULT_DECOMP_SIZE,
                 )
@@ -1035,7 +1066,7 @@ mod tests {
                 .add_section(
                     &mut output,
                     names::AUX_HEADER,
-                    &vec![0; 10],
+                    &[0; 10],
                     true,
                     DEFAULT_DECOMP_SIZE,
                 )
@@ -1044,7 +1075,7 @@ mod tests {
                 .add_section(
                     &mut output,
                     names::ACDB_OBJECTS,
-                    &vec![0; 10],
+                    &[0; 10],
                     true,
                     DEFAULT_DECOMP_SIZE,
                 )
@@ -1053,7 +1084,7 @@ mod tests {
                 .add_section(
                     &mut output,
                     names::HANDLES,
-                    &vec![0; 10],
+                    &[0; 10],
                     true,
                     DEFAULT_DECOMP_SIZE,
                 )
@@ -1106,7 +1137,7 @@ mod tests {
             .add_section(
                 &mut output,
                 names::HEADER,
-                &vec![0xAA; 100],
+                &[0xAA; 100],
                 true,
                 DEFAULT_DECOMP_SIZE,
             )
@@ -1115,7 +1146,7 @@ mod tests {
             .add_section(
                 &mut output,
                 names::CLASSES,
-                &vec![0xBB; 50],
+                &[0xBB; 50],
                 true,
                 DEFAULT_DECOMP_SIZE,
             )
@@ -1124,7 +1155,7 @@ mod tests {
             .add_section(
                 &mut output,
                 names::SUMMARY_INFO,
-                &vec![0; 10],
+                &[0; 10],
                 true,
                 DEFAULT_DECOMP_SIZE,
             )
@@ -1133,7 +1164,7 @@ mod tests {
             .add_section(
                 &mut output,
                 names::PREVIEW,
-                &vec![0xCC; 20],
+                &[0xCC; 20],
                 true,
                 DEFAULT_DECOMP_SIZE,
             )
@@ -1142,7 +1173,7 @@ mod tests {
             .add_section(
                 &mut output,
                 names::APP_INFO,
-                &vec![0xDD; 30],
+                &[0xDD; 30],
                 true,
                 DEFAULT_DECOMP_SIZE,
             )
@@ -1151,7 +1182,7 @@ mod tests {
             .add_section(
                 &mut output,
                 names::AUX_HEADER,
-                &vec![0; 50],
+                &[0; 50],
                 true,
                 DEFAULT_DECOMP_SIZE,
             )
@@ -1169,7 +1200,7 @@ mod tests {
             .add_section(
                 &mut output,
                 names::HANDLES,
-                &vec![0xFF; 100],
+                &[0xFF; 100],
                 true,
                 DEFAULT_DECOMP_SIZE,
             )

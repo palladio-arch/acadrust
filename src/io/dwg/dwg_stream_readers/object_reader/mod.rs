@@ -471,6 +471,44 @@ impl DwgObjectReader {
         Ok((type_code, reader))
     }
 
+    /// What an entity's captured record names, whatever kind it is of: the
+    /// numbers in its row of references, in their order, and those in its
+    /// extended data, with the applications this belongs to. For the formats
+    /// from R2004 on. `None` where the row cannot be read to its end.
+    pub(crate) fn record_references(
+        &self,
+        data: &[u8],
+        handle_bits: i64,
+    ) -> Option<(Vec<u64>, Vec<u64>)> {
+        /// A reference has a code and a length at the least.
+        const LEAST_BITS: i64 = 8;
+
+        let (type_code, mut reader) = self.read_raw_record(data, handle_bits).ok()?;
+        let common = self.read_common_data(&mut reader, type_code);
+        let mut row = Vec::new();
+        while reader.handle_remaining_bits() >= LEAST_BITS {
+            row.push(reader.read_handle());
+        }
+        if reader.has_error() {
+            return None;
+        }
+        let in_xdata = std::cell::RefCell::new(Vec::new());
+        for (application, bytes) in &common.eed_raw {
+            in_xdata.borrow_mut().push(*application);
+            let layer = |handle| {
+                in_xdata.borrow_mut().push(handle);
+                Some(String::new())
+            };
+            let values =
+                crate::io::dwg::eed_codec::decode_values(bytes, self.version.r2007_plus(), layer);
+            in_xdata.borrow_mut().extend(values.into_iter().flatten().filter_map(|value| match value {
+                crate::xdata::XDataValue::Handle(handle) => Some(handle.value()),
+                _ => None,
+            }));
+        }
+        Some((row, in_xdata.into_inner()))
+    }
+
     /// Read common data shared by all objects (entities and non-entities).
     ///
     /// This reads: object_type (already read), size placeholder, handle, xdata.

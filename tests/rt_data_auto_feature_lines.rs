@@ -12,7 +12,7 @@
 //! the `BL 1, BL 1` head), so the chain from this record to points stops
 //! at the edge id — pinned as refused, not silently dropped.
 
-#![expect(clippy::string_slice, reason = "a test that cuts a character fails, as an index or an unwrap does")]
+#![cfg_attr(feature = "civil", expect(clippy::string_slice, reason = "a test that cuts a character fails, as an index or an unwrap does"))]
 #![cfg(feature = "civil")]
 
 use acadrust::classes::ToolsetEntity;
@@ -160,7 +160,7 @@ fn the_corridor_feature_line_s_vertices_are_the_container_edge_s_nodes() {
     o.raw_dwg_handle_bits = 75;
     doc.objects.insert(Handle::new(0x1306), acadrust::objects::ObjectType::Civil(o));
 
-    let verts = acadrust::classes::civil::auto_feature_line_vertices(&doc, fl)
+    let verts = acadrust::classes::aec::civil::auto_feature_line_vertices(&doc, fl)
         .expect("the corridor feature line's vertices via its container edge");
     let expected: [( (f64, f64, f64), f64); 5] = [
         ((5291.483859234955, 4902.347749042325, 627.7777376193553), 0.0),
@@ -191,7 +191,7 @@ fn the_vertices_read_refuses_without_the_container_or_the_class() {
             data: acadrust::entities::ExtendedEntityData::Civil(record("AECC_AUTO_FEATURE_LINE")),
         })))
         .expect("the auto feature line entity");
-    assert!(acadrust::classes::civil::auto_feature_line_vertices(&doc, fl).is_none());
+    assert!(acadrust::classes::aec::civil::auto_feature_line_vertices(&doc, fl).is_none());
 
     let mut common = acadrust::entities::EntityCommon::default();
     common.handle = doc.allocate_handle();
@@ -213,7 +213,7 @@ fn the_vertices_read_refuses_without_the_container_or_the_class() {
     );
     o.raw_dwg_handle_bits = 75;
     doc.objects.insert(Handle::new(0x1306), acadrust::objects::ObjectType::Civil(o));
-    assert!(acadrust::classes::civil::auto_feature_line_vertices(&doc, not_auto).is_none());
+    assert!(acadrust::classes::aec::civil::auto_feature_line_vertices(&doc, not_auto).is_none());
 }
 
 /// A container edge id the record does not name refuses: the single slot

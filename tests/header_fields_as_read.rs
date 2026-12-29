@@ -90,7 +90,7 @@ const SUBENTITIES: &str = "fixtures/subentity-data/subentities-AC1032.dwg";
 const SHORT_TRAILER: &str = "r2004_short_header_trailer.dwg";
 
 /// Every drawing under `tests` from AC1012 on.
-const DRAWINGS: [Drawing; 37] = [
+const DRAWINGS: [Drawing; 39] = [
     drawing(ANONYMOUS, AC1032, BothWays, true, true),
     drawing("datatable/point_object_id.dwg", AC1032, BothWays, true, true),
     drawing(COLUMNS_2004, AC1018, Never, true, true),
@@ -108,6 +108,7 @@ const DRAWINGS: [Drawing; 37] = [
     drawing("fixtures/issue1583/annotative-block-2013.dwg", AC1027, StoredOnly, true, true),
     drawing("fixtures/issue1583/annotative-block-2018.dwg", AC1032, BothWays, true, true),
     drawing("fixtures/issue1583/annotative-mixed-2007.dwg", AC1021, StoredOnly, true, true),
+    drawing("fixtures/issue1583/annotative-mixed-2010.dwg", AC1024, BothWays, true, true),
     drawing("fixtures/issue1583/annotative-single-2007.dwg", AC1021, StoredOnly, true, true),
     drawing("fixtures/issue1583/annotative_2007.dwg", AC1021, StoredOnly, true, true),
     drawing("fixtures/issue177/annotative_2018.dwg", AC1032, BothWays, true, true),
@@ -121,6 +122,7 @@ const DRAWINGS: [Drawing; 37] = [
     drawing("fixtures/legacy_escapes/ac1018_held_0.dwg", AC1018, Never, false, false),
     drawing("fixtures/legacy_escapes/ac1018_held_1.dwg", AC1018, Never, false, false),
     drawing("fixtures/legacy_escapes/ac1018_held_2.dwg", AC1018, Never, false, false),
+    drawing("fixtures/mtext-frame/frame-without-scale.dwg", AC1032, Always, false, false),
     drawing(R13, AC1012, BothWays, true, true),
     drawing(R14, AC1014, BothWays, true, true),
     drawing("fixtures/subentity-data/subentities-AC1015.dwg", AC1015, Never, false, false),
@@ -1167,18 +1169,18 @@ fn control_the_list_has_every_drawing_and_its_header_is_read_to_the_last_bit() {
     let holding: Vec<_> = holding.iter().map(|(name, &count)| (name.as_str(), count)).collect();
     println!("{holding:?}");
     for (name, count) in [
-        ("long_1", 17),
-        ("before_useri1_1", 21),
-        ("before_useri1_2", 21),
-        ("before_useri1_3", 21),
-        ("behind_tdupdate_1", 21),
-        ("behind_tdupdate_2", 21),
-        ("behind_tdupdate_3", 21),
-        ("behind_cameradisplay_2", 17),
-        ("behind_cameradisplay_3", 17),
+        ("long_1", 18),
+        ("before_useri1_1", 22),
+        ("before_useri1_2", 22),
+        ("before_useri1_3", 22),
+        ("behind_tdupdate_1", 22),
+        ("behind_tdupdate_2", 22),
+        ("behind_tdupdate_3", 22),
+        ("behind_cameradisplay_2", 18),
+        ("behind_cameradisplay_3", 18),
         // A block in twenty; the last fills its last byte with zeros, not ones.
-        (BEHIND_HANDLES, 21),
-        (BEHIND_END, 23),
+        (BEHIND_HANDLES, 22),
+        (BEHIND_END, 24),
     ] {
         assert!(holding.contains(&(name, count)), "{name} in {count} drawings: {holding:?}");
     }
@@ -1207,14 +1209,14 @@ unnamed_fields! {
     ac1014_read_as_stored_keeps_each_field: AC1014, Stored, 1;
     ac1018_read_as_stored_keeps_each_field: AC1018, Stored, 1;
     ac1021_read_as_stored_keeps_each_field: AC1021, Stored, 6;
-    ac1024_read_as_stored_keeps_each_field: AC1024, Stored, 1;
+    ac1024_read_as_stored_keeps_each_field: AC1024, Stored, 2;
     ac1027_read_as_stored_keeps_each_field: AC1027, Stored, 3;
     ac1032_read_as_stored_keeps_each_field: AC1032, Stored, 12;
     ac1012_read_in_the_ordinary_way_keeps_each_field: AC1012, Ordinary, 1;
     ac1014_read_in_the_ordinary_way_keeps_each_field: AC1014, Ordinary, 1;
     ac1018_read_in_the_ordinary_way_keeps_each_field: AC1018, Ordinary, 2;
     ac1021_read_in_the_ordinary_way_keeps_each_field: AC1021, Ordinary, 6;
-    ac1024_read_in_the_ordinary_way_keeps_each_field: AC1024, Ordinary, 1;
+    ac1024_read_in_the_ordinary_way_keeps_each_field: AC1024, Ordinary, 2;
     ac1027_read_in_the_ordinary_way_keeps_each_field: AC1027, Ordinary, 3;
     ac1032_read_in_the_ordinary_way_keeps_each_field: AC1032, Ordinary, 12;
 }
@@ -1260,13 +1262,13 @@ fn size_fault(context: &str, source: &[u8], written: &[u8]) -> Vec<String> {
 #[test]
 fn the_size_in_bits_is_the_sources_but_for_the_variables_widths() {
     let drawings = DRAWINGS.iter().filter(|drawing| drawing.sized);
-    for_rewrites(drawings, Way::Stored, 23, size_fault);
+    for_rewrites(drawings, Way::Stored, 24, size_fault);
 }
 
 #[test]
 fn control_the_size_of_headers_with_as_many_bits_as_the_constants_stays_so() {
     let drawings = DRAWINGS.iter().filter(|drawing| !drawing.sized);
-    for_rewrites(drawings, Way::Stored, 13, size_fault);
+    for_rewrites(drawings, Way::Stored, 14, size_fault);
 }
 
 /// The one drawing from AC1021 on whose own variables take another width: the
@@ -1287,16 +1289,16 @@ fn whole_part_fault(context: &str, source: &[u8], written: &[u8]) -> Vec<String>
 }
 
 #[test]
-fn read_as_stored_23_drawings_get_their_whole_header_back() {
+fn read_as_stored_24_drawings_get_their_whole_header_back() {
     let drawings =
         DRAWINGS.iter().filter(|drawing| matches!(drawing.whole, BothWays | StoredOnly));
-    for_rewrites(drawings, Way::Stored, 23, whole_part_fault);
+    for_rewrites(drawings, Way::Stored, 24, whole_part_fault);
 }
 
 #[test]
-fn read_in_the_ordinary_way_15_drawings_get_their_whole_header_back() {
+fn read_in_the_ordinary_way_16_drawings_get_their_whole_header_back() {
     let drawings = DRAWINGS.iter().filter(|drawing| drawing.whole == BothWays);
-    for_rewrites(drawings, Way::Ordinary, 15, whole_part_fault);
+    for_rewrites(drawings, Way::Ordinary, 16, whole_part_fault);
 }
 
 /// Nothing is added where the source has nothing, and a block is there where
@@ -1310,12 +1312,12 @@ fn assert_the_ends_are_the_sources(way: Way, count: usize) {
 
 #[test]
 fn read_as_stored_what_stands_behind_fields_handles_and_end_mark_is_the_sources() {
-    assert_the_ends_are_the_sources(Way::Stored, 25);
+    assert_the_ends_are_the_sources(Way::Stored, 26);
 }
 
 #[test]
 fn read_in_the_ordinary_way_what_stands_behind_fields_handles_and_end_mark_is_the_sources() {
-    assert_the_ends_are_the_sources(Way::Ordinary, 26);
+    assert_the_ends_are_the_sources(Way::Ordinary, 27);
 }
 
 // ── Copies altered at every place ───────────────────────────────────────────
@@ -1837,22 +1839,22 @@ fn control_a_drawing_taken_through_json_has_the_constants() {
 }
 
 #[test]
-fn control_four_drawings_read_as_stored_have_their_whole_header_back_today() {
+fn control_five_drawings_read_as_stored_have_their_whole_header_back_today() {
     let drawings = DRAWINGS.iter().filter(|drawing| drawing.whole == Always);
-    for_rewrites(drawings, Way::Stored, 4, whole_part_fault);
+    for_rewrites(drawings, Way::Stored, 5, whole_part_fault);
 }
 
 #[test]
-fn control_four_drawings_read_in_the_ordinary_way_have_their_whole_header_back_today() {
+fn control_five_drawings_read_in_the_ordinary_way_have_their_whole_header_back_today() {
     let drawings = DRAWINGS.iter().filter(|drawing| drawing.whole == Always);
-    for_rewrites(drawings, Way::Ordinary, 4, whole_part_fault);
+    for_rewrites(drawings, Way::Ordinary, 5, whole_part_fault);
 }
 
 #[test]
 fn control_drawings_that_hold_the_constants_keep_them() {
     for way in WAYS {
         let drawings = DRAWINGS.iter().filter(|drawing| !drawing.unnamed);
-        for_rewrites(drawings, way, 11, |context, source, written| {
+        for_rewrites(drawings, way, 12, |context, source, written| {
             differences(&Header::of(written).unnamed(), &Header::of(source).unnamed(), context)
         });
     }
@@ -1895,7 +1897,7 @@ fn control_known_limit_four_handles_are_written_null() {
     }
     // Two from AC1015 on, one more from AC1021 on and one from AC1027 on.
     assert_eq!(held, 2 * (6 * 2 + 4 + 2), "altered handles");
-    assert_none(&faults, 2 * 8 + 36 + 37);
+    assert_none(&faults, 2 * 8 + 38 + 39);
 }
 
 /// Makes the checksum wrong of the page that holds the header. All its bytes
@@ -2012,7 +2014,7 @@ fn control_the_variables_the_library_knows_are_read_and_written_as_before() {
             }
         }
     }
-    assert_none(&faults, 36 + 37);
+    assert_none(&faults, 38 + 39);
 }
 
 /// The reader's half by itself, where the writer hides it: for extents that say
@@ -2046,7 +2048,7 @@ fn control_the_extents_of_the_document_are_those_the_drawing_states() {
             }
         }
     }
-    assert_none(&faults, 36 + 37);
+    assert_none(&faults, 38 + 39);
 }
 
 /// What stands at the unnamed places changes nothing in what the library reads

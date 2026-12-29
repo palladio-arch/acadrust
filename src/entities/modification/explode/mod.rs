@@ -30,7 +30,7 @@ pub(crate) fn in_linetype(common: &mut EntityCommon, handle: Handle) {
 /// Create a new [`EntityCommon`] that inherits visual properties from *source*
 /// but has [`Handle::NULL`] (the caller must allocate a real handle later).
 pub(crate) fn inherit_common(source: &EntityCommon) -> EntityCommon {
-    EntityCommon {
+    let mut common = EntityCommon {
         handle: Handle::NULL,
         layer: source.layer.clone(),
         layer_handle: source.layer_handle,
@@ -39,22 +39,26 @@ pub(crate) fn inherit_common(source: &EntityCommon) -> EntityCommon {
         linetype: source.linetype.clone(),
         linetype_scale: source.linetype_scale,
         transparency: source.transparency,
-        color_name: source.color_name.clone(),
-        color_book_handle: source.color_book_handle,
         linetype_handle: source.linetype_handle,
-        full_visual_style_handle: source.full_visual_style_handle,
-        face_visual_style_handle: source.face_visual_style_handle,
-        edge_visual_style_handle: source.edge_visual_style_handle,
         material_flags: source.material_flags,
-        material_handle: source.material_handle,
         shadow_flags: source.shadow_flags,
         plotstyle_flags: source.plotstyle_flags,
-        plotstyle_handle: source.plotstyle_handle,
         entity_mode: source.entity_mode,
         invisible: source.invisible,
         owner_handle: source.owner_handle,
         ..EntityCommon::new()
+    };
+    if source.has_extras() {
+        common.color_name = source.color_name.clone();
+        common.color_book_handle = source.color_book_handle;
+        common.full_visual_style_handle = source.full_visual_style_handle;
+        common.face_visual_style_handle = source.face_visual_style_handle;
+        common.edge_visual_style_handle = source.edge_visual_style_handle;
+        common.material_handle = source.material_handle;
+        common.plotstyle_handle = source.plotstyle_handle;
+        common.release_empty_extras();
     }
+    common
 }
 
 /// Normalize an angle into the range [0, 2π).
@@ -276,19 +280,20 @@ mod modeler;
 mod primitives;
 mod text;
 
-#[cfg(feature = "render")]
+#[cfg(feature = "render-compile")]
 pub(crate) use dimensions::explode_dimension_measured;
 pub(crate) use dimension_block::{dimension_block_entities, DimensionArrow};
 pub(crate) use dimensions::dimension_scale;
 pub(crate) use dimensions::explode_dimension_with_style;
-#[cfg(feature = "render")]
-pub(crate) use leaders::{leader_common, leader_line_path, line_arrowhead_handle, line_arrowhead_size};
+#[cfg(feature = "render-compile")]
+pub(crate) use leaders::leader_common;
 pub(crate) use leaders::{explode_leader_hooked, leader_hook_size};
+pub(crate) use leaders::{explode_multileader, explode_multileader_native, plane_normal};
 use dimensions::*;
-#[cfg(feature = "render")]
+#[cfg(feature = "render-compile")]
 pub(crate) use text::mtext_tab_starts;
 pub(crate) use hatch::hatch_area;
-#[cfg(feature = "render")]
+#[cfg(feature = "render-compile")]
 pub(crate) use hatch::{explode_hatch_bounded, MAX_HATCH_PATTERN_LINES};
 use leaders::*;
 use meshes::*;
@@ -593,7 +598,7 @@ impl EntityType {
             EntityType::Polyline3D(e) => explode_polyline3d_new(e),
             EntityType::Dimension(e) => explode_dimension(e),
             EntityType::Leader(e) => explode_leader(e),
-            EntityType::MultiLeader(e) => explode_multileader_native(e),
+            EntityType::MultiLeader(e) => explode_multileader_native(e, &|_| None),
             EntityType::MLine(e) => explode_mline(e),
             EntityType::Table(e) => explode_table(e),
             EntityType::Wipeout(e) => explode_wipeout(e),
@@ -654,7 +659,7 @@ impl EntityType {
             EntityType::MText(e) => explode_mtext(e),
             EntityType::Dimension(e) => explode_dimension(e),
             EntityType::Leader(e) => flatten_leader(e),
-            EntityType::MultiLeader(e) => explode_multileader(e),
+            EntityType::MultiLeader(e) => explode_multileader(e, &|_| None),
             EntityType::MLine(e) => explode_mline(e),
             EntityType::Hatch(e) => explode_hatch(e),
             EntityType::Mesh(e) => explode_mesh(e),

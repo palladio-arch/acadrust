@@ -334,6 +334,34 @@ pub struct AcisData {
     /// transform of the entity derives it first, then clears this flag.
     #[cfg_attr(feature = "serde", serde(default))]
     pub reference_point_deferred: bool,
+    /// Whether this is a body as a DWG file held it that a save in the format
+    /// of that file would write otherwise.
+    ///
+    /// A body put in the place of another has the default here, and adding an
+    /// entity to a document takes the note off its bodies.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub dwg_read_form: ReadBodyForm,
+}
+
+/// What a DWG file held as the content of a body, where a save in its format
+/// would convert the body or set the flags in its head anew.
+///
+/// Set by the DWG reader alone. It counts while the content is still the same,
+/// and a move or a turn of the body, which rewrites the content, renews it. It
+/// stays with a copy of the body. It says how a body was stored and not what
+/// the body is, so it has no part in comparing two bodies.
+#[derive(Debug, Clone, Default)]
+pub struct ReadBodyForm(Option<Box<(usize, u64)>>);
+
+impl ReadBodyForm {
+    /// The sum of no content.
+    const REPLACED: (usize, u64) = (usize::MAX, 0);
+}
+
+impl PartialEq for ReadBodyForm {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
 }
 
 impl AcisData {
@@ -353,6 +381,7 @@ impl AcisData {
             extra_acis_data: None,
             wireframe_isolines: 0,
             reference_point_deferred: false,
+            dwg_read_form: ReadBodyForm(None),
         }
     }
 
@@ -375,6 +404,7 @@ impl AcisData {
             extra_acis_data: None,
             wireframe_isolines: 0,
             reference_point_deferred: false,
+            dwg_read_form: ReadBodyForm(None),
         }
     }
 
@@ -394,6 +424,7 @@ impl AcisData {
             extra_acis_data: None,
             wireframe_isolines: 0,
             reference_point_deferred: false,
+            dwg_read_form: ReadBodyForm(None),
         }
     }
 
@@ -461,13 +492,109 @@ impl AcisData {
         Self::from_sat(&doc.to_sat_string())
     }
 
-    pub(crate) fn sab_for_save(&self) -> std::borrow::Cow<'_, [u8]> {
-        use crate::entities::acis::{SabReader, SabWriter, SatHeader};
-        let id = SatHeader::new().product_id;
+    /// The data in the format of an older drawing version, see
+    /// [`release`](crate::entities::acis::release). `None` when the version
+    /// holds it as it is; an error when it holds only an older format that
+    /// this data cannot be converted to.
+    #[expect(clippy::result_unit_err, reason = "a dedicated error type would change the signature of this public method")]
+    pub fn for_version(&self, version: crate::types::DxfVersion) -> Result<Option<Self>, ()> {
+        let Some(release) = crate::entities::acis::release::release_of(version) else {
+            return Ok(None);
+        };
+        let Some(doc) = self.parse() else {
+            return Ok(None);
+        };
+        if doc.header.version.major <= release {
+            return Ok(None);
+        }
+        let made = doc.for_release(release).ok_or(())?;
+        let mut data = self.clone();
+        // the isolines a surface keeps as a second body are of R2013 on
+        if data.extra_acis_data.take().is_some() {
+            data.wireframe_isoline_present = false;
+            data.acis_empty_bit = true;
+        }
+        if self.is_binary {
+            data.sab_data = crate::entities::acis::SabWriter::write(&made);
+            data.sat_data.clear();
+        } else {
+            data.sat_data = made.to_sat_string();
+        }
+        Ok(Some(data))
+    }
+
+    /// Whether the binary body names this library as the product that made it.
+    pub(crate) fn is_made_here(&self) -> bool {
+        let id = crate::entities::acis::SatHeader::new().product_id;
         // Magic (15) and four header ints (16) precede the tagged product id.
-        let ours = self.sab_data.get(31..33) == Some(&[0x07, id.len() as u8][..])
-            && self.sab_data.get(33..33 + id.len()) == Some(id.as_bytes());
-        match ours.then(|| SabReader::read(&self.sab_data).ok()).flatten() {
+        self.sab_data.get(31..33) == Some(&[0x07, id.len() as u8][..])
+            && self.sab_data.get(33..33 + id.len()) == Some(id.as_bytes())
+    }
+
+    /// The release in the head of the body, as `SatVersion::major`, read
+    /// without the rest.
+    pub(crate) fn head_release(&self) -> Option<u32> {
+        let number: u32 = if self.is_binary {
+            u32::from_le_bytes(self.sab_data.get(15..19)?.try_into().ok()?)
+        } else {
+            self.sat_data.split_ascii_whitespace().next()?.parse().ok()?
+        };
+        Some(number / 100)
+    }
+
+    /// Whether a save as `version` writes the body otherwise than it is: it is
+    /// of a later release than the version has, or this library made it and
+    /// sets its flags anew.
+    pub(crate) fn is_rewritten_for(&self, version: crate::types::DxfVersion) -> bool {
+        let release = crate::entities::acis::release::release_of(version);
+        release.is_some_and(|release| self.head_release().is_some_and(|own| own > release))
+            || (self.is_binary && self.is_made_here())
+    }
+
+    fn content_sum(&self) -> (usize, u64) {
+        let (_, (_, length, hash)) = crate::document::second_body_sum(self);
+        (length, hash)
+    }
+
+    /// Note that this is the content the file has.
+    pub(crate) fn note_read_form(&mut self) {
+        self.dwg_read_form = ReadBodyForm(Some(Box::new(self.content_sum())));
+    }
+
+    /// Whether the content is still the one the file has.
+    pub(crate) fn has_read_form(&self) -> bool {
+        self.dwg_read_form.0.as_deref().is_some_and(|read| *read == self.content_sum())
+    }
+
+    /// Note that a reading's visitor put this body in.
+    pub(crate) fn note_replaced(&mut self) {
+        self.dwg_read_form = ReadBodyForm(Some(Box::new(ReadBodyForm::REPLACED)));
+    }
+
+    pub(crate) fn is_replaced(&self) -> bool {
+        self.dwg_read_form.0.as_deref() == Some(&ReadBodyForm::REPLACED)
+    }
+
+    /// Put the flags in the head of this binary body into the head of another.
+    pub(crate) fn keep_flags_in(&self, sab: &mut [u8]) {
+        const FLAGS: std::ops::Range<usize> = 27..31;
+        if let (Some(made), Some(read)) = (sab.get_mut(FLAGS), self.sab_data.get(FLAGS)) {
+            made.copy_from_slice(read);
+        }
+    }
+
+    /// [`Self::sab_for_save`] with the flags the head of the body has.
+    pub(crate) fn sab_with_its_flags(&self) -> std::borrow::Cow<'_, [u8]> {
+        let mut saved = self.sab_for_save();
+        if let std::borrow::Cow::Owned(made) = &mut saved {
+            self.keep_flags_in(made);
+        }
+        saved
+    }
+
+    pub(crate) fn sab_for_save(&self) -> std::borrow::Cow<'_, [u8]> {
+        use crate::entities::acis::{SabReader, SabWriter};
+        match self.is_made_here().then(|| SabReader::read(&self.sab_data).ok()).flatten() {
             Some(doc) => std::borrow::Cow::Owned(SabWriter::write(&doc)),
             None => std::borrow::Cow::Borrowed(&self.sab_data),
         }

@@ -56,11 +56,11 @@ impl Mesh {
             })
         };
         let indexed = triangles
-            .chunks_exact(3)
+            .as_chunks::<3>().0.iter()
             .map(|t| [id(t[0]), id(t[1]), id(t[2])])
             .collect();
         let corner_normals = normals
-            .chunks_exact(3)
+            .as_chunks::<3>().0.iter()
             .map(|n| [n[0], n[1], n[2]])
             .collect();
         Self {
@@ -115,7 +115,7 @@ pub(super) fn close_gaps(
     let mut stats = RepairStats::default();
     let open = mesh.open_edges();
     stats.open_edges_before = open.len();
-    if open.is_empty() || !(limit > 0.0) {
+    if open.is_empty() || limit.is_nan() || limit <= 0.0 {
         stats.open_edges_after = open.len();
         return (triangles.to_vec(), normals.to_vec(), stats);
     }
@@ -460,13 +460,10 @@ fn fill_holes(mesh: &mut Mesh, limit: f64) -> usize {
     let mut starts: Vec<usize> = next.keys().copied().collect();
     starts.sort_unstable();
     for start in starts {
-        loop {
-            let Some(&first) = next[&start]
-                .iter()
-                .find(|&&to| !walked.contains_key(&(start, to)))
-            else {
-                break;
-            };
+        while let Some(&first) = next[&start]
+            .iter()
+            .find(|&&to| !walked.contains_key(&(start, to)))
+        {
             walked.insert((start, first), true);
             let mut ring = vec![start];
             let mut current = first;

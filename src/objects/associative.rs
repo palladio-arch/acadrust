@@ -5,7 +5,7 @@
 //! representation instead of class-specific byte blobs.
 
 use crate::entities::{AcisData, Silhouette, Wire};
-use crate::types::{DxfVersion, Handle, Vector2, Vector3};
+use crate::types::{is_same_real, DxfVersion, Handle, Vector2, Vector3};
 
 #[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -793,6 +793,404 @@ pub struct AssocAction {
     pub dependencies: Vec<AssocActionDependency>,
     pub owned_parameters: Vec<Handle>,
     pub values: Vec<AssocValueParam>,
+}
+
+/// Before R2013 an action is class version 1 and its body, version 1 as well,
+/// holds the action's parameters and values and owns the parameters. From
+/// R2013 on both are version 2, and the action holds and owns them. AutoCAD
+/// refuses a drawing with the later form in an older file, so an action read
+/// from one version is written in the form of the other.
+impl AssocAction {
+    pub(crate) fn for_version(
+        &self,
+        document: &crate::CadDocument,
+        r2013: bool,
+    ) -> std::borrow::Cow<'_, Self> {
+        if !r2013 && self.class_version > 1 {
+            return std::borrow::Cow::Owned(Self {
+                class_version: 1,
+                owned_parameters: Vec::new(),
+                values: Vec::new(),
+                ..self.clone()
+            });
+        }
+        match parameter_body_of(document, self.action_body) {
+            Some(body)
+                if r2013
+                    && self.class_version < 2
+                    && !(body.values.is_empty() && body.dependencies.is_empty()) =>
+            {
+                std::borrow::Cow::Owned(Self {
+                    class_version: 2,
+                    owned_parameters: body.dependencies.clone(),
+                    values: body.values.clone(),
+                    ..self.clone()
+                })
+            }
+            _ => std::borrow::Cow::Borrowed(self),
+        }
+    }
+}
+
+impl AssocActionBody {
+    /// The body of the action `owner`, see [`AssocAction::for_version`]; one
+    /// without an action stays as it is.
+    pub(crate) fn for_version(
+        &self,
+        document: &crate::CadDocument,
+        owner: Handle,
+        r2013: bool,
+    ) -> Self {
+        let version = match action_of(document, owner) {
+            Some(action) if !r2013 && action.class_version > 1 => self.version.min(1),
+            Some(action) if r2013 && action.class_version < 2 => self.version.max(2),
+            _ => self.version,
+        };
+        Self { version }
+    }
+}
+
+impl AssocParamBasedActionBody {
+    /// The parameters and values of the action `owner`, where the version
+    /// has them in the body, see [`AssocAction::for_version`].
+    pub(crate) fn for_version(
+        &self,
+        document: &crate::CadDocument,
+        owner: Handle,
+        r2013: bool,
+    ) -> std::borrow::Cow<'_, Self> {
+        match action_of(document, owner) {
+            Some(action) if !r2013 && action.class_version > 1 => std::borrow::Cow::Owned(Self {
+                dependencies: action.owned_parameters.clone(),
+                values: action.values.clone(),
+                ..self.clone()
+            }),
+            _ => std::borrow::Cow::Borrowed(self),
+        }
+    }
+}
+
+/// The action that an object of any of the kinds of action is.
+fn action_in(object: &AssociativeObject) -> Option<&AssocAction> {
+    match &object.data {
+        AssociativeData::Action(action) => Some(action),
+        AssociativeData::Network(value) => Some(&value.action),
+        AssociativeData::ConstraintGroup(value) => Some(&value.action),
+        AssociativeData::Variable(value) => Some(&value.action),
+        _ => None,
+    }
+}
+
+fn associative_at(document: &crate::CadDocument, handle: Handle) -> Option<&AssociativeObject> {
+    match document.objects.get(&handle)? {
+        crate::objects::ObjectType::Associative(object) => Some(object),
+        _ => None,
+    }
+}
+
+fn action_of(document: &crate::CadDocument, handle: Handle) -> Option<&AssocAction> {
+    match document.objects.get(&handle)? {
+        crate::objects::ObjectType::Associative(AssociativeObject {
+            data: AssociativeData::Action(action),
+            ..
+        }) => Some(action),
+        _ => None,
+    }
+}
+
+/// The parameter section of the action body `handle`, if it is of a kind that
+/// has one.
+fn parameter_body_of(
+    document: &crate::CadDocument,
+    handle: Handle,
+) -> Option<&AssocParamBasedActionBody> {
+    let crate::objects::ObjectType::Associative(object) = document.objects.get(&handle)? else {
+        return None;
+    };
+    match &object.data {
+        AssociativeData::ArrayActionBody(value) => Some(&value.parameter_body),
+        AssociativeData::ArrayModifyActionBody(value) => Some(&value.body.parameter_body),
+        AssociativeData::SurfaceActionBody(value) => Some(&value.parameter_body),
+        AssociativeData::SmartCenterActionBody(value) => Some(&value.parameter_body),
+        AssociativeData::AnnotationActionBody(value) => Some(&value.annotation.parameter_body),
+        _ => None,
+    }
+}
+
+/// Whether the body has a section for parameters and values in its record
+/// before R2013.
+fn writes_parameters(object: &AssociativeObject) -> bool {
+    match &object.data {
+        AssociativeData::AnnotationActionBody(value) => {
+            value.kind != AssocAnnotationKind::RestoreEntityState
+        }
+        _ => true,
+    }
+}
+
+/// Whether two lists of values are the same. A real that is no number is the
+/// same as itself.
+fn are_same_values(a: &[AssocValueParam], b: &[AssocValueParam]) -> bool {
+    let is_same_variable = |(a, b): (&AssocValueParamVariable, &AssocValueParamVariable)| {
+        a.handle == b.handle
+            && a.value.code == b.value.code
+            && match (&a.value.value, &b.value.value) {
+                (AssocEvalValue::Real(a), AssocEvalValue::Real(b)) => is_same_real(*a, *b),
+                (a, b) => a == b,
+            }
+    };
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.class_version == b.class_version
+                && a.name == b.name
+                && a.unit_type == b.unit_type
+                && a.controlled_object_dependency == b.controlled_object_dependency
+                && a.variables.len() == b.variables.len()
+                && a.variables.iter().zip(&b.variables).all(is_same_variable)
+        })
+}
+
+impl AssociativeObject {
+    /// The action whose form decides that of this object: itself, or the one
+    /// that owns it, or the one that owns its body.
+    fn deciding_action<'d>(&'d self, document: &'d crate::CadDocument) -> Option<&'d Self> {
+        if action_in(self).is_some() {
+            return Some(self);
+        }
+        let above = associative_at(document, self.owner)?;
+        if action_in(above).is_some() {
+            return Some(above);
+        }
+        associative_at(document, above.owner).filter(|object| action_in(object).is_some())
+    }
+
+    /// Whether a DWG file of `version` holds the object in the form it has:
+    /// its action was read from that format. The one exception is a parameter
+    /// or a value that a caller gave a body from R2013 on, where only the
+    /// action has a place for it.
+    pub(crate) fn keeps_form(&self, document: &crate::CadDocument, version: DxfVersion) -> bool {
+        let decides = self.deciding_action(document).unwrap_or(self);
+        if !document.is_format_read(version) || !document.has_read_form(decides.handle) {
+            return false;
+        }
+        version < DxfVersion::AC1027
+            || action_in(decides)
+                .and_then(|action| parameter_body_of(document, action.action_body))
+                .is_none_or(|body| body.dependencies.is_empty() && body.values.is_empty())
+    }
+
+    /// How many parameters and how many values the object holds that its record
+    /// in a DWG file, and those of its action and its body, have no place for.
+    pub(crate) fn lost_lists(&self, document: &crate::CadDocument, r2013: bool) -> Option<(usize, usize)> {
+        let is_as_it_is = self.keeps_form(document, document.version);
+        let (parameters, values, places) = if let Some(action) = action_in(self) {
+            let written = if is_as_it_is {
+                std::borrow::Cow::Borrowed(action)
+            } else {
+                action.for_version(document, r2013)
+            };
+            let places = if written.class_version > 1 {
+                (
+                    written.owned_parameters == action.owned_parameters,
+                    are_same_values(&written.values, &action.values),
+                )
+            } else {
+                self.body_takes(document, action, r2013)
+            };
+            (&action.owned_parameters, &action.values, places)
+        } else {
+            let own = parameter_body_of(document, self.handle)?;
+            let above = associative_at(document, self.owner);
+            let action = above.and_then(action_in).filter(|action| action.action_body == self.handle);
+            let places = if r2013 {
+                let written = action.map(|action| {
+                    if is_as_it_is {
+                        std::borrow::Cow::Borrowed(action)
+                    } else {
+                        action.for_version(document, r2013)
+                    }
+                });
+                match written.filter(|action| action.class_version > 1) {
+                    Some(action) => {
+                        (action.owned_parameters == own.dependencies, are_same_values(&action.values, &own.values))
+                    }
+                    None => (false, false),
+                }
+            } else if !writes_parameters(self) {
+                (false, false)
+            } else if is_as_it_is {
+                (true, true)
+            } else {
+                let written = own.for_version(document, self.owner, r2013);
+                (written.dependencies == own.dependencies, are_same_values(&written.values, &own.values))
+            };
+            (&own.dependencies, &own.values, places)
+        };
+        let lost = (
+            if places.0 { 0 } else { parameters.len() },
+            if places.1 { 0 } else { values.len() },
+        );
+        (lost != (0, 0)).then_some(lost)
+    }
+
+    /// Whether the body of this action takes over its parameters, and whether
+    /// its values, in a file before R2013.
+    fn body_takes(&self, document: &crate::CadDocument, action: &AssocAction, r2013: bool) -> (bool, bool) {
+        // Only a plain action's lists are moved.
+        let is_plain = matches!(self.data, AssociativeData::Action(_)) && action.class_version > 1;
+        let body = associative_at(document, action.action_body)
+            .filter(|body| is_plain && !r2013 && body.owner == self.handle && writes_parameters(body));
+        let Some((body, own)) = body.and_then(|body| Some((body, parameter_body_of(document, body.handle)?))) else {
+            return (false, false);
+        };
+        let is_owned = |parameter: &Handle| {
+            associative_at(document, *parameter)
+                .is_none_or(|object| object.owner_for_version(document, r2013) == body.handle)
+        };
+        // An annotation's body has its version and dependency only where it has
+        // no values.
+        let displaces = match &body.data {
+            AssociativeData::AnnotationActionBody(value) => {
+                let older = value.annotation.older_body();
+                older.empty_value_marker != 0 || !older.dependency.is_null()
+            }
+            _ => false,
+        };
+        (
+            action.owned_parameters.iter().all(is_owned)
+                && (own.dependencies.is_empty() || own.dependencies == action.owned_parameters),
+            !displaces && (own.values.is_empty() || are_same_values(&own.values, &action.values)),
+        )
+    }
+
+    /// The object as a file of the version holds it, see
+    /// [`AssocAction::for_version`].
+    pub(crate) fn for_version(
+        &self,
+        document: &crate::CadDocument,
+        r2013: bool,
+    ) -> std::borrow::Cow<'_, Self> {
+        let owner = self.owner_for_version(document, r2013);
+        let body = |body: &mut AssocActionBody| {
+            *body = body.for_version(document, self.owner, r2013);
+        };
+        let parameters = |parameters: &mut AssocParamBasedActionBody| {
+            *parameters = parameters
+                .for_version(document, self.owner, r2013)
+                .into_owned();
+        };
+        let mut data = match &self.data {
+            data @ (AssociativeData::Action(_)
+            | AssociativeData::Network(_)
+            | AssociativeData::ConstraintGroup(_)
+            | AssociativeData::Variable(_)
+            | AssociativeData::ArrayActionBody(_)
+            | AssociativeData::ArrayModifyActionBody(_)
+            | AssociativeData::SurfaceActionBody(_)
+            | AssociativeData::SmartCenterActionBody(_)
+            | AssociativeData::AnnotationActionBody(_)
+            | AssociativeData::ImpliedSurfaceActionBody(_)
+            | AssociativeData::EdgeActionParam(_)) => data.clone(),
+            _ if owner == self.owner => return std::borrow::Cow::Borrowed(self),
+            data => data.clone(),
+        };
+        match &mut data {
+            AssociativeData::Action(value) => {
+                *value = value.for_version(document, r2013).into_owned();
+            }
+            AssociativeData::Network(value) => {
+                value.action = value.action.for_version(document, r2013).into_owned();
+            }
+            AssociativeData::ConstraintGroup(value) => {
+                value.action = value.action.for_version(document, r2013).into_owned();
+                // An R2010 file lists the nodes in any order; from R2013 on
+                // AutoCAD hangs unless they go by id.
+                if r2013 {
+                    value.nodes.sort_by_key(|node| node.node_id);
+                }
+            }
+            AssociativeData::Variable(value) => {
+                value.action = value.action.for_version(document, r2013).into_owned();
+            }
+            AssociativeData::ArrayActionBody(value) => {
+                body(&mut value.action_body);
+                parameters(&mut value.parameter_body);
+            }
+            AssociativeData::ArrayModifyActionBody(value) => {
+                body(&mut value.body.action_body);
+                parameters(&mut value.body.parameter_body);
+            }
+            AssociativeData::SurfaceActionBody(value) => {
+                body(&mut value.action_body);
+                parameters(&mut value.parameter_body);
+            }
+            AssociativeData::SmartCenterActionBody(value) => {
+                body(&mut value.action_body);
+                parameters(&mut value.parameter_body);
+            }
+            AssociativeData::AnnotationActionBody(value) => {
+                body(&mut value.action_body);
+                body(&mut value.annotation.action_body);
+                if !r2013 && value.kind != AssocAnnotationKind::RestoreEntityState {
+                    let mut older = value.annotation.older_body().into_owned();
+                    parameters(&mut older);
+                    value.annotation.parameter_body = older;
+                }
+            }
+            AssociativeData::ImpliedSurfaceActionBody(value) => body(&mut value.action_body),
+            AssociativeData::EdgeActionParam(value) => {
+                // Completed only when it moves with its action from an older
+                // version: an arc without its fourth real is damaged else.
+                if !r2013 || owner != self.owner {
+                    value.curve = value.curve_for_version(r2013).into_owned();
+                }
+            }
+            _ => {}
+        }
+        std::borrow::Cow::Owned(Self {
+            owner,
+            data,
+            ..self.clone()
+        })
+    }
+
+    /// The owner in a file of the version: an action's parameter is owned by
+    /// the action's body before R2013 and by the action from then on.
+    fn owner_for_version(&self, document: &crate::CadDocument, r2013: bool) -> Handle {
+        if let Some(action) = action_of(document, self.owner) {
+            let moved = !r2013
+                && action.class_version > 1
+                && !action.action_body.is_null()
+                && action.owned_parameters.contains(&self.handle);
+            return if moved { action.action_body } else { self.owner };
+        }
+        let owned = parameter_body_of(document, self.owner)
+            .is_some_and(|body| r2013 && body.dependencies.contains(&self.handle));
+        let above = match document.objects.get(&self.owner) {
+            Some(crate::objects::ObjectType::Associative(body)) if owned => body.owner,
+            _ => return self.owner,
+        };
+        match action_of(document, above) {
+            Some(action) if action.class_version < 2 => above,
+            _ => self.owner,
+        }
+    }
+}
+
+impl AssocEdgeActionParam {
+    /// The curve as a file of the version holds it: an arc has a fourth real
+    /// from R2013 on.
+    pub(crate) fn curve_for_version(&self, r2013: bool) -> std::borrow::Cow<'_, [AssocCurveValue]> {
+        let wanted = if r2013 { 7 } else { 6 };
+        if self.action_type != 11 || self.curve.len() == wanted || self.curve.len() < 6 {
+            return std::borrow::Cow::Borrowed(&self.curve);
+        }
+        let mut curve = self.curve[..6].to_vec();
+        if r2013 {
+            curve.push(AssocCurveValue::Real(0.0));
+        }
+        std::borrow::Cow::Owned(curve)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]

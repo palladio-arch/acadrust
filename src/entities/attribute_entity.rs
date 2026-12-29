@@ -136,14 +136,18 @@ impl AttributeEntity {
         if let (Some(mtext), Some(value)) = (embedded_mtext.as_mut(), value.as_ref()) {
             mtext.value = value.clone();
         }
+        let mut common = EntityCommon {
+            layer: attdef.common.layer.clone(),
+            color: attdef.common.color,
+            ..Default::default()
+        };
+        if attdef.common.has_extras() {
+            common.color_name = attdef.common.color_name.clone();
+            common.color_book_handle = attdef.common.color_book_handle;
+            common.release_empty_extras();
+        }
         Self {
-            common: EntityCommon {
-                layer: attdef.common.layer.clone(),
-                color: attdef.common.color,
-                color_name: attdef.common.color_name.clone(),
-                color_book_handle: attdef.common.color_book_handle,
-                ..Default::default()
-            },
+            common,
             tag: attdef.tag.clone(),
             value: value.unwrap_or_else(|| attdef.default_value.clone()),
             insertion_point: attdef.insertion_point,
@@ -371,9 +375,8 @@ pub(crate) fn single_line_text<'a>(
     }
 }
 
-/// The single-line placement of a multiline attribute whose own text part
-/// keeps the default one (left/baseline, no alignment point), as AutoCAD
-/// gives it from the embedded MTEXT: the attachment's column is the
+/// Recover the single-line placement when merging a pre-R2018 DWG attribute
+/// whose first line uses left/baseline. The MTEXT attachment's column is the
 /// horizontal alignment, its row the vertical one, and the MTEXT point the
 /// alignment point. A left one's insertion point is that point moved down
 /// by the text height (top), half of it (middle) or nothing (bottom); a

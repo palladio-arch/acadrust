@@ -24,17 +24,20 @@ pub mod dynamic_block;
 pub mod entities;
 mod entity_chain;
 pub mod field;
-pub(crate) mod native_architecture;
+pub(crate) mod native_aec;
 pub mod objects;
+mod stored_sequence;
 
 use crate::io::dwg::dwg_reference_type::HandleRefForm;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::document::{own_reactors, CadDocument, DwgList};
 use crate::entities::{EntityCommon, EntityType};
+use crate::error::DxfError;
 use crate::io::dwg::dwg_reference_type::DwgReferenceType;
 use crate::io::dwg::dwg_stream_writers::DwgMergedWriter;
 use crate::io::dwg::dwg_version::DwgVersion;
+use crate::io::dwg::library_eed;
 use crate::objects::{ClassObject, ClassObjectData, ObjectType};
 use crate::tables::{BlockRecord, TableEntry};
 use crate::types::{BoundingBox3D, DxfVersion, Handle};
@@ -144,6 +147,51 @@ fn leading_eed_items(
     items
 }
 
+/// What the written format has no size for in a block of extended data that is
+/// put together anew. A block that is copied fits as it was read.
+#[derive(Debug, Clone, Copy)]
+enum EedCut {
+    /// A text of so many bytes.
+    Text(usize),
+    /// The whole, of so many bytes.
+    Whole(usize),
+}
+
+/// A block of extended data that a record cannot hold whole.
+struct RefusedEed {
+    handle: Handle,
+    application: String,
+    cut: EedCut,
+}
+
+impl RefusedEed {
+    fn error(&self) -> DxfError {
+        let Self { handle, application, .. } = self;
+        DxfError::Encoding(match self.cut {
+            EedCut::Text(bytes) => format!(
+                "XDATA of {application} on {handle} has a string of {bytes} bytes; a DWG before 2007 holds at most {}",
+                u8::MAX
+            ),
+            EedCut::Whole(bytes) => format!(
+                "XDATA of {application} on {handle} encodes to {bytes} bytes; a DWG XDATA block holds at most {}",
+                i16::MAX
+            ),
+        })
+    }
+}
+
+/// What [`DwgObjectWriter::write_with_class_metadata`] gives: the records, the
+/// place of each, the extents of model space, the bodies for a section of their
+/// own, the number of records of each class and whether it is known of all.
+pub(crate) type WrittenRecords = (
+    Vec<u8>,
+    Vec<(u64, u32)>,
+    Option<BoundingBox3D>,
+    Vec<(Handle, Vec<u8>)>,
+    HashMap<i16, i32>,
+    bool,
+);
+
 // ── Public struct ───────────────────────────────────────────────────
 
 
@@ -216,7 +264,7 @@ pub struct DwgObjectWriter<'a> {
     pub(super) document: &'a CadDocument,
     /// The long word the file's head states at 0x3C, where the document brings
     /// it: it was read from a file of the format written. `None` where this
-    /// library gives the file its number, which is zero.
+    /// library gives the file its number, `own_maintenance_word`.
     pub(super) source_maintenance_word: Option<u32>,
     /// Per-object scratch writer (main + text + handle streams)
     pub(super) writer: DwgMergedWriter,
@@ -292,9 +340,20 @@ pub struct DwgObjectWriter<'a> {
     pub(super) live_handles: std::sync::Arc<HashSet<u64>>,
     /// See [`Self::build_taken_handles`].
     pub(super) taken_handles: std::sync::Arc<HashSet<Handle>>,
+    /// Whether the object being written is one a caller added: a body in it is
+    /// then new, also where it is a copy of one that was read.
+    is_in_new_object: bool,
+    /// See [`Self::find_broken_names`]; `None` where that cannot be asked.
+    broken_names: Option<std::sync::Arc<stored_sequence::BrokenNames>>,
     /// The extended data written, by application, while
     /// [`Self::written_xdata`] asks for it; a save does not keep it.
     pub(super) kept_xdata: Option<Vec<(u64, Vec<u8>)>>,
+    /// The first block of extended data that the record being written cannot
+    /// hold, with its application. This is the one place that decides it: the
+    /// writer tells it where it puts a block together, and a save is refused.
+    eed_cut: std::sync::OnceLock<(String, EedCut)>,
+    /// Those of the records written.
+    refused_eed: Vec<RefusedEed>,
 }
 
 /// What [`DwgObjectWriter::written_xdata`] finds: the blocks of each record,
@@ -308,6 +367,7 @@ struct ParallelEntityBatch {
     registered_handles: HashSet<u64>,
     class_instance_counts: HashMap<i16, i32>,
     class_counts_complete: bool,
+    refused_eed: Vec<RefusedEed>,
 }
 
 impl<'a> DwgObjectWriter<'a> {
@@ -429,14 +489,14 @@ impl<'a> DwgObjectWriter<'a> {
         }
 
         let live_handles = Self::build_live_handles(document);
-        Ok(Self {
+        let mut made = Self {
             version,
             dxf_version,
             paper_space_block_handle: paper_space_block_handle(document),
             document,
             source_maintenance_word: document
                 .dwg_source_maintenance_word
-                .filter(|_| document.dwg_source_version == Some(dxf_version)),
+                .filter(|_| document.is_format_read(dxf_version)),
             writer,
             output: Vec::with_capacity(64 * 1024),
             handle_map: Vec::with_capacity(1024),
@@ -464,6 +524,7 @@ impl<'a> DwgObjectWriter<'a> {
                 paper_space_block_handle(document),
             )),
             taken_handles: std::sync::Arc::new(Self::build_taken_handles(document, &live_handles)),
+            is_in_new_object: false,
             live_handles: std::sync::Arc::new(live_handles),
             block_ordinals: std::sync::Arc::new(
                 control_order(document, paper_space_block_handle(document))
@@ -471,14 +532,19 @@ impl<'a> DwgObjectWriter<'a> {
                     .map(|(ordinal, record)| (record.handle, ordinal))
                     .collect(),
             ),
+            broken_names: None,
             kept_xdata: None,
-        })
+            eed_cut: std::sync::OnceLock::new(),
+            refused_eed: Vec::new(),
+        };
+        made.broken_names = made.find_broken_names().map(std::sync::Arc::new);
+        Ok(made)
     }
 
-    /// The long word for 0x3C of the file's head. The records are written by
-    /// the same value, so the file takes it from here.
-    pub(crate) fn maintenance_word(&self) -> u32 {
-        self.source_maintenance_word.unwrap_or(0)
+    /// The long word for 0x3C of the file's head that the document brings. The
+    /// records are written by the same value, so the file takes it from here.
+    pub(crate) fn source_maintenance_word(&self) -> Option<u32> {
+        self.source_maintenance_word
     }
 
     pub(crate) fn build_block_users(document: &CadDocument) -> HashMap<Handle, Vec<Handle>> {
@@ -597,7 +663,20 @@ impl<'a> DwgObjectWriter<'a> {
 
     /// Whether the file is written in the format the document was read in.
     pub(super) fn is_format_read(&self) -> bool {
-        self.document.dwg_source_version == Some(self.dxf_version)
+        self.document.is_format_read(self.dxf_version)
+    }
+
+    /// Whether the record keeps the form it was read in: it was read, and the
+    /// file is written in the format of its own.
+    pub(super) fn keeps_read_form(&self, record: Handle) -> bool {
+        self.is_format_read() && self.document.has_read_form(record)
+    }
+
+    /// Write an object that can hold a body.
+    fn write_object_with_body(&mut self, object: Handle, write: impl FnOnce(&mut Self)) {
+        self.is_in_new_object = !self.document.has_read_form(object);
+        write(self);
+        self.is_in_new_object = false;
     }
 
     /// The members of a record's list that are written: those that name
@@ -705,7 +784,7 @@ impl<'a> DwgObjectWriter<'a> {
         Option<BoundingBox3D>,
         Vec<(Handle, Vec<u8>)>,
     ) {
-        let (output, handles, extents, sab_entries, _, _) = self.write_with_class_metadata();
+        let ((output, handles, extents, sab_entries, _, _), _) = self.write_records();
         (output, handles, extents, sab_entries)
     }
 
@@ -715,16 +794,18 @@ impl<'a> DwgObjectWriter<'a> {
     /// `acis_empty=true` in the entity stream; their SAB binary data is
     /// collected into `sab_entries` for writing into the `AcDb:AcDsPrototype_1b`
     /// section.
-    pub(crate) fn write_with_class_metadata(
-        mut self,
-    ) -> (
-        Vec<u8>,
-        Vec<(u64, u32)>,
-        Option<BoundingBox3D>,
-        Vec<(Handle, Vec<u8>)>,
-        HashMap<i16, i32>,
-        bool,
-    ) {
+    ///
+    /// # Errors
+    /// A record cannot hold a block of its extended data whole.
+    pub(crate) fn write_with_class_metadata(self) -> crate::error::Result<WrittenRecords> {
+        let (records, refused) = self.write_records();
+        match refused.iter().min_by_key(|refused| refused.handle) {
+            Some(refused) => Err(refused.error()),
+            None => Ok(records),
+        }
+    }
+
+    fn write_records(mut self) -> (WrittenRecords, Vec<RefusedEed>) {
         // Compute model space extents for VPort view adjustment
         self.model_space_extents = self.compute_model_space_extents();
 
@@ -834,14 +915,15 @@ impl<'a> DwgObjectWriter<'a> {
         // ── Drain object queue ──────────────────────────────────
         self.write_objects();
 
-        (
+        let records = (
             self.output,
             self.handle_map,
             self.model_space_extents,
             self.sab_entries,
             self.class_instance_counts,
             self.class_counts_complete,
-        )
+        );
+        (records, self.refused_eed)
     }
 
     /// Whether this version stores ACIS data externally (AcDsPrototype_1b section)
@@ -865,15 +947,14 @@ impl<'a> DwgObjectWriter<'a> {
         #[expect(clippy::iter_over_hash_type, reason = "a tie goes to the highest handle")]
         for (handle, obj) in &self.document.objects {
             if let ObjectType::Dictionary(dict) = obj {
-                if dict.owner.is_null() {
-                    if dict.entries.len() > best_entry_count
+                if dict.owner.is_null()
+                    && (dict.entries.len() > best_entry_count
                         || (dict.entries.len() == best_entry_count
-                            && handle.value() > best_handle.value())
+                            && handle.value() > best_handle.value()))
                     {
                         best_handle = *handle;
                         best_entry_count = dict.entries.len();
                     }
-                }
             }
         }
 
@@ -1114,7 +1195,7 @@ impl<'a> DwgObjectWriter<'a> {
     }
 
     fn write_layer_entries(&mut self) {
-        let entries: Vec<_> = self.document.layers.iter().map(|l| l.clone()).collect();
+        let entries: Vec<_> = self.document.layers.iter().cloned().collect();
         for layer in &entries {
             self.write_layer(layer);
         }
@@ -1139,12 +1220,13 @@ impl<'a> DwgObjectWriter<'a> {
             return Vec::new();
         };
         let app = app.handle.value();
-        let mut stretches = self.layer_eed_stretches(layer, APPLICATION, app);
+        let data = self.document.object_xdata(layer.handle);
+        let mut stretches = self.layer_eed_stretches(layer, data, APPLICATION, app);
 
         // A first stretch of which nothing can be written leaves the lead to
         // a later one, whose number is not the layer's.
-        let first = stretches.iter().position(|data| !data.is_empty());
-        let lead = match first.map(|index| stretches[index].as_slice()) {
+        let first = stretches.iter().position(|(_, data)| !data.is_empty());
+        let lead = match first.map(|index| stretches[index].1.as_slice()) {
             Some([71, a, b, c, d, ..]) => Some(i32::from_le_bytes([*a, *b, *c, *d])),
             _ => None,
         };
@@ -1152,18 +1234,28 @@ impl<'a> DwgObjectWriter<'a> {
         if says != layer.transparency {
             let own_number = layer.transparency.to_dxf_value().to_le_bytes();
             if stretches.is_empty() {
-                stretches.push(Vec::new());
+                stretches.push((app, Vec::new()));
             }
             let index = first.unwrap_or(0);
-            let data = &mut stretches[index];
+            let app = stretches[index].0;
+            let data = &mut stretches[index].1;
             if lead.is_some() && index == 0 {
                 data[1..5].copy_from_slice(&own_number);
             } else {
-                // The size of a stretch is a signed 16-bit number.
-                if data.len() + 5 > i16::MAX as usize {
-                    data.clear();
+                let own_number = std::iter::once(71).chain(own_number);
+                // The size of a stretch is a signed 16-bit number. A full one
+                // that was read stays, and the number gets a stretch of its own
+                // before it.
+                let is_full = data.len() + 5 > i16::MAX as usize;
+                if is_full && self.has_stored_eed(layer.handle, APPLICATION) {
+                    stretches.insert(index, (app, own_number.collect()));
+                } else {
+                    if is_full {
+                        self.cut_eed(APPLICATION, EedCut::Whole(data.len() + 5));
+                        data.clear();
+                    }
+                    data.splice(0..0, own_number);
                 }
-                data.splice(0..0, std::iter::once(71).chain(own_number));
             }
         } else if !self.document.eed_by_handle.contains_key(&layer.handle) {
             // Data without a number keeps its place among the applications of
@@ -1180,28 +1272,32 @@ impl<'a> DwgObjectWriter<'a> {
                 && stretches.len() == 1
                 && self
                     .encode_xdata_record(&record)
-                    .is_some_and(|(_, bytes)| bytes == stretches[0])
+                    .is_some_and(|(_, bytes)| bytes == stretches[0].1)
             {
                 return Vec::new();
             }
         }
-        stretches.into_iter().map(|data| (app, data)).collect()
+        stretches
     }
 
     /// The stretches of data an application has on a layer, as the written
     /// format stores them, each at the place it has among those that were
-    /// read. A stretch of which nothing can be written is empty.
+    /// read, and under the registration of the application it was read under:
+    /// a drawing can have two. `app` is the one for the others. A stretch of
+    /// which nothing can be written is empty.
     ///
     /// The bytes that were read are used wherever their items are still those
-    /// the document holds, or the document holds none, and text is stored
-    /// alike. Bytes from the first item that does not decode on may hold text:
-    /// they stay where text is stored alike and are left out where it is not.
+    /// of `data`, the records of the layer, or `data` holds none, and text is
+    /// stored alike. Bytes from the first item that does not decode on may hold
+    /// text: they stay where text is stored alike and are left out where it is
+    /// not. Of several stretches those go whose records a caller took out.
     fn layer_eed_stretches(
         &self,
         layer: &crate::tables::Layer,
+        data: Option<&crate::xdata::ExtendedData>,
         application: &str,
         app: u64,
-    ) -> Vec<Vec<u8>> {
+    ) -> Vec<(u64, Vec<u8>)> {
         use crate::xdata::XDataValue;
 
         let source_version = self.document.dwg_source_version.unwrap_or(self.dxf_version);
@@ -1217,65 +1313,64 @@ impl<'a> DwgObjectWriter<'a> {
             })
         };
 
+        let apps = crate::io::dwg::standing_eed::registrations(self.document, application);
         let read: Vec<_> = self
             .document
             .eed_by_handle
             .get(&layer.handle)
             .into_iter()
             .flatten()
-            .filter(|(handle, bytes)| *handle == app && !bytes.is_empty())
-            .map(|(_, bytes)| (bytes, decode(bytes)))
+            .filter(|(handle, bytes)| apps.contains(handle) && !bytes.is_empty())
+            .map(|(handle, bytes)| (*handle, bytes, decode(bytes)))
             .collect();
-        let mut held: Vec<_> = self
-            .document
-            .object_xdata(layer.handle)
-            .map_or(&[][..], |data| data.records())
-            .iter()
-            .filter(|record| {
-                self.document
-                    .app_ids
-                    .get(&record.application_name)
-                    .is_some_and(|entry| entry.handle.value() == app)
-            })
-            .map(|record| record.values.as_slice())
-            .collect();
-        let bytes_alone = held.is_empty();
+        let records = data.map_or(&[][..], |data| data.records());
+        let held: Vec<usize> =
+            data.into_iter().flat_map(|data| data.indices_of(application)).collect();
+        let taken_out: Vec<usize> =
+            data.into_iter().flat_map(|data| data.taken_out(application)).collect();
+        let items_of = |record: usize| records[record].values.as_slice();
         // Bytes that do not decode are written, and items put beside them are
         // not, as in any application's data. They give way to items that hold
         // a number or have to take one, and where they cannot be written.
-        let decoded = read.iter().filter(|(_, items)| items.is_some()).count();
+        let decoded = read.iter().filter(|(_, _, items)| items.is_some()).count();
+        // An only one stays without its record, as any application's does.
+        let bytes_alone = held.is_empty() && (taken_out.is_empty() || decoded == 1);
         let undecoded = decoded < read.len();
         let undecoded_give_way = held.len() > decoded
             && (!same_text_storage
                 || !layer.transparency.is_opaque()
-                || held
-                    .iter()
-                    .any(|items| items.iter().any(|item| matches!(item, XDataValue::Integer32(_)))));
-        let mut beside = held.split_off(decoded.min(held.len())).into_iter();
-        let mut held = held.into_iter();
+                || held.iter().any(|record| {
+                    items_of(*record).iter().any(|item| matches!(item, XDataValue::Integer32(_)))
+                }));
+        let mut beside = held.iter().skip(decoded).map(|record| items_of(*record));
+        let mut standing =
+            crate::io::dwg::standing_eed::pair(decoded, &held, &taken_out).into_iter();
 
-        let mut stretches: Vec<Vec<u8>> = read
-            .iter()
-            .map(|(bytes, items)| match items {
-                Some(items) => {
-                    let current = if bytes_alone { Some(items.as_slice()) } else { held.next() };
-                    match current {
-                        Some(current) if same_text_storage && are_same_items(current, items) => {
-                            bytes.to_vec()
-                        }
-                        Some(current) => self.encode_eed_items(application, current),
-                        None => Vec::new(),
+        let mut stretch = |bytes: &[u8], items: &Option<Vec<XDataValue>>| match items {
+            Some(items) => {
+                let current = if bytes_alone {
+                    Some(items.as_slice())
+                } else {
+                    standing.next().flatten().map(items_of)
+                };
+                match current {
+                    Some(current) if same_text_storage && are_same_items(current, items) => {
+                        bytes.to_vec()
                     }
+                    Some(current) => self.encode_eed_items(application, current),
+                    None => Vec::new(),
                 }
-                None if undecoded_give_way => beside
-                    .next()
-                    .map_or_else(Vec::new, |items| self.encode_eed_items(application, items)),
-                None if same_text_storage => bytes.to_vec(),
-                None => self.encode_eed_items(application, &leading_eed_items(bytes, decode)),
-            })
-            .collect();
+            }
+            None if undecoded_give_way => beside
+                .next()
+                .map_or_else(Vec::new, |items| self.encode_eed_items(application, items)),
+            None if same_text_storage => bytes.to_vec(),
+            None => self.encode_eed_items(application, &leading_eed_items(bytes, decode)),
+        };
+        let mut stretches: Vec<(u64, Vec<u8>)> =
+            read.iter().map(|(app, bytes, items)| (*app, stretch(bytes, items))).collect();
         if undecoded_give_way || !undecoded {
-            stretches.extend(beside.map(|items| self.encode_eed_items(application, items)));
+            stretches.extend(beside.map(|items| (app, self.encode_eed_items(application, items))));
         }
         stretches
     }
@@ -1307,10 +1402,14 @@ impl<'a> DwgObjectWriter<'a> {
             };
             // Before R2007 one byte holds a text's length, behind it stand
             // two for the code page.
-            let is_too_long = matches!(item, XDataValue::String(_))
+            if matches!(item, XDataValue::String(_))
                 && !self.version.r2007_plus()
-                && bytes.len() > 4 + usize::from(u8::MAX);
-            if is_too_long || data.len() + bytes.len() > i16::MAX as usize {
+                && bytes.len() > 4 + usize::from(u8::MAX)
+            {
+                break;
+            }
+            if data.len() + bytes.len() > i16::MAX as usize {
+                self.cut_eed(application, EedCut::Whole(data.len() + bytes.len()));
                 break;
             }
             data.extend(bytes);
@@ -1318,84 +1417,131 @@ impl<'a> DwgObjectWriter<'a> {
         data
     }
 
-    /// The data under the description's application where the description is
-    /// longer than its length field can say: it ends before that text.
-    fn layer_eed_before_description(&self, layer: &crate::tables::Layer) -> Vec<u8> {
-        use crate::tables::layer::LAYER_DESCRIPTION_APP;
-        use crate::xdata::{ExtendedData, ExtendedDataRecord, XDataValue};
+    /// Whether one of the texts is longer than its length field can say: before
+    /// R2007 that is one byte.
+    fn has_text_too_long(&self, values: &[crate::xdata::XDataValue]) -> bool {
+        self.text_too_long(values).is_some()
+    }
 
-        let mut source = ExtendedDataRecord::new(LAYER_DESCRIPTION_APP);
-        source.values = self
-            .existing_xdata_values(layer.handle, LAYER_DESCRIPTION_APP)
-            .unwrap_or_default();
-        let mut description = ExtendedDataRecord::new(LAYER_DESCRIPTION_APP);
-        description.values = vec![
-            XDataValue::String(String::new()),
-            XDataValue::String(layer.description.clone()),
-        ];
-        let mut data = ExtendedData::new();
-        data.add_record(source);
-        data.merge_modeled_record(&description);
-        data.get_record(LAYER_DESCRIPTION_APP)
-            .map_or_else(Vec::new, |record| {
-                self.encode_eed_items(LAYER_DESCRIPTION_APP, &record.values)
-            })
+    /// The bytes of the first such text.
+    fn text_too_long(&self, values: &[crate::xdata::XDataValue]) -> Option<usize> {
+        if self.version.r2007_plus() {
+            return None;
+        }
+        let code_page =
+            crate::io::dxf::code_page::dwg_code_page_index(&self.document.header.code_page);
+        let encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(code_page);
+        library_eed::texts(values).find_map(|text| {
+            let bytes = crate::io::dxf::code_page::encode_legacy_string(text, encoding).len();
+            (bytes > usize::from(u8::MAX)).then_some(bytes)
+        })
+    }
+
+    /// Tell of a block of the record being written what has no room in it.
+    fn cut_eed(&self, application: &str, cut: EedCut) {
+        self.eed_cut.get_or_init(|| (application.to_string(), cut));
+    }
+
+    /// Put what was told of the record just written under its handle.
+    fn refuse_cut_eed(&mut self, handle: Handle) {
+        if let Some((application, cut)) = self.eed_cut.take() {
+            self.refused_eed.push(RefusedEed { handle, application, cut });
+        }
+    }
+
+    /// The stretches of data under the description's application where one of
+    /// its texts is too long: such a stretch ends before that text, unless it
+    /// goes out as it was read. `changed` is what a changed description makes
+    /// of the two texts.
+    fn layer_description_stretches(
+        &self,
+        layer: &crate::tables::Layer,
+        app: u64,
+        changed: Option<Vec<crate::xdata::XDataValue>>,
+    ) -> Vec<(u64, Vec<u8>)> {
+        use crate::tables::layer::LAYER_DESCRIPTION_APP;
+        use crate::xdata::ExtendedDataRecord;
+
+        let mut data = self.document.object_xdata(layer.handle).cloned().unwrap_or_default();
+        if data.get_record(LAYER_DESCRIPTION_APP).is_none()
+            && data.taken_out(LAYER_DESCRIPTION_APP).next().is_none()
+        {
+            for values in self.existing_xdata_records(layer.handle, LAYER_DESCRIPTION_APP) {
+                let mut record = ExtendedDataRecord::new(LAYER_DESCRIPTION_APP);
+                record.values = values.into_owned();
+                data.add_record(record);
+            }
+        }
+        if let Some(changed) = changed {
+            let mut record = ExtendedDataRecord::new(LAYER_DESCRIPTION_APP);
+            record.values = changed;
+            data.merge_modeled_in_place(record, |values| {
+                library_eed::description_in(values).is_some()
+            });
+        }
+        self.layer_eed_stretches(layer, Some(&data), LAYER_DESCRIPTION_APP, app)
+    }
+
+    /// The data under the description's application that a layer's record gets
+    /// in the place of what was read: a block with the description where that
+    /// has changed, or, where a text is too long, every stretch.
+    ///
+    /// A description is stored as two strings of which the second is the text.
+    /// Encoded through the EED codec rather than by hand: a DWG string carries
+    /// a length and a code page, and from R2007 it is UTF-16.
+    fn layer_description_eed(
+        &self,
+        layer: &crate::tables::Layer,
+    ) -> (Option<(u64, Vec<u8>)>, Vec<(u64, Vec<u8>)>) {
+        let Some(app) = self.document.app_ids.get(crate::tables::layer::LAYER_DESCRIPTION_APP) else {
+            return (None, Vec::new());
+        };
+        let stored = self.existing_xdata_records(
+            layer.handle,
+            crate::tables::layer::LAYER_DESCRIPTION_APP,
+        );
+        let holding = stored
+            .iter()
+            .find(|values| library_eed::description_in(values).is_some());
+        let stored_description =
+            holding.and_then(|values| library_eed::description_in(values));
+        let is_changed = stored_description.unwrap_or_default() != layer.description;
+        // The text before it stays.
+        let first = holding.and_then(|values| library_eed::texts(values).next());
+        let changed = is_changed.then(|| {
+            vec![
+                crate::xdata::XDataValue::String(first.unwrap_or_default().to_string()),
+                crate::xdata::XDataValue::String(layer.description.clone()),
+            ]
+        });
+        let app = app.handle.value();
+        if stored.iter().map(AsRef::as_ref).chain(changed.as_deref()).any(|values| {
+            self.has_text_too_long(values)
+        }) {
+            return (None, self.layer_description_stretches(layer, app, changed));
+        }
+        let description = changed.map(|values| {
+            let code_page = crate::io::dxf::code_page::dwg_code_page_index(
+                &self.document.header.code_page,
+            );
+            let encoding =
+                crate::io::dxf::code_page::encoding_from_dwg_code_page(code_page);
+            let bytes = crate::io::dwg::eed_codec::encode_values_with_encoding(
+                self.version.r2007_plus(),
+                &values,
+                encoding,
+                code_page,
+                |_| 0,
+            );
+            (app, bytes)
+        });
+        (description, Vec::new())
     }
 
     fn write_layer(&mut self, layer: &crate::tables::Layer) {
         let mut stored_eed = self.layer_transparency_eed(layer);
-        // A description is stored the same way, under its own application,
-        // as two strings of which the second is the text. Encoded through the
-        // EED codec rather than by hand: a DWG string carries a length and a
-        // code page, and from R2007 it is UTF-16.
-        let description_eed = self
-            .document
-            .app_ids
-            .get(crate::tables::layer::LAYER_DESCRIPTION_APP)
-            .and_then(|app| {
-                let had_description = self
-                    .existing_xdata_values(
-                        layer.handle,
-                        crate::tables::layer::LAYER_DESCRIPTION_APP,
-                    )
-                    .is_some_and(|values| {
-                        values
-                            .iter()
-                            .filter(|value| matches!(value, crate::xdata::XDataValue::String(_)))
-                            .count()
-                            >= 2
-                    });
-                (!layer.description.is_empty() || had_description).then(|| {
-                    let code_page = crate::io::dxf::code_page::dwg_code_page_index(
-                        &self.document.header.code_page,
-                    );
-                    let encoding =
-                        crate::io::dxf::code_page::encoding_from_dwg_code_page(code_page);
-                    let values = [
-                        crate::xdata::XDataValue::String(String::new()),
-                        crate::xdata::XDataValue::String(layer.description.clone()),
-                    ];
-                    let bytes = crate::io::dwg::eed_codec::encode_values_with_encoding(
-                        self.version.r2007_plus(),
-                        &values,
-                        encoding,
-                        code_page,
-                        |_| 0,
-                    );
-                    (app.handle.value(), bytes)
-                })
-            });
-        // Before R2007 each of the two strings has four bytes before its text,
-        // one of which is the length.
-        let description_eed = match description_eed {
-            Some((app, bytes))
-                if !self.version.r2007_plus() && bytes.len() > 8 + usize::from(u8::MAX) =>
-            {
-                stored_eed.push((app, self.layer_eed_before_description(layer)));
-                None
-            }
-            fitting => fitting,
-        };
+        let (description_eed, stretches) = self.layer_description_eed(layer);
+        stored_eed.extend(stretches);
         self.write_common_non_entity_data_stored_eed(
             common::OBJ_LAYER,
             layer.handle,
@@ -1493,8 +1639,7 @@ impl<'a> DwgObjectWriter<'a> {
         let entries: Vec<_> = self
             .document
             .text_styles
-            .iter()
-            .map(|s| s.clone())
+            .iter().cloned()
             .collect();
         let shape_files = crate::io::dwg::dwg_writer::unnamed_shape_styles(self.document);
         for style in &entries {
@@ -1510,7 +1655,12 @@ impl<'a> DwgObjectWriter<'a> {
             .into_iter()
             .collect();
         // The TrueType typeface goes in `ACAD` EED; the record has no field.
-        if !style.true_type_font.trim().is_empty() {
+        let is_stored = self
+            .existing_xdata_records(style.handle, "ACAD")
+            .iter()
+            .find_map(|values| library_eed::typeface_in(values))
+            == Some((style.true_type_font.as_str(), style.true_type_font_flags));
+        if !is_stored && !style.true_type_font.trim().is_empty() {
             if let Some(app) = self.document.app_ids.get("ACAD") {
                 eed.push((
                     app.handle.value(),
@@ -1575,8 +1725,7 @@ impl<'a> DwgObjectWriter<'a> {
         let entries: Vec<_> = self
             .document
             .line_types
-            .iter()
-            .map(|lt| lt.clone())
+            .iter().cloned()
             .collect();
         for lt in &entries {
             self.write_line_type(lt);
@@ -1626,7 +1775,7 @@ impl<'a> DwgObjectWriter<'a> {
 
         for seg in &ltype.elements {
             let c = seg.complex.as_ref();
-            let flags = if let Some(ref cx) = c {
+            let flags = if let Some(cx) = c {
                 let mut f: i16 = cx.source_flags as i16;
                 f &= !(0x01 | 0x02 | 0x04 | 0x08);
                 if cx.is_absolute_rotation() {
@@ -1711,7 +1860,7 @@ impl<'a> DwgObjectWriter<'a> {
     }
 
     fn write_view_entries(&mut self) {
-        let entries: Vec<_> = self.document.views.iter().map(|v| v.clone()).collect();
+        let entries: Vec<_> = self.document.views.iter().cloned().collect();
         for view in &entries {
             self.write_view(view);
         }
@@ -1796,9 +1945,9 @@ impl<'a> DwgObjectWriter<'a> {
 
         if self.version.r2000_plus() && view.ucs_associated {
             self.writer
-                .write_handle(DwgReferenceType::HardPointer, view.base_ucs_handle.value());
-            self.writer
                 .write_handle(DwgReferenceType::HardPointer, view.named_ucs_handle.value());
+            self.writer
+                .write_handle(DwgReferenceType::HardPointer, view.base_ucs_handle.value());
         }
 
         if self.version.r2007_plus() {
@@ -1812,7 +1961,7 @@ impl<'a> DwgObjectWriter<'a> {
     }
 
     fn write_ucs_entries(&mut self) {
-        let entries: Vec<_> = self.document.ucss.iter().map(|u| u.clone()).collect();
+        let entries: Vec<_> = self.document.ucss.iter().cloned().collect();
         for ucs in &entries {
             self.write_ucs(ucs);
         }
@@ -2028,9 +2177,9 @@ impl<'a> DwgObjectWriter<'a> {
     }
 
     fn write_appid_entries(&mut self) {
-        let mut entries: Vec<_> = self.document.app_ids.iter().map(|a| a.clone()).collect();
+        let mut entries: Vec<_> = self.document.app_ids.iter().collect();
         entries.sort_by_key(|app| !app.name.eq_ignore_ascii_case("ACAD"));
-        for app in &entries {
+        for app in entries {
             self.write_appid(app);
         }
     }
@@ -2044,43 +2193,26 @@ impl<'a> DwgObjectWriter<'a> {
             &None,
         );
 
-        // Sanitize name: strip control chars and forbidden symbol table characters
-        let name: String = app
-            .name
-            .chars()
-            .filter(|c| {
-                !c.is_control()
-                    && !matches!(
-                        c,
-                        '<' | '>'
-                            | '/'
-                            | '\\'
-                            | '"'
-                            | ':'
-                            | ';'
-                            | '?'
-                            | '*'
-                            | '|'
-                            | ','
-                            | '='
-                            | '`'
-                    )
-            })
-            .collect();
-        self.writer.write_variable_text(&name);
-        self.write_xref_dependant_bit();
+        self.writer.write_variable_text(&app.file_name());
+        self.write_xref_table_flags(app.xref_reference, app.xref_resolved, app.xref_dependent);
 
         // Unknown byte (group 71)
         self.writer.write_byte(0);
 
-        // External reference block handle
-        self.writer.write_handle(DwgReferenceType::HardPointer, 0);
+        // A detached block must not leave a dangling hard pointer.
+        let block = app.xref_block_record_handle.value();
+        let target = if block != 0 && self.live_handles.contains(&block) {
+            block
+        } else {
+            0
+        };
+        self.writer.write_handle(DwgReferenceType::HardPointer, target);
 
         self.register_object(app.handle);
     }
 
     fn write_dimstyle_entries(&mut self) {
-        let entries: Vec<_> = self.document.dim_styles.iter().map(|d| d.clone()).collect();
+        let entries: Vec<_> = self.document.dim_styles.iter().cloned().collect();
         for ds in &entries {
             self.write_dimstyle(ds);
         }
@@ -2479,8 +2611,7 @@ impl<'a> DwgObjectWriter<'a> {
         let block_records: Vec<BlockRecord> = self
             .document
             .block_records
-            .iter()
-            .map(|br| br.clone())
+            .iter().cloned()
             .collect();
 
         for br in &block_records {
@@ -2552,7 +2683,7 @@ impl<'a> DwgObjectWriter<'a> {
                         if safe_to_batch {
                             let worker_count = worker_count();
                             let chunk_size =
-                                ((run.len() + worker_count * 4 - 1) / (worker_count * 4)).max(512);
+                                run.len().div_ceil(worker_count * 4).max(512);
                             let batches: Vec<ParallelEntityBatch> =
                                 map_chunks(run, chunk_size, |chunk| {
                                     self.serialize_parallel_entity_batch(chunk, br.handle)
@@ -2701,11 +2832,15 @@ impl<'a> DwgObjectWriter<'a> {
             entity_modes: std::sync::Arc::clone(&self.entity_modes),
             live_handles: std::sync::Arc::clone(&self.live_handles),
             taken_handles: std::sync::Arc::clone(&self.taken_handles),
+            is_in_new_object: false,
+            broken_names: self.broken_names.clone(),
             block_ordinals: std::sync::Arc::clone(&self.block_ordinals),
             owner_overrides: HashMap::new(),
             linetype_handles: HashMap::new(),
             entity_layer_handles: foldhash::HashMap::default(),
             kept_xdata: None,
+            eed_cut: std::sync::OnceLock::new(),
+            refused_eed: Vec::new(),
         };
         for handle in handles {
             if let Some(&idx) = worker.document.entity_index.get(handle) {
@@ -2719,6 +2854,7 @@ impl<'a> DwgObjectWriter<'a> {
             registered_handles: worker.registered_handles,
             class_instance_counts: worker.class_instance_counts,
             class_counts_complete: worker.class_counts_complete,
+            refused_eed: worker.refused_eed,
         }
     }
 
@@ -2745,20 +2881,18 @@ impl<'a> DwgObjectWriter<'a> {
             *self.class_instance_counts.entry(class_number).or_default() += count;
         }
         self.class_counts_complete &= batch.class_counts_complete;
+        self.refused_eed.extend(batch.refused_eed);
     }
 
     /// Write a BLOCK_HEADER (block record) object with explicit entity handles.
     fn write_block_header_with_handles(&mut self, record: &BlockRecord, entity_handles: &[Handle]) {
         // Before R2007 the block record has no insertion-units field; the
         // units travel in the ACAD `DesignCenter Data` EED (version 1).
-        let had_units = self
-            .existing_xdata_values(record.handle, "ACAD")
-            .is_some_and(|values| {
-                values.iter().any(|value| {
-                    matches!(value, crate::xdata::XDataValue::String(label) if label == "DesignCenter Data")
-                })
-            });
-        let extra = if self.version.r2007_plus() || (record.units == 0 && !had_units) {
+        let stored_units = self
+            .existing_xdata_records(record.handle, "ACAD")
+            .iter()
+            .find_map(|values| crate::tables::block_record::design_center_units(values));
+        let extra = if self.version.r2007_plus() || stored_units.unwrap_or(0) == record.units {
             Vec::new()
         } else {
             let mut units = crate::xdata::ExtendedDataRecord::new("ACAD");

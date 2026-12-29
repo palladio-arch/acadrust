@@ -1,0 +1,195 @@
+//! Writing a polyline, a mesh or a block reference together with its corners,
+//! faces, attributes and end marker by the records it was read from.
+
+use super::DwgObjectWriter;
+use crate::document::{part_commons, subentity_records, NameTable, NamedKind, StoredParts};
+use crate::entities::{EntityCommon, EntityType};
+use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
+use crate::types::Handle;
+use crate::xdata::ExtendedData;
+use std::collections::HashSet;
+
+/// What no longer stands in this save for what it did at the read.
+pub(super) struct BrokenNames {
+    /// The numbers in the stored records.
+    numbers: HashSet<Handle>,
+    /// The names that entities carry.
+    names: HashSet<(NameTable, String)>,
+}
+
+/// One of the records, with what the save checks of it and queues for it.
+struct SequenceRecord<'r> {
+    handle: Handle,
+    data: &'r [u8],
+    handle_bits: i64,
+    has_store_data: bool,
+    /// The common data, but for a part that has none of its own.
+    common: Option<&'r EntityCommon>,
+    extended_data: Option<&'r ExtendedData>,
+    extension_dictionary: Option<Handle>,
+}
+
+impl DwgObjectWriter<'_> {
+    /// What the records that [`Self::write_stored_sequence`] writes name, and
+    /// no longer stands for what it did. `None` in a save of another format
+    /// than the document says it was read in, which cannot be held against
+    /// the read.
+    pub(super) fn find_broken_names(&self) -> Option<BrokenNames> {
+        if !self.is_format_read() {
+            return None;
+        }
+        let named = self.document.named_as_read();
+        let kinds = self.document.kinds_of_named();
+        let numbers = named
+            .iter()
+            .filter(|(name, named)| {
+                let now = kinds.get(*name).copied().filter(|kind| match kind {
+                    NamedKind::Object(_) | NamedKind::Entity(_) => self.is_writable_object(name),
+                    _ => true,
+                });
+                !named.holds(now)
+            })
+            .map(|(name, _)| *name)
+            .collect();
+        Some(BrokenNames { numbers, names: self.document.moved_names() })
+    }
+
+    /// Whether every application that the data belongs to is in the drawing.
+    pub(super) fn has_applications_of(&self, data: &ExtendedData) -> bool {
+        data.raw_dwg_eed
+            .iter()
+            .all(|(app, _)| self.document.app_ids.iter().any(|a| a.handle.value() == *app))
+    }
+
+    /// Write `entity` and all of its parts by the records they were read from,
+    /// if each of them still says what the drawing does. The answer is one for
+    /// all: a part made anew beside a stored owner, or the other way round,
+    /// could say something else than it does. Where it is no, nothing is
+    /// written. The entity's own record was found fit by [`Self::write_entity`].
+    pub(super) fn write_stored_sequence(&mut self, entity: &EntityType) -> bool {
+        let document = self.document;
+        let Some((read, parts)) = document.stored_sequence(entity) else {
+            return false;
+        };
+        let Some(records) = sequence_records(read, parts) else {
+            return false;
+        };
+        if !records.iter().all(|record| self.is_record_fit(record)) || self.names_broken(read, &records) {
+            return false;
+        }
+
+        for record in &records {
+            let is_attribute = matches!(read, EntityType::Insert(_))
+                && record.common.is_some_and(|common| common.handle != read.common().handle);
+            if let Some(dictionary) = record.extension_dictionary.filter(|h| is_attribute && !h.is_null()) {
+                self.owner_overrides.insert(dictionary, record.handle);
+            }
+            self.queue_named_objects(record);
+            // These records have the format's own type codes, but for a block
+            // reference that is of a class: that one is counted as one made anew.
+            let is_complete = self.class_counts_complete;
+            self.register_raw_object(record.handle, record.data, record.handle_bits);
+            self.class_counts_complete = is_complete;
+        }
+        if let (EntityType::Insert(_), Some(own)) = (read, records.first()) {
+            let code = DwgObjectReader::new(Vec::new(), self.dxf_version, Default::default())
+                .and_then(|objects| objects.read_raw_record(own.data, own.handle_bits))
+                .map(|(code, _)| code);
+            if let Some(code) = code.ok().filter(|code| *code >= 500) {
+                *self.class_instance_counts.entry(code).or_default() += 1;
+            }
+        }
+        true
+    }
+
+    fn is_record_fit(&self, record: &SequenceRecord<'_>) -> bool {
+        !self.raw_excluded_handles.contains(&record.handle.value())
+            && !self.registered_handles.contains(&record.handle.value())
+            && record.extended_data.is_none_or(|data| self.has_applications_of(data))
+            && record.has_store_data == self.has_kept_store_data(record.handle)
+    }
+
+    /// Whether the entity or a part carries a name, or one of the records a
+    /// number, that no longer stands for what it did. What cannot be asked or
+    /// read counts as one that does.
+    fn names_broken(&self, read: &EntityType, records: &[SequenceRecord<'_>]) -> bool {
+        let Some(broken) = self.broken_names.as_deref() else {
+            return true;
+        };
+        if !broken.names.is_empty() && self.document.carries_any(read, &broken.names) {
+            return true;
+        }
+        if broken.numbers.is_empty() {
+            return false;
+        }
+        let Ok(objects) = DwgObjectReader::new(Vec::new(), self.dxf_version, Default::default()) else {
+            return true;
+        };
+        // The numbers of the entity and its parts were held against the entity.
+        let own: HashSet<u64> = records.iter().map(|record| record.handle.value()).collect();
+        records.iter().any(|record| {
+            objects.record_references(record.data, record.handle_bits).is_none_or(|(names, xdata)| {
+                names.iter().chain(&xdata).any(|name| {
+                    !own.contains(name) && broken.numbers.contains(&Handle::new(*name))
+                })
+            })
+        })
+    }
+
+    /// Queue what `write_common_entity_data` queues for a record made anew, so
+    /// that the objects of the drawing keep their order in the file.
+    fn queue_named_objects(&mut self, record: &SequenceRecord<'_>) {
+        let from_common = record.common.map_or([None; 4], |common| {
+            [
+                common.color_book_handle,
+                common.full_visual_style_handle,
+                common.face_visual_style_handle,
+                common.edge_visual_style_handle,
+            ]
+        });
+        for named in std::iter::once(record.extension_dictionary).chain(from_common).flatten() {
+            if !named.is_null() && self.is_writable_object(&named) {
+                self.object_queue.push_back(named);
+            }
+        }
+    }
+}
+
+/// The records of `read`, its own first, then those of its parts in the order
+/// in which they are written anew.
+fn sequence_records<'r>(
+    read: &'r EntityType,
+    parts: &'r StoredParts,
+) -> Option<Vec<SequenceRecord<'r>>> {
+    let with_common = |common: &'r EntityCommon| {
+        let record = common.raw_record.as_deref()?;
+        Some(SequenceRecord {
+            handle: common.handle,
+            data: &record.data,
+            handle_bits: record.handle_bits,
+            has_store_data: common.has_ds_data,
+            common: Some(common),
+            extended_data: Some(&common.extended_data),
+            extension_dictionary: common.xdictionary_handle,
+        })
+    };
+    let without = |((handle, data), (bytes, handle_bits, has_store_data)): (
+        (Handle, Option<&'r crate::entities::SubentityData>),
+        (&'r [u8], i64, bool),
+    )| {
+        Some(SequenceRecord {
+            handle,
+            data: bytes,
+            handle_bits,
+            has_store_data,
+            common: None,
+            extended_data: data.map(|data| &data.extended_data),
+            extension_dictionary: data.and_then(|data| data.xdictionary_handle),
+        })
+    };
+    std::iter::once(read.common())
+        .chain(part_commons(read))
+        .map(with_common)
+        .chain(subentity_records(read).zip(parts.records()).map(without))
+        .collect()
+}

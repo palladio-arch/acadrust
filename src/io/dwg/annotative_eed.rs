@@ -49,46 +49,18 @@ pub(crate) fn encode(wide: bool, flag: bool) -> Vec<u8> {
     b
 }
 
-/// Walk an `AcadAnnotative` EED data-item block and return its annotative flag
-/// (the last 16-bit short, after the version short). Returns `None` if the
-/// bytes don't parse as the expected items.
-pub(crate) fn decode_flag(bytes: &[u8], wide: bool) -> Option<bool> {
-    let mut i = 0usize;
-    let mut last_short: Option<i16> = None;
-    while i < bytes.len() {
-        let code = bytes[i];
-        i += 1;
-        match code {
-            0 => {
-                // string
-                if wide {
-                    let n = u16::from_le_bytes([*bytes.get(i)?, *bytes.get(i + 1)?]) as usize;
-                    i += 2 + n * 2;
-                } else {
-                    let n = *bytes.get(i)? as usize;
-                    i += 1 + 2 + n; // length + codepage + chars
-                }
-            }
-            2 => i += 1, // control string
-            4 => {
-                let n = *bytes.get(i)? as usize;
-                i += 1 + n;
-            }
-            3 | 5 => i += 8,    // layer / entity handle
-            10..=13 => i += 24, // points
-            40..=42 => i += 8,  // reals
-            70 => {
-                last_short = Some(i16::from_le_bytes([*bytes.get(i)?, *bytes.get(i + 1)?]));
-                i += 2;
-            }
-            71 => i += 4,
-            _ => return None,
-        }
-        if i > bytes.len() {
-            return None;
-        }
-    }
-    last_short.map(|v| v != 0)
+/// The annotative flag that `AcadAnnotative` EED data-item blocks say. `None`
+/// if none of them parses as the expected items.
+pub(crate) fn decode_flags<'b>(blocks: impl Iterator<Item = &'b [u8]>, wide: bool) -> Option<bool> {
+    let blocks: Vec<_> = blocks
+        .filter_map(|bytes| super::eed_codec::decode_values(bytes, wide, |_| None))
+        .collect();
+    super::library_eed::annotative_among(blocks.iter().map(Vec::as_slice))
+}
+
+#[cfg(test)]
+fn decode_flag(bytes: &[u8], wide: bool) -> Option<bool> {
+    decode_flags(std::iter::once(bytes), wide)
 }
 
 #[cfg(test)]

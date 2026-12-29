@@ -79,6 +79,9 @@ pub struct DwgMergedReader {
     pub(crate) wires: WireReading,
     /// The ends of the main bits with the lists beside a modeler body.
     pub(crate) solid_lists: Option<(i64, i64)>,
+    /// The material that a step of a solid's history gives a face, and the
+    /// kind of the reference to it.
+    pub(crate) face_material: Option<(u64, crate::io::dwg::dwg_reference_type::DwgReferenceType)>,
     /// Bit position where the handle stream starts.
     /// For R2007: equals the RL field (total_size_bits).
     /// For R2010+: equals total_data_bits - handle_bits.
@@ -153,6 +156,7 @@ impl DwgMergedReader {
                     leader_diagnostics: Vec::new(),
                     wires: WireReading::default(),
                     solid_lists: None,
+                    face_material: None,
                     handle_start_bit: handle_start_bits,
                     text_start_bit: handle_start_bits,
                 }
@@ -179,6 +183,7 @@ impl DwgMergedReader {
                     leader_diagnostics: Vec::new(),
                     wires: WireReading::default(),
                     solid_lists: None,
+                    face_material: None,
                     handle_start_bit: 0, // set later when RL is known
                     text_start_bit: 0,
                 }
@@ -214,6 +219,7 @@ impl DwgMergedReader {
             leader_diagnostics: Vec::new(),
             wires: WireReading::default(),
             solid_lists: None,
+            face_material: None,
             handle_start_bit: 0,
             text_start_bit: 0,
         }
@@ -543,6 +549,16 @@ impl DwgMergedReader {
     //  Text reads — from text reader for R2007+, main for pre-R2007
     // ════════════════════════════════════════════════════════════════════════
 
+    /// The text of an MTEXT, whose fonts may name another code page before
+    /// R2007, and its bytes there where the writer has others for it.
+    pub(crate) fn read_mtext_text(&mut self) -> (String, Option<Vec<u8>>) {
+        if self.dxf_version >= DxfVersion::AC1021 {
+            (self.read_variable_text(), None)
+        } else {
+            self.main.read_legacy_mtext()
+        }
+    }
+
     /// Read a variable-length text string.
     ///
     /// For R2007+, this reads from the separate text stream (UTF-16LE).
@@ -571,6 +587,12 @@ impl DwgMergedReader {
             .as_ref()
             .map(DwgBitReader::text_stream_remaining_bits)
             .unwrap_or(0)
+    }
+
+    /// The texts left in the separate R2007+ text stream, none without one.
+    #[cfg(feature = "aec")]
+    pub(crate) fn text_list(&self) -> Option<super::bit_reader::TextList> {
+        self.text.as_ref().map(DwgBitReader::text_list)
     }
 
     /// Read one bit from the separate R2007+ text stream.

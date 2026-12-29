@@ -241,6 +241,33 @@ impl PartialEq for ReadFrameForm {
     }
 }
 
+/// The bytes that the record of an MTEXT in a DWG before R2007 held for its
+/// text, where the writer would write others for the same text.
+///
+/// Set by the DWG reader alone, and written in the format they were read in
+/// while they still say the text. As [`ReadFrameForm`], they stay with a copy
+/// of the text, go when an entity is added to a document, and have no part in
+/// comparing two texts.
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ReadTextBytes(Option<Box<[u8]>>);
+
+impl ReadTextBytes {
+    pub(crate) fn of_record(bytes: Option<Vec<u8>>) -> Self {
+        Self(bytes.map(Vec::into_boxed_slice))
+    }
+
+    pub(crate) fn bytes(&self) -> Option<&[u8]> {
+        self.0.as_deref()
+    }
+}
+
+impl PartialEq for ReadTextBytes {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 /// A multi-line text entity
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -257,7 +284,8 @@ pub struct MText {
     pub rectangle_width: f64,
     /// Reference rectangle height (optional)
     pub rectangle_height: Option<f64>,
-    /// Rotation angle in radians
+    /// Rotation angle in radians, seen from above. A text that runs straight up or down has none: it is 0, and
+    /// `dwg_x_direction` says which way it runs.
     pub rotation: f64,
     /// Exact DWG X-axis direction used to derive `rotation`. Kept only while
     /// it still describes the public rotation, avoiding needless last-bit
@@ -286,8 +314,9 @@ pub struct MText {
     /// Background fill transparency (BL 441).
     pub background_transparency: i32,
     /// Set when this MTEXT was read from an R2018 DWG whose frame-only record (background
-    /// flags 0x10) carries the fill properties (scale, color, transparency). It says so to
-    /// the caller; the DWG writer does not ask it. Not a DXF property.
+    /// flags 0x10) carries the fill properties (scale, color, transparency), as AutoCAD's do
+    /// from maintenance version 2 on. It says so to the caller; the DWG writer does not ask
+    /// it. Not a DXF property.
     pub frame_fill_properties: bool,
     /// The form a frame-only record of an R2018 DWG had when this MTEXT was read from it.
     /// A drawing written in the format it was read from keeps that form.
@@ -299,6 +328,10 @@ pub struct MText {
     /// entity, which take the form away.
     #[cfg_attr(feature = "serde", serde(default))]
     pub dwg_frame_form: ReadFrameForm,
+    /// The stored bytes of the text, as [`dwg_frame_form`](Self::dwg_frame_form)
+    /// goes for the form of a frame.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub dwg_text_bytes: ReadTextBytes,
     /// Whether this MTEXT is annotative (R2018+). When `false`, the DWG stores
     /// a block of redundant fields followed by column data.
     pub is_annotative: bool,
@@ -314,7 +347,50 @@ pub struct MText {
     pub extents_height: f64,
 }
 
+/// The angle of a direction seen from above. One that runs straight up or down has none, whatever rounding left of its
+/// X and Y: 0.
+fn angle_from_above(direction: Vector3) -> f64 {
+    if direction.x.hypot(direction.y) <= 1e-12 * direction.z.abs() {
+        0.0
+    } else {
+        direction.y.atan2(direction.x)
+    }
+}
+
 impl MText {
+    /// The direction the lines run in, in world coordinates: the stored one while `rotation` still says the same, else
+    /// that of `rotation` in the XY plane.
+    pub(crate) fn x_direction(&self) -> Vector3 {
+        use std::f64::consts::{PI, TAU};
+        let is_rotation =
+            |angle: f64| ((angle - self.rotation + PI).rem_euclid(TAU) - PI).abs() < 1e-12;
+        // A program may have stored the `atan2` itself, also of what rounding left.
+        self.dwg_x_direction
+            .filter(|d| *d != Vector3::ZERO)
+            .filter(|d| is_rotation(angle_from_above(*d)) || is_rotation(d.y.atan2(d.x)))
+            .unwrap_or_else(|| Vector3::new(self.rotation.cos(), self.rotation.sin(), 0.0))
+    }
+
+    /// Whether the text was read with a direction of (0,0,0), which says none,
+    /// and is not turned since.
+    pub(crate) fn has_read_no_direction(&self) -> bool {
+        self.dwg_x_direction == Some(Vector3::ZERO) && self.rotation == 0.0
+    }
+
+    /// Forget what the record of the text held beside what the text says.
+    pub(crate) fn forget_read_text(&mut self) {
+        self.dwg_text_bytes = ReadTextBytes::default();
+        if self.dwg_x_direction == Some(Vector3::ZERO) {
+            self.dwg_x_direction = None;
+        }
+    }
+
+    /// Make the lines run in this direction, given in world coordinates.
+    pub(crate) fn set_x_direction(&mut self, direction: Vector3) {
+        self.rotation = angle_from_above(direction);
+        self.dwg_x_direction = Some(direction);
+    }
+
     /// Create a new MText entity
     pub fn new() -> Self {
         MText {
@@ -338,6 +414,7 @@ impl MText {
             background_transparency: 0,
             frame_fill_properties: false,
             dwg_frame_form: ReadFrameForm::default(),
+            dwg_text_bytes: ReadTextBytes::default(),
             // Non-annotative by default. Real annotativeness is carried by the
             // annotation context / text style (and, from R2018 DWG on, an inline
             // entity bit the reader sets explicitly) — not by every fresh MTEXT.
@@ -427,5 +504,38 @@ impl Entity for MText {
         options: super::MirrorOptions,
     ) {
         super::mirror::mirror_mtext_with_options(self, transform, options);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_stored_direction_holds_while_the_rotation_says_the_same() {
+        let mut text = MText::new();
+        text.set_x_direction(Vector3::UNIT_Z);
+        assert_eq!((text.rotation, text.x_direction()), (0.0, Vector3::UNIT_Z));
+        // An angle the program gives is obeyed.
+        text.rotation = 0.5;
+        let given = Vector3::new(0.5_f64.cos(), 0.5_f64.sin(), 0.0);
+        assert_eq!(text.x_direction(), given);
+    }
+
+    /// `atan2` takes what rounding left of X and Y for an angle, and a program may have stored that one.
+    #[test]
+    fn an_angle_taken_from_rounding_still_describes_the_direction() {
+        let direction = Vector3::new(0.0, 6e-17, 1.0);
+        let mut text = MText::new();
+        text.dwg_x_direction = Some(direction);
+        text.rotation = direction.y.atan2(direction.x);
+        assert_eq!(text.x_direction(), direction);
+    }
+
+    #[test]
+    fn a_direction_of_no_length_is_none() {
+        let mut text = MText::new();
+        text.dwg_x_direction = Some(Vector3::ZERO);
+        assert_eq!(text.x_direction(), Vector3::UNIT_X);
     }
 }

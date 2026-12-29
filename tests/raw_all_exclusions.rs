@@ -1,6 +1,10 @@
+#[path = "support/dwg_records.rs"]
+mod dwg_records;
+
 use acadrust::entities::{EntityType, Helix, Line};
 use acadrust::objects::{DictionaryCloningFlags, ObjectType, XRecord};
 use acadrust::{CadDocument, DwgReader, DwgWriter, DxfVersion, Handle};
+use dwg_records::{stating_28, Records};
 use std::ffi::OsString;
 use std::io::Cursor;
 
@@ -143,9 +147,17 @@ fn exclusions_force_serialization_in_serial_and_parallel_writers() {
             assert_eq!(xrecord.cloning_flags, expected);
         }
 
-        // EXCLUDE alone must not override the normal entity cache policy.
+        // EXCLUDE alone must not override the normal entity cache policy: an
+        // entity that was changed is written as it is now, whatever bytes it
+        // carries, and one that nobody changed is copied. The number 28 of a
+        // line weight is written as 29 by serialization.
         std::env::remove_var("ACADRUST_RAW_ALL");
         std::env::set_var("ACADRUST_RAW_EXCLUDE", "ENTITIES");
-        assert_markers(&roundtrip(&captured), &lines, helix_handle, 1., 2.);
+        assert_markers(&roundtrip(&captured), &lines, helix_handle, 9., 7.);
+        let line = lines[0].value();
+        let file = stating_28(&DwgWriter::write_to_vec(&source).unwrap(), line);
+        let untouched = DwgReader::from_stream(Cursor::new(file)).read().unwrap();
+        let written = DwgWriter::write_to_vec(&untouched).unwrap();
+        assert_eq!(Records::of(&written).common(line).line_weight, 28);
     }
 }

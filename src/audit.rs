@@ -170,6 +170,7 @@ pub enum RepairAction {
 
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Default)]
 pub struct RepairReport {
     pub before: AuditReport,
     pub after: AuditReport,
@@ -177,16 +178,6 @@ pub struct RepairReport {
     pub unresolved: Vec<AuditIssue>,
 }
 
-impl Default for RepairReport {
-    fn default() -> Self {
-        Self {
-            before: AuditReport::default(),
-            after: AuditReport::default(),
-            actions: Vec::new(),
-            unresolved: Vec::new(),
-        }
-    }
-}
 
 fn table_handles(
     document: &CadDocument,
@@ -1023,12 +1014,12 @@ impl CadDocument {
         }
         let mut owner_repairs = 0usize;
         for entity in &mut self.entities {
-            let common = std::sync::Arc::make_mut(entity).common_mut();
-            if common.owner_handle.is_null() {
+            if entity.common().owner_handle.is_null() {
                 if let Some(blocks) = membership
-                    .get(&common.handle)
+                    .get(&entity.common().handle)
                     .filter(|blocks| blocks.len() == 1)
                 {
+                    let common = std::sync::Arc::make_mut(entity).common_mut();
                     common.owner_handle = blocks[0];
                     common.raw_record = None;
                     owner_repairs += 1;
@@ -1041,7 +1032,7 @@ impl CadDocument {
             });
         }
 
-        self.resolve_references_giving(true);
+        let moved = self.resolve_references_giving(true);
 
         if needs_reindex {
             let former_index = std::mem::take(&mut self.entity_index);
@@ -1101,6 +1092,9 @@ impl CadDocument {
                 actions.push(RepairAction::SynchronizeHandleAllocator);
             }
         }
+        // Last, since each action before this makes the step above look at the
+        // counts, which these handles are already in.
+        actions.extend(moved.into_iter().map(|(old, new)| RepairAction::ReindexObject { old, new }));
         let after = self.audit();
         let unresolved = after.issues.clone();
         RepairReport {

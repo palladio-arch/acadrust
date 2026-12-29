@@ -3108,7 +3108,7 @@ impl CadDocument {
                         Vector3::new(x1, y1, 0.0),
                     );
                     by_block(&mut solid.common);
-                    solid.common.color = s.background_color.clone();
+                    solid.common.color = s.background_color;
                     fills.push(solid);
                 }
                 let text = cell
@@ -3160,7 +3160,7 @@ impl CadDocument {
                 m.attachment_point = attachment(align);
                 m.drawing_direction = crate::entities::DrawingDirection::ByStyle;
                 if let Some(c) = content_sets(P::CONTENT_COLOR) {
-                    m.common.color = c.color.clone();
+                    m.common.color = c.color;
                 }
                 if let Some(s) = content_sets(P::TEXT_STYLE) {
                     let name = if s.text_style_name.is_empty() {
@@ -4651,6 +4651,21 @@ pub fn evaluate_code(
     })
 }
 
+fn attachment(align: i32) -> crate::entities::AttachmentPoint {
+    use crate::entities::AttachmentPoint as A;
+    match align {
+        1 => A::TopLeft,
+        2 => A::TopCenter,
+        3 => A::TopRight,
+        4 => A::MiddleLeft,
+        6 => A::MiddleRight,
+        7 => A::BottomLeft,
+        8 => A::BottomCenter,
+        9 => A::BottomRight,
+        _ => A::MiddleCenter,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4707,20 +4722,5 @@ mod tests {
         }
         assert_eq!(number_in_text("----"), None);
         assert_eq!(mtext_plain("{\\fArial|b0;A}\\PB"), "A B");
-    }
-}
-
-fn attachment(align: i32) -> crate::entities::AttachmentPoint {
-    use crate::entities::AttachmentPoint as A;
-    match align {
-        1 => A::TopLeft,
-        2 => A::TopCenter,
-        3 => A::TopRight,
-        4 => A::MiddleLeft,
-        6 => A::MiddleRight,
-        7 => A::BottomLeft,
-        8 => A::BottomCenter,
-        9 => A::BottomRight,
-        _ => A::MiddleCenter,
     }
 }

@@ -1,10 +1,80 @@
 use crate::io::dwg::dwg_reference_type::DwgReferenceType;
 use crate::objects::*;
-use crate::types::Handle;
+use crate::types::{is_same_real, DxfVersion, Handle};
 
 use super::DwgObjectWriter;
 
-impl<'a> DwgObjectWriter<'a> {
+/// The cached curve of an edge as the target version stores it: from AC1027
+/// on (`last_real`) an arc and an ellipse have one more real after their
+/// angles, before it none.
+fn edge_curve_for(kind: i32, curve: &[AssocCurveValue], last_real: bool) -> Vec<AssocCurveValue> {
+    fn copy(kind: i32, rest: &mut &[AssocCurveValue], last_real: bool, out: &mut Vec<AssocCurveValue>) {
+        fn take(count: usize, rest: &mut &[AssocCurveValue], out: &mut Vec<AssocCurveValue>) -> i32 {
+            let (taken, left) = rest.split_at(count.min(rest.len()));
+            out.extend_from_slice(taken);
+            *rest = left;
+            match taken.first() {
+                Some(AssocCurveValue::Int(first)) => *first,
+                _ => 0,
+            }
+        }
+        match kind {
+            11 | 17 => {
+                take(if kind == 11 { 6 } else { 7 }, rest, out);
+                let mut last = Vec::new();
+                if matches!(rest.first(), Some(AssocCurveValue::Real(_))) {
+                    take(1, rest, &mut last);
+                }
+                if last_real {
+                    out.push(last.pop().unwrap_or(AssocCurveValue::Real(0.0)));
+                }
+            }
+            19 | 23 => {
+                take(2, rest, out);
+            }
+            42 => {
+                take(4, rest, out);
+                for _ in 0..3 {
+                    let length = take(3, rest, out);
+                    take(length.max(0) as usize, rest, out);
+                }
+            }
+            47 => {
+                for _ in 0..take(1, rest, out) {
+                    if rest.is_empty() {
+                        break;
+                    }
+                    let part = take(1, rest, out);
+                    copy(part, rest, last_real, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let (mut rest, mut out) = (curve, Vec::with_capacity(curve.len() + 1));
+    copy(kind, &mut rest, last_real, &mut out);
+    out.extend_from_slice(rest);
+    out
+}
+
+/// Whether an edge's curve has a last real that is not 0, which a version
+/// before AC1027 has no place for. A 0 is put back for a later version.
+pub(crate) fn loses_last_real(kind: i32, curve: &[AssocCurveValue]) -> bool {
+    let older = edge_curve_for(kind, curve, false);
+    let (back, whole) = (edge_curve_for(kind, &older, true), edge_curve_for(kind, curve, true));
+    back.len() != whole.len() || !back.iter().zip(&whole).all(|(a, b)| is_same_curve_value(a, b))
+}
+
+/// A real that is no number is the same as itself.
+fn is_same_curve_value(a: &AssocCurveValue, b: &AssocCurveValue) -> bool {
+    match (a, b) {
+        (AssocCurveValue::Real(a), AssocCurveValue::Real(b)) => is_same_real(*a, *b),
+        (AssocCurveValue::Point(a), AssocCurveValue::Point(b)) => a.is_same(*b),
+        (a, b) => a == b,
+    }
+}
+
+impl DwgObjectWriter<'_> {
     fn write_assoc_handle(&mut self, kind: DwgReferenceType, value: Handle) {
         self.writer.write_handle(kind, value.value());
     }
@@ -270,90 +340,9 @@ impl<'a> DwgObjectWriter<'a> {
         }
     }
 
-    /// The parameter section of the array body `body`, when it is one.
-    fn array_parameters_of(&self, body: Handle) -> Option<&'a AssocParamBasedActionBody> {
-        let document = self.document;
-        match document.objects.get(&body)? {
-            ObjectType::Associative(object) => match &object.data {
-                AssociativeData::ArrayActionBody(value) => Some(&value.parameter_body),
-                AssociativeData::ArrayModifyActionBody(value) => Some(&value.body.parameter_body),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    /// The action `owner` of an array body.
-    fn array_action_of(&self, owner: Handle) -> Option<&'a AssocAction> {
-        let document = self.document;
-        match document.objects.get(&owner)? {
-            ObjectType::Associative(AssociativeObject {
-                data: AssociativeData::Action(action),
-                ..
-            }) => Some(action),
-            _ => None,
-        }
-    }
-
-    /// An array's action. Before R2013 an array action is class version 1
-    /// and its value parameters and owned action parameters live in the
-    /// body's parameter section; R2013 moved them onto the action (class
-    /// version 2). An action authored in one layout is written in the
-    /// target version's (the body side is in `write_assoc_array_body`).
-    fn write_assoc_array_action(&mut self, value: &AssocAction) {
-        let r2013 = self.version.r2013_plus(self.dxf_version);
-        match self.array_parameters_of(value.action_body) {
-            Some(_) if !r2013 && value.class_version > 1 => {
-                self.write_assoc_action(&AssocAction {
-                    class_version: 1,
-                    owned_parameters: Vec::new(),
-                    values: Vec::new(),
-                    ..value.clone()
-                })
-            }
-            Some(body)
-                if r2013
-                    && value.class_version < 2
-                    && !(body.values.is_empty() && body.dependencies.is_empty()) =>
-            {
-                self.write_assoc_action(&AssocAction {
-                    class_version: 2,
-                    owned_parameters: body.dependencies.clone(),
-                    values: body.values.clone(),
-                    ..value.clone()
-                })
-            }
-            _ => self.write_assoc_action(value),
-        }
-    }
-
-    fn write_assoc_array_body(&mut self, value: &AssocArrayActionBody, owner: Handle) {
-        let r2013 = self.version.r2013_plus(self.dxf_version);
-        let action = self.array_action_of(owner);
-        match action {
-            // Before R2013: the action's parameters, in the body (version 1).
-            Some(action) if !r2013 && action.class_version > 1 => {
-                self.write_assoc_action_body(&AssocActionBody {
-                    version: value.action_body.version.min(1),
-                });
-                self.write_assoc_parameter_body(&AssocParamBasedActionBody {
-                    dependencies: action.owned_parameters.clone(),
-                    values: action.values.clone(),
-                    ..value.parameter_body.clone()
-                });
-            }
-            // From R2013 the body is version 2 and its parameters are on the
-            // action (`write_assoc_array_action`); the section is not written.
-            Some(action) if r2013 && action.class_version < 2 => {
-                self.write_assoc_action_body(&AssocActionBody {
-                    version: value.action_body.version.max(2),
-                });
-            }
-            _ => {
-                self.write_assoc_action_body(&value.action_body);
-                self.write_assoc_parameter_body(&value.parameter_body);
-            }
-        }
+    fn write_assoc_array_body(&mut self, value: &AssocArrayActionBody) {
+        self.write_assoc_action_body(&value.action_body);
+        self.write_assoc_parameter_body(&value.parameter_body);
         self.writer.write_bit_long(value.version);
         self.writer.write_variable_text(&value.parameter_block);
         self.writer.write_bit_long(value.item_list_version);
@@ -849,7 +838,51 @@ impl<'a> DwgObjectWriter<'a> {
         }
     }
 
+    /// From R2013 on the first node of a constraint group is its root, and goes
+    /// out without what a node below it holds: it stays first where the file
+    /// had it. The others go by their ids, but not in a drawing read as it is
+    /// stored while they are the nodes that were read.
+    fn keep_node_order(
+        &self,
+        object: &AssociativeObject,
+        written: &mut std::borrow::Cow<'_, AssociativeObject>,
+    ) {
+        let AssociativeData::ConstraintGroup(group) = &object.data else {
+            return;
+        };
+        let ids = |nodes: &[AssocConstraintNode]| nodes.iter().map(|node| node.node_id).collect::<Vec<_>>();
+        let is_read = match self.document.original_objects.get(&object.handle) {
+            Some(ObjectType::Associative(AssociativeObject {
+                data: AssociativeData::ConstraintGroup(read),
+                ..
+            })) => ids(&read.nodes) == ids(&group.nodes),
+            _ => false,
+        };
+        let mut nodes = group.nodes.clone();
+        if let Some((_, below)) = nodes.split_first_mut() {
+            if !(is_read && self.document.is_read_as_stored()) {
+                below.sort_by_key(|node| node.node_id);
+            }
+        }
+        let is_written = matches!(&written.data, AssociativeData::ConstraintGroup(made) if ids(&made.nodes) == ids(&nodes));
+        if !is_written {
+            if let AssociativeData::ConstraintGroup(made) = &mut written.to_mut().data {
+                made.nodes = nodes;
+            }
+        }
+    }
+
     pub(super) fn write_associative_object(&mut self, object: &AssociativeObject) {
+        let r2013 = self.version.r2013_plus(self.dxf_version);
+        let mut written = if object.keeps_form(self.document, self.dxf_version) {
+            std::borrow::Cow::Borrowed(object)
+        } else {
+            object.for_version(self.document, r2013)
+        };
+        if r2013 && self.keeps_read_form(object.handle) {
+            self.keep_node_order(object, &mut written);
+        }
+        let object = &*written;
         let canonical = associative_canonical_name(&object.dxf_name);
         let prefixed = format!("ACDB{canonical}");
         let type_code = self
@@ -907,7 +940,7 @@ impl<'a> DwgObjectWriter<'a> {
                 self.writer.write_bit(subent.dependent_on_compound_object);
             }
             AssociativeData::SurfaceActionBody(value) => self.write_assoc_surface(value),
-            AssociativeData::Action(value) => self.write_assoc_array_action(value),
+            AssociativeData::Action(value) => self.write_assoc_action(value),
             AssociativeData::Network(value) => {
                 self.write_assoc_action(&value.action);
                 self.writer.write_bit_short(value.network_version);
@@ -961,7 +994,8 @@ impl<'a> DwgObjectWriter<'a> {
                 // A detached edge stores no cached curve after the flag.
                 if value.has_action {
                     self.writer.write_bit_long(value.action_type);
-                    for item in &value.curve {
+                    let last_real = self.dxf_version >= DxfVersion::AC1027;
+                    for item in &edge_curve_for(value.action_type, &value.curve, last_real) {
                         match item {
                             AssocCurveValue::Bool(value) => self.writer.write_bit(*value),
                             AssocCurveValue::Int(value) => self.writer.write_bit_long(*value),
@@ -1117,11 +1151,9 @@ impl<'a> DwgObjectWriter<'a> {
                 self.writer.write_bit_long(value.class_version);
             }
             AssociativeData::ArrayParameters(value) => self.write_assoc_array_parameters(value),
-            AssociativeData::ArrayActionBody(value) => {
-                self.write_assoc_array_body(value, object.owner)
-            }
+            AssociativeData::ArrayActionBody(value) => self.write_assoc_array_body(value),
             AssociativeData::ArrayModifyActionBody(value) => {
-                self.write_assoc_array_body(&value.body, object.owner);
+                self.write_assoc_array_body(&value.body);
                 self.writer.write_bit_short(value.status);
                 self.writer
                     .write_bit_long(value.item_locations.len() as i32);

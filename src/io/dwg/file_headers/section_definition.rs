@@ -36,6 +36,10 @@ pub(crate) const AC18_XREF_MANIFEST_PAGE_SIZE: usize = 0x7400;
 /// write is named here.
 ///
 /// `XREF_MANIFEST` is carried only as far as the reader takes its entry.
+///
+/// But for `VBA_PROJECT`: a save puts it together anew from the drawing's
+/// macro project, which need not give the bytes that were read. It is left out
+/// here so that a read as stored refuses a drawing that has it.
 pub(crate) const WRITTEN_SECTIONS: [&str; 14] = [
     names::HEADER,
     names::CLASSES,

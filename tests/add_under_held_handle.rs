@@ -16,7 +16,14 @@
 //! - where an end marker's or a 2D polyline's corner's is held, the writer gives the record another
 //!   handle, and with a 2D polyline every corner and the end marker. Such a record keeps its extended
 //!   data and loses its reactors and its extension dictionary. So the add is refused where one of the
-//!   records that would get another handle carries a reactor or an extension dictionary, and else taken;
+//!   records that would get another handle carries a reactor or an extension dictionary, and else taken.
+//!   In the oldest format, AC1009, the end marker of a block reference and of a polyface mesh keeps the
+//!   held handle all the same, and the file has both records under it. The writer gives another handle
+//!   to a part of any other kind too, but no add brings it one that is held as above;
+//! - where only a part of another entity holds the handle, nothing is refused. The writer then renews one
+//!   of the two parts, which loses its reactors and its extension dictionary without a word. It need not
+//!   be the added one: attributes, 3D polylines' and meshes' corners and faces claim their handles before
+//!   end markers and 2D polylines;
 //! - the refusal is a `DxfError::Custom` that says, in any order and case, the handle in hexadecimal;
 //!   what was to be added, the entity by its kind or which of its parts; and what holds the handle,
 //!   an entity by its kind, an object, or a table by its name with the record's name. It says those and
@@ -3438,11 +3445,11 @@ const DRAWINGS: &[Read] = &[
     ("fixtures/ac1006/header/handseed/HS1.DWG", 0, 0x7F, 0x09612B07B5ECB5A5, 0, 0xCBF29CE484222325),
     ("fixtures/ac1006/header/handseed/HS2.DWG", 1, 0x1234567890ABCE68, 0xF81FC0DBC75416C5, 0, 0xCBF29CE484222325),
     ("fixtures/ac1006/header/surftype/ST1.DWG", 0, 0x7A, 0x09612B07B5ECB5A5, 0, 0xCBF29CE484222325),
-    ("fixtures/annotative-mtext-columns/annotative-columns-2004.dwg", 12, 0x58B, 0x88D0FF71031F3623, 91, 0x897670C0071F85DE),
-    ("fixtures/annotative-mtext-columns/annotative-columns-2007.dwg", 12, 0x271, 0x613FD25F2A81C7B7, 81, 0xD0CF416E3FDF16C8),
-    ("fixtures/annotative-mtext-columns/annotative-columns-2007.dxf", 12, 0x3EB, 0x573B1ABB0D9B41AA, 40, 0x4E1461848906D7EC),
+    ("fixtures/annotative-mtext-columns/annotative-columns-2004.dwg", 12, 0x58B, 0x88D0FF71031F3623, 51, 0x75197245C596E0B8),
+    ("fixtures/annotative-mtext-columns/annotative-columns-2007.dwg", 12, 0x271, 0x613FD25F2A81C7B7, 41, 0x669945F69412768C),
+    ("fixtures/annotative-mtext-columns/annotative-columns-2007.dxf", 12, 0x3EB, 0x573B1ABB0D9B41AA, 20, 0x7781832099870470),
     ("fixtures/annotative-mtext-columns/annotative-columns-2018.dwg", 11, 0xEB, 0x0F3A047FB657FC84, 0, 0xCBF29CE484222325),
-    ("fixtures/annotative-mtext-columns/annotative-columns-single-2007.dwg", 14, 0x161, 0x21E016A4B45A4523, 19, 0xAF6B45E7BB8BAA97),
+    ("fixtures/annotative-mtext-columns/annotative-columns-single-2007.dwg", 14, 0x161, 0x21E016A4B45A4523, 1, 0x344689C78CA97155),
     ("fixtures/associative/dimassoc-perpendicular.dwg", 12, 0x41A, 0x384FE6127B9707A7, 0, 0xCBF29CE484222325),
     ("fixtures/associative/r2010-v2-inline-group.dwg", 1, 0x33, 0x293C5D5ABB1AB77C, 0, 0xCBF29CE484222325),
     ("fixtures/dynamic-blocks/constraints.dwg", 36, 0x572, 0xE9EBFCBD6566BD49, 0, 0xCBF29CE484222325),
@@ -3450,13 +3457,13 @@ const DRAWINGS: &[Read] = &[
     ("fixtures/dynamic-blocks/point.dwg", 12, 0x2AA, 0x809601FC5087897C, 0, 0xCBF29CE484222325),
     ("fixtures/dynamic-blocks/polar.dwg", 22, 0x421, 0xE8D0E90911AA5453, 0, 0xCBF29CE484222325),
     ("fixtures/dynamic-blocks/xy.dwg", 25, 0x2E7, 0xF7027E5C755DBE2A, 0, 0xCBF29CE484222325),
-    ("fixtures/issue1583/annotative-block-2007.dwg", 3, 0x427, 0xA6399953E729EC4B, 10, 0xF27EEF0E805DE4FE),
-    ("fixtures/issue1583/annotative-block-2013.dwg", 3, 0x3F3, 0xA6399953E729EC4B, 10, 0x2C597986846001AB),
+    ("fixtures/issue1583/annotative-block-2007.dwg", 3, 0x427, 0xA6399953E729EC4B, 4, 0x587969215B728DD5),
+    ("fixtures/issue1583/annotative-block-2013.dwg", 3, 0x3F3, 0xA6399953E729EC4B, 4, 0xE99F34865D85A0D1),
     ("fixtures/issue1583/annotative-block-2018.dwg", 3, 0x431, 0xA6399953E729EC4B, 0, 0xCBF29CE484222325),
-    ("fixtures/issue1583/annotative-mixed-2007.dwg", 38, 0x525, 0x3494B29784730ACF, 48, 0x7B6EE625AAFD0629),
-    ("fixtures/issue1583/annotative-single-2007.dwg", 11, 0x342, 0x1FAC7D54AE7D09F3, 4, 0x24813861E34EE2E5),
-    ("fixtures/issue1583/annotative_2007.dwg", 32, 0x4D5, 0x280DD3A9047C792D, 28, 0x93D768ADBF787C81),
-    ("fixtures/issue1583/annotative_2007.dxf", 32, 0x58B, 0xEDB7AA60E3A34C3C, 14, 0xFC0B67EDDA57A39F),
+    ("fixtures/issue1583/annotative-mixed-2007.dwg", 38, 0x525, 0x3494B29784730ACF, 16, 0xD496506C57761021),
+    ("fixtures/issue1583/annotative-single-2007.dwg", 11, 0x342, 0x1FAC7D54AE7D09F3, 0, 0xCBF29CE484222325),
+    ("fixtures/issue1583/annotative_2007.dwg", 32, 0x4D5, 0x280DD3A9047C792D, 24, 0x8E35C74ED4184B49),
+    ("fixtures/issue1583/annotative_2007.dxf", 32, 0x58B, 0xEDB7AA60E3A34C3C, 12, 0xB103F44357B208F7),
     ("fixtures/issue177/annotative_2018.dwg", 32, 0x412, 0x840081B15CB5E86A, 0, 0xCBF29CE484222325),
     ("fixtures/issue234/poly_self_intersection.dwg", 8, 0xAA, 0x1F37A5076B1A9667, 0, 0xCBF29CE484222325),
     ("fixtures/legacy_escapes/ac1009_escapes.dwg", 1, 0xAC, 0xEE1CDBC8C8ADF4BE, 0, 0xCBF29CE484222325),
@@ -3772,7 +3779,9 @@ fn handles(doc: &CadDocument) -> BTreeMap<String, Handle> {
 fn control_a_repair_leaves_a_handle_that_stands_twice() {
     let drawing = built();
     let (mut cases, mut found) = (0, Vec::new());
-    for (what, _, mut doc) in clashes(&drawing, &KINDS) {
+    for (what, handle, mut doc) in clashes(&drawing, &KINDS) {
+        // A dictionary that shares its handle with a part moves, see below.
+        if handle == drawing.dictionary { continue; }
         cases += 1;
         let before = handles(&doc);
         let actions = doc.repair().actions;
@@ -3784,6 +3793,49 @@ fn control_a_repair_leaves_a_handle_that_stands_twice() {
         }
     }
     report(cases, &found);
+}
+
+/// A dictionary at the handle of an entity's part: the repair moves the dictionary to a handle that
+/// nothing held, leaves the part and everything else, and says which handle became which.
+#[test]
+fn a_repair_names_the_dictionary_that_it_moves_from_the_handle_of_a_part() {
+    let drawing = built();
+    let (mut cases, mut found) = (0, Vec::new());
+    for (what, old, mut doc) in clashes(&drawing, &KINDS) {
+        if old != drawing.dictionary { continue; }
+        cases += 1;
+        // Every repair works out anew in which space an entity lies, by its
+        // owner. That moves nothing, so it is the one field left out.
+        let entities = |doc: &CadDocument| {
+            let without_space = |entity: &EntityType| {
+                let mut entity = entity.clone();
+                entity.common_mut().entity_mode = None;
+                format!("{entity:?}")
+            };
+            doc.entities().map(without_space).collect::<Vec<_>>()
+        };
+        let all = |doc: &CadDocument| handles(doc).into_values().collect::<BTreeSet<_>>();
+        let (entities_before, all_before) = (entities(&doc), all(&doc));
+        let keys: BTreeSet<Handle> = doc.objects.keys().copied().collect();
+        let Some(ObjectType::Dictionary(mut dictionary)) = doc.objects.get(&old).cloned() else { panic!("{what}: no dictionary") };
+        let actions = doc.repair().actions;
+        assert_eq!(entities(&doc), entities_before, "{what}: the part or another entity");
+        let new: Vec<Handle> = doc.objects.keys().copied().filter(|key| !keys.contains(key)).collect();
+        let [new] = new[..] else { panic!("{what}: moved to {new:X?}") };
+        assert!(!all_before.contains(&new) && !doc.objects.contains_key(&old), "{what}: {old:X} to {new:X}");
+        dictionary.handle = new;
+        let held = doc.objects.get(&new).map(|object| format!("{object:?}"));
+        assert_eq!(held, Some(format!("{:?}", ObjectType::Dictionary(dictionary))), "{what}: the dictionary is another one");
+        let mut expected = all_before;
+        expected.insert(new);
+        assert_eq!(all(&doc), expected, "{what}: another handle has changed");
+        let named: Vec<_> = actions.iter().filter(|action| matches!(action, RepairAction::ReindexObject { .. })).collect();
+        if named != [&RepairAction::ReindexObject { old, new }] { found.push(format!("{what}: moved to {new:X}, and told {actions:?}")); }
+        let again = doc.repair().actions;
+        if !again.is_empty() { found.push(format!("{what}: a second repair did {again:?}")); }
+    }
+    report(cases, &found);
+    assert_eq!(cases, 19);
 }
 
 /// Two entities at one handle: the repair writes the index again and leaves both.
@@ -4426,8 +4478,57 @@ mod added {
         assert_eq!(counts(&doc), [NO_HANDLE + 2; 2]);
     }
 
-    /// A limit: a save in the oldest format renews no held end marker or 2D polyline's corner, and its
-    /// file has both records under the one handle.
+    /// The type numbers of the oldest format's records that are asked for here.
+    const OLDEST_LINE: u8 = 1;
+    const OLDEST_INSERT: u8 = 14;
+    const OLDEST_ATTRIBUTE: u8 = 16;
+    const OLDEST_END_MARKER: u8 = 17;
+    const OLDEST_POLYLINE: u8 = 19;
+    const OLDEST_CORNER: u8 = 20;
+
+    /// Type number and handle of every entity's record in a file of the oldest format, in the order of
+    /// the file, taken from its bytes: the drawing's own entities, then those of its blocks.
+    fn oldest_records(bytes: &[u8]) -> Vec<(u8, u64)> {
+        let layout = acadrust::io::dwg::r12::header::read_header(bytes).unwrap().layout;
+        let short = |at: usize| usize::from(u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap()));
+        let mut records = Vec::new();
+        let sections = [
+            (layout.entities_start, layout.entities_end),
+            (layout.blocks_start, layout.blocks_start + layout.blocks_size),
+        ];
+        for (start, end) in sections {
+            let mut record = start as usize;
+            while record < end as usize {
+                let (kind, flags) = (bytes[record], bytes[record + 1]);
+                assert!(kind & 0x80 == 0, "a new file has no deleted record");
+                let has = |flag: u8| flags & flag != 0;
+                // Type, flags, size, layer and options are before the parts that the flags name.
+                let mut at = record + 8;
+                if has(0x40) {
+                    let extra = bytes[at];
+                    at += 1;
+                    if extra & 2 != 0 {
+                        at += 2 + short(at);
+                    }
+                }
+                at += usize::from(has(0x01)) + 2 * usize::from(has(0x02));
+                // A line's record has no elevation of its own, whatever this flag says.
+                at += 8 * usize::from(has(0x04) && kind != OLDEST_LINE) + 8 * usize::from(has(0x08));
+                assert!(has(0x20), "record of type {kind} without a handle");
+                let size = usize::from(bytes[at]);
+                let handle = bytes[at + 1..=at + size].iter().fold(0, |all, byte| all << 8 | u64::from(*byte));
+                records.push((kind, handle));
+                record += short(record + 2);
+            }
+            assert_eq!(record, end as usize, "the records end where the section does");
+        }
+        records
+    }
+
+    /// A limit, in the oldest format alone: the end marker of a block reference and of a polyface mesh is
+    /// written under a handle that another record has, and the file has both records under the one handle.
+    /// The end marker of a 3D polyline and of a polygon mesh, and every corner of a 2D polyline with its
+    /// end marker, get handles of their own there, as in the later formats.
     #[test]
     fn limit_the_oldest_format_writes_a_held_part_under_its_handle() {
         for kind in KINDS {
@@ -4435,13 +4536,57 @@ mod added {
                 let mut drawing = built_as(DxfVersion::AC1009);
                 let mut entity = fresh(kind, &mut drawing.doc, &drawing.block, 500.0);
                 set_part(&mut entity, part, drawing.line);
+                let brought = parts(&entity);
                 let own = drawing.doc.add_entity(entity).unwrap();
                 let bytes = DwgWriter::write_to_vec(&drawing.doc).unwrap();
-                let read = DwgReader::from_stream(Cursor::new(bytes)).read().unwrap();
                 let what = format!("{kind:?}, part {part}");
+                let line = drawing.line.value();
+
+                let records = oldest_records(&bytes);
+                let under = |handle: u64| -> Vec<u8> {
+                    records.iter().filter(|record| record.1 == handle).map(|record| record.0).collect()
+                };
+                // The entity's record, and behind it one for each of its parts, the end marker last.
+                let (owner_type, part_type) = match kind {
+                    Reference => (OLDEST_INSERT, OLDEST_ATTRIBUTE),
+                    _ => (OLDEST_POLYLINE, OLDEST_CORNER),
+                };
+                assert_eq!(under(own.value()), [owner_type], "{what}");
+                let at = records.iter().position(|record| record.1 == own.value()).unwrap();
+                let last = kind.parts().len() - 1;
+                let owned = &records[at + 1..=at + 1 + last];
+                let types: Vec<u8> = owned.iter().map(|record| record.0).collect();
+                let mut expected = vec![part_type; last];
+                expected.push(OLDEST_END_MARKER);
+                assert_eq!(types, expected, "{what}: the records of its parts");
+
+                match kind {
+                    // Both records are there, under the one handle.
+                    Polyface | Reference => {
+                        assert_eq!(under(line), [OLDEST_LINE, OLDEST_END_MARKER], "{what}");
+                        assert_eq!(owned[part].1, line, "{what}");
+                    }
+                    // Both records are there, and the part's has a handle that no other has.
+                    Flat | Spatial | PolygonMesh => {
+                        assert_eq!(under(line), [OLDEST_LINE], "{what}");
+                        for (index, (_, handle)) in owned.iter().enumerate() {
+                            assert_eq!(under(*handle).len(), 1, "{what}: {handle:X} of part {index}");
+                            let renewed = kind == Flat || index == part;
+                            assert_eq!(*handle != brought[index].value(), renewed, "{what}: part {index}");
+                        }
+                    }
+                }
+
+                let read = DwgReader::from_stream(Cursor::new(bytes)).read().unwrap();
                 assert!(line_ends(read.get_entity(drawing.line).unwrap()).is_some(), "{what}");
-                assert_eq!(parts(read.get_entity(own).unwrap())[part], drawing.line, "{what}");
-                assert_eq!(issues(&read, AuditIssueCode::DuplicateHandle, Some(drawing.line)).len(), 1, "{what}");
+                let read_parts = parts(read.get_entity(own).unwrap());
+                assert_eq!(read_parts.len(), last + 1, "{what}");
+                if matches!(kind, Polyface | Reference) {
+                    assert_eq!(read_parts[part], drawing.line, "{what}");
+                    assert_eq!(
+                        issues(&read, AuditIssueCode::DuplicateHandle, Some(drawing.line)).len(), 1, "{what}"
+                    );
+                }
             }
         }
     }

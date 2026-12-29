@@ -8,7 +8,7 @@
 //! container's walk.
 #![cfg(feature = "civil")]
 
-use acadrust::classes::civil::GradingGroupRecord;
+use acadrust::classes::aec::civil::GradingGroupRecord;
 use acadrust::classes::ToolsetObject;
 use acadrust::io::dwg::DwgReader;
 use acadrust::objects::ObjectType;
@@ -16,7 +16,7 @@ use acadrust::types::Handle;
 
 fn capture() -> Option<acadrust::CadDocument> {
     let path = std::env::var_os("ACADRUST_FLSITE_CAPTURE")?;
-    Some(DwgReader::from_file(std::path::Path::new(&path)).ok()?.read().ok()?)
+    DwgReader::from_file(std::path::Path::new(&path)).ok()?.read().ok()
 }
 
 fn arch(doc: &acadrust::CadDocument, handle: Handle) -> Option<ToolsetObject> {
@@ -113,7 +113,7 @@ fn the_captured_graded_container_reads_through_the_elements() {
     // feature lines before the site.
     let members = c.site_members();
     assert!(members.iter().any(|h| group_of(&doc).map(|g| g.references.contains(h)).unwrap_or(false)), "the gradings are listed among the members");
-    assert_eq!(members.iter().filter(|h| **h == c.handle.value()).count() >= 4, true, "the container's self references");
+    assert!(members.iter().filter(|h| **h == c.handle.value()).count() >= 4, "the container's self references");
     // Every feature line of the site reads: name, container, edge.
     let mut lines = 0;
     for e in doc.entities() {
@@ -123,7 +123,7 @@ fn the_captured_graded_container_reads_through_the_elements() {
                     lines += 1;
                     assert_eq!(a.feature_line_container(), Some(c.handle.value()), "the line's container");
                     assert!(a.feature_line_edge().is_some(), "the line's edge word");
-                    assert!(acadrust::classes::civil::feature_line_vertices(&doc, x.common.handle).is_some(), "the line's vertices read through the topology");
+                    assert!(acadrust::classes::aec::civil::feature_line_vertices(&doc, x.common.handle).is_some(), "the line's vertices read through the topology");
                 }
             }
         }
@@ -131,7 +131,7 @@ fn the_captured_graded_container_reads_through_the_elements() {
     assert_eq!(lines, 8);
 }
 
-fn group_of(doc: &acadrust::CadDocument) -> Option<acadrust::classes::civil::GradingGroup> {
+fn group_of(doc: &acadrust::CadDocument) -> Option<acadrust::classes::aec::civil::GradingGroup> {
     doc.objects.values().find_map(|o| match o {
         ObjectType::Civil(a) => match a.grading_group() {
             Some(GradingGroupRecord::Group(g)) => Some(g),

@@ -17,7 +17,7 @@ use acadrust::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
 use acadrust::io::dwg::file_headers::{DwgFileHeaderWriterAC18, DwgFileHeaderWriterAC21};
 use acadrust::tables::{AppId, Layer};
 use acadrust::types::{Handle, Transparency};
-use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+use acadrust::xdata::{ExtendedData, ExtendedDataRecord, XDataValue};
 use acadrust::DxfVersion::{self, AC1012, AC1014, AC1015, AC1018, AC1021, AC1024, AC1027, AC1032};
 use acadrust::{CadDocument, DwgReader, DwgWriter, DxfReader, DxfWriter};
 
@@ -1817,62 +1817,174 @@ fn a_changed_number_leaves_a_text_of_another_code_page_behind_it() {
     }
 }
 
-/// A text that is longer in the written format than its length can say is not
-/// taken over, nor is what stands behind it. What is written is well formed.
+/// A save is refused for a text that is longer in the written format than its
+/// length can say, however it came to stand there, and a text that fits is
+/// written with what stands behind it.
 #[test]
-fn a_text_too_long_for_the_written_format_ends_the_data() {
+fn a_text_too_long_for_the_written_format_is_refused() {
     let behind = XDataValue::Integer16(7);
     let ascii = text(&"x".repeat(300));
     let fits = text(&"x".repeat(255));
     for to in VERSIONS {
-        for (long, fits_before_2007) in [(letters(), false), (ascii.clone(), false), (fits.clone(), true)] {
+        for (long, bytes) in [(letters(), 7 * LETTERS), (ascii.clone(), 300), (fits.clone(), 255)] {
             let holds = [number(0x0300_00DF), XDataValue::Integer16(5), long, behind.clone()];
-            let items = if fits_before_2007 || to >= AC1021 { &holds[..] } else { &holds[..2] };
             let case = Case::kept(holds.to_vec(), T_32);
-            if items.len() < holds.len() {
-                assert_refused(&new_document(to, &[case.clone()]), "longer than the 255 bytes");
-            }
             let mut document = new_document_by_field(to, &case);
+            if bytes > 255 && to < AC1021 {
+                assert_refused(&new_document(to, &[case]), "longer than the 255 bytes");
+                assert_text_refused(&document, APP, bytes);
+                set_transparency(&mut document, &layer_name(0), T_33);
+                assert_text_refused(&document, APP, bytes);
+                continue;
+            }
             let (_, reopened) = written_first_layer(&document);
-            assert_layer(&reopened, &layer_name(0), T_32, items, "new");
+            assert_layer(&reopened, &layer_name(0), T_32, &holds, "new");
             set_transparency(&mut document, &layer_name(0), T_33);
             let (_, reopened) = written_first_layer(&document);
-            let changed = [&[number(own(T_33))][..], &items[1..]].concat();
+            let changed = [&[number(own(T_33))][..], &holds[1..]].concat();
             assert_layer(&reopened, &layer_name(0), T_33, &changed, "new, changed");
         }
     }
     for from in VERSIONS.into_iter().filter(|&version| version >= AC1021) {
         let data = stored(from, &[number(0x0300_00DF), letters(), behind.clone()]);
-        let mut document = read_layers(from, &[vec![(APP, data)]]);
-        for to in VERSIONS.into_iter().filter(|&version| version < AC1021) {
-            document.version = to;
-            let (data, reopened) = written_first_layer(&document);
-            assert_eq!(data, [stored(to, &[number(0x0300_00DF)])], "{from:?} to {to:?}");
-            assert_eq!(transparency_of_first(&reopened), T_32);
+        for bytes_alone in [false, true] {
+            let mut document = read_layers(from, &[vec![(APP, data.clone())]]);
+            if bytes_alone {
+                document.object_xdata.clear();
+            }
+            for to in VERSIONS.into_iter().filter(|&version| version < AC1021) {
+                document.version = to;
+                assert_text_refused(&document, APP, 7 * LETTERS);
+            }
         }
     }
 }
 
-/// Data that fills the size an application's data can have takes no number at
-/// its head: the number is written alone. A description's text has its limit
-/// in the formats before AC1021. What is written is well formed.
+/// A text of another code page that was read is copied only at its own place:
+/// where an item before it is taken away it is written anew, and refused.
 #[test]
-fn data_that_would_grow_too_large_is_written_well_formed() {
+fn a_text_of_another_code_page_is_refused_once_the_data_beside_it_changes() {
+    for version in VERSIONS.into_iter().filter(|&version| version < AC1021) {
+        let second = letters_in_1254();
+        let blocks = vec![(APP, stored(version, &[number(0x0300_00DF)])), (APP, second.clone())];
+        let mut document = read_layers(version, &[blocks]);
+        let (data, _) = written_first_layer(&document);
+        assert_eq!(data, [stored(version, &[number(0x0300_00DF)]), second], "{version:?}");
+        let layer = document.layers.get(&layer_name(0)).unwrap().handle;
+        let mut held = ExtendedData::new();
+        let mut record = ExtendedDataRecord::new(APP);
+        record.values = vec![letters()];
+        held.add_record(record);
+        document.object_xdata.insert(layer, held);
+        assert_text_refused(&document, APP, 7 * LETTERS);
+    }
+}
+
+/// Data that fills the size an application's data can have takes no number at
+/// its head, and the save is refused; with room for the number both are
+/// written. A description's text has its limit in the formats before AC1021,
+/// and a save with a longer one is refused.
+#[test]
+fn data_that_would_grow_too_large_is_refused() {
     let mut holds = vec![XDataValue::BinaryData(vec![7; 255]); 127];
     holds.push(XDataValue::BinaryData(vec![7; 126]));
     for version in VERSIONS {
         assert_eq!(stored(version, &holds).len(), 0x7FFF);
         let case = Case::kept(holds.clone(), T_33);
         assert_refused(&new_document(version, &[case.clone()]), "writes no such record there");
-        let mut document = new_document_by_field(version, &case);
+        assert_refused(&new_document_by_field(version, &case), "encodes to 32772 bytes; a DWG XDATA block holds at most 32767");
+
+        let mut holds = holds.clone();
+        *holds.last_mut().unwrap() = XDataValue::BinaryData(vec![7; 121]);
+        let mut document = new_document_by_field(version, &Case::kept(holds.clone(), T_33));
         document.layers.get_mut(&layer_name(0)).unwrap().description = "x".repeat(300);
+        if version < AC1021 {
+            assert_text_refused(&document, DESCRIPTION, 300);
+            document.layers.get_mut(&layer_name(0)).unwrap().description = "x".repeat(255);
+        }
         let (data, reopened) = written_first_layer(&document);
-        assert_eq!(data, [stored(version, &[number(own(T_33))])], "{version:?}");
+        assert_eq!(data, [stored(version, &[&[number(own(T_33))][..], &holds].concat())], "{version:?}");
         let layer = reopened.layers.get(&layer_name(0)).unwrap();
         assert_eq!(layer.transparency, T_33, "{version:?}");
         let held = reopened.object_xdata(layer.handle).and_then(|data| data.get_record(DESCRIPTION));
-        let strings = held.map_or(0, |record| record.values.len());
-        assert_eq!(strings, if version >= AC1021 { 2 } else { 1 }, "{version:?}: description");
+        let description = "x".repeat(if version < AC1021 { 255 } else { 300 });
+        assert_eq!(layer.description, description, "{version:?}");
+        assert_eq!(held.unwrap().values, [text(""), text(&description)], "{version:?}: description");
+    }
+}
+
+fn assert_text_refused(document: &CadDocument, application: &str, bytes: usize) {
+    let layer = document.layers.get(&layer_name(0)).unwrap().handle;
+    let error = DwgWriter::write_to_vec(document).unwrap_err().to_string();
+    let words = format!("has a string of {bytes} bytes; a DWG before 2007 holds at most 255");
+    for part in [layer.to_string().as_str(), application, words.as_str()] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+}
+
+/// A description that was read and that nobody changed is written as it was
+/// read, also where the drawing's own code page would need more bytes for it
+/// than the format holds. A changed one is refused there.
+#[test]
+fn a_description_of_another_code_page_is_written_as_read_and_refused_once_changed() {
+    for version in VERSIONS.into_iter().filter(|&version| version < AC1021) {
+        let data = [stored(version, &[text("")]), letters_in_1254()].concat();
+        let mut document = read_layers(version, &[vec![(DESCRIPTION, data.clone())]]);
+        let description = &document.layers.get(&layer_name(0)).unwrap().description;
+        assert_eq!(XDataValue::String(description.clone()), letters(), "{version:?}");
+        assert_eq!(written_applications(&document), listed(vec![(DESCRIPTION, data)]), "{version:?}");
+        document.layers.get_mut(&layer_name(0)).unwrap().description.push('x');
+        assert_text_refused(&document, DESCRIPTION, 7 * LETTERS + 1);
+    }
+}
+
+/// So is a text too long that stands beside the description, first or in a
+/// second record, and it is copied where its block was read and stays.
+#[test]
+fn a_text_too_long_beside_a_description_is_copied_or_refused() {
+    let before_2007 = || VERSIONS.into_iter().filter(|&version| version < AC1021);
+    let long = text(&"x".repeat(300));
+    let described = [text(""), text("described")];
+    for version in before_2007() {
+        for records in [
+            vec![vec![long.clone(), text("described")]],
+            vec![described.to_vec(), vec![long.clone()]],
+        ] {
+            let mut document = read_layers(version, &[vec![]]);
+            let layer = document.layers.get_mut(&layer_name(0)).unwrap();
+            layer.description = "described".into();
+            let handle = layer.handle;
+            for values in records {
+                let mut record = ExtendedDataRecord::new(DESCRIPTION);
+                record.values = values;
+                document.object_xdata.entry(handle).or_default().add_record(record);
+            }
+            assert_text_refused(&document, DESCRIPTION, 300);
+        }
+        let first = [letters_in_1254(), stored(version, &[text("described")])].concat();
+        let mut document = read_layers(version, &[vec![(DESCRIPTION, first.clone())]]);
+        assert_eq!(written_applications(&document), listed(vec![(DESCRIPTION, first)]), "{version:?}");
+        document.layers.get_mut(&layer_name(0)).unwrap().description.push('!');
+        assert_text_refused(&document, DESCRIPTION, 7 * LETTERS);
+
+        // Two blocks under this application are both copied, each in its place.
+        let blocks = [stored(version, &described), letters_in_1254()];
+        let blocks = blocks.map(|data| (DESCRIPTION, data)).to_vec();
+        let document = read_layers(version, &[blocks.clone()]);
+        assert_eq!(written_applications(&document), listed(blocks), "{version:?}");
+    }
+    for from in VERSIONS.into_iter().filter(|&version| version >= AC1021) {
+        let data = stored(from, &[letters(), text("described")]);
+        for bytes_alone in [false, true] {
+            let mut document = read_layers(from, &[vec![(DESCRIPTION, data.clone())]]);
+            if bytes_alone {
+                document.object_xdata.clear();
+            }
+            for to in before_2007() {
+                document.version = to;
+                assert_text_refused(&document, DESCRIPTION, 7 * LETTERS);
+            }
+        }
     }
 }
 
@@ -1924,8 +2036,8 @@ fn a_visual_style_keeps_the_values_of_a_second_record() {
 }
 
 /// Two stretches under the description's application on a layer nobody changed:
-/// neither is lost beside a number that is kept. The merging of the
-/// description puts the one it is merged into last.
+/// neither is lost beside a number that is kept, and they stay in the order
+/// they were stored in, also where a caller changes the number.
 #[test]
 fn two_stretches_of_a_descriptions_data_are_both_written() {
     for version in VERSIONS {
@@ -1948,29 +2060,25 @@ fn two_stretches_of_a_descriptions_data_are_both_written() {
                 .map(|(_, data)| data)
                 .collect();
             println!("{version:?}, {set:?}: {data:02X?}");
-            assert_eq!(data, [second.clone(), first.clone()], "{version:?}, {set:?}");
+            assert_eq!(data, [first.clone(), second.clone()], "{version:?}, {set:?}");
         }
     }
 }
 
-/// A text that does not fit stands first: nothing of the data can be written,
-/// and nothing is, by no other way either.
+/// The same where the text stands first, before a number or alone, and where
+/// the layer's own number would go before it.
 #[test]
-fn a_text_too_long_at_the_head_leaves_no_data() {
+fn a_text_too_long_at_the_head_is_refused() {
     let before_2007 = || VERSIONS.into_iter().filter(|&version| version < AC1021);
-    for long in [text(&"x".repeat(300)), letters()] {
+    for (long, bytes) in [(text(&"x".repeat(300)), 300), (letters(), 7 * LETTERS)] {
         for items in [vec![long.clone(), number(0x0300_00DF)], vec![long.clone()]] {
             for version in before_2007() {
                 let case = Case::kept(items.clone(), OPAQUE);
                 assert_refused(&new_document(version, &[case.clone()]), "longer than the 255 bytes");
                 let mut document = new_document_by_field(version, &case);
-                let (data, reopened) = written_first_layer(&document);
-                assert_eq!(data, Vec::<Vec<u8>>::new(), "new {version:?}");
-                assert_eq!(transparency_of_first(&reopened), OPAQUE);
+                assert_text_refused(&document, APP, bytes);
                 set_transparency(&mut document, &layer_name(0), T_33);
-                let (data, reopened) = written_first_layer(&document);
-                assert_eq!(data, [stored(version, &[number(own(T_33))])], "new {version:?}");
-                assert_eq!(transparency_of_first(&reopened), T_33);
+                assert_text_refused(&document, APP, bytes);
             }
         }
     }
@@ -1983,9 +2091,7 @@ fn a_text_too_long_at_the_head_leaves_no_data() {
                 }
                 for to in before_2007() {
                     document.version = to;
-                    let (data, reopened) = written_first_layer(&document);
-                    assert_eq!(data, Vec::<Vec<u8>>::new(), "{from:?} to {to:?}, {bytes_alone}");
-                    assert_eq!(transparency_of_first(&reopened), OPAQUE);
+                    assert_text_refused(&document, APP, 7 * LETTERS);
                 }
             }
         }
@@ -2125,8 +2231,8 @@ fn which_data_is_written_where_items_are_put_over_an_item_the_library_does_not_k
     }
 }
 
-/// Two records of one application on a FIELD are merged into one, here as on
-/// every object that hands over no data to be written as given.
+/// Two records of one application on a FIELD are two blocks, here as on every
+/// object: each as it was given, in their order.
 #[test]
 fn a_field_with_two_records_of_one_application_is_written() {
     use acadrust::classes::{DxfClass, ProxyFlags};
@@ -2156,7 +2262,7 @@ fn a_field_with_two_records_of_one_application_is_written() {
         };
         let records: Vec<_> = field.xdata.records().iter().map(|record| record.values.clone()).collect();
         println!("{version:?}: {records:?}");
-        let merged = vec![XDataValue::Integer16(1), text("one"), XDataValue::Real(2.5)];
-        assert_eq!(records, [merged], "{version:?}");
+        let given = [[XDataValue::Integer16(0), text("one")], [XDataValue::Integer16(1), XDataValue::Real(2.5)]];
+        assert_eq!(records, given, "{version:?}");
     }
 }

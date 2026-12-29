@@ -29,6 +29,12 @@ pub use transform::{is_zero_angle, normalize_angle, rotate_point_2d, Matrix3, Ma
 pub use transparency::Transparency;
 pub use vector::{Vector2, Vector3};
 
+/// Whether two reals are the same: equal, or the same bits. One that is no
+/// number equals none, and is still what it was read as.
+pub(crate) fn is_same_real(a: f64, b: f64) -> bool {
+    a == b || a.to_bits() == b.to_bits()
+}
+
 /// DXF version enumeration
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

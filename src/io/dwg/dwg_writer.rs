@@ -30,6 +30,7 @@ use crate::document::{
 use crate::error::{DxfError, Result};
 use crate::types::{DxfVersion, Handle};
 
+use super::dwg_stream_writers::object_writer::WrittenRecords;
 use super::dwg_stream_writers::{
     app_info_writer, aux_header_writer, classes_writer, handle_writer, header_writer,
     DwgObjectWriter,
@@ -37,6 +38,7 @@ use super::dwg_stream_writers::{
 use super::file_headers::{
     section_names, DwgFileHeaderWriterAC15, DwgFileHeaderWriterAC18, DwgFileHeaderWriterAC21,
 };
+use super::size_limits::MAX_DATA_PAGE_SIZE;
 
 // ════════════════════════════════════════════════════════════════════════════
 //  Public API
@@ -98,18 +100,19 @@ impl DwgWriter {
         if depends_on_marks {
             records::validate_stored_entities_with(document, &prepared)?;
         }
-        validate_xdata_sizes(&prepared)?;
         records::validate_object_xdata(document, &prepared)?;
         validate_data_store(&prepared)?;
+        validate_associative_objects(&prepared)?;
         let document = prepared.as_ref();
         let version = document.version;
+        let objects = SavedObjects::of(document)?;
         let mut output = open()?;
         let result = if uses_ac21_format(version) {
-            write_ac21(&mut output, document, version)
+            write_ac21(&mut output, document, version, objects)
         } else if uses_paged_format(version) {
-            write_ac18(&mut output, document, version)
+            write_ac18(&mut output, document, version, objects)
         } else {
-            write_ac15(&mut output, document, version)
+            write_ac15(&mut output, document, version, objects)
         };
         if perf {
             diagnostic!(
@@ -160,12 +163,12 @@ impl DwgWriter {
         prepare_multiline_attributes(&mut prepared, &held);
         prepare_surface_classes(&mut prepared);
         prepare_map_image_class(&mut prepared);
-        prepare_unique_seqends(&mut prepared);
+        prepare_unique_parts(&mut prepared);
         prepare_references(
             &mut prepared,
             document.dwg_source_version == Some(document.version),
         );
-        prepare_xdata_apps(&mut prepared);
+        prepare_xdata_apps(&mut prepared, true);
         prepare_table_keys(&mut prepared);
         prepare_active_viewport_elevation(&mut prepared);
         prepare_overall_viewports(&mut prepared, &held);
@@ -180,10 +183,11 @@ impl DwgWriter {
         if depends_on_marks {
             records::validate_stored_entities_with(document, &prepared)?;
         }
-        validate_xdata_sizes(&prepared)?;
         records::validate_object_xdata(document, &prepared)?;
         validate_data_store(&prepared)?;
-        write_ac21_impl(&mut open()?, prepared.as_ref(), document.version, true)
+        validate_associative_objects(&prepared)?;
+        let objects = SavedObjects::of(&prepared)?;
+        write_ac21_impl(&mut open()?, prepared.as_ref(), document.version, objects, true)
     }
 
     /// Write a DWG file to a byte vector (useful for testing).
@@ -258,12 +262,12 @@ fn prepared_for_save(document: &CadDocument) -> Result<std::borrow::Cow<'_, CadD
     prepare_multiline_attributes(&mut prepared, &held);
     prepare_surface_classes(&mut prepared);
     prepare_map_image_class(&mut prepared);
-    prepare_unique_seqends(&mut prepared);
+    prepare_unique_parts(&mut prepared);
     prepare_references(
         &mut prepared,
         document.dwg_source_version == Some(document.version),
     );
-    prepare_xdata_apps(&mut prepared);
+    prepare_xdata_apps(&mut prepared, true);
     prepare_table_keys(&mut prepared);
     prepare_active_viewport_elevation(&mut prepared);
     prepare_overall_viewports(&mut prepared, &held);
@@ -336,9 +340,9 @@ pub(crate) fn records_changed_by_a_save(
 
     validate_unknown_records(document)?;
     let prepared = prepared_for_save(document)?;
-    validate_xdata_sizes(&prepared)?;
     validate_data_store(&prepared)?;
-    let (output, places, ..) = DwgObjectWriter::new(&prepared)?.write_with_class_metadata();
+    validate_associative_objects(&prepared)?;
+    let (output, places, ..) = DwgObjectWriter::new(&prepared)?.write_with_class_metadata()?;
     let output = DwgObjectReader::new(output, prepared.version, Default::default())?;
     let mut written = Vec::with_capacity(places.len());
     for (handle, place) in places {
@@ -596,59 +600,33 @@ fn paper_area(layout: &crate::objects::Layout) -> ((f64, f64), (f64, f64)) {
     }
 }
 
-/// A DWG XDATA block is framed by a signed 16-bit size, so one application's
-/// record on one entity holds at most 32,767 bytes. Refuse the save rather
-/// than drop a larger record from the file (#842).
-fn validate_xdata_sizes(document: &CadDocument) -> Result<()> {
-    let check = xdata_size_check(document);
-    for entity in document.entities() {
-        let common = entity.common();
-        check(common.handle, &common.extended_data)?;
-        if let crate::entities::EntityType::Insert(insert) = entity {
-            for attribute in &insert.attributes {
-                check(attribute.common.handle, &attribute.common.extended_data)?;
-            }
-        }
-        for (handle, data) in crate::document::subentity_records(entity) {
-            if let Some(data) = data {
-                check(handle, &data.extended_data)?;
-            }
-        }
-    }
-    // Table records, dictionaries and other non-entity objects (#849).
-    for (handle, xdata) in crate::document::in_key_order(&document.object_xdata) {
-        check(*handle, xdata)?;
-    }
-    Ok(())
+/// The records of a save, written before its output is opened: a file at the
+/// path stays as it was if they are refused. A DWG XDATA block is framed by a
+/// signed 16-bit size, and before 2007 a string in it by one byte. A block that
+/// has no room is left out by no save (#842, #849, #1940): the writer of the
+/// records tells it, which alone knows what it copies and what it puts together
+/// anew.
+struct SavedObjects {
+    maintenance_word: Option<u32>,
+    records: WrittenRecords,
 }
 
-/// The check of [`validate_xdata_sizes`] for the data under one handle.
-fn xdata_size_check(
-    document: &CadDocument,
-) -> impl Fn(Handle, &crate::xdata::ExtendedData) -> Result<()> {
-    let wide = document.version >= DxfVersion::AC1021;
-    let code_page = crate::io::dxf::code_page::dwg_code_page_index(&document.header.code_page);
-    let encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(code_page);
-    move |handle, xdata| {
-        for record in xdata.records() {
-            let bytes = crate::io::dwg::eed_codec::encode_values_with_encoding(
-                wide,
-                &record.values,
-                encoding,
-                code_page,
-                |_| 0,
+impl SavedObjects {
+    fn of(document: &CadDocument) -> Result<Self> {
+        let started = web_time::Instant::now();
+        let writer = DwgObjectWriter::new(document)?;
+        let maintenance_word = writer.source_maintenance_word();
+        let records = writer.write_with_class_metadata()?;
+        if std::env::var_os("PERF").is_some() {
+            diagnostic!(
+                "[perf] dwg-write objects={:.1}ms bytes={} handles={} version={:?}",
+                started.elapsed().as_secs_f64() * 1000.0,
+                records.0.len(),
+                records.1.len(),
+                document.version,
             );
-            if bytes.len() > i16::MAX as usize {
-                return Err(DxfError::Encoding(format!(
-                    "XDATA of {} on {} encodes to {} bytes; a DWG XDATA block holds at most {}",
-                    record.application_name,
-                    handle,
-                    bytes.len(),
-                    i16::MAX
-                )));
-            }
         }
-        Ok(())
+        Ok(Self { maintenance_word, records })
     }
 }
 
@@ -704,7 +682,7 @@ fn validate_unknown_records(document: &CadDocument) -> Result<()> {
                         toolset.name(), data.dxf_name, entity.common.handle, document.version
                     )));
                 }
-                DwgObjectWriter::validate_architecture_record(
+                DwgObjectWriter::validate_aec_record(
                     data,
                     document.version,
                 )?;
@@ -759,22 +737,21 @@ fn validate_unknown_records(document: &CadDocument) -> Result<()> {
                     toolset.name(), object.dxf_name, object.handle, document.version
                 )));
             }
-            DwgObjectWriter::validate_architecture_object(object, document.version)?;
+            DwgObjectWriter::validate_aec_object(object, document.version)?;
         }
         if let crate::objects::ObjectType::DynamicBlock(value) = object {
             if let crate::objects::DynamicBlockData::PropertiesTable(table) = &value.data {
                 let supported = table
                     .fields
                     .iter()
-                    .all(|field| match (field.code, &field.value) {
+                    .all(|field| matches!((field.code, &field.value),
                         (90..=99, crate::objects::BlockPropertiesTableValue::Integer(_))
                         | (170..=179, crate::objects::BlockPropertiesTableValue::Integer(_))
                         | (290..=299, crate::objects::BlockPropertiesTableValue::Boolean(_))
                         | (140..=149, crate::objects::BlockPropertiesTableValue::Real(_))
                         | (300..=309, crate::objects::BlockPropertiesTableValue::Text(_))
-                        | (340..=349, crate::objects::BlockPropertiesTableValue::Handle(_)) => true,
-                        _ => false,
-                    });
+                        | (340..=349, crate::objects::BlockPropertiesTableValue::Handle(_))
+                    ));
                 if !supported {
                     return Err(DxfError::NotImplemented(format!(
                         "Cannot encode Block Properties Table at handle {} as DWG: a field uses an unsupported value type",
@@ -1032,7 +1009,9 @@ fn prepare_references(document: &mut std::borrow::Cow<'_, CadDocument>, same_ver
                 if let Some(ObjectType::UnderlayDefinition(definition)) =
                     document.objects.get(&underlay.definition_handle)
                 {
-                    if !definition.reactors.contains(&underlay.common.handle) {
+                    if !definition.reactors.contains(&underlay.common.handle)
+                        && document.read_reference_underlay(underlay, document.version).is_none()
+                    {
                         underlay_reactors
                             .push((underlay.definition_handle, underlay.common.handle));
                     }
@@ -1213,11 +1192,12 @@ fn prepare_surface_classes(document: &mut std::borrow::Cow<'_, CadDocument>) {
         let EntityType::Surface(surface) = entity else {
             continue;
         };
-        let name = surface.kind.dxf_name();
+        let kind = document.written_surface_kind(surface, document.version);
+        let name = kind.dxf_name();
         if document.classes.contains(name) || missing.iter().any(|(dxf, _)| *dxf == name) {
             continue;
         }
-        let cpp = match surface.kind {
+        let cpp = match kind {
             SurfaceKind::Generic => "AcDbSurface",
             SurfaceKind::Plane => "AcDbPlaneSurface",
             SurfaceKind::Extruded => "AcDbExtrudedSurface",
@@ -1281,15 +1261,14 @@ fn prepare_multiline_attributes(
     crate::io::dxf::multiline_attributes::drop_line_dictionaries_but(document, held);
 }
 
-/// An INSERT's SEQEND is written under a handle no other record of the drawing has.
-/// A block reference copied within or between drawings keeps the SEQEND handle it had (the
-/// copy paths renew its ATTRIB handles only), so two records were written under one handle:
-/// another INSERT's SEQEND, or whatever entity, ATTRIB or object of the target drawing holds
-/// that handle; the reader keeps one, and an ATTRIB lost that way was gone from the saved
-/// drawing. On the output copy, a SEQEND handle already in use is cleared, so the writer
-/// allocates a fresh one; the first claimant keeps it.
-fn prepare_unique_seqends(document: &mut std::borrow::Cow<'_, CadDocument>) {
-    use crate::document::clear_subentity_links;
+/// The records inside a compound entity (attributes, vertices, faces, the SEQEND) are written
+/// under handles no other record of the drawing has. An entity copied within or between drawings
+/// can keep the handles its source's records had, so two records were written under one handle;
+/// the reader keeps one, and the copy was without its vertices or attributes, or the source was.
+/// On the output copy, a handle already in use is cleared, so the writer allocates a fresh one;
+/// the first claimant keeps it. The reactors and the extension dictionary stay with it too.
+pub(crate) fn prepare_unique_parts(document: &mut std::borrow::Cow<'_, CadDocument>) {
+    use crate::document::{clear_subentity_links, for_each_part_common, part_commons};
     use crate::entities::EntityType;
     use crate::tables::TableEntry;
     let doc = document.as_ref();
@@ -1317,20 +1296,24 @@ fn prepare_unique_seqends(document: &mut std::borrow::Cow<'_, CadDocument>) {
         ]);
     }
     used.extend(doc.objects.keys().map(|h| h.value()));
+    used.extend(doc.entities().map(|e| e.common().handle.value()));
+    let mut claims = |h: Handle| h.is_null() || used.insert(h.value());
+    // Vertices, faces and attributes claim before any SEQEND.
+    let mut parts: std::collections::HashSet<(Handle, usize)> = Default::default();
     for entity in doc.entities() {
-        used.insert(entity.common().handle.value());
+        let owner = entity.common().handle;
+        let mut claim = |n: usize, h: Handle| {
+            if !claims(h) {
+                parts.insert((owner, n));
+            }
+        };
         match entity {
-            EntityType::Insert(i) => {
-                used.extend(i.attributes.iter().map(|a| a.common.handle.value()))
+            EntityType::Polyline3D(p) => {
+                p.vertices.iter().enumerate().for_each(|(n, v)| claim(n, v.handle))
             }
-            EntityType::PolygonMesh(mesh) => {
-                used.extend(mesh.vertices.iter().map(|v| v.common.handle.value()))
-            }
-            EntityType::Polyline3D(p) => used.extend(p.vertices.iter().map(|v| v.handle.value())),
-            _ => {}
+            _ => part_commons(entity).enumerate().for_each(|(n, c)| claim(n, c.handle)),
         }
     }
-    let mut claims = |h: Handle| h.is_null() || used.insert(h.value());
     let clashes: Vec<Handle> = doc
         .entities()
         .filter(|e| match e {
@@ -1348,10 +1331,37 @@ fn prepare_unique_seqends(document: &mut std::borrow::Cow<'_, CadDocument>) {
         })
         .map(|e| e.common().handle)
         .collect();
-    if clashes.is_empty() {
+    if clashes.is_empty() && parts.is_empty() {
         return;
     }
     let output = document.to_mut();
+    let mut owners: Vec<Handle> = parts.iter().map(|(owner, _)| *owner).collect();
+    owners.sort_unstable();
+    owners.dedup();
+    for owner in owners {
+        let Some(entity) = output.get_entity_mut(owner) else {
+            continue;
+        };
+        if let EntityType::Polyline3D(p) = entity {
+            for (n, v) in p.vertices.iter_mut().enumerate() {
+                if parts.contains(&(owner, n)) {
+                    v.handle = Handle::NULL;
+                    clear_subentity_links(&mut v.subentity);
+                }
+            }
+            continue;
+        }
+        let mut n = 0;
+        for_each_part_common(entity, &mut |part| {
+            if parts.contains(&(owner, n)) {
+                part.handle = Handle::NULL;
+                part.raw_record = None;
+                part.reactors.clear();
+                part.xdictionary_handle = None;
+            }
+            n += 1;
+        });
+    }
     for handle in clashes {
         match output.get_entity_mut(handle) {
             Some(EntityType::Polyline3D(p)) => {
@@ -1436,9 +1446,10 @@ fn prepare_plot_style_name_dictionary(
 
 /// XDATA names an application; AutoCAD writes its APPID record itself. A
 /// document built in memory may name one with no record, and the writer
-/// would drop that XDATA, so the record goes into the copy written.
-pub(crate) fn prepare_xdata_apps(document: &mut std::borrow::Cow<'_, CadDocument>) {
-    let missing = document.unregistered_xdata_apps();
+/// would drop that XDATA, so the record goes into the copy written. A DXF holds
+/// no data of an old polyline's corners and of end markers (`with_compact`).
+pub(crate) fn prepare_xdata_apps(document: &mut std::borrow::Cow<'_, CadDocument>, with_compact: bool) {
+    let missing = document.unregistered_xdata_apps(with_compact);
     if !missing.is_empty() {
         document.to_mut().register_apps(missing);
     }
@@ -1471,7 +1482,9 @@ fn prepare_roundtrip_records(
     held: &HeldRecords,
 ) {
     use crate::objects::{ObjectType, XRecordValue};
-    if document.version < DxfVersion::AC1024 {
+    let version = document.version;
+    crate::document::vertex_ids::prepare_dwg_vertex_ids(document);
+    if version < DxfVersion::AC1024 {
         return;
     }
     let key_of = |value: &XRecordValue| value.as_string().map(str::to_string);
@@ -1550,15 +1563,26 @@ fn prepare_roundtrip_records(
 }
 
 /// The DXF class name an entity is declared under in the CLASSES section.
-fn entity_class_name(entity: &crate::entities::EntityType) -> &str {
+fn entity_class_name<'e>(document: &CadDocument, entity: &'e crate::entities::EntityType) -> &'e str {
     match entity {
-        crate::entities::EntityType::Surface(surface) => surface.kind.dxf_name(),
+        crate::entities::EntityType::Surface(surface) => {
+            document.written_surface_kind(surface, document.version).dxf_name()
+        }
         crate::entities::EntityType::Extended(entity) => entity.class_name(),
-        crate::entities::EntityType::Underlay(entity) => entity.entity_name(),
+        crate::entities::EntityType::Underlay(entity) => {
+            match document.read_reference_underlay(entity, document.version) {
+                Some(_) => entity.underlay_type.reference_name(),
+                None => entity.entity_name(),
+            }
+        }
         crate::entities::EntityType::Hatch(hatch) if hatch.is_mpolygon => "MPOLYGON",
         crate::entities::EntityType::Insert(insert) if insert.view_rep_handle.is_some() => {
             "ACDBVIEWREPBLOCKREFERENCE"
         }
+        crate::entities::EntityType::RasterImage(crate::entities::RasterImage {
+            stored_class: Some(class),
+            ..
+        }) => &class.dxf_name,
         _ => entity.as_entity().entity_type(),
     }
 }
@@ -1612,7 +1636,7 @@ fn prepare_legacy_classes(document: &mut CadDocument) {
         .filter(|names| named.insert(*names))
         .filter_map(|(dxf_name, cpp_class_name)| document.classes.get_exact(dxf_name, cpp_class_name).cloned())
         .collect();
-    let entity_classes = document.entities().map(entity_class_name);
+    let entity_classes = document.entities().map(|entity| entity_class_name(document, entity));
     let object_classes = objects_in_handle_order(document)
         .into_iter()
         .flat_map(|(_, object)| {
@@ -1762,7 +1786,7 @@ fn missing_classes<'a>(document: &'a CadDocument) -> Vec<crate::classes::DxfClas
             },
             _ => None,
         };
-        check(&[Cow::Borrowed(entity_class_name(entity))], own);
+        check(&[Cow::Borrowed(entity_class_name(document, entity))], own);
     }
     for (_, object) in objects_in_handle_order(document) {
         let own = match object {
@@ -2023,6 +2047,47 @@ fn has_bodies_as_read(document: &CadDocument) -> bool {
         (!body.is_empty() && (written.0.contains(&handle) || written.1.keep(entity))).then_some((handle, body))
     });
     super::sab_fingerprint(bodies) == document.raw_acds_fingerprint
+}
+
+/// Refuse a save that would lose the parameters or the values of an
+/// associative action, or the last number of an arc a constraint names:
+/// something the object holds and its form in the version has no place for. An
+/// action read from the format written keeps its form. A document that went
+/// through `serde` no longer says what was read, so it can be refused for a
+/// drawing that nobody changed.
+fn validate_associative_objects(document: &CadDocument) -> Result<()> {
+    match crate::document::in_key_order(&document.objects)
+        .into_iter()
+        .find_map(|(handle, object)| Some((handle, lost_associative_data(document, object)?)))
+    {
+        Some((handle, lost)) => Err(DxfError::NotImplemented(format!(
+            "Cannot write object {handle} as DWG {}: a file of this version has no place for {lost} it holds, so \
+             they would be lost",
+            document.version
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// What [`validate_associative_objects`] refuses an object for.
+fn lost_associative_data(document: &CadDocument, object: &crate::objects::ObjectType) -> Option<String> {
+    use super::dwg_stream_writers::object_writer::associative;
+    use crate::objects::{AssociativeData, ObjectType};
+    let ObjectType::Associative(object) = object else {
+        return None;
+    };
+    let r2013 = document.version >= DxfVersion::AC1027;
+    if let AssociativeData::EdgeActionParam(edge) = &object.data {
+        let is_lost = !r2013 && edge.has_action && associative::loses_last_real(edge.action_type, &edge.curve);
+        return is_lost.then(|| "the last numbers of the arcs".to_string());
+    }
+    let (parameters, values) = object.lost_lists(document, r2013)?;
+    let count = |count: usize, what: &str| format!("{count} {what}{}", if count == 1 { "" } else { "s" });
+    Some(match (parameters, values) {
+        (parameters, 0) => format!("the {}", count(parameters, "parameter")),
+        (0, values) => format!("the {}", count(values, "value")),
+        (parameters, values) => format!("the {} and {}", count(parameters, "parameter"), count(values, "value")),
+    })
 }
 
 /// Refuse a save that would make the data store anew where it holds more than
@@ -2557,6 +2622,7 @@ fn write_ac15<W: Write + Seek>(
     output: &mut W,
     document: &CadDocument,
     version: DxfVersion,
+    objects: SavedObjects,
 ) -> Result<()> {
     let mut fhw = DwgFileHeaderWriterAC15::new(version);
     // New documents do not carry source maintenance metadata. AC15 files use
@@ -2571,9 +2637,7 @@ fn write_ac15<W: Write + Seek>(
         &document.header.code_page,
     ));
 
-    // ── Phase 1: Compute objects FIRST to get handle map ──
-    let objects_started = web_time::Instant::now();
-    let obj_writer = DwgObjectWriter::new(document)?;
+    // ── Phase 1: the objects, written first for the handle map ──
     let (
         obj_data,
         handle_map_u32,
@@ -2581,15 +2645,7 @@ fn write_ac15<W: Write + Seek>(
         _sab_entries,
         class_instance_counts,
         class_counts_complete,
-    ) = obj_writer.write_with_class_metadata();
-    if std::env::var_os("PERF").is_some() {
-        diagnostic!(
-            "[perf] dwg-write objects={:.1}ms bytes={} handles={} format=ac15",
-            objects_started.elapsed().as_secs_f64() * 1000.0,
-            obj_data.len(),
-            handle_map_u32.len(),
-        );
-    }
+    ) = objects.records;
 
     // ── Phase 2: Prepare header (sync handles + correct HANDSEED) ──
     let corrected_header = prepare_header(document, &handle_map_u32, &extents);
@@ -2690,6 +2746,7 @@ fn write_ac18<W: Write + Seek>(
     output: &mut W,
     document: &CadDocument,
     version: DxfVersion,
+    objects: SavedObjects,
 ) -> Result<()> {
     // One value for the byte at 0x0B, for the layout of Header and Classes,
     // which a reader takes from that byte (the R2010+ per-section "extra RL"
@@ -2707,10 +2764,10 @@ fn write_ac18<W: Write + Seek>(
     // Smaller page for metadata-style sections
     const SMALL_PAGE: usize = 0x80;
 
-    // ── Phase 1: Compute objects FIRST to get handle map ──
-    let objects_started = web_time::Instant::now();
-    let obj_writer = DwgObjectWriter::new(document)?;
-    fhw.set_maintenance_word(obj_writer.maintenance_word());
+    // ── Phase 1: the objects, written first for the handle map ──
+    if let Some(word) = objects.maintenance_word {
+        fhw.set_maintenance_word(word);
+    }
     let (
         obj_data,
         handle_map_u32,
@@ -2718,15 +2775,7 @@ fn write_ac18<W: Write + Seek>(
         sab_entries,
         class_instance_counts,
         class_counts_complete,
-    ) = obj_writer.write_with_class_metadata();
-    if std::env::var_os("PERF").is_some() {
-        diagnostic!(
-            "[perf] dwg-write objects={:.1}ms bytes={} handles={} format=ac18",
-            objects_started.elapsed().as_secs_f64() * 1000.0,
-            obj_data.len(),
-            handle_map_u32.len(),
-        );
-    }
+    ) = objects.records;
 
     // ── Phase 2: Prepare header (sync handles + correct HANDSEED) ──
     let corrected_header = prepare_header(document, &handle_map_u32, &extents);
@@ -2768,7 +2817,7 @@ fn write_ac18<W: Write + Seek>(
     // it). `add_section` aligns via `write_magic_number` (pads by `pos % 0x20`)
     // then writes a 0x20 page header; the header's preview seeker points at
     // `page + 0x20`, which is where the container lands.
-    let cur = output.seek(std::io::SeekFrom::Current(0))?;
+    let cur = output.stream_position()?;
     let preview_base = (cur + cur % 0x20) + 0x20;
     let preview_data = crate::io::dwg::preview::build_document_preview(document, preview_base);
     // Keep the whole preview in one contiguous page (a split would scatter the
@@ -2782,6 +2831,16 @@ fn write_ac18<W: Write + Seek>(
         false,
         preview_page,
     )?;
+
+    // ── Section: VBAProject ──
+    if let Some(vba) = super::vba_project::write(document) {
+        // One page as far as the reader takes it, sized as AutoCAD does:
+        // the project plus 0x80 (the section itself is 20 bytes longer).
+        let page = (vba.len() - 20 + 0x80)
+            .next_multiple_of(0x20)
+            .min(MAX_DATA_PAGE_SIZE);
+        fhw.add_section(output, section_names::VBA_PROJECT, &vba, false, page)?;
+    }
 
     // ── Section: AppInfo ──
     let app_info_data = app_info_writer::write_app_info(version);
@@ -2894,14 +2953,16 @@ fn write_ac21<W: Write + Seek>(
     output: &mut W,
     document: &CadDocument,
     version: DxfVersion,
+    objects: SavedObjects,
 ) -> Result<()> {
-    write_ac21_impl(output, document, version, false)
+    write_ac21_impl(output, document, version, objects, false)
 }
 
 fn write_ac21_impl<W: Write + Seek>(
     output: &mut W,
     document: &CadDocument,
     version: DxfVersion,
+    objects: SavedObjects,
     skip_lz77: bool,
 ) -> Result<()> {
     // AC21 writer reserves 0x480 bytes at file start (0x80 metadata + 0x400 file header)
@@ -2913,10 +2974,8 @@ fn write_ac21_impl<W: Write + Seek>(
     fhw.code_page = crate::io::dxf::code_page::dwg_code_page_index(&document.header.code_page);
     fhw.skip_lz77 = skip_lz77;
 
-    // ── Phase 1: Compute objects FIRST to get handle map ──
-    let objects_started = web_time::Instant::now();
-    let obj_writer = DwgObjectWriter::new(document)?;
-    fhw.maintenance_word = obj_writer.maintenance_word();
+    // ── Phase 1: the objects, written first for the handle map ──
+    fhw.maintenance_word = objects.maintenance_word.unwrap_or(0);
     let (
         obj_data,
         handle_map_u32,
@@ -2924,15 +2983,7 @@ fn write_ac21_impl<W: Write + Seek>(
         sab_entries,
         class_instance_counts,
         class_counts_complete,
-    ) = obj_writer.write_with_class_metadata();
-    if std::env::var_os("PERF").is_some() {
-        diagnostic!(
-            "[perf] dwg-write objects={:.1}ms bytes={} handles={} format=ac21",
-            objects_started.elapsed().as_secs_f64() * 1000.0,
-            obj_data.len(),
-            handle_map_u32.len(),
-        );
-    }
+    ) = objects.records;
 
     // ── Phase 2: Prepare header (sync handles + correct HANDSEED) ──
     let corrected_header = prepare_header(document, &handle_map_u32, &extents);
@@ -2953,9 +3004,14 @@ fn write_ac21_impl<W: Write + Seek>(
     // AC21 encoding=1 stores contiguous data followed by RS parity. The preview
     // stays in one page, so its image offsets address the data at this position.
     // Compute them before encoding, since the page CRC covers the final bytes.
-    let preview_base = output.seek(std::io::SeekFrom::Current(0))?;
+    let preview_base = output.stream_position()?;
     let preview_data = crate::io::dwg::preview::build_document_preview(document, preview_base);
     fhw.add_section(output, section_names::PREVIEW, &preview_data)?;
+
+    // VBAProject
+    if let Some(vba) = super::vba_project::write(document) {
+        fhw.add_section(output, section_names::VBA_PROJECT, &vba)?;
+    }
 
     // AppInfo
     let app_info_data = app_info_writer::write_app_info(version);
@@ -3622,7 +3678,7 @@ fn build_acds_data2_segment(entries: &[(Handle, Vec<u8>)]) -> Vec<u8> {
     }
 
     // Padding with 0x70 to 16-byte alignment
-    seg.extend(std::iter::repeat(0x70u8).take(padding));
+    seg.extend(std::iter::repeat_n(0x70u8, padding));
 
     debug_assert_eq!(seg.len(), seg_size);
     seg
@@ -3948,7 +4004,7 @@ mod tests {
         let mut document = CadDocument::with_version(DxfVersion::AC1015);
         let prepared = prepared_for_save(&document).unwrap();
         let (output, places, ..) =
-            DwgObjectWriter::new(&prepared).unwrap().write_with_class_metadata();
+            DwgObjectWriter::new(&prepared).unwrap().write_with_class_metadata().unwrap();
         let output = DwgObjectReader::new(output, prepared.version, Default::default()).unwrap();
         let mut stored: Vec<_> = places
             .into_iter()
@@ -4305,7 +4361,8 @@ mod tests {
 
         let (_, _, _, _, counts, complete) = DwgObjectWriter::new(&document)
             .expect("object writer")
-            .write_with_class_metadata();
+            .write_with_class_metadata()
+            .expect("the records");
         let classes = reconciled_classes(&document, &counts, complete);
         let by_name = |name: &str| {
             classes
@@ -4337,7 +4394,7 @@ mod tests {
         let linked = add(Some(edge));
         // Encode the source state without the public writer's repair pass.
         let mut out = Cursor::new(Vec::new());
-        write_ac15(&mut out, &d, d.version).unwrap();
+        write_ac15(&mut out, &d, d.version, SavedObjects::of(&d).unwrap()).unwrap();
         let mut read = DwgReader::from_stream(Cursor::new(out.into_inner()))
             .read()
             .unwrap();

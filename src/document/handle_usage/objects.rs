@@ -144,7 +144,7 @@ fn context(v: &ObjectContextData, u: &mut HandleUsage) -> Result<()> {
     }
     Ok(())
 }
-fn xrecord(v: &XRecord, u: &mut HandleUsage) -> Result<()> {
+pub(super) fn xrecord(v: &XRecord, u: &mut HandleUsage) -> Result<()> {
     if !v.entries_complete {
         return Err(u.unsupported("xrecord.entries_complete"));
     }
@@ -772,6 +772,8 @@ pub(super) fn visit(key: Handle, o: &ObjectType, u: &mut HandleUsage) -> Result<
         ObjectType::RegisteredClass(_) => return Err(u.unsupported("object.RegisteredClass")),
         ObjectType::DgnLineStyle(_) => return Err(u.unsupported("object.DgnLineStyle")),
         ObjectType::ProxyObject(_) => return Err(u.unsupported("object.ProxyObject")),
+        #[cfg(feature = "aec")]
+        ObjectType::Aec(_) => return Err(u.unsupported("object.Aec")),
         #[cfg(feature = "arch")]
         ObjectType::Arch(_) => return Err(u.unsupported("object.Arch")),
         #[cfg(feature = "mep")]
@@ -1359,20 +1361,20 @@ mod refusal_tests {
                 1,
             ))),
             ObjectType::VisualStyle(VisualStyle::default()),
-            ObjectType::Material(Box::new(Material::default())),
+            ObjectType::Material(Box::default()),
             ObjectType::ImageDefinitionReactor(ImageDefinitionReactor::new(Handle::NULL)),
-            ObjectType::GeoData(Box::new(GeoData::default())),
-            ObjectType::SpatialFilter(Box::new(SpatialFilter::default())),
+            ObjectType::GeoData(Box::default()),
+            ObjectType::SpatialFilter(Box::default()),
             ObjectType::RasterVariables(RasterVariables::default()),
             ObjectType::BookColor(BookColor::default()),
             ObjectType::WipeoutVariables(WipeoutVariables::default()),
-            ObjectType::BlockVisibilityParameter(Box::new(BlockVisibilityParameter::default())),
+            ObjectType::BlockVisibilityParameter(Box::default()),
             ObjectType::DynamicBlock(DynamicBlockObject::new("PROBE", "Probe")),
             ObjectType::ClassObject(ClassObject::default()),
             ObjectType::DataObject(DataObject::default()),
-            ObjectType::Field(Box::new(Field::default())),
+            ObjectType::Field(Box::default()),
             ObjectType::FieldList(FieldList::default()),
-            ObjectType::RegisteredClass(Box::new(RegisteredClassObject::default())),
+            ObjectType::RegisteredClass(Box::default()),
             ObjectType::DgnLineStyle(DgnLineStyleObject {
                 handle: Handle::NULL,
                 owner: Handle::NULL,
@@ -1385,7 +1387,13 @@ mod refusal_tests {
                     object_ids: vec![],
                 },
             }),
-            ObjectType::ProxyObject(Box::new(ProxyObject::default())),
+            ObjectType::ProxyObject(Box::default()),
+            #[cfg(feature = "aec")]
+            ObjectType::Aec(crate::classes::ToolsetObject::new(
+                "PROBE",
+                Handle::NULL,
+                Handle::NULL,
+            )),
             #[cfg(feature = "arch")]
             ObjectType::Arch(crate::classes::ToolsetObject::new(
                 "PROBE",

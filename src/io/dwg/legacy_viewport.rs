@@ -2,7 +2,7 @@
 use crate::document::CadDocument;
 use crate::entities::Viewport;
 use crate::types::Vector3;
-use crate::xdata::{ExtendedDataRecord, XDataValue as X};
+use crate::xdata::{ExtendedData, ExtendedDataRecord, XDataValue as X};
 
 fn mview_range(values: &[X]) -> Option<std::ops::Range<usize>> {
     for start in 0..values.len().saturating_sub(1) {
@@ -28,7 +28,48 @@ fn mview_range(values: &[X]) -> Option<std::ops::Range<usize>> {
     None
 }
 
-pub(crate) fn record(v: &Viewport, document: &CadDocument) -> ExtendedDataRecord {
+/// The ACAD record of a viewport that holds its view.
+fn view_index(v: &Viewport) -> Option<usize> {
+    let data = &v.common.extended_data;
+    data.indices_of("ACAD").find(|index| mview_range(&data.records()[*index].values).is_some())
+}
+
+/// Put the view of a viewport into `data`, a copy of its extended data, for a
+/// file of R13 or R14: into the record that holds it, which stays as it is
+/// while it still says the same view. Beside blocks that were read and hold
+/// none it becomes a record of its own.
+pub(crate) fn put_view(data: &mut ExtendedData, v: &Viewport, document: &CadDocument) {
+    if let Some(index) = view_index(v) {
+        let mut stored = v.clone();
+        restore(&mut stored, |name| {
+            let layer = document.layers.get(name).map(|layer| layer.handle);
+            layer.or_else(|| document.layer_read_as(name))
+        });
+        if !super::standing_eed::are_same_values(&view(&stored, document), &view(v, document)) {
+            data.records_mut()[index].values = record(v, document).values;
+        }
+        return;
+    }
+    let acad = document.app_ids.get("ACAD").map(|app| app.handle.value());
+    if data.raw_dwg_eed.iter().any(|(app, _)| Some(*app) == acad) {
+        let mut own = ExtendedDataRecord::new("ACAD");
+        own.values = view(v, document);
+        data.add_record(own);
+    } else {
+        data.upsert_record(record(v, document));
+    }
+}
+
+/// [`put_view`] for a file of R11 or R12, whose blocks are all decoded.
+pub(crate) fn put_view_r12(data: &mut ExtendedData, v: &Viewport, document: &CadDocument) {
+    let record = record_r12(v, document);
+    match view_index(v) {
+        Some(index) => data.records_mut()[index].values = record.values,
+        None => data.upsert_record(record),
+    }
+}
+
+fn view(v: &Viewport, document: &CadDocument) -> Vec<X> {
     let mut values = vec![
         X::String("MVIEW".into()),
         X::ControlString("{".into()),
@@ -74,14 +115,17 @@ pub(crate) fn record(v: &Viewport, document: &CadDocument) -> ExtendedDataRecord
         values.push(X::LayerName(layer.name.clone()));
     }
     values.extend([X::ControlString("}".into()), X::ControlString("}".into())]);
-    let mut record = v
-        .common
-        .extended_data
-        .records()
-        .iter()
-        .find(|record| record.application_name.eq_ignore_ascii_case("ACAD"))
-        .cloned()
-        .unwrap_or_else(|| ExtendedDataRecord::new("ACAD"));
+    values
+}
+
+/// The ACAD record that holds the view of a viewport, or else its first, with
+/// the view as the viewport has it.
+pub(crate) fn record(v: &Viewport, document: &CadDocument) -> ExtendedDataRecord {
+    let values = view(v, document);
+    let data = &v.common.extended_data;
+    let mut record = view_index(v)
+        .or_else(|| data.indices_of("ACAD").next())
+        .map_or_else(|| ExtendedDataRecord::new("ACAD"), |index| data.records()[index].clone());
     if let Some(range) = mview_range(&record.values) {
         record.values.splice(range, values);
     } else {
@@ -112,15 +156,10 @@ fn restore_impl(
     layer_handle: impl Fn(&str) -> Option<crate::Handle>,
     radians: bool,
 ) {
-    let Some(record) = v
-        .common
-        .extended_data
-        .records()
-        .iter()
-        .find(|record| record.application_name.eq_ignore_ascii_case("ACAD"))
-    else {
+    let Some(index) = view_index(v) else {
         return;
     };
+    let record = &v.common.extended_data.records()[index];
     let Some(range) = mview_range(&record.values) else {
         return;
     };

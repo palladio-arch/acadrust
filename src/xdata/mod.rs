@@ -39,6 +39,39 @@ pub enum XDataValue {
     Integer32(i32),
 }
 
+/// An object whose record changed with a later version says in an older file
+/// that it is in the older form, by a label and its value in its ACAD data:
+/// without them AutoCAD refuses the drawing. They update the pair already
+/// there, or go in as one unit ahead of the object's own values. In the newer
+/// form the pair is taken out, as AutoCAD does.
+pub(crate) fn mark_object_version(values: &mut Vec<XDataValue>, older: bool) {
+    let label = XDataValue::String("AcDbSavedByObjectVersion".to_string());
+    let pair = values.windows(2).position(|pair| {
+        pair[0] == label && matches!(pair[1], XDataValue::Integer16(_))
+    });
+    match (pair, older) {
+        (Some(index), true) => values[index + 1] = XDataValue::Integer16(0),
+        (Some(index), false) => drop(values.drain(index..index + 2)),
+        (None, true) => drop(values.splice(0..0, [label, XDataValue::Integer16(0)])),
+        (None, false) => {}
+    }
+}
+
+/// The number in the pair of [`mark_object_version`], in whichever record of
+/// the ACAD data, and the index of that record.
+pub(crate) fn version_mark(data: &ExtendedData) -> Option<(usize, i16)> {
+    data.indices_of("ACAD").find_map(|index| {
+        data.records()[index].values.windows(2).find_map(|pair| match pair {
+            [XDataValue::String(label), XDataValue::Integer16(number)]
+                if label == "AcDbSavedByObjectVersion" =>
+            {
+                Some((index, *number))
+            }
+            _ => None,
+        })
+    })
+}
+
 /// Extended data record for a single application
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -79,7 +112,7 @@ impl ExtendedDataRecord {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ExtendedData {
     /// Extended data records, keyed by application name
-    records: Vec<ExtendedDataRecord>,
+    records: Records,
     /// Raw DWG EED blobs captured during DWG read, used for verbatim
     /// round-trip. Each tuple is (app_handle_value, raw_bytes).
     /// This field is ignored by the DXF reader/writer.
@@ -87,18 +120,132 @@ pub struct ExtendedData {
     pub raw_dwg_eed: Vec<(u64, Vec<u8>)>,
 }
 
+/// The records of a collection, boxed since most entities have none.
+#[derive(Debug, Clone, Default)]
+struct Records(Option<Box<HeldRecords>>);
+
+#[derive(Debug, Clone, Default)]
+struct HeldRecords {
+    list: Vec<ExtendedDataRecord>,
+    /// The records a caller took out, each by its application and its place
+    /// among the first records of that application. The DWG writer tells by
+    /// them which block each record left was read from. They have no part in
+    /// comparing two collections, and `serde` leaves them out.
+    taken_out: Vec<(String, usize)>,
+    /// Whether the reader made the records from the blocks beside them. It does
+    /// not for every part of an entity.
+    is_decoded: bool,
+}
+
+impl Records {
+    fn list(&self) -> &[ExtendedDataRecord] {
+        self.0.as_deref().map_or(&[], |held| &held.list)
+    }
+
+    fn held(&mut self) -> &mut HeldRecords {
+        self.0.get_or_insert_default()
+    }
+}
+
+impl PartialEq for Records {
+    fn eq(&self, other: &Self) -> bool {
+        self.list() == other.list()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for Records {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.list().serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Records {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let list = Vec::<ExtendedDataRecord>::deserialize(deserializer)?;
+        Ok(Self((!list.is_empty()).then(|| Box::new(HeldRecords { list, ..HeldRecords::default() }))))
+    }
+}
+
 /// Registered application names are case-insensitive, as APPID table names are: a
 /// drawing that passed through R14 spells `AcDbBlockRepETag` as `ACDBBLOCKREPETAG`.
-fn same_application(a: &str, b: &str) -> bool {
+pub(crate) fn same_application(a: &str, b: &str) -> bool {
     use crate::tables::upper_case;
     a == b || a.chars().map(upper_case).eq(b.chars().map(upper_case))
 }
 
+fn is_labeled_group(values: &[XDataValue]) -> bool {
+    matches!(values.get(1), Some(XDataValue::ControlString(value)) if value == "{")
+}
+
+fn merge_modeled_values(values: &mut Vec<XDataValue>, modeled: &[XDataValue]) {
+    if is_labeled_group(modeled) {
+        let start = values.iter().position(|value| Some(value) == modeled.first());
+        let end = start.and_then(|start| {
+            let mut depth = 0;
+            values.iter().enumerate().skip(start + 1).find_map(|(index, value)| {
+                if let XDataValue::ControlString(value) = value {
+                    if value == "{" {
+                        depth += 1;
+                    }
+                    if value == "}" {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(index + 1);
+                        }
+                    }
+                }
+                None
+            })
+        });
+        if let (Some(start), Some(end)) = (start, end) {
+            values.splice(start..end, modeled.iter().cloned());
+        } else {
+            values.extend_from_slice(modeled);
+        }
+        return;
+    }
+    // A typeface and the flags of its font, which are the last such number.
+    if let [text @ XDataValue::String(_), flags @ XDataValue::Integer32(_)] = modeled {
+        let is_flags = |value: &XDataValue| matches!(value, XDataValue::Integer32(_));
+        match values.iter().rposition(is_flags) {
+            Some(last) => values[last] = flags.clone(),
+            None => values.push(flags.clone()),
+        }
+        match values.iter().position(|value| matches!(value, XDataValue::String(_))) {
+            Some(first) => values[first] = text.clone(),
+            None => values.insert(0, text.clone()),
+        }
+        return;
+    }
+    let mut cursor = 0;
+    for value in modeled {
+        if let Some(offset) = values[cursor..]
+            .iter()
+            .position(|old| std::mem::discriminant(old) == std::mem::discriminant(value))
+        {
+            cursor += offset;
+            values[cursor] = value.clone();
+            cursor += 1;
+        } else {
+            values.push(value.clone());
+            cursor = values.len();
+        }
+    }
+}
+
+/// Whether the values are the mark of an underlay definition that is not
+/// loaded, a block of its own in its ACAD data.
+pub(crate) fn is_unloaded_mark(values: &[XDataValue]) -> bool {
+    matches!(values, [XDataValue::String(text)] if text.eq_ignore_ascii_case("NOLOAD"))
+}
+
 impl ExtendedData {
     /// Create a new extended data collection
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            records: Vec::new(),
+            records: Records(None),
             raw_dwg_eed: Vec::new(),
         }
     }
@@ -106,10 +253,11 @@ impl ExtendedData {
     /// Add a record to the collection
     pub fn add_record(&mut self, record: ExtendedDataRecord) {
         // Most entities carry one record: a plain push would reserve four.
-        if self.records.is_empty() {
-            self.records.reserve_exact(1);
+        let records = &mut self.records.held().list;
+        if records.is_empty() {
+            records.reserve_exact(1);
         }
-        self.records.push(record);
+        records.push(record);
     }
 
     /// Insert a record, replacing the existing record for the same application.
@@ -118,16 +266,10 @@ impl ExtendedData {
     /// entity. Keeping this invariant here prevents callers from accidentally
     /// writing ambiguous duplicate records when metadata is edited repeatedly.
     pub fn upsert_record(&mut self, record: ExtendedDataRecord) {
-        if let Some(existing) = self
-            .records
-            .iter_mut()
-            .find(|existing| {
-                same_application(&existing.application_name, &record.application_name)
-            })
-        {
-            *existing = record;
-        } else {
-            self.add_record(record);
+        let index = self.indices_of(&record.application_name).next();
+        match index {
+            Some(index) => self.records_mut()[index] = record,
+            None => self.add_record(record),
         }
     }
 
@@ -136,99 +278,145 @@ impl ExtendedData {
         let mut record = self
             .remove_record(&replacement.application_name)
             .unwrap_or_else(|| ExtendedDataRecord::new(&replacement.application_name));
-        let labeled_group = matches!(replacement.values.get(1), Some(XDataValue::ControlString(value)) if value == "{");
-        if labeled_group {
-            let start = record
-                .values
-                .iter()
-                .position(|value| Some(value) == replacement.values.first());
-            if let Some(start) = start {
-                let mut depth = 0;
-                let end =
-                    record
-                        .values
-                        .iter()
-                        .enumerate()
-                        .skip(start + 1)
-                        .find_map(|(index, value)| {
-                            if let XDataValue::ControlString(value) = value {
-                                if value == "{" {
-                                    depth += 1;
-                                }
-                                if value == "}" {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        return Some(index + 1);
-                                    }
-                                }
-                            }
-                            None
-                        });
-                if let Some(end) = end {
-                    record.values.splice(start..end, replacement.values.clone());
-                } else {
-                    record.values.extend(replacement.values.clone());
-                }
-            } else {
-                record.values.extend(replacement.values.clone());
-            }
-        } else {
-            let mut cursor = 0;
-            for value in &replacement.values {
-                if let Some(offset) = record.values[cursor..]
-                    .iter()
-                    .position(|old| std::mem::discriminant(old) == std::mem::discriminant(value))
-                {
-                    cursor += offset;
-                    record.values[cursor] = value.clone();
-                    cursor += 1;
-                } else {
-                    record.values.push(value.clone());
-                    cursor = record.values.len();
-                }
-            }
-        }
+        merge_modeled_values(&mut record.values, &replacement.values);
         self.add_record(record);
     }
 
-    /// Remove and return the record owned by `application_name`.
-    pub fn remove_record(&mut self, application_name: &str) -> Option<ExtendedDataRecord> {
+    /// As [`Self::merge_modeled_record`], but into the first record of several
+    /// that `holds` such values, where it stands. If none does, a labeled group
+    /// goes behind the values of the first, and others become a record of their
+    /// own, so that they take no value's place.
+    pub(crate) fn merge_modeled_in_place(
+        &mut self,
+        replacement: ExtendedDataRecord,
+        holds: impl Fn(&[XDataValue]) -> bool,
+    ) {
         let index = self
-            .records
+            .indices_of(&replacement.application_name)
+            .find(|index| holds(&self.records()[*index].values))
+            .or_else(|| {
+                let mut all = self.indices_of(&replacement.application_name);
+                all.next().filter(|_| is_labeled_group(&replacement.values))
+            });
+        match index {
+            Some(index) => merge_modeled_values(&mut self.records_mut()[index].values, &replacement.values),
+            None => self.add_record(replacement),
+        }
+    }
+
+    fn take_out(&mut self, index: usize) -> ExtendedDataRecord {
+        let held = self.records.held();
+        let record = held.list.remove(index);
+        let is_its = |name: &str| same_application(name, &record.application_name);
+        // The records before it are of blocks still there.
+        let before = held.list[..index].iter().filter(|other| is_its(&other.application_name)).count();
+        let is_free = |place: &usize| held.taken_out.iter().any(|(name, taken)| taken == place && is_its(name));
+        let place = (0..).filter(|place| !is_free(place)).nth(before);
+        held.taken_out.extend(place.map(|place| (record.application_name.clone(), place)));
+        record
+    }
+
+    /// The places of the records of an application that were taken out.
+    pub(crate) fn taken_out<'a>(&'a self, application_name: &'a str) -> impl Iterator<Item = usize> + 'a {
+        self.records
+            .0
             .iter()
-            .position(|record| same_application(&record.application_name, application_name))?;
-        Some(self.records.remove(index))
+            .flat_map(|held| held.taken_out.iter())
+            .filter(move |(name, _)| same_application(name, application_name))
+            .map(|(_, place)| *place)
+    }
+
+    /// Say that the records are those of the blocks beside them.
+    pub(crate) fn set_decoded(&mut self) {
+        self.records.held().is_decoded = true;
+    }
+
+    pub(crate) fn is_decoded(&self) -> bool {
+        self.records.0.as_deref().is_some_and(|held| held.is_decoded)
+    }
+
+    /// Whether no record was taken out.
+    pub(crate) fn has_all(&self) -> bool {
+        self.records.0.as_deref().is_none_or(|held| held.taken_out.is_empty())
+    }
+
+    /// The values of the application's first record that has the label
+    /// `record` has at its head, or else of its first, give way to `record`'s.
+    pub(crate) fn replace_in_place(&mut self, record: ExtendedDataRecord) {
+        let label = record.values.first().filter(|value| matches!(value, XDataValue::String(_)));
+        let index = self
+            .indices_of(&record.application_name)
+            .find(|index| label.is_some_and(|label| self.records()[*index].values.contains(label)))
+            .or_else(|| self.indices_of(&record.application_name).next());
+        match index {
+            Some(index) => self.records_mut()[index].values = record.values,
+            None => self.add_record(record),
+        }
+    }
+
+    /// Where the records of an application stand.
+    pub(crate) fn indices_of<'a>(&'a self, application_name: &'a str) -> impl Iterator<Item = usize> + 'a {
+        self.records()
+            .iter()
+            .enumerate()
+            .filter(move |(_, record)| same_application(&record.application_name, application_name))
+            .map(|(index, _)| index)
+    }
+
+    /// Insert a record before the application's record `ordinal`, or last.
+    pub(crate) fn insert_record_of_application(&mut self, record: ExtendedDataRecord, ordinal: usize) {
+        let index = self.indices_of(&record.application_name).nth(ordinal).unwrap_or(self.len());
+        self.records.held().list.insert(index, record);
+    }
+
+    /// Remove and return the record owned by `application_name`.
+    ///
+    /// Of several stored blocks that an application has in a DWG and that
+    /// decode, a save leaves out the one whose record was taken out. An only
+    /// one is written again as the file had it: to take that out, take its
+    /// bytes out of [`raw_dwg_eed`](Self::raw_dwg_eed) as well, as
+    /// [`CadDocument::remove_object_xdata_record`](crate::CadDocument::remove_object_xdata_record)
+    /// does.
+    pub fn remove_record(&mut self, application_name: &str) -> Option<ExtendedDataRecord> {
+        let index = self.indices_of(application_name).next()?;
+        Some(self.take_out(index))
     }
 
     /// Get all records
     pub fn records(&self) -> &[ExtendedDataRecord] {
-        &self.records
+        self.records.list()
     }
 
     pub(crate) fn records_mut(&mut self) -> &mut [ExtendedDataRecord] {
-        &mut self.records
+        self.records.0.as_deref_mut().map_or(&mut [], |held| &mut held.list)
     }
 
     /// Get a record by application name
     pub fn get_record(&self, application_name: &str) -> Option<&ExtendedDataRecord> {
-        self.records
+        self.records()
             .iter()
             .find(|r| same_application(&r.application_name, application_name))
     }
 
     /// Get the number of records
     pub fn len(&self) -> usize {
-        self.records.len()
+        self.records().len()
     }
 
     /// Check if the collection is empty
     pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
+        self.records().is_empty()
     }
 
     /// Clear all records
+    ///
+    /// The stored block of an application that has only one in a DWG is written
+    /// again as the file had it, unless its bytes are taken out too: see
+    /// [`remove_record`](Self::remove_record).
     pub fn clear(&mut self) {
-        self.records.clear();
+        while !self.is_empty() {
+            self.take_out(0);
+        }
     }
 
     /// Carry the world-space values along when their entity is transformed,
@@ -243,7 +431,7 @@ impl ExtendedData {
     pub fn apply_transform(&mut self, transform: &Transform) -> bool {
         let scale = transform.matrix.to_matrix3().determinant().abs().cbrt();
         let mut changed = false;
-        for record in &mut self.records {
+        for record in self.records_mut() {
             for value in &mut record.values {
                 let new = match value {
                     XDataValue::Position3D(p) => XDataValue::Position3D(transform.apply(*p)),
@@ -398,19 +586,20 @@ mod tests {
     fn a_single_record_allocates_one_slot() {
         // Most entities carry one XDATA record; a read of a large drawing
         // holds one `ExtendedData` per entity.
+        let slots = |data: &ExtendedData| data.records.0.as_ref().map_or(0, |held| held.list.capacity());
         let mut added = ExtendedData::new();
         added.add_record(ExtendedDataRecord::new("APP1"));
-        assert_eq!(added.records.capacity(), 1);
+        assert_eq!(slots(&added), 1);
 
         let mut upserted = ExtendedData::new();
         upserted.upsert_record(ExtendedDataRecord::new("APP1"));
-        assert_eq!(upserted.records.capacity(), 1);
+        assert_eq!(slots(&upserted), 1);
 
         // Further records still grow amortized.
         added.add_record(ExtendedDataRecord::new("APP2"));
         added.add_record(ExtendedDataRecord::new("APP3"));
         assert_eq!(added.len(), 3);
-        assert!(added.records.capacity() >= 3);
+        assert!(slots(&added) >= 3);
     }
 
     #[test]

@@ -57,6 +57,16 @@ impl UnderlayType {
         }
     }
 
+    /// The other DXF name that a DWG file can have for the class of such an
+    /// underlay.
+    pub(crate) fn reference_name(&self) -> &'static str {
+        match self {
+            UnderlayType::Pdf => "PDFREFERENCE",
+            UnderlayType::Dwf => "DWFREFERENCE",
+            UnderlayType::Dgn => "DGNREFERENCE",
+        }
+    }
+
     /// Returns the definition type name for DXF.
     pub fn definition_name(&self) -> &'static str {
         match self {

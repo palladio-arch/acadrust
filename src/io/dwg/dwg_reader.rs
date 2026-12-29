@@ -902,7 +902,7 @@ fn parse_template(
     let bytes = &data[2..measurement_offset];
     let description = if character_width == 2 {
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&units)
@@ -952,7 +952,7 @@ fn ac21_page_layout(
             total_size, compressed_size, correction_factor, aligned
         )));
     }
-    let factor = (total_size + block_size - 1) / block_size;
+    let factor = total_size.div_ceil(block_size);
     Ok((total_size, factor, factor * 255))
 }
 
@@ -1065,6 +1065,18 @@ fn not_written_back(part: &DwgUnwrittenPart) -> ReadDiagnostic {
     let mut diagnostic = ReadDiagnostic::new(NOT_WRITTEN_BACK, ReadStage::Section, message);
     diagnostic.section = Some(part.id.to_string());
     diagnostic
+}
+
+/// Put `diagnostic` at `place`, as if it had been told there in the first
+/// place: beyond the limit the last ones give way, not this one.
+fn tell_at(diagnostics: &mut Vec<ReadDiagnostic>, place: usize, diagnostic: ReadDiagnostic) {
+    const ROOM: usize = crate::io::read::MAX_READ_DIAGNOSTICS - 1;
+    diagnostics.insert(place.min(diagnostics.len()), diagnostic);
+    if diagnostics.len() > ROOM {
+        let last = diagnostics.swap_remove(ROOM);
+        diagnostics.truncate(ROOM);
+        push_read_diagnostic(diagnostics, last);
+    }
 }
 
 /// The error of a read as stored: what was found, and that the read ends.
@@ -1308,6 +1320,7 @@ pub struct DwgPageCrcInfo {
 /// `mesh-face-budget` diagnostic.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Default)]
 pub struct DwgReadOptions {
     /// When `true`, recover as much data as possible from corrupt files.
     pub failsafe: bool,
@@ -1373,20 +1386,6 @@ pub struct DwgReadOptions {
     pub skip_roundtrip_data: bool,
 }
 
-impl Default for DwgReadOptions {
-    fn default() -> Self {
-        Self {
-            failsafe: false,
-            max_mesh_faces: None,
-            max_mesh_face_indices: None,
-            max_decompressed_bytes: None,
-            max_section_bytes: None,
-            password: None,
-            defer_solid_reference_point: false,
-            skip_roundtrip_data: false,
-        }
-    }
-}
 
 impl DwgReadOptions {
     /// Create options with failsafe mode enabled.
@@ -1768,7 +1767,7 @@ fn read_t16(
     if utf16 {
         let bytes = count.saturating_mul(2).min(cur.len());
         let units: Vec<u16> = cur[..bytes]
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         *cur = &cur[bytes..];
@@ -1784,48 +1783,33 @@ fn read_t16(
     }
 }
 
+/// The extended data of each FIELD onto `Field::xdata`. The blocks stay beside
+/// it: the writer holds the values against them.
 fn decode_field_xdata(document: &mut crate::document::CadDocument) {
     let wide = document.version >= crate::types::DxfVersion::AC1021;
-    let fields: Vec<_> = document
-        .eed_by_handle
-        .keys()
-        .copied()
-        .filter(|h| {
-            matches!(
-                document.objects.get(h),
-                Some(crate::objects::ObjectType::Field(_))
-            )
-        })
-        .collect();
-    for h in fields {
-        let Some(blocks) = document.remove_object_eed(h) else {
+    #[expect(clippy::iter_over_hash_type, reason = "each field gets its own data")]
+    for (h, blocks) in &document.eed_by_handle {
+        let Some(crate::objects::ObjectType::Field(field)) = document.objects.get_mut(h) else {
             continue;
         };
-        let mut kept = Vec::new();
-        let mut xdata = crate::xdata::ExtendedData::new();
         for (app, bytes) in blocks {
             let name = document
                 .app_ids
                 .iter()
-                .find(|a| a.handle.value() == app)
+                .find(|a| a.handle.value() == *app)
                 .map(|a| a.name.clone());
-            match (
-                name,
-                crate::io::dwg::eed_codec::decode_values(&bytes, wide, |_| None),
-            ) {
-                (Some(name), Some(values)) => {
-                    let mut rec = crate::xdata::ExtendedDataRecord::new(name);
-                    rec.values = values;
-                    xdata.add_record(rec);
-                }
-                _ => kept.push((app, bytes)),
+            let values = crate::io::dwg::eed_codec::decode_values(bytes, wide, |handle| {
+                document
+                    .layers
+                    .iter()
+                    .find(|layer| layer.handle.value() == handle)
+                    .map(|layer| layer.name.clone())
+            });
+            if let (Some(name), Some(values)) = (name, values) {
+                let mut record = crate::xdata::ExtendedDataRecord::new(name);
+                record.values = values;
+                field.xdata.add_record(record);
             }
-        }
-        if !kept.is_empty() {
-            document.set_read_object_eed(h, kept);
-        }
-        if let Some(crate::objects::ObjectType::Field(f)) = document.objects.get_mut(&h) {
-            f.xdata = xdata;
         }
     }
 }
@@ -1837,21 +1821,30 @@ fn decode_block_units_xdata(document: &mut crate::document::CadDocument) {
     let Some(acad) = document.app_ids.get("ACAD").map(|app| app.handle.value()) else {
         return;
     };
+    // A drawing read as it is stored can have it registered twice.
+    let acad_apps = super::standing_eed::registrations(document, "ACAD");
     for record in document.block_records.iter_mut() {
         let Some(blocks) = document.eed_by_handle.get_mut(&record.handle) else {
             continue;
         };
+        // A block among others holds its place in the order.
+        let has_others = blocks.len() > 1;
+        let mut is_found = record.units != 0;
         blocks.retain(|(app, bytes)| {
-            let units = (*app == acad)
+            let units = acad_apps
+                .contains(app)
                 .then(|| crate::io::dwg::eed_codec::decode_values(bytes, false, |_| None))
                 .flatten()
                 .and_then(|values| crate::tables::block_record::design_center_units(&values));
             match units {
                 Some(units) => {
-                    if record.units == 0 {
+                    // The first block that holds them.
+                    if !is_found {
                         record.units = units;
+                        is_found = true;
                     }
-                    false
+                    // The writer names the first registration for one it makes.
+                    has_others || *app != acad
                 }
                 None => true,
             }
@@ -2126,8 +2119,10 @@ impl<R: Read + Seek> DwgReader<R> {
     /// [`CadDocument::dwg_unwritten_parts`](crate::CadDocument::dwg_unwritten_parts)),
     /// but for `AcDb:AuxHeader` from R2000 on: where the file supplies that
     /// part and the reader cannot keep it, the read goes on, and the document
-    /// names it in that list. Stop on every error: the text of one is for a
-    /// reader's eyes, and says nothing that a program can go by.
+    /// names it in that list. A macro project, `AcDb:VBAProject`, ends the read
+    /// also where the ordinary read has nothing to tell of it. Stop on every
+    /// error: the text of one is for a reader's eyes, and says nothing that a
+    /// program can go by.
     ///
     /// [`CadDocument::is_read_as_stored`](crate::CadDocument::is_read_as_stored)
     /// tells such a document. A save as DWG in the format it was read in holds
@@ -2525,11 +2520,26 @@ impl<R: Read + Seek> DwgReader<R> {
             }
             let mut bytes = Vec::new();
             self.stream.read_to_end(&mut bytes)?;
-            let mut document = match crate::io::dwg::r12::read_document(
+            let mut recovery = crate::io::dwg::r12::TableRecovery::default();
+            let read = crate::io::dwg::r12::read_document(
                 &bytes,
                 self.legacy_font_resolver.as_deref(),
                 self.r12_code_page.as_deref(),
-            ) {
+            )
+            .or_else(|error| {
+                if !failsafe {
+                    return Err(error);
+                }
+                // Whatever else is wrong fails again; report the first error.
+                crate::io::dwg::r12::recover_document(
+                    &bytes,
+                    self.legacy_font_resolver.as_deref(),
+                    self.r12_code_page.as_deref(),
+                    &mut recovery,
+                )
+                .map_err(|_still_unreadable| error)
+            });
+            let mut document = match read {
                 Ok(document) => document,
                 Err(error) if failsafe => {
                     report_read_error(
@@ -2600,15 +2610,44 @@ impl<R: Read + Seek> DwgReader<R> {
             }
             self.report_progress(1000);
             crate::document::sync_dimension_arrow_header(&mut document);
+            let recovered = !recovery.unmarked.is_empty() || recovery.appid_rows.is_some();
+            for table in &recovery.unmarked {
+                report_read_error(
+                    &mut self.notifications,
+                    &mut diagnostics,
+                    "legacy-table-sentinels-missing",
+                    ReadStage::RecordStream,
+                    Some(table),
+                    format!(
+                        "Failsafe: AC1009 {table} table has no sentinels; \
+                         its rows were checked by their own CRCs"
+                    ),
+                );
+            }
+            let lost_rows = recovery.appid_rows.map_or(0, |(rows, reason)| {
+                report_read_error(
+                    &mut self.notifications,
+                    &mut diagnostics,
+                    "legacy-table-rows-skipped",
+                    ReadStage::RecordStream,
+                    Some("APPID"),
+                    format!("Failsafe: AC1009 APPID rows could not be read: {reason}"),
+                );
+                rows
+            });
+            document
+                .notifications
+                .extend(std::mem::take(&mut self.notifications));
+            let entities = document.entities().count();
             let stats = crate::io::read::ReadStats::from_document(
                 &document,
                 SourceFormat::Dwg,
                 1,
-                document.entities().count(),
-                document.entities().count(),
-                0,
+                entities + lost_rows,
+                entities,
+                lost_rows,
                 true,
-                false,
+                recovered,
                 true,
                 diagnostics,
             );
@@ -2681,9 +2720,15 @@ impl<R: Read + Seek> DwgReader<R> {
         let dxf_version = crate::types::DxfVersion::parse(&info.version_string)
             .unwrap_or(crate::types::DxfVersion::Unknown);
         // One place on the way of every read, before anything is handed out.
-        let (mut unwritten_parts, before_aux_header) = self.unwritten_parts(&info, dxf_version);
-        for part in &unwritten_parts {
-            if part.kind == DwgUnwrittenKind::CannotBeGivenBack {
+        let (mut unwritten_parts, mut before_aux_header) = self.unwritten_parts(&info, dxf_version);
+        // What a save does with the macro project is told once it is read.
+        let macro_project = unwritten_parts
+            .iter()
+            .position(|part| matches!(&part.id, DwgPartId::Name(name) if name == names::VBA_PROJECT))
+            .filter(|_| Self::find_section(&info, names::VBA_PROJECT).is_some());
+        let told_from = diagnostics.len();
+        for (index, part) in unwritten_parts.iter().enumerate() {
+            if part.kind == DwgUnwrittenKind::CannotBeGivenBack && Some(index) != macro_project {
                 push_read_diagnostic(&mut diagnostics, not_written_back(part));
             }
         }
@@ -2836,18 +2881,10 @@ impl<R: Read + Seek> DwgReader<R> {
                 Err(error) => return Err(error),
             }
         }
-        let empty_sparse_dependencies = info.is_ac18_format
-            && info.section_descriptors.iter().any(|s| {
-                s.name == "AcDb:FileDepList"
-                    && s.compressed_size == 8
-                    && s.page_count == 0
-                    && s.pages.is_empty()
-            });
-        if !empty_sparse_dependencies
-            && info
-                .section_descriptors
-                .iter()
-                .any(|s| s.name == "AcDb:FileDepList")
+        if info
+            .section_descriptors
+            .iter()
+            .any(|s| s.name == "AcDb:FileDepList")
         {
             let dependencies =
                 self.get_section_buffer("AcDb:FileDepList", &info)
@@ -3017,6 +3054,7 @@ impl<R: Read + Seek> DwgReader<R> {
                         }
                         let (build_outcome, records) =
                             builder.build_with_optional_visitor(&mut document, visit);
+                        document.release_drawn_notes();
                         decoded_source_records = build_outcome.decoded_records;
                         skipped_source_records = build_outcome.skipped_records;
                         consumed_source_records = build_outcome.consumed_records;
@@ -3062,6 +3100,62 @@ impl<R: Read + Seek> DwgReader<R> {
                     Some("AcDb:AcDbObjects"),
                     format!("Failed to extract objects section: {}", e),
                 ),
+            }
+        }
+        // From R2004 on the VBA project's bytes are in a section of their own.
+        // A damaged one costs the project, never the drawing.
+        if let Some(at) = macro_project {
+            // Marked 2 like AcDb:FileDepList above; plain without a password.
+            if self.decryption_key.is_none() {
+                for s in &mut info.section_descriptors {
+                    if s.name == "AcDb:VBAProject" && s.encrypted == 2 {
+                        s.encrypted = 0;
+                    }
+                }
+            }
+            let bytes = self
+                .get_section_buffer("AcDb:VBAProject", &info)
+                .map_err(|error| error.to_string());
+            if super::vba_project::wanted(&mut document) {
+                let result = match &bytes {
+                    Ok(bytes) => super::vba_project::read(&mut document, bytes),
+                    Err(message) => Err(message.clone()),
+                };
+                if let Err(message) = result {
+                    report_read_error(
+                        &mut self.notifications,
+                        &mut diagnostics,
+                        "vba-project-decode-failed",
+                        ReadStage::Objects,
+                        Some("AcDb:VBAProject"),
+                        message,
+                    );
+                }
+            }
+            let mut diagnostic = not_written_back(&unwritten_parts[at]);
+            let is_same = match (super::vba_project::write(&document), bytes) {
+                (None, _) => false,
+                (Some(written), Ok(bytes)) if written == bytes => true,
+                (Some(written), bytes) => {
+                    let other = match bytes {
+                        Ok(bytes) if bytes.len() == written.len() => ", with other bytes of the same length",
+                        Ok(_) => ", with another length",
+                        Err(_) => "",
+                    };
+                    diagnostic.message =
+                        format!("{} is written back otherwise than it was stored{other}", unwritten_parts[at]);
+                    false
+                }
+            };
+            if is_same {
+                unwritten_parts.remove(at);
+                before_aux_header -= usize::from(at < before_aux_header);
+            } else {
+                let before = unwritten_parts[..at]
+                    .iter()
+                    .filter(|part| part.kind == DwgUnwrittenKind::CannotBeGivenBack)
+                    .count();
+                tell_at(&mut diagnostics, told_from + before, diagnostic);
             }
         }
         self.report_progress(930);
@@ -3316,7 +3410,7 @@ impl<R: Read + Seek> DwgReader<R> {
         // Pre-R2010 formats cannot store polyline vertex ids, but constraint
         // edge subentities already reference them; rebuild the ids so the
         // references survive a re-encode to R2010+ formats.
-        document.restore_constraint_vertex_ids();
+        document.take_read_vertex_ids(stored);
 
         // Last, so that it takes nothing from what the drawing is read with.
         let (parts, header_whole) = self.read_source_parts(
@@ -3621,7 +3715,7 @@ impl<R: Read + Seek> DwgReader<R> {
                             (CannotBeGivenBack, reason)
                         } else {
                             let reason = match name.as_str() {
-                                names::VBA_PROJECT => "a macro project, which this library does not carry",
+                                names::VBA_PROJECT => "a macro project, which a save does not give back as it was stored",
                                 names::SIGNATURE => "a signature, which this library does not carry",
                                 _ => "this library knows no part of this name",
                             };
@@ -4505,7 +4599,7 @@ impl<R: Read + Seek> DwgReader<R> {
                 cursor.read_exact(&mut name_bytes)?;
                 // Decode UTF-16LE
                 let words: Vec<u16> = name_bytes
-                    .chunks_exact(2)
+                    .as_chunks::<2>().0.iter()
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect();
                 String::from_utf16_lossy(&words)
@@ -4654,14 +4748,42 @@ impl<R: Read + Seek> DwgReader<R> {
     ///
     /// # Returns
     /// The complete decompressed section buffer, or an error if the section
-    /// is not found or a page cannot be read (unless in failsafe mode).
+    /// is not found or a page cannot be read (unless in failsafe mode). In the
+    /// AC18 container a section that states a length and no page is its zeros,
+    /// but an error where zeros cannot make it: the header, the classes, the
+    /// handles, the objects and the data store.
     pub fn get_section_buffer(
         &mut self,
         section_name: &str,
         info: &DwgFileHeaderInfo,
     ) -> Result<Vec<u8>, DxfError> {
+        const NEVER_ZEROS: [&str; 5] = [
+            "AcDb:Header",
+            "AcDb:Classes",
+            "AcDb:Handles",
+            "AcDb:AcDbObjects",
+            "AcDb:AcDsPrototype_1b",
+        ];
+        if NEVER_ZEROS.contains(&section_name) {
+            Self::refuse_without_page(section_name, info)?;
+        }
         self.get_section_buffer_tracking(section_name, info, SectionCoverage::Prefix(&mut []))
             .map(|(bytes, _)| bytes)
+    }
+
+    /// An error for a section that has a length and no page.
+    fn refuse_without_page(section_name: &str, info: &DwgFileHeaderInfo) -> Result<(), DxfError> {
+        if info.is_ac18_format {
+            if let Some(section) = Self::find_section(info, section_name)
+                .filter(|section| section.page_count == 0 && section.compressed_size != 0)
+            {
+                return Err(DxfError::Parse(format!(
+                    "AC18 section '{}' of size {} has 0 page(s)",
+                    section_name, section.compressed_size
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// `get_section_buffer` for a section that zeros cannot make: one that has
@@ -4674,16 +4796,7 @@ impl<R: Read + Seek> DwgReader<R> {
         if let Some(bytes) = self.checked_sections.remove(section_name) {
             return Ok(bytes);
         }
-        if info.is_ac18_format {
-            if let Some(section) = Self::find_section(info, section_name)
-                .filter(|section| section.page_count == 0 && section.compressed_size != 0)
-            {
-                return Err(DxfError::Parse(format!(
-                    "AC18 section '{}' of size {} has 0 page(s)",
-                    section_name, section.compressed_size
-                )));
-            }
-        }
+        Self::refuse_without_page(section_name, info)?;
         self.get_section_buffer(section_name, info)
     }
 
@@ -6110,7 +6223,7 @@ impl std::fmt::Display for CrcExtractionReport {
 /// its 20-byte header with the checksum field as zero, then of its data.
 fn system_page_checksum(header: [i32; 4], data: &[u8]) -> u32 {
     let mut bytes = [0u8; 20];
-    for (slot, value) in bytes.chunks_exact_mut(4).zip(header) {
+    for (slot, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(header) {
         slot.copy_from_slice(&value.to_le_bytes());
     }
     adler32_checksum(adler32_checksum(0, &bytes), data)
@@ -6797,9 +6910,9 @@ pub(crate) fn restored_text(
 ) -> Option<String> {
     use crate::objects::{ObjectType, XRecordValue};
 
-    let Some(xd) = m.common.xdictionary_handle else { return None };
+    let xd = m.common.xdictionary_handle?;
     let Some(ObjectType::Dictionary(d)) = document.objects.get(&xd) else { return None };
-    let Some(rt) = d.get("ACAD_MTEXT_2008_RT") else { return None };
+    let rt = d.get("ACAD_MTEXT_2008_RT")?;
     let Some(ObjectType::XRecord(xr)) = document.objects.get(&rt) else { return None };
     let Some(XRecordValue::Double(sum)) = xr.entries.first().filter(|e| e.code == 40).map(|e| &e.value)
     else {

@@ -68,12 +68,34 @@ impl DwgBitWriter {
         w
     }
 
+    /// The code page of texts before R2007.
+    pub(crate) fn legacy_encoding(&self) -> crate::io::dxf::code_page::LegacyEncoding {
+        self.encoding
+    }
+
     /// Encode text using the document's legacy text code page.
     ///
     /// Characters the code page cannot represent become CIF `\U+XXXX`
     /// escapes instead of `&#NNNNN;` references.
     pub fn encode_legacy_text(&self, text: &str) -> Vec<u8> {
         crate::io::dxf::code_page::encode_legacy_string(text, self.encoding)
+    }
+
+    /// The text of an MTEXT, whose fonts may name another code page before
+    /// R2007.
+    pub(crate) fn write_mtext_text(&mut self, text: &str) {
+        if self.version.uses_unicode_text() {
+            self.write_variable_text(text);
+            return;
+        }
+        let mut bytes = crate::io::dxf::code_page::encode_legacy_mtext(text, self.encoding);
+        if bytes.len() > i16::MAX as usize {
+            // Escapes made it too long for the record: letters of another set
+            // are better than no text.
+            bytes = self.encode_legacy_text(text);
+        }
+        self.write_bit_short(bytes.len() as i16);
+        self.write_bytes(&bytes);
     }
 
     /// Get the DWG version.
@@ -558,10 +580,10 @@ impl DwgBitWriter {
     pub fn write_object_type(&mut self, value: i16) {
         if self.version.uses_compact_object_type() {
             // R2010+ compact encoding
-            if value >= 0 && value <= 255 {
+            if (0..=255).contains(&value) {
                 self.write_2bits(0);
                 self.write_byte(value as u8);
-            } else if value >= 0x1F0 && value <= 0x2EF {
+            } else if (0x1F0..=0x2EF).contains(&value) {
                 self.write_2bits(1);
                 self.write_byte((value - 0x1F0) as u8);
             } else {

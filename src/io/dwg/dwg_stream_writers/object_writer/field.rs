@@ -6,20 +6,8 @@ use super::DwgObjectWriter;
 impl DwgObjectWriter<'_> {
     pub(super) fn write_field_object(&mut self, value: &Field) {
         let type_code = self.class_type_code("FIELD", 500);
-        let eed = value
-            .xdata
-            .records()
-            .iter()
-            .filter_map(|rec| self.encode_xdata_record(rec))
-            .collect();
-        self.write_common_non_entity_data_eed(
-            type_code,
-            value.handle,
-            value.owner,
-            &[],
-            &None,
-            eed,
-        );
+        // `Field::xdata` is written with the common data.
+        self.write_common_non_entity_data(type_code, value.handle, value.owner, &[], &None);
         self.writer.write_variable_text(&value.evaluator_id);
         self.writer.write_variable_text(&value.code);
         self.writer.write_bit_long(value.child_fields.len() as i32);

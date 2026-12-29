@@ -50,6 +50,7 @@ pub use class_object::{
     ViewRepGuid, ViewRepModelGeometry, ViewRepModelSpaceSource, ViewRepModelSpaceViewSelectionSet,
     ViewRepObjectPath, ViewRepOrientation, ViewRepSectionDefinition, ViewRepSketch,
     ViewRepSketchGeometry, ViewRepSketchReference, ViewRepSourceManager, ViewRepStandard,
+    VisualLispData, VisualLispValue,
 };
 pub use data_objects::{
     BreakData, BreakPointReference, CellStyleMap, DataObject, DataObjectData, IdBuffer, Index,
@@ -81,7 +82,7 @@ pub use dynamic_block::{
     SolidHistoryBox, SolidHistoryBrep, SolidHistoryChamfer, SolidHistoryCone, SolidHistoryCylinder,
     SolidHistoryFillet, SolidHistoryLoft, SolidHistoryLoftOptions, SolidHistoryLoftParameters,
     SolidHistoryNodeBase, SolidHistoryOperation, SolidHistoryPyramid, SolidHistoryRevolve,
-    SolidHistorySphere, SolidHistorySubentColor, SolidHistorySweep, SolidHistoryTorus,
+    SolidHistorySphere, SolidHistorySubentColor, SolidHistorySubentMaterial, SolidHistorySweep, SolidHistoryTorus,
     SolidHistoryTree,
 };
 pub use field::{Field, FieldChildValue, FieldList};
@@ -572,6 +573,9 @@ pub enum ObjectType {
     DgnLineStyle(DgnLineStyleObject),
     /// Fixed ACAD proxy-object schema.
     ProxyObject(Box<ProxyObject>),
+    /// Non-graphical object of the AEC base platform.
+    #[cfg(feature = "aec")]
+    Aec(crate::classes::ToolsetObject),
     /// Non-graphical object of the Architecture toolset.
     #[cfg(feature = "arch")]
     Arch(crate::classes::ToolsetObject),
@@ -628,6 +632,8 @@ impl ObjectType {
     /// The toolset record, for any toolset variant.
     pub fn toolset_record(&self) -> Option<(crate::classes::Toolset, &crate::classes::ToolsetObject)> {
         match self {
+            #[cfg(feature = "aec")]
+            Self::Aec(record) => Some((crate::classes::Toolset::Aec, record)),
             #[cfg(feature = "arch")]
             Self::Arch(record) => Some((crate::classes::Toolset::Arch, record)),
             #[cfg(feature = "mep")]
@@ -649,6 +655,8 @@ impl ObjectType {
     /// The toolset record, for any toolset variant.
     pub fn toolset_record_mut(&mut self) -> Option<(crate::classes::Toolset, &mut crate::classes::ToolsetObject)> {
         match self {
+            #[cfg(feature = "aec")]
+            Self::Aec(record) => Some((crate::classes::Toolset::Aec, record)),
             #[cfg(feature = "arch")]
             Self::Arch(record) => Some((crate::classes::Toolset::Arch, record)),
             #[cfg(feature = "mep")]
@@ -669,15 +677,18 @@ impl ObjectType {
 
     /// The variant of `toolset` holding `record`; the record back when this
     /// build does not have the toolset's feature.
+    #[expect(clippy::result_large_err, reason = "the error hands the record back by value; boxing it would change the signature of this public function")]
     pub fn from_toolset(
         toolset: crate::classes::Toolset,
         record: crate::classes::ToolsetObject,
     ) -> Result<Self, crate::classes::ToolsetObject> {
         #[cfg_attr(
-            all(feature = "arch", feature = "mep", feature = "civil", feature = "mechanical", feature = "plant", feature = "map", feature = "raster"),
+            all(feature = "aec", feature = "arch", feature = "mep", feature = "civil", feature = "mechanical", feature = "plant", feature = "map", feature = "raster"),
             expect(unreachable_patterns, reason = "with every toolset feature on, each toolset has its arm")
         )]
         match toolset {
+            #[cfg(feature = "aec")]
+            crate::classes::Toolset::Aec => Ok(Self::Aec(record)),
             #[cfg(feature = "arch")]
             crate::classes::Toolset::Arch => Ok(Self::Arch(record)),
             #[cfg(feature = "mep")]
@@ -781,6 +792,8 @@ impl ObjectType {
             ObjectType::RegisteredClass(value) => value.handle,
             ObjectType::DgnLineStyle(value) => value.handle,
             ObjectType::ProxyObject(value) => value.handle,
+            #[cfg(feature = "aec")]
+            ObjectType::Aec(value) => value.handle,
             #[cfg(feature = "arch")]
             ObjectType::Arch(value) => value.handle,
             #[cfg(feature = "mep")]
@@ -908,6 +921,8 @@ impl ObjectType {
             ObjectType::RegisteredClass(value) => value.handle = handle,
             ObjectType::DgnLineStyle(value) => value.handle = handle,
             ObjectType::ProxyObject(value) => value.handle = handle,
+            #[cfg(feature = "aec")]
+            ObjectType::Aec(value) => value.handle = handle,
             #[cfg(feature = "arch")]
             ObjectType::Arch(value) => value.handle = handle,
             #[cfg(feature = "mep")]
@@ -969,6 +984,8 @@ impl ObjectType {
             ObjectType::RegisteredClass(value) => value.handle.is_null(),
             ObjectType::DgnLineStyle(value) => value.handle.is_null(),
             ObjectType::ProxyObject(value) => value.handle.is_null(),
+            #[cfg(feature = "aec")]
+            ObjectType::Aec(value) => value.handle.is_null(),
             #[cfg(feature = "arch")]
             ObjectType::Arch(value) => value.handle.is_null(),
             #[cfg(feature = "mep")]

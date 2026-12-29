@@ -101,6 +101,10 @@ fn left_out_records(document: &CadDocument, handles: &[Handle]) -> Result<HashSe
         left_out.extend(r12_xdata_refusals(document).into_keys());
         return Ok(left_out);
     }
+    left_out.extend(asked.iter().filter(|handle| {
+        let object = document.objects.get(handle);
+        object.is_some_and(|object| super::lost_associative_data(document, object).is_some())
+    }));
     let without_handle = |handle: &Handle| {
         let mut names = xdata_applications(document, *handle);
         names.any(|name| document.app_ids.get(name).is_none_or(|app| app.handle.is_null()))
@@ -159,10 +163,7 @@ fn left_out_records(document: &CadDocument, handles: &[Handle]) -> Result<HashSe
     // is no reason to leave these records out.
     let prepared = prepared_for_save(document).unwrap_or(Cow::Borrowed(document));
     left_out.extend(xdata_refusals(document, &prepared, Some(&touched))?.into_keys());
-    let check_size = super::xdata_size_check(document);
     for handle in touched {
-        let too_long =
-            document.object_xdata(handle).is_some_and(|xdata| check_size(handle, xdata).is_err());
         // Data nobody touched goes with the stored record. Data of an
         // application that a file does not register either is in neither.
         let untouched =
@@ -178,8 +179,7 @@ fn left_out_records(document: &CadDocument, handles: &[Handle]) -> Result<HashSe
                 && needs_undeclared_class(object)
                 && !has_undeclared_class(&prepared, object)
         });
-        if too_long
-            || (unnamed && !untouched)
+        if (unnamed && !untouched)
             || unnamed_layers.contains(&handle)
             || without_class
         {
@@ -433,7 +433,8 @@ fn unwritten_record(
         return Some("a text in extended data is longer than the 255 bytes a DWG before AC1021 can hold".into());
     }
     if !written.is_empty()
-        && written.iter().all(|bytes| stands_before(prepared, handle, app, &record.values, bytes))
+        && (written.iter().all(|bytes| stands_before(prepared, handle, app, &record.values, bytes))
+            || written.iter().any(|bytes| is_undecoded(prepared, handle, app, bytes)))
     {
         return Some(
             "bytes of that application which the library cannot decode stand before the record and are written instead of it; remove the application's data there first".into(),
@@ -612,6 +613,22 @@ fn stands_before(
     })
 }
 
+/// Whether these bytes were read for `app` and cannot be decoded.
+fn is_undecoded(document: &CadDocument, handle: Handle, app: u64, written: &[u8]) -> bool {
+    let source = document.dwg_source_version.unwrap_or(document.version);
+    let mut read = document.eed_by_handle.get(&handle).into_iter().flatten();
+    read.any(|(owner, bytes)| {
+        *owner == app
+            && bytes == written
+            && crate::io::dwg::eed_codec::decode_values(
+                bytes,
+                source >= DxfVersion::AC1021,
+                layer_name(document),
+            )
+            .is_none()
+    })
+}
+
 fn layer_name(document: &CadDocument) -> impl Fn(u64) -> Option<String> + '_ {
     move |handle| {
         document
@@ -723,7 +740,7 @@ fn holds_entity(entity: &EntityType, version: DxfVersion) -> bool {
         EntityType::Extended(entity) => match &entity.data {
             data if data.toolset_record().is_some() => data.toolset_record().is_some_and(|(_, data)| {
                 is_of(data.dwg_source_version, version)
-                    && DwgObjectWriter::validate_architecture_record(data, version).is_ok()
+                    && DwgObjectWriter::validate_aec_record(data, version).is_ok()
             }),
             ExtendedEntityData::Format(data) => {
                 data.raw_dwg_data.is_some() && is_of(data.raw_dwg_version, version)
@@ -742,7 +759,7 @@ fn holds_object(object: &ObjectType, version: DxfVersion) -> bool {
     match object.toolset_record() {
         Some((_, object)) => {
             is_of(object.raw_dwg_version, version)
-                && DwgObjectWriter::validate_architecture_object(object, version).is_ok()
+                && DwgObjectWriter::validate_aec_object(object, version).is_ok()
         }
         None => true,
     }
@@ -771,7 +788,7 @@ mod tests {
             let mut document = CadDocument::with_version(DxfVersion::AC1032);
             let app = document.allocate_handle();
             document.app_ids.remove(APP);
-            document.app_ids.add(AppId { handle: app, name: APP.into() }).unwrap();
+            document.app_ids.add(AppId { handle: app, ..AppId::new(APP) }).unwrap();
             let layer = document.layers.get_mut("0").unwrap();
             layer.transparency = transparency;
             let handle = layer.handle;

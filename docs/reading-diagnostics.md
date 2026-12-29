@@ -184,8 +184,9 @@ entry whose code is `diagnostic-limit-reached`, and a message longer than 2000
 characters is truncated.
 
 `part-not-written-back` is given once for each part of a DWG file that a file
-written from the drawing does not hold and that the library cannot give back: a
-macro project, a signature, a part under a name or a number that the library
+written from the drawing does not hold as it was and that the library cannot
+give back: a macro project that a save leaves out or writes with other bytes
+than the file has, a signature, a part under a name or a number that the library
 does not know, a part that the file names more than once, for each entry that
 the reader does not take, or a list of referenced files that is named more than
 once or stored in a way that the library does not write. It is also given for
@@ -241,6 +242,8 @@ would write as another kind or leave out, one that it would add, or a part for
 which the ordinary read gives `part-not-written-back`. The one exception is
 `AcDb:AuxHeader`: where the file supplies it and the reader cannot keep it, for
 what it holds or for its length, this read gives the diagnostic too and goes on.
+A macro project, `AcDb:VBAProject`, ends this read also where the ordinary read
+tells nothing of it, since a save then writes the same bytes.
 The failsafe mode, `recover()` and the formats before AC1012 do not offer it.
 Stop on every error of such a read. The text of an error is for a reader's eyes
 and not for a program.

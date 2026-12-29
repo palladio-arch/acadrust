@@ -214,6 +214,8 @@ pub struct MTextData {
     pub extents_height: f64,
     pub extents_width: f64,
     pub value: String,
+    /// The stored bytes of `value`, where the writer has others for it.
+    pub value_bytes: Option<Vec<u8>>,
     pub style_handle: u64,
     pub linespacing_style: i16,
     pub linespacing_factor: f64,
@@ -1690,7 +1692,7 @@ fn read_mtext_layout(
     let drawing_direction = reader.read_bit_short();
     let extents_height = reader.read_bit_double();
     let extents_width = reader.read_bit_double();
-    let value = reader.read_variable_text();
+    let (value, value_bytes) = reader.read_mtext_text();
 
     let style_handle = reader.read_handle();
 
@@ -1798,6 +1800,7 @@ fn read_mtext_layout(
     }
 
     MTextData {
+        value_bytes,
         insertion_point,
         normal,
         x_direction,
@@ -3514,7 +3517,7 @@ fn read_string_cad_value(reader: &mut DwgMergedReader, version: DwgVersion) -> S
     if version.r2007_plus() {
         let n = len.saturating_sub(2);
         let units: Vec<u16> = bytes[..n.min(bytes.len())]
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&units)
@@ -4574,6 +4577,8 @@ pub(crate) fn read_embedded_mtext(
         }
     }
     MTextData {
+        // Its text is in Unicode: it comes with R2018.
+        value_bytes: None,
         insertion_point,
         normal,
         x_direction,

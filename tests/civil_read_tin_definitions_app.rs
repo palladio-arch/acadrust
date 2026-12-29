@@ -14,7 +14,7 @@
 //! "XGND-Breakline" where Civil 3D names it "XGND-Boundary").
 #![cfg(feature = "civil")]
 
-use acadrust::classes::civil::{TinBoundaryType, TinOperation};
+use acadrust::classes::aec::civil::{TinBoundaryType, TinOperation};
 use acadrust::entities::{EntityType, ExtendedEntityData};
 use acadrust::DwgReader;
 
@@ -67,7 +67,7 @@ fn a_built_surfaces_definitions_read_their_own_texts() {
     match &found[2].operation {
         TinOperation::Boundary { boundary_type, non_destructive, lines } => {
             assert_eq!(boundary_type, &TinBoundaryType::Outer);
-            assert_eq!(*non_destructive, false);
+            assert!(!(*non_destructive));
             assert_eq!(lines.objects, 1);
         }
         other => panic!("the third definition is {other:?}"),
@@ -167,6 +167,6 @@ fn an_import_keeps_its_name_and_file_texts() {
     assert_eq!(surfaces[0].surface_name().as_deref(), Some("Composite"));
 }
 
-fn data_texts(d: &acadrust::classes::civil::TinDefinition) -> Vec<String> {
+fn data_texts(d: &acadrust::classes::aec::civil::TinDefinition) -> Vec<String> {
     d.texts.clone()
 }

@@ -1,6 +1,8 @@
 //! Writers for native class-registered non-graphical objects.
 
 use crate::io::dwg::dwg_reference_type::DwgReferenceType;
+use crate::io::dwg::dwg_stream_readers::object_reader::class_object::read_visual_lisp_data;
+use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
 use crate::objects::*;
 
 use super::DwgObjectWriter;
@@ -37,8 +39,54 @@ impl DwgObjectWriter<'_> {
                 &object.xdictionary_handle,
             );
         }
-        self.write_class_object_data(&object.data);
+        match &object.data {
+            ClassObjectData::VisualLispData(value) => {
+                let text = self
+                    .stored_visual_lisp_text(object.handle, &value.text)
+                    .unwrap_or_else(|| self.writer.encode_legacy_text(&value.text));
+                self.write_visual_lisp_data(value, &text);
+            }
+            data => self.write_class_object_data(data),
+        }
         self.register_object(object.handle);
+    }
+
+    /// The bytes that the record of this AutoLISP data was read with for its
+    /// text, in the format they were read in and while they say the text.
+    fn stored_visual_lisp_text(&self, handle: crate::types::Handle, text: &str) -> Option<Vec<u8>> {
+        let (_, raw) = self.document.raw_records.get(&handle.value())?;
+        if !self.is_format_read() || raw.version != self.dxf_version {
+            return None;
+        }
+        let objects = DwgObjectReader::new(Vec::new(), self.dxf_version, Default::default()).ok()?;
+        let (type_code, mut reader) = objects.read_raw_record(&raw.data, raw.handle_bits).ok()?;
+        objects.read_common_non_entity_data(&mut reader, type_code);
+        let (_, _, bytes) = read_visual_lisp_data(&mut reader)?;
+        reader.check_error().ok()?;
+        let encoding = self.writer.legacy_encoding();
+        let (decoded, _, _) = encoding.decode(&bytes);
+        let decoded = crate::io::dxf::code_page::decode_legacy_escapes_in(&decoded, encoding);
+        (decoded == text).then_some(bytes)
+    }
+
+    fn write_visual_lisp_data(&mut self, value: &VisualLispData, text: &[u8]) {
+        self.writer.write_bit_long(value.flags);
+        self.writer.write_bit_long(text.len() as i32);
+        self.writer.write_bit_long(value.values.len() as i32);
+        for value in &value.values {
+            match value {
+                VisualLispValue::Object(handle) => {
+                    self.writer.write_byte(1);
+                    self.writer
+                        .write_handle(DwgReferenceType::HardPointer, handle.value());
+                }
+                VisualLispValue::Real(real) => {
+                    self.writer.write_byte(2);
+                    self.writer.write_bit_double(*real);
+                }
+            }
+        }
+        self.writer.write_bytes(text);
     }
 
     /// Map 3D's `CIrdBaseRecord`, whose length counts two bytes more than
@@ -401,6 +449,10 @@ impl DwgObjectWriter<'_> {
                 // lets the host rebuild it from the semantic object list.
                 self.writer.write_bit_long(0);
             }
+            ClassObjectData::VisualLispData(value) => {
+                let text = self.writer.encode_legacy_text(&value.text);
+                self.write_visual_lisp_data(value, &text);
+            }
             ClassObjectData::LayerFilter(value) => {
                 self.writer.write_bit_long(value.names.len() as i32);
                 for name in &value.names {
@@ -422,7 +474,10 @@ impl DwgObjectWriter<'_> {
             ClassObjectData::VbaProject(value) => {
                 let data = value.storage.encode();
                 self.writer.write_bit_long(data.len() as i32);
-                self.writer.write_bytes(&data);
+                // From R2004 on the bytes are in the AcDb:VBAProject section.
+                if !self.version.r2004_plus() {
+                    self.writer.write_bytes(&data);
+                }
             }
             ClassObjectData::SectionManager(value) => {
                 self.writer.write_bit(value.is_live);

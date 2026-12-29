@@ -422,11 +422,20 @@ impl<'a, W: DxfStreamWriter> R12Writer<'a, W> {
     }
 
     fn write_ltype_table(&mut self) -> Result<()> {
+        let mut seen = HashSet::new();
         let records: Vec<&crate::tables::LineType> = self
             .doc
             .line_types
             .iter()
-            .filter(|lt| !Self::is_pseudo_linetype(&lt.name))
+            .filter(|lt| {
+                !Self::is_pseudo_linetype(&lt.name)
+                    && seen.insert(
+                        self.linetypes
+                            .get(&lt.name)
+                            .unwrap_or("CONTINUOUS")
+                            .to_ascii_uppercase(),
+                    )
+            })
             .collect();
         let has_continuous = records
             .iter()
@@ -1046,6 +1055,12 @@ impl<'a, W: DxfStreamWriter> R12Writer<'a, W> {
                 };
                 self.write_entity(&EntityType::Line(line), paper, depth)?;
             }
+            // its blocks are written as references, which the drawing has to resolve
+            EntityType::MultiLeader(leader) => {
+                for part in self.doc.flatten_multileader_with_context(leader) {
+                    self.write_entity(&part, paper, depth + 1)?;
+                }
+            }
             // structural records are produced by this writer itself
             EntityType::Block(_) | EntityType::BlockEnd(_) | EntityType::Seqend(_) => {}
             _ => return self.write_exploded(e, paper, depth),
@@ -1356,9 +1371,11 @@ impl<'a, W: DxfStreamWriter> R12Writer<'a, W> {
         }
         self.thickness(p.thickness)?;
         self.normal(p.normal)?;
+        let own_widths = p.has_own_widths();
         for v in &p.vertices {
             self.vertex_start(&p.common, paper, v.location)?;
-            if v.start_width != 0.0 || v.end_width != 0.0 {
+            // A vertex without them has the polyline's.
+            if own_widths && (v.start_width, v.end_width) != (p.start_width, p.end_width) {
                 self.writer.write_double(40, v.start_width)?;
                 self.writer.write_double(41, v.end_width)?;
             }
@@ -1501,6 +1518,8 @@ impl<'a, W: DxfStreamWriter> R12Writer<'a, W> {
                 self.writer.write_point3d(13, x.first_point)?;
                 self.writer.write_point3d(14, x.second_point)?;
                 self.writer.write_double(50, degrees(x.rotation))?;
+                // AutoCAD 2025 takes the group in an AC1009 file and reads the
+                // angle; it refuses only the newer form of the record with it.
                 if x.ext_line_rotation != 0.0 {
                     self.writer.write_double(52, degrees(x.ext_line_rotation))?;
                 }
@@ -1781,7 +1800,7 @@ fn hatch_entities(hatch: &Hatch) -> Vec<EntityType> {
                 })
                 .collect();
             xs.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for pair in xs.chunks_exact(2) {
+            for pair in xs.as_chunks::<2>().0 {
                 let (l, r) = (pair[0], pair[1]);
                 out.push(EntityType::Solid(Solid {
                     common: common.clone(),
@@ -1850,7 +1869,7 @@ fn hatch_entities(hatch: &Hatch) -> Vec<EntityType> {
                 })
                 .collect();
             ts.sort_by(|a, b| a.total_cmp(b));
-            for span in ts.chunks_exact(2) {
+            for span in ts.as_chunks::<2>().0 {
                 let (t0, t1) = (span[0], span[1]);
                 let at = |t: f64| (qx + dx * t, qy + dy * t);
                 if pl.dash_lengths.is_empty() || period <= 1e-12 {

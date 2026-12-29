@@ -220,6 +220,7 @@ impl<'a> SemanticInventoryV1<'a> {
             r12_header_raw: _,
             r12_table_usage: _,
             r12_block_tags: _,
+            r12_paper_markers: _,
             raw_acds_fingerprint: _,
             raw_records: _,
             original_objects: _,
@@ -232,6 +233,9 @@ impl<'a> SemanticInventoryV1<'a> {
             view_rep_refs: _,
             section_view_reps: _,
             source_hatch_links: _,
+            unresolved_dictionary_slots: _,
+            source_orphan_xrecords: _,
+            folded_records: _,
             next_handle: _,
         } = self.document;
 
@@ -483,6 +487,8 @@ fn classify_object(object: &ObjectType) -> SemanticObjectV1<'_> {
         | ObjectType::RegisteredClass(_)
         | ObjectType::DgnLineStyle(_)
         | ObjectType::ProxyObject(_) => SemanticObjectV1::Typed(object),
+        #[cfg(feature = "aec")]
+        ObjectType::Aec(_) => SemanticObjectV1::Typed(object),
         #[cfg(feature = "arch")]
         ObjectType::Arch(_) => SemanticObjectV1::Typed(object),
         #[cfg(feature = "mep")]

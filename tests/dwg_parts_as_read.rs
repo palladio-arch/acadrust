@@ -119,7 +119,8 @@ fn control_census_of_repository_drawings() {
     let mut paths = Vec::new();
     fixtures(Path::new("tests"), &mut paths);
     paths.sort();
-    assert_eq!(paths.len(), 39, "lowercase DWG fixture census");
+    // The newest is `r12/stated-angle-and-second-points.dwg`.
+    assert_eq!(paths.len(), 42, "lowercase DWG fixture census");
     for path in paths {
         let bytes = fs::read(&path).unwrap();
         let doc = read(&bytes);
@@ -349,6 +350,11 @@ fn repack_with_pages(
         };
         Some((e, bytes))
     }).collect();
+    // The library gives a part it writes at least one page. One of zeros that
+    // would not fill it goes in with other bytes, and its page is taken out of
+    // the section map afterwards: the file then states no page for it, as other
+    // programs store it, and has a page that no part names.
+    let mut pageless = Vec::new();
     let mut output = Cursor::new(Vec::new());
     if version == AC1021 {
         let mut writer = DwgFileHeaderWriterAC21::new(version, &mut output).unwrap();
@@ -362,11 +368,15 @@ fn repack_with_pages(
         for (e, bytes) in &sections {
             let size = page.filter(|(name, _)| *name == e.name)
                 .map_or(e.decompressed_size as usize, |(_, size)| size);
-            writer.add_section(&mut output, &e.name, bytes, e.encoding == 2 || size % 32 != 0, size).unwrap();
+            let is_pageless = !bytes.is_empty() && bytes.len() < size && bytes.iter().all(|&byte| byte == 0);
+            if is_pageless { pageless.push(e.name.as_str()); }
+            let stored = if is_pageless { vec![0xA5; bytes.len()] } else { bytes.clone() };
+            writer.add_section(&mut output, &e.name, &stored, e.encoding == 2 || !size.is_multiple_of(32), size).unwrap();
         }
         writer.write_file(&mut output).unwrap();
     }
-    let result = output.into_inner();
+    let mut result = output.into_inner();
+    for name in pageless { result = ac18_without_page(&result, name); }
     let mut actual = Container::open(&result, version);
     assert_eq!(actual.info.section_descriptors.iter().filter(|e| !e.name.is_empty()).count(), sections.len(), "repacked section count");
     for (e, bytes) in sections {
@@ -1433,6 +1443,11 @@ fn empty_sections(version: DxfVersion, convert: bool) -> Vec<u8> {
     write(&document)
 }
 
+/// A part of zeros that the writer makes anew has one page.
+fn assert_zeros_in_a_page(c: &Container<'_>, part: &str, len: usize) {
+    assert_eq!(c.entry(part), Some(Entry { len, pages: Some(1) }), "{part}: made anew with its page of zeros");
+}
+
 fn assert_empty_storage(c: &Container<'_>, part: &str, len: usize) {
     assert_eq!(c.entry(part), Some(Entry { len, pages: Some(0) }), "{part}: named with its original zero-page storage");
 }
@@ -1499,7 +1514,7 @@ fn assert_ac18_null_record(file: &[u8]) {
 fn assert_empty_read(version: DxfVersion, part: &str, len: usize, convert: bool) {
     let output = empty_sections(version, convert);
     let mut c = Container::open(&output, version);
-    if version != AC1021 { assert_empty_storage(&c, part, len); }
+    if version != AC1021 { assert_zeros_in_a_page(&c, part, len); }
     equal(&c.bytes(part), &vec![0; len], &format!("{version:?}: empty {part}"));
 }
 
@@ -1542,12 +1557,12 @@ fn control_nonempty_sections_of_new_and_converted_drawings_are_readable() {
 }
 
 #[test]
-fn control_ac18_writer_leaves_new_zero_parts_pageless() {
+fn control_ac18_writer_gives_new_zero_parts_a_page() {
     for version in AC18_FORMATS {
         let output = empty_sections(version, false);
         let c = Container::open(&output, version);
-        assert_empty_storage(&c, TEMPLATE, 4);
-        assert_empty_storage(&c, FILES, 8);
+        assert_zeros_in_a_page(&c, TEMPLATE, 4);
+        assert_zeros_in_a_page(&c, FILES, 8);
         assert_ac18_null_record(&output);
     }
 }
@@ -1558,7 +1573,7 @@ fn ac1018_removed_last_dependency_is_read_as_zeros() {
     Edit::RemoveDependency.apply(&mut doc);
     let written = write(&doc);
     let mut c = Container::open(&written, AC1018);
-    assert_empty_storage(&c, FILES, 8);
+    assert_zeros_in_a_page(&c, FILES, 8);
     equal(&c.bytes(FILES), &[0; 8], "removed last dependency");
 }
 
@@ -1621,23 +1636,41 @@ fn control_columns_2004_zero_template_stays_pageless() {
 }
 
 fn ac18_with_mark(source: &[u8], part: &str, mark: u32) -> Vec<u8> {
-    use acadrust::io::dwg::{checksum::adler32_checksum, compression::DwgLZ77AC18Compressor};
-    let (at, mut map) = ac18_raw_map(source);
+    let (_, mut map) = ac18_raw_map(source);
     let field = ac18_descriptor_at(&map, part) + 28;
     assert_eq!(u32_at(&map, field), 0, "plain precursor mark");
     set32(&mut map, field, mark);
-    let packed = DwgLZ77AC18Compressor::new().compress(&map, 0, map.len());
+    let file = ac18_with_map(source, &map);
+    assert_eq!(ac18_raw_mark(&file, part), mark, "injected raw mark for {part}");
+    file
+}
+
+/// The file with an entry of `part` that states its length and no page.
+fn ac18_without_page(source: &[u8], part: &str) -> Vec<u8> {
+    let (_, mut map) = ac18_raw_map(source);
+    let entry = ac18_descriptor_at(&map, part);
+    let pages = u32_at(&map, entry + 8) as usize;
+    set32(&mut map, entry + 8, 0);
+    map.drain(entry + 96..entry + 96 + 16 * pages);
+    ac18_with_map(source, &map)
+}
+
+/// The file with `map` for its section map, in the place of the one it has.
+fn ac18_with_map(source: &[u8], map: &[u8]) -> Vec<u8> {
+    use acadrust::io::dwg::{checksum::adler32_checksum, compression::DwgLZ77AC18Compressor};
+    let (at, _, _) = ac18_system_page(source, AC18_SECTION_MAP);
+    let packed = DwgLZ77AC18Compressor::new().compress(map, 0, map.len());
     let (next, _, _) = ac18_system_page(source, AC18_PAGE_MAP);
     let mut file = source.to_vec();
-    assert!(at + 20 + packed.len() <= next, "marked section map fits before page map");
+    assert!(at + 20 + packed.len() <= next, "changed section map fits before page map");
+    set32(&mut file, at + 4, u32::try_from(map.len()).unwrap());
     set32(&mut file, at + 8, u32::try_from(packed.len()).unwrap());
     set32(&mut file, at + 16, 0);
     let checksum = adler32_checksum(adler32_checksum(0, &file[at..at + 20]), &packed);
     set32(&mut file, at + 16, checksum);
     file[at + 20..at + 20 + packed.len()].copy_from_slice(&packed);
     let (stored, computed) = ac18_map_checksum(&file);
-    assert_eq!(stored, computed, "marked source has a valid on-disk map checksum");
-    assert_eq!(ac18_raw_mark(&file, part), mark, "injected raw mark for {part}");
+    assert_eq!(stored, computed, "changed source has a valid on-disk map checksum");
     file
 }
 
@@ -2406,7 +2439,7 @@ fn control_linear_to_paged_conversion_writes_empty_summary_and_dependencies() {
         fresh.summary_info = SummaryInfo::default();
         let canonical = write(&fresh);
         let mut c = Container::open(&file, AC1018);
-        assert_empty_storage(&c, FILES, 8);
+        assert_zeros_in_a_page(&c, FILES, 8);
         equal(&c.bytes(SUMMARY), &Container::open(&canonical, AC1018).bytes(SUMMARY), "linear conversion writes the default summary");
     }
 }
@@ -3995,7 +4028,7 @@ mod supplied {
         let mut file = source.clone();
         file[ac18_system_page(&source, AC18_SECTION_MAP).0 + 16] ^= 1;
         let written = write(&read(&file));
-        assert_eq!(Container::open(&written, AC1024).entry(FILES), Some(Entry { len: 8, pages: Some(0) }));
+        assert_eq!(Container::open(&written, AC1024).entry(FILES), Some(Entry { len: 8, pages: Some(1) }));
     }
 
     #[test]
@@ -4142,8 +4175,9 @@ mod supplied {
         for part in 1..4 { equal(&c.bytes(PARTS[part]), &source.original[part], PARTS[part]); }
     }
 
-    /// A section that states no page is read as its zeros; a drawing that was
-    /// read without one is read as before.
+    /// A section that states no page is read as its zeros, but for the header
+    /// and the objects, which zeros cannot make; a drawing that was read
+    /// without one of these is read as before.
     #[test]
     fn a_drawing_is_read_without_a_header_or_objects_that_have_no_page() {
         for (name, len) in [(HEADER, 800), ("AcDb:AcDbObjects", 4000), (TEMPLATE, 2)] {
@@ -4151,7 +4185,12 @@ mod supplied {
             let file = repack(&base, AC1024, &[(name, Some(&vec![0; len]))], None);
             let mut c = Container::open(&file, AC1024);
             assert_empty_storage(&c, name, len);
-            equal(&c.bytes(name), &vec![0; len], name);
+            if name == TEMPLATE {
+                equal(&c.bytes(name), &vec![0; len], name);
+            } else {
+                let error = c.reader.get_section_buffer(name, &c.info).unwrap_err().to_string();
+                assert!(error.contains(name) && error.contains("0 page(s)"), "{name}: {error}");
+            }
             for recovery in [false, true] {
                 let doc = read_as(&file, recovery).unwrap_or_else(|error| panic!("{name}: {error}"));
                 assert_eq!(doc.version, AC1024);

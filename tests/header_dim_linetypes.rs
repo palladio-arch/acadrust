@@ -5,6 +5,8 @@
 
 use std::io::Cursor;
 
+use acadrust::io::dwg::dwg_stream_writers::header_writer::write_header;
+use acadrust::io::dwg::file_headers::{DwgFileHeaderWriterAC18, DwgFileHeaderWriterAC21};
 use acadrust::tables::LineType;
 use acadrust::types::{DxfVersion, Handle};
 use acadrust::{CadDocument, DwgReader, DwgWriter, TableEntry};
@@ -221,15 +223,50 @@ fn assert_empty_slot(document: &CadDocument, slot: usize, version: DxfVersion, s
     );
 }
 
-fn add_duplicate_linetypes(document: &mut CadDocument, name: &str) -> Handle {
-    let first = document.allocate_handle();
-    for handle in [first, document.allocate_handle()] {
-        let mut linetype = LineType::new(name);
-        linetype.set_handle(handle);
-        document.line_types.add_allow_duplicate(linetype);
+/// `document` written with a header whose three slots hold `slots`, each taken
+/// as it is. The library's own save gives a handle that names no linetype
+/// another one, so the header is put into the file afterwards.
+fn write_with_slots(document: &CadDocument, version: DxfVersion, slots: [Handle; 3]) -> Vec<u8> {
+    let file = write_dwg(document);
+    let mut header = read_dwg(file.clone()).header;
+    [header.dim_linetype_handle, header.dim_linetype1_handle, header.dim_linetype2_handle] = slots;
+    let mut reader = DwgReader::from_stream(Cursor::new(&file));
+    let info = reader.read_file_header().expect("read file header");
+    let header = write_header(version, &header, info.acad_maintenance_version);
+    let mut entries: Vec<_> = info.section_descriptors.iter().collect();
+    // The list of AC1021 has an order of its own; keep the places in the file.
+    entries.sort_by_key(|entry| {
+        entry.pages.first().map(|page| info.page_records[&(page.page_number as i32)].0)
+    });
+    let parts: Vec<_> = entries
+        .into_iter()
+        .map(|entry| {
+            let bytes = if entry.name == "AcDb:Header" {
+                header.clone()
+            } else {
+                reader.get_section_buffer(&entry.name, &info).expect("read part")
+            };
+            (entry, bytes)
+        })
+        .collect();
+    let mut out = Cursor::new(Vec::new());
+    if version == DxfVersion::AC1021 {
+        let mut writer = DwgFileHeaderWriterAC21::new(version, &mut out).unwrap();
+        for (entry, bytes) in &parts {
+            writer.add_section(&mut out, &entry.name, bytes).unwrap();
+        }
+        writer.write_file(&mut out).unwrap();
+    } else {
+        let mut writer =
+            DwgFileHeaderWriterAC18::new(version, info.acad_maintenance_version, &mut out).unwrap();
+        writer.set_code_page(info.code_page);
+        for (entry, bytes) in &parts {
+            let page = entry.decompressed_size as usize;
+            writer.add_section(&mut out, &entry.name, bytes, entry.encoding == 2, page).unwrap();
+        }
+        writer.write_file(&mut out).unwrap();
     }
-    // The reader keeps the last record of a name, leaving the first handle dangling.
-    first
+    out.into_inner()
 }
 
 fn assert_dangling_slot(document: &CadDocument, slot: usize, version: DxfVersion) {
@@ -253,11 +290,9 @@ fn assert_dangling_slot(document: &CadDocument, slot: usize, version: DxfVersion
 
 fn keeps_the_fallback_for_a_handle_that_names_nothing(version: DxfVersion) {
     let mut document = CadDocument::with_version(version);
-    let name = "BATTING";
-    let first = add_duplicate_linetypes(&mut document, name);
-    set_dimension_linetypes(&mut document, [(first, name); 3]);
+    let nothing = document.allocate_handle();
 
-    let read = read_dwg(write_dwg(&document));
+    let read = read_dwg(write_with_slots(&document, version, [nothing; 3]));
     let actual = handles(&read);
     let resolved = actual.map(|handle| resolved_name(&read, handle));
     let header_names = names(&read);
@@ -285,14 +320,12 @@ fn keeps_empty_beside_a_handle_that_names_nothing(version: DxfVersion, empty: us
     let mut document = CadDocument::with_version(version);
     let dangling = (empty + 1) % VARIABLES.len();
     let named = (empty + 2) % VARIABLES.len();
-    let mut slots = [NO_LINETYPE; 3];
-    let duplicate_name = "BATTING";
+    let mut slots = [Handle::NULL; 3];
     let named_linetype = "TRACKS";
-    slots[dangling] = (add_duplicate_linetypes(&mut document, duplicate_name), duplicate_name);
-    slots[named] = (add_linetype(&mut document, named_linetype), named_linetype);
-    set_dimension_linetypes(&mut document, slots);
+    slots[dangling] = document.allocate_handle();
+    slots[named] = add_linetype(&mut document, named_linetype);
 
-    let read = read_dwg(write_dwg(&document));
+    let read = read_dwg(write_with_slots(&document, version, slots));
     assert_named_slot(&read, named, named_linetype, version, "first read");
     assert_dangling_slot(&read, dangling, version);
     let handle = handles(&read)[dangling];

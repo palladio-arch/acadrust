@@ -260,6 +260,10 @@ impl DwgMergedWriter {
         self.main.encode_legacy_text(text)
     }
 
+    pub(crate) fn legacy_encoding(&self) -> crate::io::dxf::code_page::LegacyEncoding {
+        self.main.legacy_encoding()
+    }
+
     pub fn write_bit_double_with_default(&mut self, value: f64, default: f64) {
         self.main.write_bit_double_with_default(value, default);
     }
@@ -389,6 +393,13 @@ impl DwgMergedWriter {
         match self.mode {
             MergeMode::ThreeStream => self.text.write_variable_text(value),
             MergeMode::TwoStream => self.main.write_variable_text(value),
+        }
+    }
+
+    pub(crate) fn write_mtext_text(&mut self, value: &str) {
+        match self.mode {
+            MergeMode::ThreeStream => self.text.write_mtext_text(value),
+            MergeMode::TwoStream => self.main.write_mtext_text(value),
         }
     }
 

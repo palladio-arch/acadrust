@@ -152,18 +152,24 @@ impl CadDocument {
         }
     }
 
-    /// Missing APPIDs needed by entity XDATA or generated table XDATA.
-    pub(crate) fn unregistered_xdata_apps(&self) -> Vec<String> {
+    /// Missing APPIDs needed by entity XDATA or generated table XDATA. A writer
+    /// leaves out data of an application that has none. `with_compact` says
+    /// whether it writes the data of [`Self::each_subentity_xdata`].
+    pub(crate) fn unregistered_xdata_apps(&self, with_compact: bool) -> Vec<String> {
         // An object the writers leave out (an index cache)
         // must not get a record for its extended data.
         let mut names = BTreeMap::new();
-        self.each_entity_xdata(&mut |xdata: &ExtendedData| {
+        let mut note = |xdata: &ExtendedData| {
             for record in xdata.records() {
                 names
                     .entry(record.application_name.to_uppercase())
                     .or_insert_with(|| record.application_name.clone());
             }
-        });
+        };
+        self.each_entity_xdata(&mut note);
+        if with_compact {
+            self.each_subentity_xdata(&mut note);
+        }
         // Both writers also generate XDATA from layer and style fields.
         // Include explicit records on these entries even for default values.
         let mut require = |handle, app: &str, generated| {

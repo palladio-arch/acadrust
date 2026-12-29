@@ -54,15 +54,14 @@ fn parse_dxf_handle(value: &str) -> Handle {
         .unwrap_or(Handle::NULL)
 }
 
-/// Split a proxy binary into (data, string stream). A non-empty R2007+ string
-/// stream (96/162) is stored after the main data; empty in every drawing seen.
+/// Recover the trailing string stream from older acadrust output.
 fn split_proxy_text_data(binary: &[u8], text_data_bits: u32) -> (&[u8], &[u8]) {
     let text_len = (text_data_bits as usize).div_ceil(8).min(binary.len());
     binary.split_at(binary.len() - text_len)
 }
 
 /// The (data, string stream) of a binary proxy: the string stream's own
-/// `311` chunks when the record has them (AutoCAD from R2010), otherwise
+/// `311` chunks when the record has them (R2007 and later), otherwise
 /// the tail of the data, where earlier acadrust versions wrote it.
 fn proxy_streams<'b>(
     data: &'b [u8],
@@ -462,6 +461,7 @@ fn is_dynamic_block_object_name(name: &str) -> bool {
             | "ACSH_SPHERE_CLASS"
             | "ACSH_SWEEP_CLASS"
             | "ACSH_SUBENT_COLOR_CLASS"
+            | "ACSH_SUBENT_MATERIAL_CLASS"
             | "ACSH_TORUS_CLASS"
             | "ACSH_WEDGE_CLASS"
             | "ACDB_BLOCKREPRESENTATION_DATA"
@@ -515,6 +515,7 @@ fn is_class_object_name(name: &str) -> bool {
         name,
         "SPATIAL_INDEX"
             | "LAYERFILTER"
+            | "VLO-VL"
             | "PARTIAL_VIEWING_INDEX"
             | "VBA_PROJECT"
             | "SECTION_MANAGER"
@@ -796,11 +797,11 @@ fn class_dxf_point_cloud_ramps(
     section: &str,
 ) -> Vec<PointCloudColorRamp> {
     let mut result = Vec::new();
-    for _ in 0..fields.i32(section, 90).max(0).min(100_000) {
+    for _ in 0..fields.i32(section, 90).clamp(0, 100_000) {
         let id = fields.string(section, 1);
         let class_version = fields.i16(section, 70);
         let mut colors = Vec::new();
-        for _ in 0..fields.i32(section, 90).max(0).min(100_000) {
+        for _ in 0..fields.i32(section, 90).clamp(0, 100_000) {
             let color = fields.i32(section, 91);
             colors.push(PointCloudRampColor {
                 color,
@@ -820,12 +821,12 @@ fn class_dxf_point_cloud_ramps(
 fn class_dxf_hatch_scale_context(fields: &mut ClassDxfFields) -> HatchScaleContext {
     let section = "AcDbHatchObjectContextData";
     let mut pattern_lines = Vec::new();
-    for _ in 0..fields.i32(section, 78).max(0).min(10_000) {
+    for _ in 0..fields.i32(section, 78).clamp(0, 10_000) {
         let angle = fields.f64(section, 53).to_radians();
         let base_point = Vector2::new(fields.f64(section, 43), fields.f64(section, 44));
         let offset = Vector2::new(fields.f64(section, 45), fields.f64(section, 46));
         let mut dash_lengths = Vec::new();
-        for _ in 0..fields.i32(section, 79).max(0).min(10_000) {
+        for _ in 0..fields.i32(section, 79).clamp(0, 10_000) {
             dash_lengths.push(fields.f64(section, 49));
         }
         pattern_lines.push(HatchPatternLine {
@@ -838,7 +839,7 @@ fn class_dxf_hatch_scale_context(fields: &mut ClassDxfFields) -> HatchScaleConte
     let pattern_scale = fields.f64(section, 40);
     let pattern_base = fields.point3(section, 10);
     let mut loops = Vec::new();
-    for _ in 0..fields.i32(section, 90).max(0).min(100_000) {
+    for _ in 0..fields.i32(section, 90).clamp(0, 100_000) {
         let loop_type = fields.i32(section, 90);
         let supports_context = fields.bool(section, 290);
         loops.push(HatchLoopContext {
@@ -868,7 +869,7 @@ fn class_dxf_hatch_context_boundary(
         let has_bulge = fields.bool(section, 72);
         let is_closed = fields.bool(section, 73);
         let mut vertices = Vec::new();
-        for _ in 0..fields.i32(section, 93).max(0).min(100_000) {
+        for _ in 0..fields.i32(section, 93).clamp(0, 100_000) {
             let point = fields.point2(section, 10);
             let bulge = if has_bulge {
                 fields.f64(section, 42)
@@ -884,7 +885,7 @@ fn class_dxf_hatch_context_boundary(
         return path;
     }
 
-    for _ in 0..fields.i32(section, 93).max(0).min(100_000) {
+    for _ in 0..fields.i32(section, 93).clamp(0, 100_000) {
         match fields.i16(section, 72) {
             1 => path.add_edge(BoundaryEdge::Line(LineEdge {
                 start: fields.point2(section, 10),
@@ -920,8 +921,8 @@ fn class_dxf_hatch_context_boundary(
                 let degree = fields.i32(section, 94);
                 let rational = fields.bool(section, 73);
                 let periodic = fields.bool(section, 74);
-                let knot_count = fields.i32(section, 95).max(0).min(100_000);
-                let control_count = fields.i32(section, 96).max(0).min(100_000);
+                let knot_count = fields.i32(section, 95).clamp(0, 100_000);
+                let control_count = fields.i32(section, 96).clamp(0, 100_000);
                 let knots = (0..knot_count).map(|_| fields.f64(section, 40)).collect();
                 let control_points = (0..control_count)
                     .map(|_| {
@@ -937,7 +938,7 @@ fn class_dxf_hatch_context_boundary(
                         )
                     })
                     .collect();
-                let fit_count = fields.i32(section, 97).max(0).min(100_000);
+                let fit_count = fields.i32(section, 97).clamp(0, 100_000);
                 let fit_points: Vec<_> =
                     (0..fit_count).map(|_| fields.point2(section, 11)).collect();
                 let (start_tangent, end_tangent) = if fit_points.is_empty() {
@@ -979,6 +980,7 @@ fn dynamic_block_cpp_name(name: &str) -> &'static str {
         "ACSH_SPHERE_CLASS" => "AcDbShSphere",
         "ACSH_SWEEP_CLASS" => "AcDbShSweep",
         "ACSH_SUBENT_COLOR_CLASS" => "AcDbShSubentColor",
+        "ACSH_SUBENT_MATERIAL_CLASS" => "AcDbShSubentMaterial",
         "ACSH_TORUS_CLASS" => "AcDbShTorus",
         "ACSH_WEDGE_CLASS" => "AcDbShWedge",
         "ACDB_BLOCKREPRESENTATION_DATA" => "AcDbBlockRepresentationData",
@@ -1375,6 +1377,16 @@ fn dynamic_dxf_value_set(
     }
 }
 
+/// The value set of a constraint parameter. Older output of this crate has it
+/// in groups 128 to 131, which are read as well.
+fn dynamic_dxf_constraint_value_set(
+    fields: &DynamicDxfFields,
+    section: &str,
+) -> BlockParameterValueSet {
+    let older = !fields.values(section, 128).is_empty();
+    dynamic_dxf_value_set(fields, section, 96, if older { 128 } else { 141 }, 307)
+}
+
 fn dynamic_dxf_constraint(fields: &DynamicDxfFields) -> BlockConstraintParameter {
     BlockConstraintParameter {
         parameter: dynamic_dxf_two_point(fields),
@@ -1389,7 +1401,7 @@ fn dynamic_dxf_linear_constraint(fields: &DynamicDxfFields) -> BlockLinearConstr
         expression_name: fields.text(section, 305),
         expression_description: fields.text(section, 306),
         value: fields.f64(section, 140),
-        value_set: dynamic_dxf_value_set(fields, section, 96, 128, 307),
+        value_set: dynamic_dxf_constraint_value_set(fields, section),
     }
 }
 
@@ -1576,6 +1588,18 @@ pub struct SectionReader<'a> {
 pub struct SectionRecoveryError {
     pub message: String,
     pub context: DxfStreamContext,
+}
+
+/// Where an MTEXT runs: along groups 11, 21, 31 or, without them, at the angle group 50 gives in its plane. A direction
+/// of no length is none.
+fn set_mtext_direction(mtext: &mut MText, direction: Option<Vector3>, angle: Option<f64>) {
+    let at_angle = |angle: f64| {
+        Matrix3::arbitrary_axis(mtext.normal) * Vector3::new(angle.cos(), angle.sin(), 0.0)
+    };
+    let direction = direction.or_else(|| angle.map(at_angle));
+    if let Some(direction) = direction.filter(|d| *d != Vector3::ZERO) {
+        mtext.set_x_direction(direction);
+    }
 }
 
 impl<'a> SectionReader<'a> {
@@ -3505,7 +3529,7 @@ impl<'a> SectionReader<'a> {
             if let Some(p) = self.reader.read_pair()? {
                 let base = p.code % 100;
                 // Coordinate codes are 10–39 (X=1x, Y=2x, Z=3x); anything else belongs to the next token
-                if base >= 10 && base < 40 {
+                if (10..40).contains(&base) {
                     if let Some(v) = p.as_double() {
                         if base < 20 {
                             target.x = v;
@@ -3690,6 +3714,7 @@ impl<'a> SectionReader<'a> {
         // BLOCK entity code 70 = the authoritative block-type flags
         // (1=anonymous, 2=has-attributes, 4=xref, 8=xref-overlay).
         let mut block_flags: i16 = 0;
+        let mut xref_unloaded = false;
 
         let mut point_reader = PointReader::new();
 
@@ -3732,6 +3757,9 @@ impl<'a> SectionReader<'a> {
                         block_flags = v;
                     }
                 }
+                // Bit 0 of BLOCK group 71 marks an unloaded xref. Group
+                // 70 may follow it, so check the block type at ENDBLK.
+                71 => xref_unloaded = pair.as_i16().is_some_and(|v| v & 1 != 0),
                 _ => {}
             }
         }
@@ -3819,8 +3847,11 @@ impl<'a> SectionReader<'a> {
                             // code 70 (the BLOCK_RECORD's code 70 is units).
                             block_record.flags.anonymous = (block_flags & 1) != 0;
                             block_record.flags.has_attributes = (block_flags & 2) != 0;
-                            block_record.flags.is_xref = (block_flags & 4) != 0;
+                            // Older files may set only bit 8 for an overlay.
+                            block_record.flags.is_xref = (block_flags & (4 | 8)) != 0;
                             block_record.flags.is_xref_overlay = (block_flags & 8) != 0;
+                            block_record.flags.is_xref_unloaded =
+                                block_record.flags.is_xref && xref_unloaded;
                             // The BLOCKS section is authoritative for marker
                             // identities. Keep missing source handles null so
                             // the post-read pass can assign fresh handles after
@@ -4598,6 +4629,19 @@ impl<'a> SectionReader<'a> {
                     },
                 )))
             }
+            "ACSH_SUBENT_MATERIAL_CLASS" => {
+                let section = "AcDbShSubentMaterial";
+                DynamicBlockData::SolidHistoryNode(SolidHistoryOperation::SubentMaterial(
+                    Box::new(SolidHistorySubentMaterial {
+                        base: dynamic_dxf_history_base(&fields),
+                        operation_major: fields.i32(section, 90),
+                        operation_minor: fields.i32(section, 91),
+                        ordinal: fields.i32(section, 92),
+                        operand: fields.i32(section, 93),
+                        material: fields.handle(section, 347),
+                    }),
+                ))
+            }
             "ACSH_BOOLEAN_CLASS" => {
                 let section = "AcDbShBoolean";
                 DynamicBlockData::SolidHistoryNode(SolidHistoryOperation::Boolean(
@@ -4996,7 +5040,7 @@ impl<'a> SectionReader<'a> {
                     expression_description: fields.text(section, 306),
                     angle: fields.f64(section, 140),
                     orientation_on_both_grips: fields.bool(section, 280),
-                    value_set: dynamic_dxf_value_set(&fields, section, 96, 128, 307),
+                    value_set: dynamic_dxf_constraint_value_set(&fields, section),
                 }))
             }
             "BLOCKDIAMETRICCONSTRAINTPARAMETER" | "BLOCKRADIALCONSTRAINTPARAMETER" => {
@@ -5010,7 +5054,7 @@ impl<'a> SectionReader<'a> {
                     expression_name: fields.text(section, 305),
                     expression_description: fields.text(section, 306),
                     distance: fields.f64(section, 140),
-                    value_set: dynamic_dxf_value_set(&fields, section, 96, 128, 307),
+                    value_set: dynamic_dxf_constraint_value_set(&fields, section),
                 };
                 if dxf_name == "BLOCKDIAMETRICCONSTRAINTPARAMETER" {
                     DynamicBlockData::DiametricConstraintParameter(Box::new(value))
@@ -5594,7 +5638,7 @@ impl<'a> SectionReader<'a> {
                     let flow_reversed = fields.bool(section, 74);
                     let mut heights = Vec::new();
                     if !auto_height && column_type == 2 {
-                        for _ in 0..num_heights.max(0).min(100_000) {
+                        for _ in 0..num_heights.clamp(0, 100_000) {
                             heights.push(fields.f64(section, 46));
                         }
                     }
@@ -5725,7 +5769,7 @@ impl<'a> SectionReader<'a> {
                             let flow_reversed = fields.bool(section, 74);
                             let mut heights = Vec::new();
                             if !auto_height && column_type == 2 {
-                                for _ in 0..num_heights.max(0).min(100_000) {
+                                for _ in 0..num_heights.clamp(0, 100_000) {
                                     heights.push(fields.f64(section, 46));
                                 }
                             }
@@ -5776,7 +5820,7 @@ impl<'a> SectionReader<'a> {
                     "AcDbAnnotScaleObjectContextData"
                 };
                 let mut points = Vec::new();
-                for _ in 0..fields.i32(section, 70).max(0).min(100_000) {
+                for _ in 0..fields.i32(section, 70).clamp(0, 100_000) {
                     points.push(fields.point3(section, 10));
                 }
                 ObjectContextKind::Leader(LeaderContext {
@@ -5924,7 +5968,7 @@ impl<'a> SectionReader<'a> {
                     fields.f64(section, 40),
                 );
                 let mut indexed_objects = Vec::new();
-                for _ in 0..fields.i32(section, 90).max(0).min(100_000) {
+                for _ in 0..fields.i32(section, 90).clamp(0, 100_000) {
                     indexed_objects.push(fields.handle(section, 330));
                 }
                 let _cached_binary_size = fields.i32(section, 90);
@@ -5937,9 +5981,29 @@ impl<'a> SectionReader<'a> {
                     indexed_objects,
                 })
             }
+            "VLO-VL" => {
+                let section = "vlo_VL";
+                let flags = fields.i32(section, 90);
+                // The last value comes first.
+                let values = fields
+                    .ordered
+                    .iter()
+                    .rev()
+                    .filter_map(|(code, value)| match code {
+                        40 => value.trim().parse().ok().map(VisualLispValue::Real),
+                        340 => Some(VisualLispValue::Object(parse_dxf_handle(value))),
+                        _ => None,
+                    })
+                    .collect();
+                ClassObjectData::VisualLispData(VisualLispData {
+                    flags,
+                    values,
+                    text: fields.string(section, 300),
+                })
+            }
             "LAYERFILTER" => {
                 let section = "AcDbLayerFilter";
-                let count = fields.i32(section, 90).max(0).min(100_000);
+                let count = fields.i32(section, 90).clamp(0, 100_000);
                 let mut names = Vec::new();
                 for _ in 0..count {
                     names.push(fields.string(section, 8));
@@ -5948,7 +6012,7 @@ impl<'a> SectionReader<'a> {
             }
             "PARTIAL_VIEWING_INDEX" => {
                 let section = "OdDbPartialViewingIndex";
-                let count = fields.i32(section, 90).max(0).min(100_000);
+                let count = fields.i32(section, 90).clamp(0, 100_000);
                 let has_entries = fields.bool(section, 290);
                 let mut entries = Vec::new();
                 for _ in 0..count {
@@ -5978,7 +6042,7 @@ impl<'a> SectionReader<'a> {
                 let section = "AcDbSectionManager";
                 let is_live = fields.bool(section, 70);
                 let mut sections = Vec::new();
-                for _ in 0..fields.i32(section, 90).max(0).min(100_000) {
+                for _ in 0..fields.i32(section, 90).clamp(0, 100_000) {
                     sections.push(fields.handle(section, 330));
                 }
                 ClassObjectData::SectionManager(SectionManager { is_live, sections })
@@ -5986,20 +6050,20 @@ impl<'a> SectionReader<'a> {
             "SECTION_SETTINGS" => {
                 let section = "AcDbSectionSettings";
                 let current_type = fields.i32(section, 90);
-                let type_count = fields.i32(section, 91).max(0).min(4);
+                let type_count = fields.i32(section, 91).clamp(0, 4);
                 let mut types = Vec::new();
                 for _ in 0..type_count {
                     let section_type = fields.i32(section, 90);
                     let generation = fields.i32(section, 91);
                     let mut sources = Vec::new();
-                    for _ in 0..fields.i32(section, 92).max(0).min(100_000) {
+                    for _ in 0..fields.i32(section, 92).clamp(0, 100_000) {
                         sources.push(fields.handle(section, 330));
                     }
                     let destination_block = fields.handle(section, 331);
                     let destination_file =
                         fields.string_skipping(section, 1, &["SectionTypeSettings"]);
                     let mut geometry = Vec::new();
-                    for _ in 0..fields.i32(section, 93).max(0).min(100_000) {
+                    for _ in 0..fields.i32(section, 93).clamp(0, 100_000) {
                         geometry.push(SectionGeometrySettings {
                             geometry_count: fields.i32(section, 90),
                             index: fields.i32(section, 91),
@@ -6041,7 +6105,7 @@ impl<'a> SectionReader<'a> {
                 let section = "AcDbLightList";
                 let class_version = fields.i32(section, 90);
                 let mut lights = Vec::new();
-                for _ in 0..fields.i32(section, 90).max(0).min(100_000) {
+                for _ in 0..fields.i32(section, 90).clamp(0, 100_000) {
                     lights.push(LightListEntry {
                         handle: fields.handle(section, 5),
                         name: fields.string(section, 1),
@@ -6373,10 +6437,10 @@ impl<'a> SectionReader<'a> {
                 let section = "AcDbContextDataManager";
                 let object_context = fields.handle(section, 340);
                 let mut sub_managers = Vec::new();
-                for _ in 0..fields.i32(section, 90).max(0).min(100_000) {
+                for _ in 0..fields.i32(section, 90).clamp(0, 100_000) {
                     let handle = fields.handle(section, 340);
                     let mut entries = Vec::new();
-                    for _ in 0..fields.i32(section, 91).max(0).min(100_000) {
+                    for _ in 0..fields.i32(section, 91).clamp(0, 100_000) {
                         entries.push(ContextDataEntry {
                             item: fields.handle(section, 350),
                             name: fields.string(section, 3),
@@ -6406,7 +6470,7 @@ impl<'a> SectionReader<'a> {
                 };
                 let select_dates_from_calendar = fields.bool(section, 291);
                 let mut dates = Vec::new();
-                for _ in 0..fields.i32(section, 91).max(0).min(10_000) {
+                for _ in 0..fields.i32(section, 91).clamp(0, 10_000) {
                     dates.push(SunStudyDate {
                         julian_day: fields.i32(section, 90),
                         milliseconds: fields.i32(section, 90),
@@ -6417,7 +6481,7 @@ impl<'a> SectionReader<'a> {
                 let end_time = fields.i32(section, 94);
                 let interval = fields.i32(section, 95);
                 let mut hours = Vec::new();
-                for _ in 0..fields.i32(section, 91).max(0).min(10_000) {
+                for _ in 0..fields.i32(section, 91).clamp(0, 10_000) {
                     hours.push(fields.bool(section, 290));
                 }
                 ClassObjectData::SunStudy(Box::new(SunStudy {
@@ -6451,7 +6515,7 @@ impl<'a> SectionReader<'a> {
             "DATATABLE" | "ACDBDATATABLE" => {
                 let section = "AcDbDataTable";
                 let flags = fields.i16(section, 70);
-                let column_count = fields.i32(section, 90).max(0).min(100_000);
+                let column_count = fields.i32(section, 90).clamp(0, 100_000);
                 let row_count = fields.i32(section, 91);
                 let name = fields.string(section, 1);
                 let mut columns = Vec::new();
@@ -6466,7 +6530,7 @@ impl<'a> SectionReader<'a> {
                         })?;
                     let name = fields.string(section, 2);
                     let mut rows = Vec::new();
-                    for _ in 0..row_count.max(0).min(100_000) {
+                    for _ in 0..row_count.clamp(0, 100_000) {
                         let mut value = DataTableValue::default();
                         match cell_type {
                             DataTableCellType::Integer => value.integer = fields.i32(section, 93),
@@ -6514,7 +6578,7 @@ impl<'a> SectionReader<'a> {
                 let status_flags = fields.i32(section, 93);
                 let update_status = fields.string(section, 304);
                 let mut custom_data = Vec::new();
-                for _ in 0..fields.i32(section, 94).max(0).min(100_000) {
+                for _ in 0..fields.i32(section, 94).clamp(0, 100_000) {
                     custom_data.push(DataLinkCustomData {
                         target: fields.handle(section, 330),
                         value: fields.string(section, 304),
@@ -6551,11 +6615,11 @@ impl<'a> SectionReader<'a> {
                 let associated_step_count = fields.i32(section, 90);
                 let associated_subentity_count = fields.i32(section, 90);
                 let mut steps = Vec::new();
-                for _ in 0..fields.i32(section, 90).max(0).min(100_000) {
+                for _ in 0..fields.i32(section, 90).clamp(0, 100_000) {
                     steps.push(fields.i32(section, 90));
                 }
                 let mut subentities = Vec::new();
-                for _ in 0..fields.i32(section, 90).max(0).min(100_000) {
+                for _ in 0..fields.i32(section, 90).clamp(0, 100_000) {
                     subentities.push(fields.i32(section, 90));
                 }
                 ClassObjectData::PersistentSubentityManager(PersistentSubentityManager {
@@ -6698,7 +6762,7 @@ impl<'a> SectionReader<'a> {
                 let hatch_scale = fields.f64(section, 40);
                 let hatch_transparency = fields.i32(section, 90);
                 let mut hatch_angles = Vec::new();
-                for _ in 0..fields.i32(section, 90).max(0).min(100_000) {
+                for _ in 0..fields.i32(section, 90).clamp(0, 100_000) {
                     hatch_angles.push(fields.f64(section, 40));
                 }
                 ClassObjectData::SectionViewStyle(Box::new(ClassSectionViewStyle {
@@ -6781,9 +6845,9 @@ impl<'a> SectionReader<'a> {
                 let projection = fields.i16(section, 70);
                 let linked_views = [fields.handle(section, 330), fields.handle(section, 330)];
                 let mut section_sketches = Vec::new();
-                for _ in 0..fields.i32(section, 90).max(0).min(100_000) {
+                for _ in 0..fields.i32(section, 90).clamp(0, 100_000) {
                     let class_name = fields.string(section, 1);
-                    let path_count = fields.i16(section, 70).max(0).min(10_000) as usize;
+                    let path_count = fields.i16(section, 70).clamp(0, 10_000) as usize;
                     let mut objects = Vec::with_capacity(path_count.saturating_add(1));
                     for _ in 0..=path_count {
                         objects.push(fields.handle(section, 330));
@@ -6808,7 +6872,7 @@ impl<'a> SectionReader<'a> {
                     let class_name = fields.string(section, 1);
                     let version = fields.i32(section, 90);
                     let mut entries = Vec::new();
-                    for _ in 0..fields.i32(section, 91).max(0).min(100_000) {
+                    for _ in 0..fields.i32(section, 91).clamp(0, 100_000) {
                         entries.push(ViewRepBlockPathEntry {
                             flag: fields.i32(section, 281) as u8,
                             kind: fields.i32(section, 280) as u8,
@@ -6951,7 +7015,7 @@ impl<'a> SectionReader<'a> {
             "ACDBSYMODELSPACEVIEWSELSET" => {
                 let section = "AcDbViewRepModelSpaceViewSelSet";
                 let version = fields.i32(section, 90);
-                let count = fields.i32(section, 90).max(0).min(100_000);
+                let count = fields.i32(section, 90).clamp(0, 100_000);
                 let mut entities = Vec::with_capacity(count as usize);
                 for _ in 0..count {
                     entities.push(fields.handle(section, 330));
@@ -7275,7 +7339,9 @@ impl<'a> SectionReader<'a> {
                                 .objects
                                 .insert(object.handle, ObjectType::Associative(object));
                         }
-                        name if is_class_object_name(name) => {
+                        name if is_class_object_name(name)
+                            && (name != "VLO-VL" || self.visual_lisp_data_is_known()?) =>
+                        {
                             let object = self.read_class_object_dxf(name, document.version)?;
                             if let ClassObjectData::SectionViewStyle(style) = &object.data {
                                 use crate::entities::SectionViewStyle;
@@ -7444,14 +7510,13 @@ impl<'a> SectionReader<'a> {
             #[expect(clippy::iter_over_hash_type, reason = "a tie goes to the highest handle")]
             for (handle, object) in &document.objects {
                 if let ObjectType::Dictionary(dict) = object {
-                    if dict.owner.is_null() {
-                        if dict.entries.len() > best_count
-                            || (dict.entries.len() == best_count && handle.value() > best.value())
+                    if dict.owner.is_null()
+                        && (dict.entries.len() > best_count
+                            || (dict.entries.len() == best_count && handle.value() > best.value()))
                         {
                             best = *handle;
                             best_count = dict.entries.len();
                         }
-                    }
                 }
             }
             if !best.is_null() {
@@ -7637,14 +7702,13 @@ impl<'a> SectionReader<'a> {
                                 layout.handle = Handle::new(h);
                             }
                         }
-                        330 => {
-                            if !owner_set {
+                        330
+                            if !owner_set => {
                                 if let Ok(h) = u64::from_str_radix(&pair.value_string, 16) {
                                     layout.owner = Handle::new(h);
                                 }
                                 owner_set = true;
                             }
-                        }
                         _ => {}
                     }
                 }
@@ -8037,7 +8101,7 @@ impl<'a> SectionReader<'a> {
             }
             if extended_seen && property_count.is_none() {
                 match pair.code {
-                    40 | 41 | 42 | 43 | 44 => {
+                    40..=44 => {
                         pending_property = Some(VisualStylePropertyValue::Double(
                             pair.as_double().unwrap_or_default(),
                         ));
@@ -8345,12 +8409,8 @@ impl<'a> SectionReader<'a> {
                     300 => {
                         let mut items = Vec::new();
                         let mut name = kind.value_string;
-                        loop {
-                            if let Some(texture) = self.read_material_dxf_texture(depth + 1)? {
-                                items.push((name, texture));
-                            } else {
-                                break;
-                            }
+                        while let Some(texture) = self.read_material_dxf_texture(depth + 1)? {
+                            items.push((name, texture));
                             let Some(next) = self.reader.read_pair()? else {
                                 break;
                             };
@@ -8825,7 +8885,7 @@ impl<'a> SectionReader<'a> {
             "LONG_TRANSACTION" => DataObjectData::LongTransaction,
             "OBJECT_PTR" => DataObjectData::ObjectPointer,
             "PARTIAL_VIEWING_FILTER" => {
-                DataObjectData::PartialViewingFilter(PartialViewingFilter::default())
+                DataObjectData::PartialViewingFilter(PartialViewingFilter)
             }
             "TABLEGEOMETRY" => DataObjectData::TableGeometry(TableGeometry::default()),
             _ => DataObjectData::BreakPointRef,
@@ -9344,7 +9404,7 @@ impl<'a> SectionReader<'a> {
                     }
                     _ => {}
                 },
-                43 | 44 | 45 | 46 => {
+                43..=46 => {
                     if let DataObjectData::TableGeometry(value) = &mut obj.data {
                         if let Some(geometry) = value
                             .cells
@@ -9852,15 +9912,47 @@ impl<'a> SectionReader<'a> {
                         .min(20_000)
                 }
                 290 => value.unknown = pair.value_string.trim().parse::<i32>().unwrap_or(0) != 0,
-                330 => {
-                    if value.fields.len() < count {
+                330
+                    if value.fields.len() < count => {
                         value.fields.push(parse_dxf_handle(&pair.value_string));
                     }
-                }
                 _ => {}
             }
         }
         Ok(value)
+    }
+
+    /// Whether the record ahead has the text and as many values of a known kind as
+    /// it says. The text names them by their number: with another kind of value
+    /// the record is kept as it is.
+    fn visual_lisp_data_is_known(&mut self) -> Result<bool> {
+        let mut pairs = Vec::new();
+        while let Some(pair) = self.reader.read_pair()? {
+            let end = pair.code == 0;
+            pairs.push(pair);
+            if end {
+                break;
+            }
+        }
+        let own = pairs
+            .iter()
+            .skip_while(|pair| pair.code != 100)
+            .skip(1)
+            .take_while(|pair| pair.code != 0 && pair.code < 1000);
+        let (mut values, mut said, mut text, mut known) = (0, None, false, true);
+        for pair in own {
+            match pair.code {
+                40 | 340 => values += 1,
+                92 => said = pair.value_string.trim().parse::<usize>().ok(),
+                300 => text = true,
+                90 | 91 => {}
+                _ => known = false,
+            }
+        }
+        while let Some(pair) = pairs.pop() {
+            self.reader.push_back(pair);
+        }
+        Ok(known && text && said == Some(values))
     }
 
     /// Read an unknown object, capturing handle, owner and all group-code pairs
@@ -10314,7 +10406,7 @@ impl<'a> SectionReader<'a> {
                                 XDataValue::Integer16(n) => Some(*n),
                                 _ => None,
                             })
-                            .last()
+                            .next_back()
                             .is_some_and(|n| n != 0);
                     }
                     if let Some(face) = xdata.get_record("ACAD").and_then(|record| {
@@ -10370,7 +10462,7 @@ impl<'a> SectionReader<'a> {
                             .insert(block_record.handle, reactors);
                     }
                     let name = block_record.name.clone();
-                    if let Err(_) = document.block_records.add(block_record.clone()) {
+                    if document.block_records.add(block_record.clone()).is_err() {
                         // Entry already exists (from initialize_defaults),
                         // update it with the data from the file
                         if let Some(existing) = document.block_records.get_mut(&name) {
@@ -10410,7 +10502,7 @@ impl<'a> SectionReader<'a> {
 
         if old_model_handle != new_model_handle || old_paper_handle != new_paper_handle {
             #[expect(clippy::iter_over_hash_type, reason = "each value is changed on its own")]
-            for (_, obj) in document.objects.iter_mut() {
+            for obj in document.objects.values_mut() {
                 if let ObjectType::Layout(layout) = obj {
                     if layout.block_record == old_model_handle {
                         layout.block_record = new_model_handle;
@@ -10964,11 +11056,10 @@ impl<'a> SectionReader<'a> {
                         ds.dimlwe = v;
                     }
                 }
-                1001 => {
-                    if pair.value_string == "AcadAnnotative" {
+                1001
+                    if pair.value_string == "AcadAnnotative" => {
                         ds.annotative = self.read_annotative_xdata(pair)?;
                     }
-                }
                 _ => {}
             }
         }
@@ -11021,6 +11112,13 @@ impl<'a> SectionReader<'a> {
                     }
                 }
                 2 => appid.name = pair.value_string.clone(),
+                70 => {
+                    if let Some(flags) = pair.as_i16() {
+                        appid.xref_dependent = (flags & 0x10) != 0;
+                        appid.xref_resolved = (flags & 0x20) != 0;
+                        appid.xref_reference = (flags & 0x40) != 0;
+                    }
+                }
                 _ => {}
             }
         }
@@ -11801,18 +11899,7 @@ impl<'a> SectionReader<'a> {
         if let Some(n) = normal.get_point() {
             mtext.normal = n;
         }
-        // An explicit X-axis direction defines the rotation (as in MTEXT).
-        if let Some(xd) = x_direction.get_point() {
-            if xd.x != 0.0 || xd.y != 0.0 {
-                mtext.rotation = xd.y.atan2(xd.x);
-                mtext.dwg_x_direction = Some(xd);
-            }
-        } else if let Some(rotation) = rotation_from_code50 {
-            let direction = Matrix3::arbitrary_axis(mtext.normal)
-                * Vector3::new(rotation.cos(), rotation.sin(), 0.0);
-            mtext.rotation = direction.y.atan2(direction.x);
-            mtext.dwg_x_direction = Some(direction);
-        }
+        set_mtext_direction(&mut mtext, x_direction.get_point(), rotation_from_code50);
         Ok(mtext)
     }
 
@@ -12822,7 +12909,7 @@ impl<'a> SectionReader<'a> {
                 }
                 50 => {
                     if let Some(a) = pair.as_double() {
-                        point.x_axis_angle = a;
+                        point.x_axis_angle = a.to_radians();
                     }
                 }
                 210 | 220 | 230 => {
@@ -13116,6 +13203,7 @@ impl<'a> SectionReader<'a> {
             id: i32,
             handle: u64,
             layer: String,
+            line_weight: LineWeight,
         }
 
         let mut common = EntityCommon::new();
@@ -13133,6 +13221,7 @@ impl<'a> SectionReader<'a> {
         let mut geom_vertices: Vec<RawVertex> = Vec::new();
         let mut pface_vertices: Vec<PolyfaceVertex> = Vec::new();
         let mut pface_faces: Vec<PolyfaceFace> = Vec::new();
+        let mut seqend_line_weight = LineWeight::ByLayer;
         let mut seqend_handle: Option<Handle> = None;
 
         while let Some(pair) = self.reader.read_pair()? {
@@ -13154,6 +13243,7 @@ impl<'a> SectionReader<'a> {
                     let mut vi4: i16 = 0;
                     let mut vcolor: Option<Color> = None;
                     let mut vhandle: u64 = 0;
+                    let mut line_weight = LineWeight::ByLayer;
                     let mut vlayer = String::from("0");
                     while let Some(vpair) = self.reader.read_pair()? {
                         if vpair.code == 0 {
@@ -13161,6 +13251,11 @@ impl<'a> SectionReader<'a> {
                             break;
                         }
                         match vpair.code {
+                            370 => {
+                                if let Some(value) = vpair.as_i16() {
+                                    line_weight = LineWeight::from_value(value);
+                                }
+                            }
                             5 => {
                                 if let Some(h) = vpair.as_handle() {
                                     vhandle = h;
@@ -13290,6 +13385,7 @@ impl<'a> SectionReader<'a> {
                             id,
                             handle: vhandle,
                             layer: vlayer.clone(),
+                            line_weight,
                         });
                     }
                 } else if pair.value_string == "SEQEND" {
@@ -13297,6 +13393,11 @@ impl<'a> SectionReader<'a> {
                         if seqend_pair.code == 0 {
                             self.reader.push_back(seqend_pair);
                             break;
+                        }
+                        if seqend_pair.code == 370 {
+                            if let Some(value) = seqend_pair.as_i16() {
+                                seqend_line_weight = LineWeight::from_value(value);
+                            }
                         }
                         if seqend_pair.code == 5 {
                             seqend_handle = seqend_pair.as_handle().map(Handle::new);
@@ -13453,6 +13554,7 @@ impl<'a> SectionReader<'a> {
             pl.elevation = elevation;
             pl.normal = normal_v;
             pl.seqend_handle = seqend_handle;
+            pl.seqend_line_weight = seqend_line_weight;
             // A VERTEX without codes 40/41 inherits the POLYLINE default width;
             // one that carries them (even as 0) keeps its own value. Bake the
             // effective width into each vertex so tapered polylines survive —
@@ -13475,6 +13577,7 @@ impl<'a> SectionReader<'a> {
                     v.bulge = rv.bulge;
                     v.curve_tangent = rv.tangent;
                     v.id = rv.id;
+                    v.line_weight = rv.line_weight;
                     v.handle = Handle::new(rv.handle);
                     v
                 })
@@ -13935,19 +14038,7 @@ impl<'a> SectionReader<'a> {
         if let Some(n) = normal.get_point() {
             mtext.normal = n;
         }
-        // When an explicit X-axis direction is given it defines the rotation
-        // (DXF prefers 11/21/31 over the rotation angle in code 50).
-        if let Some(xd) = x_direction.get_point() {
-            if xd.x != 0.0 || xd.y != 0.0 {
-                mtext.rotation = xd.y.atan2(xd.x);
-                mtext.dwg_x_direction = Some(xd);
-            }
-        } else if let Some(rotation) = rotation_from_code50 {
-            let direction = Matrix3::arbitrary_axis(mtext.normal)
-                * Vector3::new(rotation.cos(), rotation.sin(), 0.0);
-            mtext.rotation = direction.y.atan2(direction.x);
-            mtext.dwg_x_direction = Some(direction);
-        }
+        set_mtext_direction(&mut mtext, x_direction.get_point(), rotation_from_code50);
 
         // R2007 to R2013 keep the column layout in ACAD extended data.
         if mtext.column_data.column_type == 0 {
@@ -14475,10 +14566,10 @@ impl<'a> SectionReader<'a> {
                     280 => value.orientation_on_both_grips = pair.as_i16().unwrap_or(0) != 0,
                     307 => value.value_set.description = pair.value_string.clone(),
                     96 => value.value_set.flags = pair.as_i32().unwrap_or(0),
-                    128 => value.value_set.minimum = pair.as_double().unwrap_or(0.0),
-                    129 => value.value_set.maximum = pair.as_double().unwrap_or(0.0),
-                    130 => value.value_set.increment = pair.as_double().unwrap_or(0.0),
-                    131 => value.value_set.values.push(pair.as_double().unwrap_or(0.0)),
+                    128 | 141 => value.value_set.minimum = pair.as_double().unwrap_or(0.0),
+                    129 | 142 => value.value_set.maximum = pair.as_double().unwrap_or(0.0),
+                    130 | 143 => value.value_set.increment = pair.as_double().unwrap_or(0.0),
+                    131 | 144 => value.value_set.values.push(pair.as_double().unwrap_or(0.0)),
                     _ => {
                         self.try_read_common_entity_code(&pair, &mut common)?;
                     }
@@ -17064,43 +17155,39 @@ impl<'a> SectionReader<'a> {
 
         // Collect trailing ATTRIB entities (terminated by SEQEND)
         if has_attributes {
-            loop {
-                // Peek at the next entity type
-                if let Some(pair) = self.reader.read_pair()? {
-                    if pair.code == 0 {
-                        let entity_name = pair.value_string.trim().to_uppercase();
-                        match entity_name.as_str() {
-                            "ATTRIB" => {
-                                if let Some(att) = self.read_attrib()? {
-                                    insert.attributes.push(att);
-                                }
-                            }
-                            "SEQEND" => {
-                                // The sequence marker has its own persistent identity.
-                                while let Some(pair) = self.reader.read_pair()? {
-                                    if pair.code == 0 {
-                                        self.reader.push_back(pair);
-                                        break;
-                                    }
-                                    if pair.code == 5 {
-                                        insert.seqend_handle = pair.as_handle().map(Handle::new);
-                                    }
-                                }
-                                break;
-                            }
-                            _ => {
-                                // Unexpected entity – push back and stop
-                                self.reader.push_back(pair);
-                                break;
+            // Peek at the next entity type
+            while let Some(pair) = self.reader.read_pair()? {
+                if pair.code == 0 {
+                    let entity_name = pair.value_string.trim().to_uppercase();
+                    match entity_name.as_str() {
+                        "ATTRIB" => {
+                            if let Some(att) = self.read_attrib()? {
+                                insert.attributes.push(att);
                             }
                         }
-                    } else {
-                        // Not a code-0 pair; shouldn't happen, push back
-                        self.reader.push_back(pair);
-                        break;
+                        "SEQEND" => {
+                            // The sequence marker has its own persistent identity.
+                            while let Some(pair) = self.reader.read_pair()? {
+                                if pair.code == 0 {
+                                    self.reader.push_back(pair);
+                                    break;
+                                }
+                                if pair.code == 5 {
+                                    insert.seqend_handle = pair.as_handle().map(Handle::new);
+                                }
+                            }
+                            break;
+                        }
+                        _ => {
+                            // Unexpected entity – push back and stop
+                            self.reader.push_back(pair);
+                            break;
+                        }
                     }
                 } else {
-                    break; // EOF
+                    // Not a code-0 pair; shouldn't happen, push back
+                    self.reader.push_back(pair);
+                    break;
                 }
             }
         }
@@ -17862,7 +17949,7 @@ impl<'a> SectionReader<'a> {
                         XDataValue::Integer16(n) => Some(*n),
                         _ => None,
                     })
-                    .last()
+                    .next_back()
             })
             .map(|n| n != 0)
             .unwrap_or(false);
@@ -17888,6 +17975,9 @@ impl<'a> SectionReader<'a> {
         let mut ucs_x_axis = PointReader::new();
         let mut ucs_y_axis = PointReader::new();
         let mut status_field: Option<i16> = None;
+        // Group 69 = 0: AutoCAD writes it, with 68 = 0, for a layout that was
+        // never displayed.
+        let mut never_displayed = false;
         let mut has_flags = false;
 
         while let Some(pair) = self.reader.read_pair()? {
@@ -17936,6 +18026,7 @@ impl<'a> SectionReader<'a> {
                 69 => {
                     if let Some(v) = pair.as_i16() {
                         vp.id = v;
+                        never_displayed = v == 0;
                     }
                 }
                 12 => {
@@ -18147,11 +18238,12 @@ impl<'a> SectionReader<'a> {
         // Group 68 is only the display state: ZWCAD and AutoCAD write 0 (or
         // omit it) for the viewports of every layout that isn't current, and
         // keep 0x8000 set there. With group 90 present the viewport is off by
-        // its 0x20000 bit, or by 68 = 0 with 0x8000 clear; group 68 alone
-        // decides only without group 90.
+        // its 0x20000 bit, or by 68 = 0 with 0x8000 clear, unless its layout
+        // has no display state yet (69 = 0); group 68 alone decides only
+        // without group 90.
         if !vp.status.is_off {
             if has_flags {
-                vp.status.is_on = vp.status.is_on || status_field != Some(0);
+                vp.status.is_on = vp.status.is_on || status_field != Some(0) || never_displayed;
             } else if let Some(status) = status_field {
                 vp.status.is_on = status != 0;
             }
@@ -19644,13 +19736,10 @@ impl<'a> SectionReader<'a> {
                         mesh.blend_crease = v != 0;
                     }
                 }
-                91 => match reading_state {
-                    MeshReadState::Properties => {
-                        if let Some(v) = pair.as_i32() {
-                            mesh.subdivision_level = v;
-                        }
+                91 => if reading_state == MeshReadState::Properties {
+                    if let Some(v) = pair.as_i32() {
+                        mesh.subdivision_level = v;
                     }
-                    _ => {}
                 },
                 92 => {
                     if pair.as_i32().is_some() {
@@ -20025,10 +20114,14 @@ impl<'a> SectionReader<'a> {
                         pair.as_double().unwrap_or(light.attenuation_end_limit)
                 }
                 50 if !in_photometric => {
-                    light.hotspot_angle = pair.as_double().unwrap_or(light.hotspot_angle)
+                    if let Some(angle) = pair.as_double() {
+                        light.hotspot_angle = angle.to_radians();
+                    }
                 }
                 51 if !in_photometric => {
-                    light.falloff_angle = pair.as_double().unwrap_or(light.falloff_angle)
+                    if let Some(angle) = pair.as_double() {
+                        light.falloff_angle = angle.to_radians();
+                    }
                 }
                 293 => light.cast_shadows = pair.as_i16().unwrap_or(0) != 0,
                 73 if !in_photometric => {
@@ -21387,6 +21480,13 @@ impl<'a> SectionReader<'a> {
             _ => UnderlayType::Pdf,
         };
         let mut underlay = Underlay::new(utype);
+        // AutoCAD leaves out the values that are its defaults, which are these.
+        underlay.flags = UnderlayDisplayFlags::CLIPPING
+            | UnderlayDisplayFlags::ON
+            | UnderlayDisplayFlags::ADJUST_FOR_BACKGROUND;
+        if utype != UnderlayType::Pdf {
+            (underlay.contrast, underlay.fade) = (75, 25);
+        }
         let mut insertion_point = PointReader::new();
         let mut normal = PointReader::new();
 
@@ -22494,11 +22594,10 @@ impl<'a> SectionReader<'a> {
                             Color::from_true_color_value(v);
                     }
                 }
-                1001 => {
-                    if pair.value_string == "AcadAnnotative" {
+                1001
+                    if pair.value_string == "AcadAnnotative" => {
                         ts.annotative = self.read_annotative_xdata(pair)?;
                     }
-                }
                 _ => {}
             }
         }
@@ -22769,11 +22868,11 @@ fn read_view_rep_model_dxf(fields: &mut ClassDxfFields, section: &str) -> ViewRe
     let geometry_version = fields.i32(section, 90);
     let geometry_marker = fields.i32(section, 90);
     let mut sketches = Vec::new();
-    for _ in 0..fields.i32(section, 90).max(0).min(100_000) {
+    for _ in 0..fields.i32(section, 90).clamp(0, 100_000) {
         let id = fields.i32(section, 90);
         let sketch_version = fields.i32(section, 90);
         let mut references = Vec::new();
-        for _ in 0..fields.i32(section, 90).max(0).min(100_000) {
+        for _ in 0..fields.i32(section, 90).clamp(0, 100_000) {
             references.push(ViewRepSketchReference {
                 object: fields.handle(section, 330),
                 flag: fields.bool(section, 290),
@@ -22808,7 +22907,7 @@ fn read_view_rep_model_dxf(fields: &mut ClassDxfFields, section: &str) -> ViewRe
                     fields.i32(section, 90),
                 ];
                 let mut knots = Vec::new();
-                for _ in 0..knot_header[0].max(0).min(100_000) {
+                for _ in 0..knot_header[0].clamp(0, 100_000) {
                     knots.push(fields.f64(section, 40));
                 }
                 let weight_header = [
@@ -22817,7 +22916,7 @@ fn read_view_rep_model_dxf(fields: &mut ClassDxfFields, section: &str) -> ViewRe
                     fields.i32(section, 90),
                 ];
                 let mut weights = Vec::new();
-                for _ in 0..weight_header[0].max(0).min(100_000) {
+                for _ in 0..weight_header[0].clamp(0, 100_000) {
                     weights.push(fields.f64(section, 40));
                 }
                 let point_header = [
@@ -22826,7 +22925,7 @@ fn read_view_rep_model_dxf(fields: &mut ClassDxfFields, section: &str) -> ViewRe
                     fields.i32(section, 90),
                 ];
                 let mut control_points = Vec::new();
-                for _ in 0..point_header[0].max(0).min(100_000) {
+                for _ in 0..point_header[0].clamp(0, 100_000) {
                     control_points.push(fields.point3(section, 10));
                 }
                 ViewRepSketchGeometry::Nurb {
@@ -22871,6 +22970,22 @@ fn read_view_rep_model_dxf(fields: &mut ClassDxfFields, section: &str) -> ViewRe
         geometry_marker,
         sketches,
     }
+}
+
+/// The toolset and C++ class of a custom DXF class, when this build reads
+/// that toolset. The CLASSES entry decides; a class the section does not list
+/// goes by its DXF name.
+fn dxf_toolset_class(
+    classes: &crate::classes::DxfClassCollection,
+    dxf_name: &str,
+) -> Option<(crate::classes::Toolset, String)> {
+    let (cpp, app) = classes
+        .get_by_name(dxf_name)
+        .map(|class| (class.cpp_class_name.as_str(), class.application_name.as_str()))
+        .unwrap_or(("", ""));
+    crate::classes::toolset_of(dxf_name, cpp, app)
+        .filter(|toolset| toolset.enabled())
+        .map(|toolset| (toolset, cpp.to_string()))
 }
 
 #[cfg(test)]
@@ -23646,7 +23761,7 @@ mod tests {
         let h = Handle::new(0xC1);
         doc.objects.insert(
             h,
-            ObjectType::SpatialFilter(Box::new(SpatialFilter::new())),
+            ObjectType::SpatialFilter(Box::default()),
         );
         let bytes = crate::io::dxf::writer::DxfWriter::new(&doc)
             .write_to_vec()
@@ -23755,20 +23870,4 @@ mod tests {
             ]
         );
     }
-}
-
-/// The toolset and C++ class of a custom DXF class, when this build reads
-/// that toolset. The CLASSES entry decides; a class the section does not list
-/// goes by its DXF name.
-fn dxf_toolset_class(
-    classes: &crate::classes::DxfClassCollection,
-    dxf_name: &str,
-) -> Option<(crate::classes::Toolset, String)> {
-    let (cpp, app) = classes
-        .get_by_name(dxf_name)
-        .map(|class| (class.cpp_class_name.as_str(), class.application_name.as_str()))
-        .unwrap_or(("", ""));
-    crate::classes::toolset_of(dxf_name, cpp, app)
-        .filter(|toolset| toolset.enabled())
-        .map(|toolset| (toolset, cpp.to_string()))
 }

@@ -16,6 +16,7 @@ pub struct ExtendedEntity {
 
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[expect(clippy::large_enum_variant, reason = "boxing a variant would change the public API of this enum")]
 pub enum ExtendedEntityData {
     Camera {
         view_handle: Handle,
@@ -34,6 +35,9 @@ pub enum ExtendedEntityData {
     Legacy(LegacyEntityData),
     DynamicBlock(crate::objects::DynamicBlockData),
     RegisteredClass(RegisteredClassEntityData),
+    /// Entity of the AEC base platform.
+    #[cfg(feature = "aec")]
+    Aec(crate::classes::ToolsetEntity),
     /// Entity of the Architecture toolset.
     #[cfg(feature = "arch")]
     Arch(crate::classes::ToolsetEntity),
@@ -62,6 +66,8 @@ impl ExtendedEntityData {
     /// The toolset record, for any toolset variant.
     pub fn toolset_record(&self) -> Option<(crate::classes::Toolset, &crate::classes::ToolsetEntity)> {
         match self {
+            #[cfg(feature = "aec")]
+            Self::Aec(record) => Some((crate::classes::Toolset::Aec, record)),
             #[cfg(feature = "arch")]
             Self::Arch(record) => Some((crate::classes::Toolset::Arch, record)),
             #[cfg(feature = "mep")]
@@ -83,6 +89,8 @@ impl ExtendedEntityData {
     /// The toolset record, for any toolset variant.
     pub fn toolset_record_mut(&mut self) -> Option<(crate::classes::Toolset, &mut crate::classes::ToolsetEntity)> {
         match self {
+            #[cfg(feature = "aec")]
+            Self::Aec(record) => Some((crate::classes::Toolset::Aec, record)),
             #[cfg(feature = "arch")]
             Self::Arch(record) => Some((crate::classes::Toolset::Arch, record)),
             #[cfg(feature = "mep")]
@@ -103,15 +111,18 @@ impl ExtendedEntityData {
 
     /// The variant of `toolset` holding `record`; the record back when this
     /// build does not have the toolset's feature.
+    #[expect(clippy::result_large_err, reason = "the error hands the record back by value; boxing it would change the signature of this public function")]
     pub fn from_toolset(
         toolset: crate::classes::Toolset,
         record: crate::classes::ToolsetEntity,
     ) -> Result<Self, crate::classes::ToolsetEntity> {
         #[cfg_attr(
-            all(feature = "arch", feature = "mep", feature = "civil", feature = "mechanical", feature = "plant", feature = "map", feature = "raster"),
+            all(feature = "aec", feature = "arch", feature = "mep", feature = "civil", feature = "mechanical", feature = "plant", feature = "map", feature = "raster"),
             expect(unreachable_patterns, reason = "with every toolset feature on, each toolset has its arm")
         )]
         match toolset {
+            #[cfg(feature = "aec")]
+            crate::classes::Toolset::Aec => Ok(Self::Aec(record)),
             #[cfg(feature = "arch")]
             crate::classes::Toolset::Arch => Ok(Self::Arch(record)),
             #[cfg(feature = "mep")]
@@ -434,6 +445,8 @@ impl ExtendedEntity {
                 data.entity_dxf_name().unwrap_or("DYNAMICBLOCKENTITY")
             }
             ExtendedEntityData::RegisteredClass(data) => &data.dxf_name,
+            #[cfg(feature = "aec")]
+            ExtendedEntityData::Aec(data) => data.dxf_name.as_str(),
             #[cfg(feature = "arch")]
             ExtendedEntityData::Arch(data) => data.dxf_name.as_str(),
             #[cfg(feature = "mep")]
@@ -511,17 +524,7 @@ impl Entity for ExtendedEntity {
             #[cfg(feature = "arch")]
             ExtendedEntityData::Arch(data) => {
                 #[expect(clippy::let_underscore_must_use, reason = "an arch entity it cannot move stays unchanged, as `translate` documents")]
-                let _: Result<(), crate::classes::arch::ArchEditError> = data.translate(&mut self.common.graphic_data, offset);
-            }
-            #[cfg(feature = "mep")]
-            ExtendedEntityData::Mep(data) => {
-                #[expect(clippy::let_underscore_must_use, reason = "an arch entity it cannot move stays unchanged, as `translate` documents")]
-                let _: Result<(), crate::classes::arch::ArchEditError> = data.translate(&mut self.common.graphic_data, offset);
-            }
-            #[cfg(feature = "civil")]
-            ExtendedEntityData::Civil(data) => {
-                #[expect(clippy::let_underscore_must_use, reason = "an arch entity it cannot move stays unchanged, as `translate` documents")]
-                let _: Result<(), crate::classes::arch::ArchEditError> = data.translate(&mut self.common.graphic_data, offset);
+                let _: Result<(), crate::classes::aec::arch::ArchEditError> = data.translate(&mut self.common.graphic_data, offset);
             }
             _ => {}
         }
@@ -618,23 +621,7 @@ impl Entity for ExtendedEntity {
             #[cfg(feature = "arch")]
             ExtendedEntityData::Arch(data) => {
                 #[expect(clippy::let_underscore_must_use, reason = "an arch entity it cannot transform stays unchanged, as `transform_points` documents")]
-                let _: Result<(), crate::classes::arch::ArchEditError> = data.transform_points(&mut self.common.graphic_data, |point| {
-                    transform.apply(point)
-                });
-                return;
-            }
-            #[cfg(feature = "mep")]
-            ExtendedEntityData::Mep(data) => {
-                #[expect(clippy::let_underscore_must_use, reason = "an arch entity it cannot transform stays unchanged, as `transform_points` documents")]
-                let _: Result<(), crate::classes::arch::ArchEditError> = data.transform_points(&mut self.common.graphic_data, |point| {
-                    transform.apply(point)
-                });
-                return;
-            }
-            #[cfg(feature = "civil")]
-            ExtendedEntityData::Civil(data) => {
-                #[expect(clippy::let_underscore_must_use, reason = "an arch entity it cannot transform stays unchanged, as `transform_points` documents")]
-                let _: Result<(), crate::classes::arch::ArchEditError> = data.transform_points(&mut self.common.graphic_data, |point| {
+                let _: Result<(), crate::classes::aec::arch::ArchEditError> = data.transform_points(&mut self.common.graphic_data, |point| {
                     transform.apply(point)
                 });
                 return;
@@ -651,6 +638,12 @@ impl Entity for ExtendedEntity {
             | ExtendedEntityData::RegisteredClass(_) => return,
             // Toolsets whose class bodies are kept as stored: the record
             // cannot follow a transform.
+            #[cfg(feature = "aec")]
+            ExtendedEntityData::Aec(_) => return,
+            #[cfg(feature = "mep")]
+            ExtendedEntityData::Mep(_) => return,
+            #[cfg(feature = "civil")]
+            ExtendedEntityData::Civil(_) => return,
             #[cfg(feature = "mechanical")]
             ExtendedEntityData::Mechanical(_) => return,
             #[cfg(feature = "plant")]

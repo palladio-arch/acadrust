@@ -1616,6 +1616,36 @@ mod lifecycle {
             }
         }
 
+        /// Data of an application that nobody registered. A save registers it
+        /// for a part of an entity as it does for an entity.
+        #[test]
+        fn data_of_an_unregistered_application_on_a_part_is_written() {
+            for version in [DxfVersion::AC1015, DxfVersion::AC1032] {
+                for slot in [
+                    Slot::Vertex2D,
+                    Slot::Vertex3D,
+                    Slot::End2D,
+                    Slot::End3D,
+                    Slot::PolygonEnd,
+                    Slot::PolyfaceEnd,
+                    Slot::InsertEnd,
+                ] {
+                    let (mut doc, owner, _) = slot.drawing();
+                    doc.version = version;
+                    let mut own = ExtendedDataRecord::new("NOBODY_REGISTERED");
+                    own.values = vec![XDataValue::Integer16(23)];
+                    slot.metadata(doc.get_entity_mut(owner).unwrap())
+                        .extended_data
+                        .add_record(own.clone());
+                    let mut back = dwg(&DwgWriter::write_to_vec(&doc).unwrap());
+                    assert!(back.app_ids.get("NOBODY_REGISTERED").is_some(), "{slot:?} in {version:?}");
+                    assert!(doc.app_ids.get("NOBODY_REGISTERED").is_none(), "{slot:?}: the caller's drawing");
+                    let data = &slot.metadata(back.get_entity_mut(owner).unwrap()).extended_data;
+                    assert_eq!(data.get_record("NOBODY_REGISTERED"), Some(&own), "{slot:?} in {version:?}");
+                }
+            }
+        }
+
         #[test]
         fn read_insert_with_retained_raw_bytes_is_encoded_when_it_gains_marker_data() {
             let (source, owner, _) = insert_with_seqend_data(false);
@@ -1888,7 +1918,8 @@ mod handle_sweep {
                 }
                 EntityType::PolygonMesh(p) => {
                     for v in &mut p.vertices {
-                        set(&mut v.common.reactors, &mut v.common.xdictionary_handle);
+                        let extras = &mut *v.common;
+                        set(&mut extras.reactors, &mut extras.xdictionary_handle);
                     }
                     &mut p.seqend_data
                 }
@@ -1899,13 +1930,15 @@ mod handle_sweep {
                         .map(|v| &mut v.common)
                         .chain(p.faces.iter_mut().map(|f| &mut f.common))
                     {
-                        set(&mut common.reactors, &mut common.xdictionary_handle);
+                        let extras = &mut **common;
+                        set(&mut extras.reactors, &mut extras.xdictionary_handle);
                     }
                     &mut p.seqend_data
                 }
                 EntityType::Insert(p) => {
                     for a in &mut p.attributes {
-                        set(&mut a.common.reactors, &mut a.common.xdictionary_handle);
+                        let extras = &mut *a.common;
+                        set(&mut extras.reactors, &mut extras.xdictionary_handle);
                     }
                     &mut p.seqend_data
                 }
@@ -2368,5 +2401,527 @@ mod handle_sweep {
         let bytes = DwgWriter::write_to_vec(&doc).unwrap();
         assert!(bytes.starts_with(b"AC1015"));
         verify(&read(&bytes, lean));
+    }
+}
+
+/// Two blocks of extended data under one application on a record that is part
+/// of an entity, an attribute, a corner, a face or an end marker, and on an
+/// entity that is no part of another; and on a record of a table and on an
+/// object, which every save writes anew. A file keeps both, in their order.
+mod two_blocks {
+    use super::*;
+    use acadrust::{
+        entities::{
+            AttributeEntity, Insert, Line, PolyfaceFace, PolyfaceVertex, PolygonMeshEntity, PolygonMeshVertex, SubentityData,
+            Vertex2D, Vertex3DPolyline,
+        },
+        io::dwg::eed_codec::decode_values,
+        objects::{Dictionary, ObjectType},
+        tables::{AppId, BlockRecord, Layer},
+        xdata::{ExtendedData, ExtendedDataRecord, XDataValue},
+        Vector3,
+    };
+
+    const APP: &str = "TWO_BLOCKS";
+    const OTHER: &str = "OTHER_BLOCKS";
+    const VERSIONS: [DxfVersion; 3] = [DxfVersion::AC1015, DxfVersion::AC1018, DxfVersion::AC1032];
+
+    #[derive(Clone, Copy, Debug)]
+    enum Part {
+        Attribute,
+        MeshCorner,
+        FacesCorner,
+        Face,
+        Corner2D,
+        End2D,
+        Corner3D,
+        End3D,
+        EndMesh,
+        EndFaces,
+        EndReference,
+        /// No part: the entity itself.
+        Line,
+        /// No entity: the document holds the data beside the record.
+        Layer,
+        Dictionary,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Way {
+        Ordinary,
+        AsStored,
+    }
+
+    impl Way {
+        fn read(self, bytes: &[u8]) -> CadDocument {
+            let reader = DwgReader::from_stream(Cursor::new(bytes));
+            match self {
+                Self::Ordinary => reader,
+                Self::AsStored => reader.with_stored_form(),
+            }
+            .read()
+            .unwrap_or_else(|error| panic!("{self:?}: {error}"))
+        }
+    }
+
+    type Blocks = Vec<(u64, Vec<u8>)>;
+
+    fn number(value: i16) -> Vec<u8> {
+        let [low, high] = value.to_le_bytes();
+        vec![70, low, high]
+    }
+
+    fn record(value: XDataValue) -> ExtendedDataRecord {
+        let mut record = ExtendedDataRecord::new(APP);
+        record.add_value(value);
+        record
+    }
+
+    impl Part {
+        fn is_entity(self) -> bool { !matches!(self, Self::Layer | Self::Dictionary) }
+
+        /// Put the record into the document, with its owner, which it gives.
+        fn put(self, doc: &mut CadDocument, part: Handle, data: ExtendedData) -> Handle {
+            match self {
+                Self::Layer => {
+                    let mut layer = Layer::new("Holder");
+                    layer.handle = part;
+                    doc.layers.add(layer).unwrap();
+                }
+                Self::Dictionary => {
+                    let root = doc.header.named_objects_dict_handle;
+                    let mut dictionary = Dictionary::new();
+                    (dictionary.handle, dictionary.owner) = (part, root);
+                    doc.objects.insert(part, ObjectType::Dictionary(dictionary));
+                    let Some(ObjectType::Dictionary(entries)) = doc.objects.get_mut(&root) else { panic!("the root dictionary") };
+                    entries.add_entry("HOLDER", part);
+                }
+                _ => return doc.add_entity(self.owner(part, data)).unwrap(),
+            }
+            doc.object_xdata.insert(part, data);
+            part
+        }
+
+        /// An owner whose one part of this kind has the extended data.
+        fn owner(self, part: Handle, data: ExtendedData) -> EntityType {
+            let place = Vector3::new(3.0, 4.0, 0.0);
+            let sub = |data| Some(Box::new(SubentityData { extended_data: data, ..Default::default() }));
+            match self {
+                Self::Attribute => {
+                    let mut insert = Insert::new("TAGGED", place);
+                    let mut attribute = AttributeEntity::simple("TAG", "text");
+                    attribute.common.handle = part;
+                    attribute.common.extended_data = data;
+                    insert.attributes.push(attribute);
+                    EntityType::Insert(insert)
+                }
+                Self::MeshCorner => {
+                    let mut mesh = PolygonMeshEntity::new();
+                    (mesh.m_vertex_count, mesh.n_vertex_count) = (1, 1);
+                    let mut corner = PolygonMeshVertex::new();
+                    corner.common.handle = part;
+                    corner.common.extended_data = data;
+                    mesh.vertices.push(corner);
+                    EntityType::PolygonMesh(mesh)
+                }
+                Self::FacesCorner | Self::Face => {
+                    let mut mesh = PolyfaceMesh::new();
+                    let mut corner = PolyfaceVertex::new(place);
+                    let mut face = PolyfaceFace::triangle(1, 1, 1);
+                    let common = if let Self::Face = self { &mut face.common } else { &mut corner.common };
+                    common.handle = part;
+                    common.extended_data = data;
+                    mesh.add_vertex(corner);
+                    mesh.add_face(face);
+                    EntityType::PolyfaceMesh(mesh)
+                }
+                Self::Corner2D | Self::End2D => {
+                    let mut polyline = Polyline2D::new();
+                    let mut corner = Vertex2D::new(place);
+                    if let Self::Corner2D = self {
+                        (corner.handle, corner.subentity) = (part, sub(data));
+                    } else {
+                        (polyline.seqend_handle, polyline.seqend_data) = (Some(part), sub(data));
+                    }
+                    polyline.add_vertex(corner);
+                    EntityType::Polyline2D(polyline)
+                }
+                Self::Corner3D | Self::End3D => {
+                    let mut polyline = Polyline3D::new();
+                    let mut corner = Vertex3DPolyline::new(place);
+                    if let Self::Corner3D = self {
+                        (corner.handle, corner.subentity) = (part, sub(data));
+                    } else {
+                        (polyline.seqend_handle, polyline.seqend_data) = (Some(part), sub(data));
+                    }
+                    polyline.vertices.push(corner);
+                    EntityType::Polyline3D(polyline)
+                }
+                Self::EndMesh => {
+                    let mut mesh = PolygonMeshEntity::new();
+                    (mesh.m_vertex_count, mesh.n_vertex_count) = (1, 1);
+                    mesh.vertices.push(PolygonMeshVertex::new());
+                    (mesh.seqend_handle, mesh.seqend_data) = (Some(part), sub(data));
+                    EntityType::PolygonMesh(mesh)
+                }
+                Self::EndFaces => {
+                    let mut mesh = PolyfaceMesh::new();
+                    mesh.add_vertex(PolyfaceVertex::new(place));
+                    mesh.add_face(PolyfaceFace::triangle(1, 1, 1));
+                    (mesh.seqend_handle, mesh.seqend_data) = (Some(part), sub(data));
+                    EntityType::PolyfaceMesh(mesh)
+                }
+                Self::EndReference => {
+                    let mut insert = Insert::new("TAGGED", place);
+                    insert.attributes.push(AttributeEntity::simple("TAG", "text"));
+                    (insert.seqend_handle, insert.seqend_data) = (Some(part), sub(data));
+                    EntityType::Insert(insert)
+                }
+                Self::Line => {
+                    let mut line = Line::from_points(Vector3::ZERO, place);
+                    line.common.handle = part;
+                    line.common.extended_data = data;
+                    EntityType::Line(line)
+                }
+                Self::Layer | Self::Dictionary => panic!("{self:?} is no entity"),
+            }
+        }
+
+        fn data(self, doc: &mut CadDocument, owner: Handle) -> &mut ExtendedData {
+            if !self.is_entity() {
+                return doc.object_xdata.get_mut(&owner).expect("the record's data");
+            }
+            match (self, doc.get_entity_mut(owner)) {
+                (Self::Attribute, Some(EntityType::Insert(e))) => &mut e.attributes[0].common.extended_data,
+                (Self::MeshCorner, Some(EntityType::PolygonMesh(e))) => &mut e.vertices[0].common.extended_data,
+                (Self::FacesCorner, Some(EntityType::PolyfaceMesh(e))) => &mut e.vertices[0].common.extended_data,
+                (Self::Face, Some(EntityType::PolyfaceMesh(e))) => &mut e.faces[0].common.extended_data,
+                (Self::Corner2D, Some(EntityType::Polyline2D(e))) => {
+                    &mut e.vertices[0].subentity.as_mut().expect("the corner's data").extended_data
+                }
+                (Self::End2D, Some(EntityType::Polyline2D(e))) => {
+                    &mut e.seqend_data.as_mut().expect("the end marker's data").extended_data
+                }
+                (Self::Corner3D, Some(EntityType::Polyline3D(e))) => {
+                    &mut e.vertices[0].subentity.as_mut().expect("the corner's data").extended_data
+                }
+                (Self::End3D, Some(EntityType::Polyline3D(e))) => {
+                    &mut e.seqend_data.as_mut().expect("the end marker's data").extended_data
+                }
+                (Self::EndMesh, Some(EntityType::PolygonMesh(e))) => {
+                    &mut e.seqend_data.as_mut().expect("the end marker's data").extended_data
+                }
+                (Self::EndFaces, Some(EntityType::PolyfaceMesh(e))) => {
+                    &mut e.seqend_data.as_mut().expect("the end marker's data").extended_data
+                }
+                (Self::EndReference, Some(EntityType::Insert(e))) => {
+                    &mut e.seqend_data.as_mut().expect("the end marker's data").extended_data
+                }
+                (Self::Line, Some(EntityType::Line(e))) => &mut e.common.extended_data,
+                (_, held) => panic!("{self:?} of {held:?}"),
+            }
+        }
+    }
+
+    struct Source {
+        bytes: Vec<u8>,
+        owner: Handle,
+        part: Handle,
+        app: u64,
+        other: u64,
+        is_entity: bool,
+    }
+
+    impl Source {
+        /// A drawing whose part has the data that `data` gives for the handles
+        /// of two applications.
+        fn new(kind: Part, version: DxfVersion, data: impl FnOnce([u64; 2]) -> ExtendedData) -> Self {
+            let mut doc = CadDocument::with_version(version);
+            let apps = [APP, OTHER].map(|name| {
+                let mut app = AppId::new(name);
+                app.handle = doc.allocate_handle();
+                let handle = app.handle.value();
+                doc.app_ids.add(app).unwrap();
+                handle
+            });
+            let mut block = BlockRecord::new("TAGGED");
+            block.handle = doc.allocate_handle();
+            block.block_entity_handle = doc.allocate_handle();
+            block.block_end_handle = doc.allocate_handle();
+            doc.block_records.add(block).unwrap();
+            let part = doc.allocate_handle();
+            let owner = kind.put(&mut doc, part, data(apps));
+            Self { bytes: DwgWriter::write_to_vec(&doc).unwrap(), owner, part, app: apps[0], other: apps[1], is_entity: kind.is_entity() }
+        }
+
+        /// The blocks of the part's own record in a file, in their order.
+        fn blocks(&self, bytes: &[u8]) -> Blocks {
+            let mut reader = DwgReader::from_stream(Cursor::new(bytes));
+            let header = reader.read_file_header().unwrap();
+            let version = DxfVersion::from_version_string(&header.version_string);
+            let index = read_handles(&reader.get_section_buffer("AcDb:Handles", &header).unwrap()).unwrap();
+            let place = usize::try_from(index[&self.part.value()] - header.objects_base_offset).unwrap();
+            let objects = reader.get_section_buffer("AcDb:AcDbObjects", &header).unwrap();
+            let objects = DwgObjectReader::new(objects, version, index).unwrap();
+            let (kind, mut bits) = objects.read_record_at(place).unwrap();
+            let common = if self.is_entity {
+                objects.read_common_entity_data(&mut bits, kind).common
+            } else {
+                objects.read_common_non_entity_data(&mut bits, kind).common
+            };
+            assert_eq!(common.handle, self.part.value());
+            common.eed_raw
+        }
+    }
+
+    fn two(kind: Part, version: DxfVersion) -> Source {
+        let source = Source::new(kind, version, |_| {
+            let mut data = ExtendedData::default();
+            for value in [1, 2] {
+                data.add_record(record(XDataValue::Integer16(value)));
+            }
+            data
+        });
+        let blocks = source.blocks(&source.bytes);
+        assert_eq!(blocks, [(source.app, number(1)), (source.app, number(2))], "{kind:?} {version:?}: the source");
+        let wide = version >= DxfVersion::AC1021;
+        let decoded: Vec<_> = blocks.iter().map(|(_, bytes)| decode_values(bytes, wide, |_| None).unwrap()).collect();
+        assert_eq!(decoded, [[XDataValue::Integer16(1)], [XDataValue::Integer16(2)]], "{kind:?} {version:?}");
+        source
+    }
+
+    type Change<'a> = &'a dyn Fn(&mut CadDocument, Handle);
+
+    /// The numbers in the blocks of the part, after what a caller changed, if
+    /// anything, and a save in the same format, for each format and each way
+    /// of reading.
+    fn check(kind: Part, expected: [i16; 2], change: Option<Change<'_>>) {
+        let mut wrong = Vec::new();
+        for version in VERSIONS {
+            let source = two(kind, version);
+            for way in [Way::Ordinary, Way::AsStored] {
+                let mut doc = way.read(&source.bytes);
+                let decoded = kind.data(&mut doc.clone(), source.owner).records().to_vec();
+                let both = [1, 2].map(|value| record(XDataValue::Integer16(value)));
+                assert!(decoded == both, "{kind:?} {version:?} {way:?}: read {decoded:?}");
+                if let Some(change) = change {
+                    change(&mut doc, source.owner);
+                }
+                let written = source.blocks(&DwgWriter::write_to_vec(&doc).unwrap());
+                let right = written == expected.map(|value| (source.app, number(value)));
+                println!("{kind:?} {version:?} {way:?}, {expected:?} expected, changed {}, decoded {}: {}",
+                    change.is_some(), decoded.len(), if right { "both blocks".to_string() } else { format!("{written:?}") });
+                if !right {
+                    wrong.push(format!("{version:?} {way:?}: {written:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{kind:?}: not the two blocks {expected:?}\n{}", wrong.join("\n"));
+    }
+
+    /// Change the value of one of the two blocks: the decoded one where the
+    /// document has it, else its bytes.
+    fn set(data: &mut ExtendedData, at: usize, value: i16) {
+        let mut records = data.records().to_vec();
+        if records.is_empty() {
+            data.raw_dwg_eed[at].1 = number(value);
+            return;
+        }
+        records[at] = record(XDataValue::Integer16(value));
+        while data.remove_record(APP).is_some() {}
+        for record in records {
+            data.add_record(record);
+        }
+    }
+
+    /// Data that the save gives back as it was, by either way of reading.
+    fn check_kept(kind: Part, what: &str, block: &[u8], data: impl Fn([u64; 2]) -> ExtendedData) {
+        for version in VERSIONS {
+            let source = Source::new(kind, version, &data);
+            let expected = [(source.app, block.to_vec())];
+            assert_eq!(source.blocks(&source.bytes), expected, "{kind:?} {version:?} {what}: the source");
+            for way in [Way::Ordinary, Way::AsStored] {
+                let written = DwgWriter::write_to_vec(&way.read(&source.bytes)).unwrap();
+                assert_eq!(source.blocks(&written), expected, "{kind:?} {version:?} {way:?} {what}");
+            }
+        }
+    }
+
+    const NOT_A_NUMBER: u64 = 0x7ff8_0000_0000_1234;
+
+    macro_rules! parts {
+        ($($name:ident => $part:ident),* $(,)?) => {
+            $(mod $name {
+                use super::*;
+
+                #[test]
+                fn two_blocks_nobody_changed_both_come_back() { check(Part::$part, [1, 2], None); }
+
+                #[test]
+                fn a_changed_first_block_stands_beside_the_second() {
+                    check(Part::$part, [3, 2], Some(&|doc, owner| set(Part::$part.data(doc, owner), 0, 3)));
+                }
+
+                #[test]
+                fn a_changed_second_block_stands_beside_the_first() {
+                    check(Part::$part, [1, 4], Some(&|doc, owner| set(Part::$part.data(doc, owner), 1, 4)));
+                }
+
+                #[test]
+                fn control_one_block_comes_back() {
+                    check_kept(Part::$part, "one block", &number(5), |_| {
+                        let mut data = ExtendedData::default();
+                        data.add_record(record(XDataValue::Integer16(5)));
+                        data
+                    });
+                }
+
+                #[test]
+                fn control_a_real_that_is_no_number_comes_back() {
+                    let block = [&[40][..], &NOT_A_NUMBER.to_le_bytes()].concat();
+                    check_kept(Part::$part, "no number", &block, |_| {
+                        let mut data = ExtendedData::default();
+                        data.add_record(record(XDataValue::Real(f64::from_bits(NOT_A_NUMBER))));
+                        data
+                    });
+                }
+            })*
+        };
+    }
+
+    parts! {
+        attribute => Attribute,
+        corner_of_a_polygon_mesh => MeshCorner,
+        corner_of_a_polyface_mesh => FacesCorner,
+        face_of_a_polyface_mesh => Face,
+        corner_of_a_2d_polyline => Corner2D,
+        end_marker_of_a_2d_polyline => End2D,
+        corner_of_a_3d_polyline => Corner3D,
+        end_marker_of_a_3d_polyline => End3D,
+        end_marker_of_a_polygon_mesh => EndMesh,
+        end_marker_of_a_polyface_mesh => EndFaces,
+        end_marker_of_a_block_reference => EndReference,
+        line_that_is_no_part => Line,
+        layer => Layer,
+        dictionary => Dictionary,
+    }
+
+    /// On every kind of entity and part. The document does not let a caller
+    /// give a record of a table or an object such bytes.
+    #[test]
+    fn control_bytes_that_do_not_decode_come_back() {
+        let block = [0xEE, 1, 2, 3];
+        assert!(decode_values(&block, true, |_| None).is_none());
+        for kind in [
+            Part::Attribute, Part::MeshCorner, Part::FacesCorner, Part::Face, Part::Corner2D, Part::End2D, Part::Corner3D,
+            Part::End3D, Part::EndMesh, Part::EndFaces, Part::EndReference, Part::Line,
+        ] {
+            check_kept(kind, "undecodable", &block, |[app, _]| {
+                let mut data = ExtendedData::default();
+                data.raw_dwg_eed.push((app, block.to_vec()));
+                data
+            });
+        }
+    }
+
+    /// Give the block that is the number `from` the number `to`, where the
+    /// document has it decoded, or else in its bytes.
+    fn change_number(data: &mut ExtendedData, from: i16, to: i16) -> bool {
+        let mut records = data.records().to_vec();
+        if records.is_empty() {
+            let block = data.raw_dwg_eed.iter_mut().find(|(_, bytes)| *bytes == number(from));
+            return block.map(|(_, bytes)| *bytes = number(to)).is_some();
+        }
+        let Some(changed) = records.iter_mut().find(|record| record.values == [XDataValue::Integer16(from)]) else { return false };
+        changed.values = vec![XDataValue::Integer16(to)];
+        for name in [APP, OTHER] { while data.remove_record(name).is_some() {} }
+        for record in records { data.add_record(record); }
+        true
+    }
+
+    /// Two blocks of one application with one of another and one that does
+    /// not decode between them: nothing changed, and each number by itself.
+    fn check_places(kind: Part) {
+        let mut wrong = Vec::new();
+        for version in VERSIONS {
+            let opaque = vec![0xEE, 1, 2, 3];
+            let source = Source::new(kind, version, |[app, other]| {
+                let mut data = ExtendedData::default();
+                data.raw_dwg_eed = vec![(app, number(1)), (other, number(9)), (app, opaque.clone()), (app, number(2))];
+                data
+            });
+            let stored = [(source.app, number(1)), (source.other, number(9)), (source.app, opaque.clone()), (source.app, number(2))];
+            assert_eq!(source.blocks(&source.bytes), stored, "{kind:?} {version:?}: the source");
+            for way in [Way::Ordinary, Way::AsStored] {
+                for change in [None, Some((0, 1, 3)), Some((1, 9, 8)), Some((3, 2, 4))] {
+                    let mut doc = way.read(&source.bytes);
+                    let mut expected = stored.to_vec();
+                    if let Some((at, from, to)) = change {
+                        expected[at].1 = number(to);
+                        assert!(change_number(kind.data(&mut doc, source.owner), from, to), "{kind:?} {version:?} {way:?}: no block {from}");
+                    }
+                    let written = source.blocks(&DwgWriter::write_to_vec(&doc).unwrap());
+                    if written != expected { wrong.push(format!("{version:?} {way:?}, {change:?}: {written:X?}")); }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{kind:?}: not the stored blocks in their places\n{}", wrong.join("\n"));
+    }
+
+    macro_rules! places {
+        ($($name:ident => $part:ident),* $(,)?) => {
+            mod blocks_keep_their_places_on {
+                use super::*;
+
+                $(#[test]
+                fn $name() { check_places(Part::$part); })*
+            }
+        };
+    }
+
+    places! {
+        attribute => Attribute,
+        corner_of_a_polygon_mesh => MeshCorner,
+        corner_of_a_polyface_mesh => FacesCorner,
+        face_of_a_polyface_mesh => Face,
+        corner_of_a_2d_polyline => Corner2D,
+        end_marker_of_a_2d_polyline => End2D,
+        corner_of_a_3d_polyline => Corner3D,
+        end_marker_of_a_3d_polyline => End3D,
+        end_marker_of_a_polygon_mesh => EndMesh,
+        end_marker_of_a_polyface_mesh => EndFaces,
+        end_marker_of_a_block_reference => EndReference,
+        line_that_is_no_part => Line,
+    }
+
+    /// A caller's block stands behind the stored ones and takes the place of
+    /// none, also where the document does not hold those decoded.
+    #[test]
+    fn a_block_that_a_caller_adds_stands_behind_the_two() {
+        let mut wrong = Vec::new();
+        for kind in [Part::Attribute, Part::MeshCorner, Part::FacesCorner, Part::Face, Part::Corner2D, Part::EndMesh, Part::Line] {
+            for version in VERSIONS {
+                let source = two(kind, version);
+                for way in [Way::Ordinary, Way::AsStored] {
+                    let mut doc = way.read(&source.bytes);
+                    kind.data(&mut doc, source.owner).add_record(record(XDataValue::Integer16(3)));
+                    let written = source.blocks(&DwgWriter::write_to_vec(&doc).unwrap());
+                    if written != [1, 2, 3].map(|value| (source.app, number(value))) {
+                        wrong.push(format!("{kind:?} {version:?} {way:?}: {written:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "not the two stored blocks and the caller's\n{}", wrong.join("\n"));
+    }
+
+    /// From AC1018 on an entity nobody changed is written from its stored
+    /// bytes. One that a caller moves is written anew.
+    #[test]
+    fn two_blocks_of_a_line_that_a_caller_moves_both_come_back() {
+        check(Part::Line, [1, 2], Some(&|doc, owner| {
+            let Some(EntityType::Line(line)) = doc.get_entity_mut(owner) else { panic!("the line is gone") };
+            line.end.x += 1.0;
+        }));
     }
 }

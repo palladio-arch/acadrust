@@ -1000,7 +1000,7 @@ fn dwg_roundtrip_keeps_polyline2d_child_handles() {
 /// magic, a distinctive body, and the `End-of-ASM-data` terminator.
 fn fake_sab_blob(tag: u8, body_len: usize) -> Vec<u8> {
     let mut b = b"ASM BinaryFile".to_vec();
-    b.extend(std::iter::repeat(tag).take(body_len));
+    b.extend(std::iter::repeat_n(tag, body_len));
     b.extend_from_slice(b"\x0E\x03End\x0E\x02of\x0E\x03ASM\x0D\x04data");
     b
 }
@@ -1962,8 +1962,8 @@ fn dxf_roundtrip_header_variables() {
 
     let rt = dxf_roundtrip(doc);
 
-    assert_eq!(rt.header.fill_mode, false, "fill_mode not preserved");
-    assert_eq!(rt.header.ortho_mode, true, "ortho_mode not preserved");
+    assert!(!rt.header.fill_mode, "fill_mode not preserved");
+    assert!(rt.header.ortho_mode, "ortho_mode not preserved");
     assert!(
         (rt.header.linetype_scale - 1.23).abs() < 1e-10,
         "linetype_scale not preserved"
@@ -2004,8 +2004,8 @@ fn dwg_roundtrip_header_variables() {
 
     let rt = dwg_roundtrip(&doc);
 
-    assert_eq!(rt.header.fill_mode, false, "fill_mode not preserved");
-    assert_eq!(rt.header.ortho_mode, true, "ortho_mode not preserved");
+    assert!(!rt.header.fill_mode, "fill_mode not preserved");
+    assert!(rt.header.ortho_mode, "ortho_mode not preserved");
     assert!(
         (rt.header.linetype_scale - 1.23).abs() < 1e-10,
         "linetype_scale not preserved"
@@ -2339,7 +2339,8 @@ fn dwg_mtext_background_fill_byblock_r2018() {
 
 #[test]
 fn dwg_mtext_text_frame_r2018() {
-    // A frame alone has no background-fill payload in the R2018 layout.
+    // A frame alone has the background-fill payload in a file of the
+    // maintenance version written here (328, as AutoCAD 2025's).
     let mut mtext = MText::with_value("Framed", Vector3::new(0.0, 0.0, 0.0));
     mtext.background_fill_flags = 0x10; // TextFrame, no fill color bit
     mtext.background_scale = 2.0;
@@ -2347,11 +2348,11 @@ fn dwg_mtext_text_frame_r2018() {
 
     let rt = dwg_roundtrip_mtext(DxfVersion::AC1032, mtext.clone());
     assert_eq!(rt.background_fill_flags, 0x10, "R2018 text-frame flag");
-    assert_eq!(rt.background_scale, 1.5, "R2018 text-frame default scale");
+    assert_eq!(rt.background_scale, 2.0, "R2018 text-frame scale");
     assert_eq!(
         rt.background_color,
-        Color::ByLayer,
-        "R2018 text-frame default color"
+        Color::from_index(5),
+        "R2018 text-frame color"
     );
     assert_eq!(rt.value, "Framed", "R2018 text-frame value desynced");
 }
@@ -2388,8 +2389,8 @@ fn dwg_mtext_text_frame_r2004_not_stored() {
 fn dwg_mtext_text_frame_window_color_r2018() {
     // Frame (0x10) combined with the drawing-window background color bit
     // (0x02): the R2018 reference layout stores the fill payload (BD scale /
-    // CMC color / BL transparency) for this combination — only a frame alone
-    // (0x10) omits it. The ODA writer emits the payload for flags 0x12 and
+    // CMC color / BL transparency) for this combination in every maintenance
+    // version. The ODA writer emits the payload for flags 0x12 and
     // its reader expects it; omitting desyncs the R2018 block and the record
     // is rejected with "Object improperly read: <AcDbMText>".
     let mut mtext = MText::with_value("Framed window color", Vector3::new(30.0, 19.0, 0.0));
@@ -2701,7 +2702,7 @@ fn hatch_elliptic_edge_dxf_uses_circular_angles() {
     let lines: Vec<_> = text.lines().map(str::trim).collect();
     let mut elliptic = false;
     let mut saw_end = false;
-    for pair in lines.chunks_exact(2) {
+    for pair in lines.as_chunks::<2>().0 {
         if pair[0] == "72" && pair[1] == "3" {
             elliptic = true;
         }
@@ -3508,7 +3509,6 @@ fn vertex_action_param_survives_dwg_and_dxf_roundtrips() {
             dependency_class_version: 3,
             dependency: Handle::new(0x77),
             class_version: 2,
-            ..Default::default()
         },
         point: Vector3::new(3.0, 4.0, 0.0),
     });

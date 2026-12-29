@@ -18,8 +18,9 @@
 //! ```
 
 use crate::classes::DxfClassCollection;
+use crate::entities::solid3d::AcisData;
 use crate::entities::{
-    Dimension, EntityCommon, EntityType, SubentityData, Vertex2D, Vertex3DPolyline,
+    Dimension, EntityCommon, EntityExtras, EntityType, SubentityData, Vertex2D, Vertex3DPolyline,
 };
 use crate::io::dwg::dwg_document_builder::{viewport_override_base_layer, DECOMPOSITION_APP};
 use crate::io::dwg::dwg_reference_type::DwgReferenceType;
@@ -78,8 +79,38 @@ pub(crate) fn subentity_records(
         )
 }
 
+/// The records inside a compound entity that have an entity's common data:
+/// the attributes of an INSERT, the vertices and faces of a mesh.
+pub(crate) fn part_commons(entity: &EntityType) -> impl Iterator<Item = &EntityCommon> {
+    let (attributes, mesh, vertices, faces): (&[crate::entities::AttributeEntity], &[_], &[_], &[_]) = match entity {
+        EntityType::Insert(i) => (&i.attributes, &[], &[], &[]),
+        EntityType::PolygonMesh(m) => (&[], &m.vertices, &[], &[]),
+        EntityType::PolyfaceMesh(m) => (&[], &[], &m.vertices, &m.faces),
+        _ => (&[], &[], &[], &[]),
+    };
+    attributes
+        .iter()
+        .map(|a| &a.common)
+        .chain(mesh.iter().map(|v| &v.common))
+        .chain(vertices.iter().map(|v| &v.common))
+        .chain(faces.iter().map(|f| &f.common))
+}
+
+/// [`part_commons`], to change them.
+pub(crate) fn for_each_part_common(entity: &mut EntityType, visit: &mut dyn FnMut(&mut EntityCommon)) {
+    match entity {
+        EntityType::Insert(i) => i.attributes.iter_mut().for_each(|a| visit(&mut a.common)),
+        EntityType::PolygonMesh(m) => m.vertices.iter_mut().for_each(|v| visit(&mut v.common)),
+        EntityType::PolyfaceMesh(m) => {
+            m.vertices.iter_mut().for_each(|v| visit(&mut v.common));
+            m.faces.iter_mut().for_each(|f| visit(&mut f.common));
+        }
+        _ => {}
+    }
+}
+
 /// Which of its records an entity brings a handle for.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum OwnedRecord {
     Attribute,
     Corner,
@@ -146,11 +177,14 @@ fn highest_brought(entity: &EntityType) -> u64 {
     highest
 }
 
-/// Whether something is lost when the DWG writer gives records of `entity`
-/// another handle, as it does where an end marker's or a 2D polyline's corner's
-/// is taken: it renews the end marker, and with a 2D polyline every corner too.
-/// A renewed record keeps its extended data, but not its reactors or its
-/// extension dictionary.
+/// Whether something is lost when the DWG writer gives another handle to those
+/// records of `entity` that an add lets through under a taken one: the end
+/// marker, and with a 2D polyline every corner too. The writer does so for a
+/// part of any kind whose handle is taken, but an entity that brings another
+/// part under a taken handle is refused whatever the part carries. A renewed
+/// record keeps its extended data, but not its reactors or its extension
+/// dictionary. In AC1009 the end marker of a block reference and of a polyface
+/// mesh keeps the taken handle.
 fn renewal_loses_links(entity: &EntityType) -> bool {
     let linked = |data: Option<&SubentityData>| {
         data.is_some_and(|data| {
@@ -299,6 +333,8 @@ pub use handle_reservation::{HandleReservation, HandleReservationError, HandleRe
 mod app_id_usage;
 mod legacy_header;
 mod semantic_inventory;
+mod stored_parts;
+pub(crate) use stored_parts::{NameTable, NamedKind, PartRecord, StoredParts};
 pub(crate) use dim_header::{
     apply_dimension_arrow_header, dimension_arrow_dxf_name, sync_dimension_arrow_header,
 };
@@ -309,6 +345,7 @@ pub use block_graph::BlockGraph;
 mod dynamic_properties;
 mod explode;
 mod mirror;
+pub(crate) mod vertex_ids;
 pub use dynamic_properties::DynamicBlockProperty;
 
 #[cfg(feature = "serde")]
@@ -1538,6 +1575,33 @@ pub(crate) struct SourceHatchLinks {
     pub missing: HashSet<Handle>,
 }
 
+/// Independent graphic and stroke overrides of a DWG child record folded into
+/// a compound parent (`OBJ_VERTEX_2D`, `OBJ_VERTEX_3D`, `OBJ_SEQEND`).
+///
+/// Only fields that differ from what the writer derives from the parent (or
+/// its fixed child default) are populated, so ordinary polylines allocate no
+/// entries and parent edits still propagate to unoverridden children.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FoldedRecord {
+    pub owner: Handle,
+    pub kind: i16,
+    pub color: Option<Color>,
+    pub invisible: Option<bool>,
+    pub linetype_scale: Option<f64>,
+    pub line_weight: Option<crate::types::LineWeight>,
+    pub linetype: Option<(String, Option<Handle>)>,
+}
+
+impl FoldedRecord {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.color.is_none()
+            && self.invisible.is_none()
+            && self.linetype_scale.is_none()
+            && self.line_weight.is_none()
+            && self.linetype.is_none()
+    }
+}
+
 /// The six independent values retained from the DWG AuxHeader section.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1745,20 +1809,81 @@ pub(crate) struct DwgStatedForms {
     pub line_weights: HashMap<Handle, u8>,
     /// By a solid, the history it names and how, where that is not softly.
     pub histories: HashMap<Handle, (Handle, DwgReferenceType)>,
+    /// The underlays read under the class of a reference, in either way of
+    /// reading.
+    pub underlays: HashMap<Handle, ReadUnderlay>,
+    /// By a step of a solid's history, the material it gives a face and how it
+    /// names it, where that is not softly. In either way of reading.
+    pub materials: HashMap<Handle, (Handle, DwgReferenceType)>,
+}
+
+/// An underlay as its record stated it, under the class
+/// [`UnderlayType::reference_name`](crate::entities::UnderlayType::reference_name).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ReadUnderlay {
+    pub underlay_type: crate::entities::UnderlayType,
+    pub type_code: i16,
+    pub definition: Handle,
+    /// The bits of its flags that have no name.
+    pub unknown_flags: u8,
 }
 
 impl DwgStatedForms {
     pub(crate) fn forget(&mut self, record: Handle) {
         self.line_weights.remove(&record);
         self.histories.remove(&record);
+        self.underlays.remove(&record);
+        self.materials.remove(&record);
     }
 }
 
 /// An entity that is added to a document is a new one there, also where it is
 /// a copy of one that was read or was read itself and taken out.
 fn forget_read_form(entity: &mut EntityType) {
-    if let EntityType::MText(text) = entity {
-        text.dwg_frame_form = Default::default();
+    for_each_body(entity, &mut |body| body.dwg_read_form = Default::default());
+    match entity {
+        EntityType::MText(text) => {
+            text.dwg_frame_form = Default::default();
+            text.forget_read_text();
+        }
+        EntityType::AttributeDefinition(definition) => {
+            definition.embedded_mtext.iter_mut().for_each(|text| text.forget_read_text());
+        }
+        EntityType::AttributeEntity(attribute) => {
+            attribute.embedded_mtext.iter_mut().for_each(|text| text.forget_read_text());
+        }
+        EntityType::RasterImage(image) => {
+            let map = image.stored_class.as_mut().and_then(|class| class.online_map.as_mut());
+            if let Some(map) = map {
+                map.forget_read_form();
+            }
+        }
+        EntityType::Insert(insert) => {
+            let texts = insert.attributes.iter_mut().flat_map(|attribute| &mut attribute.embedded_mtext);
+            texts.for_each(|text| text.forget_read_text());
+        }
+        _ => {}
+    }
+}
+
+/// An entity as a reading's visitor is handed it, see
+/// [`CadDocument::note_visited`].
+pub(crate) struct VisitedRecord {
+    handle: Handle,
+    kind: std::mem::Discriminant<EntityType>,
+    /// The sums of its bodies that a save would write otherwise.
+    bodies: Vec<(u64, usize, u64)>,
+}
+
+impl VisitedRecord {
+    pub(crate) fn of(entity: &mut EntityType, version: DxfVersion) -> Self {
+        let mut bodies = Vec::new();
+        for_each_body(entity, &mut |body| {
+            if body.is_rewritten_for(version) {
+                bodies.push(second_body_sum(body).1);
+            }
+        });
+        Self { handle: entity.common().handle, kind: std::mem::discriminant(entity), bodies }
     }
 }
 
@@ -1959,7 +2084,7 @@ impl StoredPaper {
 
 /// Whether nothing of a record changed. A number that is no number is not
 /// equal to itself, and reads the same all the same.
-fn is_unchanged<T: PartialEq + std::fmt::Debug>(stored: &T, now: &T) -> bool {
+pub(crate) fn is_unchanged<T: PartialEq + std::fmt::Debug>(stored: &T, now: &T) -> bool {
     stored == now || format!("{stored:?}") == format!("{now:?}")
 }
 
@@ -2189,6 +2314,102 @@ pub(crate) struct AsRead {
     /// The same of a record that held a wire or a silhouette, and of a surface
     /// that held a point as well.
     pub(crate) solid_lists: SeededMap<Handle, Arc<SolidLists>>,
+    /// The names of the layers by their handles.
+    layer_names: SeededMap<Handle, String>,
+    /// The records read whose form or extended data depends on the format: a
+    /// save in the format they were read in keeps the form they had.
+    formed: SeededMap<Handle, ReadForm>,
+    /// The entities a reading's visitor put in the place of another.
+    substituted: HashSet<Handle, SeededState>,
+    /// The vertex ids of the polylines for which the file has a record of ids,
+    /// or which the read numbered.
+    vertex_ids: SeededMap<Handle, vertex_ids::ReadVertexIds>,
+    /// The attributes and definitions of an AC1009 drawing whose record has a
+    /// second point that their justification does not use.
+    pub(crate) r12_second_points: HashSet<Handle, SeededState>,
+    records: RecordNotes,
+}
+
+/// The entities as they were read, and what the stored records beside them say
+/// of the drawing.
+///
+/// How a drawing was read is no content of it, and an edit lets go of a note:
+/// this has no part in comparing two documents.
+#[derive(Debug, Clone, Default)]
+struct RecordNotes {
+    /// Every entity that has its record ([`EntityCommon::raw_record`]) at the
+    /// end of the read, by its handle in rising order. `None` until then, and
+    /// in a document that was not read from a DWG.
+    drawn: Option<Arc<[DrawnNote]>>,
+    /// The records of the corners and end markers in those entities, by the
+    /// handle of the polyline, the mesh or the block reference.
+    stored_parts: SeededMap<Handle, Arc<StoredParts>>,
+    /// The numbers that these records and those of their owners name.
+    named: SeededMap<Handle, stored_parts::Named>,
+    /// What each name in the tables led to, if there are such records.
+    names: SeededMap<(NameTable, String), Handle>,
+}
+
+impl PartialEq for RecordNotes {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// What a record of [`AsRead::formed`] was read as.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ReadForm {
+    /// Of a surface.
+    kind: Option<crate::entities::SurfaceKind>,
+    /// The number of its version mark ([`crate::xdata::version_mark`]).
+    mark: Option<i16>,
+}
+
+/// An entity as it was at the end of the read. The document shares it, so as
+/// long as it is held here nothing changes it in place.
+type DrawnNote = (Handle, Option<Arc<EntityType>>);
+
+/// The notes under one handle.
+fn drawn_range(drawn: &[DrawnNote], handle: Handle) -> std::ops::Range<usize> {
+    let start = drawn.partition_point(|(noted, _)| *noted < handle);
+    let count = drawn[start..].iter().take_while(|(noted, _)| *noted == handle).count();
+    start..start + count
+}
+
+impl AsRead {
+    /// The entity as it was read, where `entity` has the record of one that was
+    /// read and is still equal to it.
+    fn unchanged(&self, entity: &EntityType) -> Option<&Arc<EntityType>> {
+        let record = entity.common().raw_record.as_ref()?;
+        let drawn = self.records.drawn.as_deref()?;
+        drawn[drawn_range(drawn, entity.common().handle)].iter().find_map(|(_, note)| {
+            let read = note.as_ref()?;
+            let is_same = std::ptr::eq(Arc::as_ptr(read), entity)
+                || read.common().raw_record.as_ref().is_some_and(|read| Arc::ptr_eq(read, record))
+                    && **read == *entity;
+            is_same.then_some(read)
+        })
+    }
+
+    /// Let go of an entity that is about to be changed or is gone, so that it
+    /// is not copied for the note alone. Where something else shares it, an
+    /// image for an undo for one, it is copied in any case and the note stays:
+    /// the image may be put back.
+    fn release_drawn(this: &mut Arc<Self>, entity: &Arc<EntityType>) {
+        if entity.common().raw_record.is_none() || Arc::strong_count(entity) != 2 {
+            return;
+        }
+        let drawn = Arc::get_mut(this).and_then(|read| read.records.drawn.as_mut()).and_then(Arc::get_mut);
+        let Some(drawn) = drawn else {
+            return;
+        };
+        let range = drawn_range(drawn, entity.common().handle);
+        for (_, note) in &mut drawn[range] {
+            if note.as_ref().is_some_and(|read| Arc::ptr_eq(read, entity)) {
+                *note = None;
+            }
+        }
+    }
 }
 
 /// The point, the wires and the silhouettes beside the shape of a solid.
@@ -2203,13 +2424,94 @@ pub(crate) struct SolidLists {
     pub(crate) second_body: Option<(bool, (u64, usize, u64))>,
 }
 
+fn has_bodies(entity: &EntityType) -> bool {
+    matches!(
+        entity,
+        EntityType::Solid3D(_) | EntityType::Region(_) | EntityType::Body(_) | EntityType::Surface(_)
+    )
+}
+
+/// Every body in the entity, those of a surface's profiles and the second one
+/// of a body among them.
+fn for_each_body(entity: &mut EntityType, visit: &mut dyn FnMut(&mut AcisData)) {
+    use crate::entities::SurfaceData::{Extruded, Lofted, Revolved, Swept};
+    let main = match entity {
+        EntityType::Solid3D(solid) => &mut solid.acis_data,
+        EntityType::Region(region) => &mut region.acis_data,
+        EntityType::Body(body) => &mut body.acis_data,
+        EntityType::Surface(surface) => {
+            match &mut surface.surface_data {
+                Extruded { sweep_entity, .. } => for_each_profile(sweep_entity, visit),
+                Revolved { revolve_entity, .. } => for_each_profile(revolve_entity, visit),
+                Swept { sweep_entity, path_entity, .. } => {
+                    for_each_profile(sweep_entity.iter_mut().chain(path_entity), visit);
+                }
+                Lofted { cross_section_entities, guide_entities, path_entity, .. } => {
+                    let curves = cross_section_entities.iter_mut().chain(guide_entities);
+                    for_each_profile(curves.chain(path_entity), visit);
+                }
+                _ => {}
+            }
+            &mut surface.acis_data
+        }
+        _ => return,
+    };
+    visit(main);
+    if let Some(second) = main.extra_acis_data.as_deref_mut() {
+        visit(second);
+    }
+}
+
+fn for_each_profile<'a>(
+    profiles: impl IntoIterator<Item = &'a mut crate::entities::EmbeddedEntity>,
+    visit: &mut dyn FnMut(&mut AcisData),
+) {
+    for profile in profiles {
+        if let crate::entities::EmbeddedEntity::Body { acis_data, .. } = profile {
+            visit(acis_data);
+        }
+    }
+}
+
+/// [`for_each_body`] for an object: a step in a solid's history, and a
+/// constraint's parameter that is a body.
+fn for_each_object_body(object: &mut ObjectType, visit: &mut dyn FnMut(&mut AcisData)) {
+    use crate::objects::SolidHistoryOperation::{Brep, Extrusion, Loft, Revolve, Sweep};
+    match object {
+        ObjectType::Associative(object) => {
+            if let AssociativeData::AsmBodyActionParam(value) = &mut object.data {
+                visit(&mut value.acis_data);
+            }
+        }
+        ObjectType::DynamicBlock(object) => {
+            let DynamicBlockData::SolidHistoryNode(node) = &mut object.data else {
+                return;
+            };
+            match node {
+                Brep(value) => visit(&mut value.acis_data),
+                Sweep(value) | Extrusion(value) => {
+                    for_each_profile(value.sweep_entity.iter_mut().chain(&mut value.path_entity), visit);
+                }
+                Loft(value) => {
+                    let curves = value.cross_sections.iter_mut().chain(&mut value.guides);
+                    let parameters = value.parameters.as_mut().and_then(|loft| loft.path_entity.as_mut());
+                    for_each_profile(curves.chain(&mut value.path_entity).chain(parameters), visit);
+                }
+                Revolve(value) => for_each_profile(&mut value.sweep_entity, visit),
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Whether the writer writes a second body as binary, and the sum of what it writes.
-pub(crate) fn second_body_sum(body: &crate::entities::solid3d::AcisData) -> (bool, (u64, usize, u64)) {
+pub(crate) fn second_body_sum(body: &AcisData) -> (bool, (u64, usize, u64)) {
     let sum = |contents: &[u8]| crate::io::dwg::sab_fingerprint([(Handle::NULL, contents)])[0];
     if body.is_binary && !body.sab_data.is_empty() {
         return (true, sum(&body.sab_data));
     }
-    (false, sum(crate::entities::solid3d::AcisData::strip_sat_terminator(&body.sat_data).as_bytes()))
+    (false, sum(AcisData::strip_sat_terminator(&body.sat_data).as_bytes()))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2246,27 +2548,30 @@ fn stored_entity_changes(
         linetype_handle,
         linetype_scale,
         transparency,
-        color_name,
         invisible,
         extended_data,
+        owner_handle,
+        material_flags,
+        shadow_flags,
+        plotstyle_flags,
+        entity_mode,
+        has_ds_data,
+        raw_record: _,
+        extras: _,
+    } = read.common();
+    let EntityExtras {
+        color_name,
         graphic_data,
         reactors,
         xdictionary_handle,
-        owner_handle,
         color_book_handle,
         full_visual_style_handle,
         face_visual_style_handle,
         edge_visual_style_handle,
-        material_flags,
         material_handle,
-        shadow_flags,
-        plotstyle_flags,
         plotstyle_handle,
-        entity_mode,
         r12_metadata,
-        has_ds_data,
-        raw_record: _,
-    } = read.common();
+    } = &**read.common();
     let common = now.common();
     let mut changes = Vec::new();
     let mut hold = |same: bool, what: &'static str| {
@@ -2631,6 +2936,13 @@ pub struct CadDocument {
 
     /// Structured XDATA for objects and symbol-table records, keyed by handle.
     /// Entity XDATA lives in `EntityCommon::extended_data`.
+    ///
+    /// A DWG save holds the records of an application against the blocks that
+    /// were read for it, in their order. A collection knows which of its records
+    /// were taken out, and a new one put in its place does not, nor does one
+    /// that went through `serde`: where an application had several blocks,
+    /// change the collection that is here. An entry that is taken out of this
+    /// map leaves the blocks as they were read.
     pub object_xdata: HashMap<Handle, crate::xdata::ExtendedData>,
 
     /// The records of `object_xdata` that were set through
@@ -2713,6 +3025,22 @@ pub struct CadDocument {
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) source_hatch_links: SeededMap<Handle, SourceHatchLinks>,
 
+    /// Only non-null dictionary slots whose target had no source record.
+    /// The ordinal disambiguates repeated names and repeated handles.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) unresolved_dictionary_slots: SeededMap<(Handle, usize), (String, Handle)>,
+
+    /// Imported `XRecord` objects whose owner record was already absent from
+    /// the source DWG handle map, kept so an unchanged orphan preserves its
+    /// original owner reactor on same-version saves.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) source_orphan_xrecords: SeededMap<Handle, crate::objects::XRecord>,
+
+    /// Independent DWG display and stroke overrides of folded child records,
+    /// keyed by the original child handle.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) folded_records: SeededMap<Handle, FoldedRecord>,
+
     /// The first picture in the DWG preview. On rewrite the source entries
     /// are preserved while this value is unchanged. Setting a different
     /// picture replaces the source entries; clearing a picture removes them.
@@ -2745,6 +3073,9 @@ pub struct CadDocument {
     /// synthetic handle assigned to each imported row.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) r12_block_tags: HashMap<Handle, u32>,
+    /// Original paper-space marker and table names keyed by the imported definition.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) r12_paper_markers: HashMap<Handle, (String, String)>,
     /// Debug aid: every record of the source DWG, verbatim, keyed by handle
     /// (type code, bytes). Only filled when `ACADRUST_RAW_ALL` is set in the
     /// environment; the writer then re-emits these instead of re-serialising
@@ -2845,6 +3176,96 @@ impl CadDocument {
         self.dwg_read.as_ref().is_some_and(|read| read.stored.is_some())
     }
 
+    /// Whether a DWG save as `version` writes the format this document was
+    /// read in.
+    pub(crate) fn is_format_read(&self, version: DxfVersion) -> bool {
+        self.dwg_source_version == Some(version)
+    }
+
+    /// How the file of a save as `version` held this underlay, where that was
+    /// under the class of a reference and it still shows the same definition:
+    /// it goes back under that class.
+    pub(crate) fn read_reference_underlay(
+        &self,
+        underlay: &crate::entities::Underlay,
+        version: DxfVersion,
+    ) -> Option<&ReadUnderlay> {
+        let read = self.dwg_stated_forms.underlays.get(&underlay.common.handle)?;
+        (self.is_format_read(version)
+            && read.underlay_type == underlay.underlay_type
+            && read.definition == underlay.definition_handle
+            && self.classes.get_by_name(read.underlay_type.reference_name()).is_some())
+        .then_some(read)
+    }
+
+    /// Whether this record was read, and is of a kind whose form depends on
+    /// the format. One that a caller added is not, nor a copy of one. An object
+    /// that a caller put at the key of one that was read counts as read: the
+    /// document cannot see it.
+    pub(crate) fn has_read_form(&self, record: Handle) -> bool {
+        self.as_read.formed.contains_key(&record)
+    }
+
+    /// The kind a DWG of `version` states a surface as. A NURBS surface is a
+    /// plain one before R2013, but not one that such a file held as one.
+    pub(crate) fn written_surface_kind(
+        &self,
+        surface: &crate::entities::Surface,
+        version: DxfVersion,
+    ) -> crate::entities::SurfaceKind {
+        use crate::entities::SurfaceKind;
+        let was_read_so = || {
+            let form = self.as_read.formed.get(&surface.common.handle);
+            self.is_format_read(version) && form.is_some_and(|form| form.kind == Some(surface.kind))
+        };
+        if surface.kind == SurfaceKind::Nurb && version < DxfVersion::AC1027 && !was_read_so() {
+            SurfaceKind::Generic
+        } else {
+            surface.kind
+        }
+    }
+
+    /// Whether a save as `version` leaves the pair of
+    /// [`crate::xdata::mark_object_version`] in the ACAD data of a record as it
+    /// is: the record was read in that format, and the pair it was read with is
+    /// still there, or it had none and has none, in a drawing read as it is
+    /// stored or where a block cannot hold the pair with the data.
+    pub(crate) fn keeps_version_mark(
+        &self,
+        version: DxfVersion,
+        record: Handle,
+        data: Option<&crate::xdata::ExtendedData>,
+    ) -> bool {
+        let Some(form) = self.as_read.formed.get(&record).filter(|_| self.is_format_read(version)) else {
+            return false;
+        };
+        let mark = data.and_then(crate::xdata::version_mark).map(|(_, number)| number);
+        mark == form.mark
+            && (mark.is_some() || self.is_read_as_stored() || !self.has_room_for_mark(version, data))
+    }
+
+    /// Whether the first of the ACAD records can take up the pair of
+    /// [`crate::xdata::mark_object_version`] in a DWG of `version`. It is then
+    /// written anew, in the code page of the drawing, and a text that had room
+    /// in another one can have none there.
+    fn has_room_for_mark(&self, version: DxfVersion, data: Option<&crate::xdata::ExtendedData>) -> bool {
+        use crate::io::dxf::code_page::{dwg_code_page_index, encoding_from_dwg_code_page};
+        let Some(record) = data.and_then(|data| data.get_record("ACAD")) else {
+            return true;
+        };
+        let mut values = record.values.clone();
+        crate::xdata::mark_object_version(&mut values, true);
+        let code_page = dwg_code_page_index(&self.header.code_page);
+        let encoding = encoding_from_dwg_code_page(code_page);
+        let wide = version >= DxfVersion::AC1021;
+        // Before R2007 one byte holds a text's length.
+        let has_room = |text: &str| {
+            wide || crate::io::dxf::code_page::encode_legacy_string(text, encoding).len() <= usize::from(u8::MAX)
+        };
+        let bytes = crate::io::dwg::eed_codec::encode_values_with_encoding(wide, &values, encoding, code_page, |_| 0);
+        crate::io::dwg::library_eed::texts(&values).all(has_room) && bytes.len() <= i16::MAX as usize
+    }
+
     /// The lofted surfaces whose curves a DWG save leaves to their own record:
     /// those of [`DwgStoredForm::lofts`], for a save in the format of the file.
     pub(crate) fn stored_lofts(&self) -> Option<&HashSet<Handle>> {
@@ -2875,9 +3296,10 @@ impl CadDocument {
     /// The parts that the DWG file this document was read from lists and that
     /// a file written from the document does not hold, in the order of the
     /// file's list. `AcDb:AuxHeader` is among them where a new one is written
-    /// in its place. The list is whole however many there are, unlike the
-    /// read's diagnostics. Empty for a document that was not read from DWG or
-    /// was taken through `serde`.
+    /// in its place, and `AcDb:VBAProject` where its project is written with
+    /// other bytes than the file's. The list is whole however many there are,
+    /// unlike the read's diagnostics. Empty for a document that was not read
+    /// from DWG or was taken through `serde`.
     pub fn dwg_unwritten_parts(&self) -> &[DwgUnwrittenPart] {
         self.dwg_read.as_ref().map_or(&[], |read| &read.unwritten_parts)
     }
@@ -3088,6 +3510,9 @@ impl CadDocument {
             dwg_stated_forms: DwgStatedForms::default(),
             dwg_read_notes: DwgReadNotes::default(),
             source_hatch_links: SeededMap::default(),
+            unresolved_dictionary_slots: SeededMap::default(),
+            source_orphan_xrecords: SeededMap::default(),
+            folded_records: SeededMap::default(),
             preview: None,
             source_preview: None,
             raw_acds_data: None,
@@ -3095,6 +3520,7 @@ impl CadDocument {
             r12_header_raw: None,
             r12_table_usage: HashMap::new(),
             r12_block_tags: HashMap::new(),
+            r12_paper_markers: HashMap::new(),
             raw_records: SeededMap::default(),
             original_objects: SeededMap::default(),
             raw_record_owners: SeededMap::default(),
@@ -4084,7 +4510,7 @@ impl CadDocument {
     /// handle with one still there, as a copy's do: what that one stated is kept.
     fn forget_stated_forms(&mut self, entity: &EntityType) {
         let forms = &mut self.dwg_stated_forms;
-        if forms.line_weights.is_empty() && forms.histories.is_empty() {
+        if forms.line_weights.is_empty() && forms.histories.is_empty() && forms.underlays.is_empty() {
             return;
         }
         forms.forget(entity.common().handle);
@@ -5342,15 +5768,20 @@ impl CadDocument {
     ///   the records count, but the handle of the table itself does not;
     /// - one of them holds the handle of an end marker or of a 2D polyline's
     ///   corner, and a reactor or an extension dictionary would be lost by it.
-    ///   In every format but the oldest, AC1009, the DWG writer gives such an
-    ///   end marker another handle, and with a 2D polyline every corner too, and
-    ///   drops what these refer to. If none of them refers to anything, the
-    ///   entity is added. In AC1009 the writer renews none of them: the file
-    ///   then has both records, under the one handle;
+    ///   The DWG writer gives a part of any kind whose handle is taken another
+    ///   one, and with a 2D polyline every corner and the end marker, and drops
+    ///   what a renewed part refers to. If none of these refers to anything, the
+    ///   entity is added. In the oldest format, AC1009, the end marker of a block
+    ///   reference and of a polyface mesh keeps the taken handle all the same:
+    ///   the file then has both records, under the one handle;
     /// - the entity brings a handle so high that no free one is left above it.
     ///
     /// A handle that only a record owned by another entity holds is not looked
-    /// for.
+    /// for. The writer then gives one of the two parts another handle, and that
+    /// part loses its links, the reactors and the extension dictionary, without
+    /// a word. It need not be the part that was added: attributes, the corners
+    /// of 3D polylines and meshes and the faces claim their handles before end
+    /// markers and 2D polylines do.
     pub fn add_entity(&mut self, entity: EntityType) -> Result<Handle> {
         let owner = self.owner_or_space(entity.common());
         self.admit(&entity, owner)?;
@@ -5376,6 +5807,7 @@ impl CadDocument {
     /// makers of entities add: nothing is refused, and of the handles the
     /// entity brings its own alone is counted.
     pub(crate) fn push_entity(&mut self, mut entity: EntityType) -> Handle {
+        entity.common_mut().release_empty_extras();
         forget_read_form(&mut entity);
         entity.common_mut().raw_record = None; // (re)placed in the document: owner/handle may differ from the source bytes
                                                // Allocate a handle if the entity doesn't have one
@@ -5531,6 +5963,7 @@ impl CadDocument {
     pub fn get_entity_mut(&mut self, handle: Handle) -> Option<&mut EntityType> {
         let idx = *self.entity_index.get(&handle)?;
         self.record_entity_before(handle, Some(Arc::clone(&self.entities[idx])));
+        AsRead::release_drawn(&mut self.as_read, &self.entities[idx]);
         let entity = Arc::make_mut(&mut self.entities[idx]);
         entity.common_mut().raw_record = None; // may be modified: verbatim bytes no longer trustworthy
         Some(entity)
@@ -5684,6 +6117,12 @@ impl CadDocument {
             part.as_entity_mut().set_handle(h);
             if !owner.is_null() && part.common().owner_handle.is_null() {
                 part.common_mut().owner_handle = owner;
+            }
+            if let EntityType::Insert(insert) = part {
+                for attribute in &mut insert.attributes {
+                    attribute.common.handle = self.allocate_handle();
+                    attribute.common.owner_handle = h;
+                }
             }
         }
         parts
@@ -5854,7 +6293,7 @@ impl CadDocument {
     }
 
     /// Remove an entity by handle, and take it off its block record's
-    /// `entity_handles`.
+    /// `entity_handles`; a viewport also off its layout's `viewports`.
     ///
     /// The result is not for [`restore_entity_arc`](Self::restore_entity_arc),
     /// which expects the listing to be still there; use
@@ -5899,9 +6338,9 @@ impl CadDocument {
                 if !seen.insert(handle) {
                     continue;
                 }
-                #[cfg(feature = "arch")]
-                if crate::classes::arch::is_architecture_entity(self, handle) {
-                    queue.extend(crate::classes::arch::entities_anchored_to(self, handle));
+                #[cfg(feature = "aec")]
+                if crate::classes::aec::is_aec_entity(self, handle) {
+                    queue.extend(crate::classes::aec::entities_anchored_to(self, handle));
                 }
                 doomed.push(handle);
             }
@@ -5924,25 +6363,49 @@ impl CadDocument {
         }
         let mut listed = Vec::with_capacity(doomed.len());
         let mut removed = HashMap::new();
+        let mut viewports = Vec::new();
         for handle in doomed {
             let Some(entity) = self.remove_entity_arc(handle) else {
                 continue;
             };
             self.forget_solid_point(handle);
             self.forget_stored_loft(handle);
+            AsRead::release_drawn(&mut self.as_read, &entity);
             let entity = Arc::try_unwrap(entity).unwrap_or_else(|arc| (*arc).clone());
             self.forget_stated_forms(&entity);
             self.forget_store_marks(&entity, entity.common().owner_handle);
             listed.push((handle, entity.common().owner_handle));
+            if matches!(entity, EntityType::Viewport(_)) {
+                viewports.push(handle);
+            }
             if wanted.contains(&handle) {
                 removed.insert(handle, entity);
             }
         }
         self.unlist_entities(&listed);
+        self.unlist_viewports(&viewports);
         named
             .iter()
             .filter_map(|handle| removed.remove(handle))
             .collect()
+    }
+
+    /// Take removed viewports off the layouts that list them. A layout whose
+    /// active viewport was one of them gets its first one, the sheet's.
+    fn unlist_viewports(&mut self, removed: &[Handle]) {
+        if removed.is_empty() {
+            return;
+        }
+        #[expect(clippy::iter_over_hash_type, reason = "each layout is changed on its own")]
+        for object in self.objects.values_mut() {
+            let ObjectType::Layout(layout) = object else {
+                continue;
+            };
+            layout.viewports.retain(|handle| !removed.contains(handle));
+            if removed.contains(&layout.viewport) {
+                layout.viewport = layout.viewports.first().copied().unwrap_or(Handle::NULL);
+            }
+        }
     }
 
     /// Take `handle` off the block record that lists it. The owner is tried
@@ -6382,10 +6845,9 @@ impl CadDocument {
 
     /// Complete the root dictionary's `ACAD_LAYOUT` registration.
     ///
-    /// Pre-R2000 DWG files carry no `ACAD_LAYOUT` entry in the root
-    /// dictionary: the R13/R14 writer strips it (that named-object-dictionary
-    /// reference does not exist in the R14 format) while the layout
-    /// dictionary itself survives as a regular object owned by the root.
+    /// An R13 DWG carries no `ACAD_LAYOUT` entry in the root dictionary: the
+    /// writer strips it, as it once did for R14, while the layout dictionary
+    /// itself survives as a regular object owned by the root.
     /// Loading such a file used to leave the model non-canonical — the
     /// layout dictionary reachable only through its own `owner` back-link —
     /// so every later save (DXF or DWG, any version) serialized it as an
@@ -6394,21 +6856,35 @@ impl CadDocument {
     /// This is the entry-side mirror of the owner completion for ownerless
     /// layout-dictionary members: when the layout dictionary exists but the
     /// root lost its entry, complete the registration and re-point the
-    /// header handle. Idempotent — a document whose root carries any
-    /// `ACAD_LAYOUT` entry is left untouched.
+    /// header handle. Idempotent — of a document whose root carries an
+    /// `ACAD_LAYOUT` entry only a null header handle is completed: an R14
+    /// header has none.
     fn ensure_layout_dictionary_registration(&mut self) {
         let root = self.header.named_objects_dict_handle;
 
         // Any root entry, even an ambiguous or dangling one, is the reader's
-        // to resolve; only a stripped entry is completed here.
-        let registered = match self.objects.get(&root) {
-            Some(ObjectType::Dictionary(dict)) => {
-                dict.entries.iter().any(|(name, _)| name == "ACAD_LAYOUT")
-            }
-            _ => true,
-        };
-        if registered {
+        // to resolve; only a stripped entry is completed here, and the null
+        // header handle beside the one entry that names a dictionary.
+        let Some(ObjectType::Dictionary(dict)) = self.objects.get(&root) else {
             return;
+        };
+        let mut entries = dict
+            .entries
+            .iter()
+            .filter(|(name, _)| name == "ACAD_LAYOUT")
+            .map(|(_, handle)| *handle);
+        match (entries.next(), entries.next()) {
+            (None, _) => {}
+            (Some(entry), None) => {
+                if self.header.acad_layout_dict_handle.is_null()
+                    && entry != root
+                    && matches!(self.objects.get(&entry), Some(ObjectType::Dictionary(_)))
+                {
+                    self.header.acad_layout_dict_handle = entry;
+                }
+                return;
+            }
+            _ => return,
         }
 
         // Resolve the layout dictionary: the header pointer, then the
@@ -6421,9 +6897,7 @@ impl CadDocument {
         }
         if dict_handle.is_null() {
             let mut candidates: Vec<Handle> = self
-                .objects
-                .iter()
-                .filter_map(|(_handle, object)| match object {
+                .objects.values().filter_map(|object| match object {
                     ObjectType::Layout(layout) if !layout.owner.is_null() => Some(layout.owner),
                     _ => None,
                 })
@@ -6500,10 +6974,29 @@ impl CadDocument {
                 recorder.record(entity.common().handle, Some(Arc::clone(entity)));
             }
         }
-        self.entities.iter_mut().map(|entity| {
+        let as_read = &mut self.as_read;
+        self.entities.iter_mut().map(move |entity| {
+            AsRead::release_drawn(as_read, entity);
             let e = Arc::make_mut(entity);
             e.common_mut().raw_record = None;
             e
+        })
+    }
+
+    /// The entities that `needs_change` picks, to fill in *derived* fields
+    /// (names resolved from handles, colour-book lookups) that the record does
+    /// not encode. During a read they keep `raw_record`; once it is over, one
+    /// that is changed is written anew. So the others are not touched.
+    fn entities_mut_where(
+        &mut self,
+        needs_change: impl Fn(&EntityType) -> bool,
+    ) -> impl Iterator<Item = &mut EntityType> {
+        let recorder = self.active_entity_change_recorder();
+        self.entities.iter_mut().filter(move |entity| needs_change(entity)).map(move |entity| {
+            if let Some(recorder) = &recorder {
+                recorder.record(entity.common().handle, Some(Arc::clone(entity)));
+            }
+            Arc::make_mut(entity)
         })
     }
 
@@ -6590,7 +7083,7 @@ impl CadDocument {
             ObjectType::Unknown { owner, .. } => Some(*owner),
             ObjectType::UnderlayDefinition(_) => None,
             #[cfg_attr(
-                not(any(feature = "arch", feature = "mep", feature = "civil", feature = "mechanical", feature = "plant", feature = "map", feature = "raster")),
+                not(any(feature = "aec", feature = "arch", feature = "mep", feature = "civil", feature = "mechanical", feature = "plant", feature = "map", feature = "raster")),
                 expect(unreachable_patterns, reason = "without a toolset feature every variant has its arm")
             )]
             other => other.toolset_record().map(|(_, value)| value.owner),
@@ -6606,8 +7099,10 @@ impl CadDocument {
     }
 
     /// Store `record` as object `handle`'s XDATA for its application. An
-    /// earlier record and any verbatim DWG EED of that application go, so the
-    /// new values are the ones written.
+    /// earlier record goes, of several the first, and with it any verbatim DWG
+    /// EED of that application that no other record stands for, so the new
+    /// values are the ones written. Beside a block that decodes one that does
+    /// not stays, and a save is refused over it.
     ///
     /// The handle is not checked here. While the document keeps the record, a
     /// DWG save that could not write it returns an error that names the handle
@@ -6629,18 +7124,74 @@ impl CadDocument {
     ) {
         let had_owner = self.names_object_or_table_record(handle);
         self.xdata_notes.set(handle, &record.application_name, had_owner);
-        self.drop_object_raw_eed(handle, &record.application_name);
+        // The first of several records gives way, in its block's place.
+        let first = self.object_xdata.get(&handle).and_then(|data| {
+            let several = data.indices_of(&record.application_name).nth(1).is_some();
+            data.get_record(&record.application_name).filter(|_| several)
+        });
+        let keeps_others = first.is_some();
+        // A number that is equal and not the same, as minus zero, would leave
+        // that block as it is.
+        if first.is_some_and(|first| {
+            first.values == record.values && !are_same_items(&first.values, &record.values)
+        }) {
+            self.renew_first_block(handle, &record);
+        }
+        self.drop_object_raw_eed(handle, &record.application_name, keeps_others, true);
         self.object_xdata
             .entry(handle)
             .or_default()
             .upsert_record(record);
     }
 
+    /// Give the block that an application's first record stands for the values
+    /// of `record`.
+    fn renew_first_block(&mut self, handle: Handle, record: &crate::xdata::ExtendedDataRecord) {
+        use crate::io::dwg::{eed_codec, standing_eed};
+        use crate::io::dxf::code_page::{dwg_code_page_index, encoding_from_dwg_code_page};
+        let name = &record.application_name;
+        let (Some(app), Some(data)) = (self.app_ids.get(name), self.object_xdata.get(&handle)) else {
+            return;
+        };
+        let app = app.handle.value();
+        let wide = self.dwg_source_version.unwrap_or(self.version) >= DxfVersion::AC1021;
+        let code_page = dwg_code_page_index(&self.header.code_page);
+        let bytes = eed_codec::encode_values_with_encoding(
+            wide,
+            &record.values,
+            encoding_from_dwg_code_page(code_page),
+            code_page,
+            |layer| self.layers.get(layer).map_or(0, |layer| layer.handle.value()),
+        );
+        let held: Vec<usize> = data.indices_of(name).collect();
+        let taken_out: Vec<usize> = data.taken_out(name).collect();
+        let Some(blocks) = self.eed_by_handle.get_mut(&handle) else {
+            return;
+        };
+        let mut own: Vec<&mut Vec<u8>> = blocks
+            .iter_mut()
+            .filter(|(owner, bytes)| {
+                *owner == app && eed_codec::decode_values(bytes, wide, |_| None).is_some()
+            })
+            .map(|(_, bytes)| bytes)
+            .collect();
+        let first = standing_eed::pair(own.len(), &held, &taken_out)
+            .iter()
+            .position(|record| record.is_some() && *record == held.first().copied());
+        if let Some(block) = first.and_then(|first| own.get_mut(first)) {
+            **block = bytes;
+        }
+    }
+
     /// Remove object `handle`'s XDATA for application `app`, verbatim DWG EED
     /// included. True when there was any.
     pub fn remove_object_xdata_record(&mut self, handle: Handle, app: &str) -> bool {
         self.xdata_notes.remove(handle, app);
-        let raw = self.drop_object_raw_eed(handle, app);
+        let keeps_others = self
+            .object_xdata
+            .get(&handle)
+            .is_some_and(|data| data.indices_of(app).count() > 1);
+        let raw = self.drop_object_raw_eed(handle, app, keeps_others, false);
         let record = self
             .object_xdata
             .get_mut(&handle)
@@ -6698,10 +7249,26 @@ impl CadDocument {
         note.had_owner && !self.names_object_or_table_record(handle)
     }
 
+    /// The name a layer had when the DWG was read.
+    pub(crate) fn layer_name_read(&self, layer: Handle) -> Option<&str> {
+        self.as_read.layer_names.get(&layer).map(String::as_str)
+    }
+
+    /// The layer that had this name when the DWG was read, if it is still
+    /// there.
+    pub(crate) fn layer_read_as(&self, name: &str) -> Option<Handle> {
+        let name = normalize_name(name);
+        self.layers
+            .iter()
+            .map(|layer| layer.handle)
+            .find(|layer| self.layer_name_read(*layer).is_some_and(|read| normalize_name(read) == name))
+    }
+
     /// Keep what the DWG writer holds a caller's changes against: the last
     /// step of every way of reading a DWG. A repair does not renew it, since
     /// what a repair changes the stored bytes do not hold either.
     pub(crate) fn keep_as_read(&mut self) {
+        self.note_bodies();
         let object_xdata = self
             .objects
             .iter()
@@ -6741,9 +7308,103 @@ impl CadDocument {
                 EntityAsRead { entity, place, layer }
             })
             .collect();
+        let formed = self.formed_records();
+        let layer_names = self.layers.iter().map(|layer| (layer.handle, layer.name.clone())).collect();
+        let mut drawn: Vec<DrawnNote> = self
+            .entities
+            .iter()
+            .filter(|entity| entity.common().raw_record.is_some())
+            .map(|entity| (entity.common().handle, Some(Arc::clone(entity))))
+            .collect();
+        drawn.sort_unstable_by_key(|(handle, _)| *handle);
+        let named = self.named_now();
+        let names = self.names_now();
         let as_read = Arc::make_mut(&mut self.as_read);
+        as_read.layer_names = layer_names;
         as_read.object_xdata = object_xdata;
         as_read.entities = entities;
+        as_read.formed = formed;
+        as_read.substituted = HashSet::default();
+        as_read.records.drawn = Some(drawn.into());
+        as_read.records.named = named;
+        as_read.records.names = names;
+    }
+
+    /// Let go of the notes that [`Self::keep_as_read`] took of the drawn
+    /// entities: the read goes on, and what it fills in is no change.
+    pub(crate) fn release_drawn_notes(&mut self) {
+        Arc::make_mut(&mut self.as_read).records.drawn = None;
+    }
+
+    /// Whether the record that `entity` carries still says what the entity
+    /// does: it is, or equals, the one that was read with that record. In a
+    /// document that was not read there is nothing to hold it against, and a
+    /// record that a caller gave an entity counts as it is.
+    pub(crate) fn is_as_read(&self, entity: &EntityType) -> bool {
+        entity.common().raw_record.is_some()
+            && (self.as_read.records.drawn.is_none() || self.as_read.unchanged(entity).is_some())
+    }
+
+    /// Note each body as the file's that a save in its format would write
+    /// otherwise, but those a reading's visitor put in.
+    fn note_bodies(&mut self) {
+        let version = self.version;
+        let mut note = |body: &mut AcisData| {
+            if body.is_rewritten_for(version) && !body.is_replaced() {
+                body.note_read_form();
+            }
+        };
+        for entity in self.entities.iter_mut().filter(|entity| has_bodies(entity)) {
+            for_each_body(Arc::make_mut(entity), &mut note);
+        }
+        #[expect(clippy::iter_over_hash_type, reason = "each body gets its own note")]
+        for object in self.objects.values_mut() {
+            for_each_object_body(object, &mut note);
+        }
+    }
+
+    /// The records for [`AsRead::formed`].
+    fn formed_records(&self) -> SeededMap<Handle, ReadForm> {
+        use crate::entities::SurfaceKind::{Extruded, Nurb, Swept};
+        let mark = |data: Option<&crate::xdata::ExtendedData>| {
+            data.and_then(crate::xdata::version_mark).map(|(_, number)| number)
+        };
+        let entities = self.entities.iter().filter_map(|entity| {
+            let kind = match entity.as_ref() {
+                EntityType::Light(_) => None,
+                EntityType::Surface(surface) if matches!(surface.kind, Extruded | Swept | Nurb) => {
+                    Some(surface.kind)
+                }
+                _ => return None,
+            };
+            let common = entity.common();
+            let form = ReadForm { kind, mark: mark(Some(&common.extended_data)) };
+            (!self.as_read.substituted.contains(&common.handle)).then_some((common.handle, form))
+        });
+        let objects = self.objects.iter().filter_map(|(handle, object)| {
+            let is_formed = matches!(
+                object,
+                ObjectType::VisualStyle(_) | ObjectType::DynamicBlock(_) | ObjectType::Associative(_)
+            );
+            is_formed.then(|| (*handle, ReadForm { kind: None, mark: mark(self.object_xdata.get(handle)) }))
+        });
+        entities.chain(objects).collect()
+    }
+
+    /// Tell the entity a reading's visitor gives back in the place of `handed`
+    /// from the one that was read: one of another handle or kind is new, and so
+    /// is a body it did not have.
+    pub(crate) fn note_visited(&mut self, handed: &VisitedRecord, returned: &mut EntityType) {
+        let handle = returned.common().handle;
+        if (handle, std::mem::discriminant(returned)) != (handed.handle, handed.kind) {
+            Arc::make_mut(&mut self.as_read).substituted.insert(handle);
+        }
+        let version = self.version;
+        for_each_body(returned, &mut |body| {
+            if body.is_rewritten_for(version) && !handed.bodies.contains(&second_body_sum(body).1) {
+                body.note_replaced();
+            }
+        });
     }
 
     /// Hold the entity a reading's visitor gave back against the one it was
@@ -6773,6 +7434,12 @@ impl CadDocument {
         }
         if self.as_read.solid_lists.contains_key(&handle) {
             Arc::make_mut(&mut self.as_read).solid_lists.remove(&handle);
+        }
+        if self.as_read.formed.contains_key(&handle) {
+            Arc::make_mut(&mut self.as_read).formed.remove(&handle);
+        }
+        if self.as_read.vertex_ids.contains_key(&handle) {
+            Arc::make_mut(&mut self.as_read).vertex_ids.remove(&handle);
         }
     }
 
@@ -6887,7 +7554,20 @@ impl CadDocument {
         &self,
         is_decomposed: impl Fn(Handle) -> bool,
     ) -> Vec<(Handle, String)> {
-        let AsRead { object_xdata: _, entities, visited, image_reactors: _, solid_points: _, solid_lists: _ } = &*self.as_read;
+        let AsRead {
+            layer_names: _,
+            object_xdata: _,
+            entities,
+            visited,
+            image_reactors: _,
+            solid_points: _,
+            solid_lists: _,
+            formed: _,
+            substituted: _,
+            vertex_ids: _,
+            r12_second_points: _,
+            records: _,
+        } = &*self.as_read;
         if entities.is_empty() && visited.is_empty() {
             return Vec::new();
         }
@@ -6960,11 +7640,6 @@ impl CadDocument {
         self.read_dwg_eed.insert(handle);
     }
 
-    pub(crate) fn remove_object_eed(&mut self, handle: Handle) -> Option<Vec<(u64, Vec<u8>)>> {
-        self.read_dwg_eed.remove(&handle);
-        self.eed_by_handle.remove(&handle)
-    }
-
     pub(crate) fn has_read_eed(&self, handle: Handle) -> bool {
         self.read_dwg_eed.contains(&handle)
     }
@@ -6976,7 +7651,21 @@ impl CadDocument {
 
     pub(crate) fn move_object_eed(&mut self, old: Handle, new: Handle) {
         if old != new {
+            let form = self.as_read.formed.get(&old).copied();
+            let ids = self.as_read.vertex_ids.get(&old).cloned();
             self.forget_solid_point(old);
+            if let Some(ids) = ids {
+                Arc::make_mut(&mut self.as_read).vertex_ids.insert(new, ids);
+            }
+            if let Some(form) = form {
+                Arc::make_mut(&mut self.as_read).formed.insert(new, form);
+            }
+            if let Some(underlay) = self.dwg_stated_forms.underlays.remove(&old) {
+                self.dwg_stated_forms.underlays.insert(new, underlay);
+            }
+            if let Some(material) = self.dwg_stated_forms.materials.remove(&old) {
+                self.dwg_stated_forms.materials.insert(new, material);
+            }
             self.xdata_notes.rename(old, new);
             if self.as_read.object_xdata.contains_key(&old) {
                 let read = &mut Arc::make_mut(&mut self.as_read).object_xdata;
@@ -7005,7 +7694,17 @@ impl CadDocument {
         }
     }
 
-    fn drop_object_raw_eed(&mut self, handle: Handle, app: &str) -> bool {
+    /// Drop the blocks an application has on an object, but those that decode
+    /// where `keeps_others`, since the records left stand for them, and with
+    /// `keeps_opaque` those that do not, where another does: a save is refused
+    /// over them.
+    fn drop_object_raw_eed(
+        &mut self,
+        handle: Handle,
+        app: &str,
+        keeps_others: bool,
+        keeps_opaque: bool,
+    ) -> bool {
         let Some(app_handle) = self.app_ids.get(app).map(|entry| entry.handle.value()) else {
             return false;
         };
@@ -7013,7 +7712,14 @@ impl CadDocument {
             return false;
         };
         let before = raw.len();
-        raw.retain(|(owner, _)| *owner != app_handle);
+        let wide = self.dwg_source_version.unwrap_or(self.version) >= DxfVersion::AC1021;
+        let decodes =
+            |bytes: &[u8]| crate::io::dwg::eed_codec::decode_values(bytes, wide, |_| None).is_some();
+        let keeps_opaque =
+            keeps_opaque && raw.iter().any(|(owner, bytes)| *owner == app_handle && decodes(bytes));
+        raw.retain(|(owner, bytes)| {
+            *owner != app_handle || if decodes(bytes) { keeps_others } else { keeps_opaque }
+        });
         raw.len() != before
     }
 
@@ -7611,7 +8317,7 @@ impl CadDocument {
             ));
         }
 
-        if let Some(e) = self.get_entity_mut(entity) {
+        if let Some(e) = self.get_entity_mut(entity).filter(|e| e.common().has_extras()) {
             e.common_mut().reactors.retain(|&r| r != group_handle);
         }
 
@@ -7636,7 +8342,7 @@ impl CadDocument {
         };
 
         for &e in &group.entities {
-            if let Some(entity) = self.get_entity_mut(e) {
+            if let Some(entity) = self.get_entity_mut(e).filter(|e| e.common().has_extras()) {
                 entity.common_mut().reactors.retain(|&r| r != group_handle);
             }
         }
@@ -7791,7 +8497,17 @@ impl CadDocument {
             })
             .collect();
         if !multiline_tags.is_empty() {
-            for entity in self.entities_mut_keep_raw() {
+            let lacks_tag = |handle: Handle, tag: &str| {
+                multiline_tags.get(&handle).is_some_and(|whole| whole != tag)
+            };
+            let changed = self.entities_mut_where(|entity| match entity {
+                EntityType::AttributeDefinition(a) => lacks_tag(a.common.handle, &a.tag),
+                EntityType::Insert(i) => {
+                    i.attributes.iter().any(|a| lacks_tag(a.common.handle, &a.tag))
+                }
+                _ => false,
+            });
+            for entity in changed {
                 match entity {
                     EntityType::AttributeDefinition(a) => {
                         if let Some(tag) = multiline_tags.get(&a.common.handle) {
@@ -8265,9 +8981,11 @@ impl CadDocument {
     ///
     /// Drawing formats before R2010 cannot store LWPOLYLINE vertex ids, but
     /// associative edge constraints already persist their endpoints as vertex
-    /// id pairs. A document read from such a format therefore carries
+    /// id pairs, and AutoCAD keeps the ids in a round-trip record. A document
+    /// read from such a format therefore carries
     /// resolvable constraint references into a polyline that has no ids at
-    /// all, and re-encoding to R2010+ leaves those references dangling. Each
+    /// all, and re-encoding to R2010+ leaves those references dangling. A
+    /// polyline with such a record takes its ids from it. Each other
     /// constrained polyline whose vertices are all unnumbered is renumbered
     /// along the edge chain described by its constraints; polylines that
     /// already carry ids, that no constraint references, or whose edge chain
@@ -8279,7 +8997,37 @@ impl CadDocument {
     /// out of an `Arc` it shares with a clone of the document. Every other
     /// entity stays the one it was, stored record included.
     pub fn restore_constraint_vertex_ids(&mut self) -> usize {
+        let owned = self.owned_dictionaries();
+        self.number_polylines(&owned).len()
+    }
+
+    /// [`Self::restore_constraint_vertex_ids`]; `owned` is
+    /// [`Self::owned_dictionaries`].
+    fn number_polylines(&mut self, owned: &HashMap<Handle, Handle>) -> Vec<vertex_ids::Numbered> {
         use std::collections::BTreeSet;
+
+        let mut assigned = Vec::new();
+        let stored: Vec<(Handle, Vec<i32>)> = self
+            .entities()
+            .filter_map(|entity| match entity {
+                EntityType::LwPolyline(polyline)
+                    if polyline.vertices.iter().all(|vertex| vertex.vertex_id == 0) =>
+                {
+                    let ids = self.stored_vertex_ids(polyline.common.handle, owned)?;
+                    (ids.len() == polyline.vertices.len()).then_some((polyline.common.handle, ids))
+                }
+                _ => None,
+            })
+            .collect();
+        for (handle, ids) in stored {
+            let record = self.get_entity(handle).and_then(|entity| entity.common().raw_record.clone());
+            if let Some(EntityType::LwPolyline(polyline)) = self.get_entity_mut(handle) {
+                for (vertex, id) in polyline.vertices.iter_mut().zip(ids) {
+                    vertex.vertex_id = id;
+                }
+                assigned.push(vertex_ids::Numbered { polyline: handle, from_record: true, stored: record });
+            }
+        }
 
         // Directed edge endpoints referenced by geometric dependencies, keyed
         // by the host entity handle.
@@ -8302,7 +9050,7 @@ impl CadDocument {
                 .push((subent.values[1], subent.values[2]));
         }
         if edges.is_empty() {
-            return 0;
+            return assigned;
         }
 
         // Find the polylines to renumber before changing anything: a mutable
@@ -8355,12 +9103,13 @@ impl CadDocument {
             }
         }
 
-        let assigned = renumbered.len();
         for (index, chain) in renumbered {
             let before = Arc::clone(&self.entities[index]);
-            self.record_entity_before(before.common().handle, Some(before));
+            let polyline = before.common().handle;
+            self.record_entity_before(polyline, Some(before));
             let entity = Arc::make_mut(&mut self.entities[index]);
-            entity.common_mut().raw_record = None; // the stored bytes lack the new ids
+            let stored = entity.common_mut().raw_record.take(); // the stored bytes lack the new ids
+            assigned.push(vertex_ids::Numbered { polyline, from_record: false, stored });
             if let EntityType::LwPolyline(polyline) = entity {
                 for (vertex, id) in polyline.vertices.iter_mut().zip(chain) {
                     vertex.vertex_id = id;
@@ -8537,8 +9286,9 @@ impl CadDocument {
 
     /// [`resolve_references`](Self::resolve_references), for a repair with
     /// `if_left`: a record that needs a new handle then stays as it is where
-    /// none is left to give.
-    pub(crate) fn resolve_references_giving(&mut self, if_left: bool) {
+    /// none is left to give. Returns the objects that gave way to another
+    /// record with their handle, each by its old one and its new one.
+    pub(crate) fn resolve_references_giving(&mut self, if_left: bool) -> Vec<(Handle, Handle)> {
         self.synchronize_handle_allocator();
 
         // --- 1. Find the max handle in use across the whole document ---
@@ -8554,7 +9304,7 @@ impl CadDocument {
 
         // Check objects
         #[expect(clippy::iter_over_hash_type, reason = "takes a maximum")]
-        for (handle, _) in &self.objects {
+        for handle in self.objects.keys() {
             let h = handle.value();
             if h >= max_handle {
                 max_handle = number_after(h, if_left);
@@ -8766,6 +9516,41 @@ impl CadDocument {
                 }
             }
         }
+        // The records inside a compound entity (attributes, vertices, faces, SEQEND) are the
+        // file's too. Only those another record may have to give way to are kept, since a
+        // drawing can hold millions of vertices.
+        let part_handles = {
+            let mut movable: HashSet<u64> = self.objects.keys().map(|h| h.value()).collect();
+            movable.extend(self.app_ids.iter().map(|e| e.handle().value()));
+            movable.extend(self.block_records.iter().flat_map(|br| {
+                [br.block_entity_handle.value(), br.block_end_handle.value()]
+            }));
+            movable.extend([
+                self.vports.handle().value(),
+                self.line_types.handle().value(),
+                self.layers.handle().value(),
+                self.text_styles.handle().value(),
+                self.views.handle().value(),
+                self.ucss.handle().value(),
+                self.app_ids.handle().value(),
+                self.dim_styles.handle().value(),
+                self.block_records.handle().value(),
+                self.vx_table.handle().value(),
+            ]);
+            movable.remove(&0);
+            let mut found: HashSet<u64> = HashSet::new();
+            for e in &self.entities {
+                found.extend(
+                    part_commons(e)
+                        .map(|c| c.handle)
+                        .chain(subentity_records(e).map(|(h, _)| h))
+                        .map(|h| h.value())
+                        .filter(|h| movable.contains(h)),
+                );
+            }
+            found
+        };
+        used_handles.extend(&part_handles);
         // Snapshot the handles used by NON-object records. Object keys are
         // unique in `self.objects`, so an object can only truly collide with a
         // record of a different kind (entity, table entry, block record). The
@@ -8775,7 +9560,7 @@ impl CadDocument {
         // orphaning entity->object links like Underlay/RasterImage definitions.
         let non_object_used = used_handles.clone();
         #[expect(clippy::iter_over_hash_type, reason = "fills a set")]
-        for (h, _) in &self.objects {
+        for h in self.objects.keys() {
             let v = h.value();
             if v > 0 {
                 used_handles.insert(v);
@@ -8911,6 +9696,7 @@ impl CadDocument {
         for e in self.entities.iter() {
             taken.insert(e.common().handle.value());
         }
+        taken.extend(&part_handles);
         taken.extend(self.objects.keys().map(|handle| handle.value()));
         for control in [
             self.vports.handle(),
@@ -8952,6 +9738,7 @@ impl CadDocument {
             }
         }
         for (old_h, new_h) in &remap {
+            AsRead::forget_name(&mut self.as_read, *old_h);
             if let Some(mut obj) = self.objects.remove(old_h) {
                 obj.set_handle(*new_h);
                 self.objects.insert(*new_h, obj);
@@ -8969,7 +9756,7 @@ impl CadDocument {
 
             // Update dictionary entry values that reference remapped handles
             #[expect(clippy::iter_over_hash_type, reason = "each value is changed on its own")]
-            for (_, obj) in self.objects.iter_mut() {
+            for obj in self.objects.values_mut() {
                 match obj {
                     ObjectType::Dictionary(d) => {
                         if let Some(new_owner) = remap_map.get(&d.owner.value()) {
@@ -9530,13 +10317,31 @@ impl CadDocument {
             // Update entity -> object references so a genuinely remapped
             // definition object stays linked (RasterImage/Underlay renderers
             // look the definition up by this handle to find the file path).
-            for entity in self.entities.iter_mut() {
-                let entity = Arc::make_mut(entity);
-                if let Some(handle) = entity.common_mut().color_book_handle.as_mut() {
-                    remap_object_handle(handle);
+            for shared in self.entities.iter_mut() {
+                let may_name_object = shared.common().has_extras()
+                    || matches!(
+                        **shared,
+                        EntityType::Insert(_)
+                            | EntityType::Underlay(_)
+                            | EntityType::RasterImage(_)
+                            | EntityType::SectionSymbol(_)
+                            | EntityType::ViewBorder(_)
+                            | EntityType::Extended(_)
+                    );
+                if !may_name_object {
+                    continue;
                 }
-                if let Some(handle) = entity.common_mut().xdictionary_handle.as_mut() {
-                    remap_object_handle(handle);
+                // Changed on a copy: one that names no moved object stays the
+                // entity that was read, with its record.
+                let mut renamed = (**shared).clone();
+                let entity = &mut renamed;
+                if let Some(extras) = entity.common_mut().extras.as_deref_mut() {
+                    if let Some(handle) = &mut extras.color_book_handle {
+                        remap_object_handle(handle);
+                    }
+                    if let Some(handle) = &mut extras.xdictionary_handle {
+                        remap_object_handle(handle);
+                    }
                 }
                 match entity {
                     EntityType::Insert(insert) => {
@@ -9600,6 +10405,9 @@ impl CadDocument {
                     },
                     _ => {}
                 }
+                if renamed != **shared {
+                    *shared = Arc::new(renamed);
+                }
             }
         }
         let model_handle = self.header.model_space_block_handle;
@@ -9621,10 +10429,9 @@ impl CadDocument {
             let br_handle = br.handle;
             for eh in &br.entity_handles {
                 if let Some(&idx) = self.entity_index.get(eh) {
-                    let entity = Arc::make_mut(&mut self.entities[idx]);
-                    let common = entity.common_mut();
-                    if common.owner_handle.is_null() {
-                        common.owner_handle = br_handle;
+                    let entity = &mut self.entities[idx];
+                    if entity.common().owner_handle.is_null() {
+                        Arc::make_mut(entity).common_mut().owner_handle = br_handle;
                     }
                 }
             }
@@ -9634,22 +10441,31 @@ impl CadDocument {
         // paper space when the entity carried the R12 paper-space flag
         // (code 67 → entity_mode 1), model space otherwise.
         for entity in self.entities.iter_mut() {
-            let entity = Arc::make_mut(entity);
-            let common = entity.common_mut();
-            if common.owner_handle.is_null() {
-                common.owner_handle = if common.entity_mode == Some(1) {
-                    paper_handle
-                } else {
-                    model_handle
-                };
-            }
-            common.entity_mode = Some(if common.owner_handle == model_handle {
+            let common = entity.common();
+            let owner = if !common.owner_handle.is_null() {
+                common.owner_handle
+            } else if common.entity_mode == Some(1) {
+                paper_handle
+            } else {
+                model_handle
+            };
+            let mode = Some(if owner == model_handle {
                 2
-            } else if common.owner_handle == active_paper {
+            } else if owner == active_paper {
                 1
             } else {
                 0
             });
+            // A stored record that names its owner outright is right as it is,
+            // whichever space that is: the entity stays the one that was read.
+            let states_owner = common.raw_record.is_some()
+                && common.entity_mode == Some(0)
+                && common.owner_handle == owner;
+            if !states_owner && (common.owner_handle, common.entity_mode) != (owner, mode) {
+                let common = Arc::make_mut(entity).common_mut();
+                common.owner_handle = owner;
+                common.entity_mode = mode;
+            }
         }
 
         // Paper-space entities — if an entity's owner is the paper space block,
@@ -9726,6 +10542,7 @@ impl CadDocument {
             }
         }
         self.header.handle_seed = self.header.handle_seed.max(self.next_handle);
+        remap
     }
 
     pub(crate) fn resolve_book_colors(&mut self) {
@@ -9746,8 +10563,9 @@ impl CadDocument {
             return;
         }
 
-        let resolve = |common: &mut EntityCommon| {
-            let resolved = common
+        // The colour an entity is to have, where it has another.
+        let resolved = |common: &EntityCommon| {
+            let (handle, color, book_name, color_name) = common
                 .color_book_handle
                 .and_then(|handle| colors.iter().find(|entry| entry.0 == handle))
                 .or_else(|| {
@@ -9759,15 +10577,26 @@ impl CadDocument {
                         entry.2.eq_ignore_ascii_case(book_name)
                             && entry.3.eq_ignore_ascii_case(color_name)
                     })
-                });
-            if let Some((handle, color, book_name, color_name)) = resolved {
-                common.color_book_handle = Some(*handle);
-                common.color = *color;
-                common.color_name =
-                    crate::io::dxf::join_color_book_name(Some(book_name), Some(color_name));
+                })?;
+            let name = crate::io::dxf::join_color_book_name(Some(book_name), Some(color_name));
+            let is_other = common.color_book_handle != Some(*handle)
+                || common.color != *color
+                || common.color_name != name;
+            is_other.then_some((*handle, *color, name))
+        };
+        let resolve = |common: &mut EntityCommon| {
+            if let Some((handle, color, name)) = resolved(common) {
+                common.color_book_handle = Some(handle);
+                common.color = color;
+                common.color_name = name;
             }
         };
-        for entity in self.entities_mut_keep_raw() {
+        let changed = self.entities_mut_where(|entity| {
+            resolved(entity.common()).is_some()
+                || matches!(entity, EntityType::Insert(insert)
+                    if insert.attributes.iter().any(|a| resolved(&a.common).is_some()))
+        });
+        for entity in changed {
             resolve(entity.common_mut());
             if let EntityType::Insert(insert) = entity {
                 for attribute in &mut insert.attributes {
