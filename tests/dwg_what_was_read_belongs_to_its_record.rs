@@ -1147,6 +1147,108 @@ fn an_entity_of_a_first_file_takes_nothing_of_a_second_ones() {
     assert_none(&wrong);
 }
 
+/// The height at which the line lies that a visitor changes.
+const VISITED: f64 = 15.0;
+
+/// A visitor that changes one line and gives back everything it gets.
+fn visit(_: &CadDocument, mut entity: EntityType) -> Option<EntityType> {
+    if let EntityType::Line(line) = &mut entity {
+        if line.start.y.to_bits() == VISITED.to_bits() {
+            line.end.x = 12.0;
+        }
+    }
+    Some(entity)
+}
+
+/// The builder alone, by one of its public calls, into a document that has been
+/// read. What it builds is held against its records as after a reading, so it
+/// has to take note of its entities. A line that a caller changes keeps the
+/// numbers beside its values, and so does one that a visitor changed. One that
+/// is changed and gets its stored record back by hand is saved as changed. A
+/// polyline that nobody touched goes back by its bytes with its corners, which
+/// a line would do without any note.
+fn check_build(is_visited: bool, build: fn(DwgDocumentBuilder, &mut CadDocument)) {
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let mut drawing = read(&source(version), Reading::Stored);
+        let lines = [0.0, 5.0, VISITED].map(|y| {
+            let mut line = Line::from_coords(0.0, y, 0.0, 10.0, y, 0.0);
+            line.common.color = COLOR;
+            drawing.add_entity(EntityType::Line(line)).expect("add")
+        });
+        let file = lines.iter().fold(write(&drawing), |file, line| stating(&file, line.value()));
+        let before = Records::of(&file);
+
+        let mut doc = read(&source_without_rows(version), Reading::Ordinary);
+        build(builder_of(&file), &mut doc);
+        let [changed, given_back, visited] = lines;
+        let record = doc.get_entity(given_back).expect("the line is built").common().raw_record.clone();
+        assert!(record.is_some(), "{version:?}: the line has its record");
+        for line in [changed, given_back] {
+            edit(&mut doc, line.value(), |entity| {
+                let EntityType::Line(line) = entity else { panic!("a line") };
+                line.end.x = 12.0;
+            });
+        }
+        edit(&mut doc, given_back.value(), |entity| entity.common_mut().raw_record = record);
+
+        let file = write(&doc);
+        let saved = read(&file, Reading::Ordinary);
+        let written = Records::of(&file);
+        let is_moved = |line: Handle| {
+            let Some(EntityType::Line(line)) = saved.get_entity(line) else { panic!("{version:?}: a line is lost") };
+            line.end.x == 12.0
+        };
+        if !is_moved(given_back) {
+            wrong.push(format!("{version:?}: the change of the line whose record was given back is not in the file"));
+        }
+        assert_eq!(is_moved(visited), is_visited, "{version:?}: what the visitor changed is in the file");
+        let whose = [("a caller", Some(changed)), ("a visitor", is_visited.then_some(visited))];
+        for (who, line) in whose {
+            let Some(line) = line else { continue };
+            assert!(is_moved(line), "{version:?}: the line that {who} changed is moved");
+            let states = numbers_of(&written, line.value());
+            if states != STATED {
+                wrong.push(format!("{version:?}: the line that {who} changed does not keep its numbers: {states:X?}"));
+            }
+        }
+        for record in sequence(POLYLINE).records() {
+            if !written.holds(record) || written.bytes(record) != before.bytes(record) {
+                wrong.push(format!("{version:?}: {record:X} of the polyline that nobody touched has other bytes"));
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+#[test]
+fn a_build_alone_takes_note_of_its_entities() {
+    check_build(false, |builder, doc| {
+        builder.build(doc);
+    });
+}
+
+#[test]
+fn a_build_with_stats_takes_note_of_its_entities() {
+    check_build(false, |builder, doc| {
+        builder.build_with_stats(doc);
+    });
+}
+
+#[test]
+fn a_build_with_a_visitor_takes_note_of_its_entities() {
+    check_build(true, |builder, doc| {
+        builder.build_with_visitor(doc, &mut visit);
+    });
+}
+
+#[test]
+fn a_build_with_a_visitor_and_stats_takes_note_of_its_entities() {
+    check_build(true, |builder, doc| {
+        builder.build_with_visitor_stats(doc, &mut visit);
+    });
+}
+
 /// A named limit, shown as it is. Two files in one document share their
 /// numbers: a number that an entity of the first one names is read against what
 /// the second one has under it. So it is also with a number that named nothing

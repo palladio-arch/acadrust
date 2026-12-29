@@ -1135,9 +1135,15 @@ pub fn renumber_object(doc: &mut CadDocument, number: u64) {
 /// The records of `file` built into a document that has been read, by the
 /// public builder.
 pub fn build_again(doc: &mut CadDocument, file: &[u8]) {
-    let places = Records::of(file).index.into_iter().map(|(handle, place)| (handle, place as i64)).collect();
-    let objects = DwgObjectReader::new(section(file, "AcDb:AcDbObjects"), doc.version, places).expect("records");
-    DwgDocumentBuilder::new(objects).build(doc);
+    builder_of(file).build(doc);
+}
+
+/// The public builder with the records of `file`.
+pub fn builder_of(file: &[u8]) -> DwgDocumentBuilder {
+    let records = Records::of(file);
+    let places = records.index.into_iter().map(|(handle, place)| (handle, place as i64)).collect();
+    let objects = DwgObjectReader::new(section(file, "AcDb:AcDbObjects"), records.version, places).expect("records");
+    DwgDocumentBuilder::new(objects)
 }
 
 /// The drawing without its rows: the same tables and objects under the same
