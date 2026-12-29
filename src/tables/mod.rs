@@ -120,6 +120,8 @@ pub(crate) struct RecordNote {
     /// Before AC1021: something in the drawing used the entry when the drawing
     /// was last edited.
     pub(crate) is_used: bool,
+    /// Of a text style, a last height that the writer has another for.
+    pub(crate) last_height: Option<f64>,
 }
 
 /// The notes of a table's entries, by their handles. A note stays with an entry

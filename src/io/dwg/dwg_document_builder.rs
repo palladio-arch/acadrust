@@ -2425,7 +2425,10 @@ impl DwgDocumentBuilder {
             document.vports.clear();
             document.app_ids.clear();
         }
-        let read_note = |handle: u64| crate::tables::RecordNote { is_used: used_entries.contains(&handle) };
+        let read_note = |handle: u64| crate::tables::RecordNote {
+            is_used: used_entries.contains(&handle),
+            ..Default::default()
+        };
         let mut imported_linetypes = HashSet::new();
         if parsed_entries
             .iter()
@@ -2561,6 +2564,11 @@ impl DwgDocumentBuilder {
                     style.width_factor = data.width_factor;
                     style.oblique_angle = data.oblique_angle;
                     style.last_height = data.last_height;
+                    let is_usual = style.effective_last_height().to_bits() == data.last_height.to_bits();
+                    let note = crate::tables::RecordNote {
+                        last_height: (!is_usual).then_some(data.last_height),
+                        ..read_note(*h)
+                    };
                     style.font_file = data.font_file.clone();
                     style.big_font_file = data.big_font_file.clone();
                     style.is_shape_file = data.is_shape_file;
@@ -2579,7 +2587,7 @@ impl DwgDocumentBuilder {
                     } else {
                         document.text_styles.add_or_replace(style);
                     }
-                    document.text_styles.keep_note(Handle::from(*h), read_note(*h));
+                    document.text_styles.keep_note(Handle::from(*h), note);
                 }
                 ParsedEntry::Ltype(h, data) => {
                     let mut lt = crate::tables::LineType::new(&data.name);

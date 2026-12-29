@@ -1759,8 +1759,12 @@ impl<'a> DwgObjectWriter<'a> {
         let generation = (if style.flags.backward { 2u8 } else { 0 })
             | (if style.flags.upside_down { 4u8 } else { 0 });
         self.writer.write_byte(generation);
-        // Last height (must be > 0; use effective_last_height)
-        self.writer.write_bit_double(style.effective_last_height());
+        // Last height: above 0, or as it was read while the style has it still
+        let read = self.document.text_styles.note(style.handle).last_height;
+        let last_height = read
+            .filter(|read| self.is_format_read() && read.to_bits() == style.last_height.to_bits())
+            .unwrap_or_else(|| style.effective_last_height());
+        self.writer.write_bit_double(last_height);
         // Font name
         self.writer.write_variable_text(&style.font_file);
         // Big font name
