@@ -545,8 +545,12 @@ impl CadDocument {
     /// reading knows it, for as long as the block's data has it.
     pub(crate) fn hidden_block_name(&self, block: &BlockRecord) -> Option<&str> {
         let name = self.as_read.records.hidden_block_names.get(&block.handle)?;
-        let data = self.object_xdata(block.handle)?.get_record(HIDDEN_NAME_APP)?;
-        let has_name = data.values.iter().any(|value| matches!(value, XDataValue::String(text) if text == name));
+        // A drawing can have the application twice, and data under each.
+        let data = self.object_xdata(block.handle)?;
+        let has_name = data
+            .indices_of(HIDDEN_NAME_APP)
+            .flat_map(|index| &data.records()[index].values)
+            .any(|value| matches!(value, XDataValue::String(text) if text == name));
         (has_name && block.name.starts_with("*U")).then_some(name)
     }
 
