@@ -394,6 +394,12 @@ impl DwgMergedWriter {
     //  Stream delegation — text writes (go to text stream in 3-stream mode)
     // ════════════════════════════════════════════════════════════════════════
 
+    /// See [`DwgBitWriter::close_texts`]. Only a text in the main stream can
+    /// be one of before R2007.
+    pub(crate) fn close_texts(&mut self, closes_texts: bool) {
+        self.main.close_texts(closes_texts);
+    }
+
     /// Write a variable-length text string.
     ///
     /// In three-stream mode (R2007+), text goes to the separate text stream.

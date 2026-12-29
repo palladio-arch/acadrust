@@ -52,6 +52,7 @@ impl SectionWriter {
     fn with_encoding(
         version: DxfVersion,
         encoding: crate::io::dxf::code_page::LegacyEncoding,
+        closes_texts: bool,
     ) -> Self {
         let dwg = DwgVersion::from_dxf_version(version).unwrap_or(DwgVersion::AC15);
 
@@ -62,7 +63,8 @@ impl SectionWriter {
             SectionWriterInner::MergedWriter(writer)
         } else {
             // Pre-R2007: single stream
-            let writer = DwgBitWriter::with_encoding(dwg, version, encoding);
+            let mut writer = DwgBitWriter::with_encoding(dwg, version, encoding);
+            writer.close_texts(closes_texts);
             SectionWriterInner::BitWriter(writer)
         };
 
@@ -266,21 +268,23 @@ pub fn write_header_with_encoding(
     maintenance_version: u8,
     encoding: impl Into<crate::io::dxf::code_page::LegacyEncoding>,
 ) -> Vec<u8> {
-    write_header_with_unnamed(version, header, None, maintenance_version, encoding)
+    write_header_with_unnamed(version, header, None, maintenance_version, encoding, false)
 }
 
 /// The header with the values that `HeaderVariables` has no place for, as they
-/// were read in the same format, or with the writer's own.
+/// were read in the same format, or with the writer's own. `closes_texts`: see
+/// [`DwgBitWriter::close_texts`].
 pub(crate) fn write_header_with_unnamed(
     version: DxfVersion,
     header: &HeaderVariables,
     unnamed: Option<&DwgHeaderUnnamed>,
     maintenance_version: u8,
     encoding: impl Into<crate::io::dxf::code_page::LegacyEncoding>,
+    closes_texts: bool,
 ) -> Vec<u8> {
     let own = DwgHeaderUnnamed::default();
     let unnamed = unnamed.unwrap_or(&own);
-    let mut w = SectionWriter::with_encoding(version, encoding.into());
+    let mut w = SectionWriter::with_encoding(version, encoding.into(), closes_texts);
     write_header_fields(&mut w, version, header, unnamed);
     let section_data = w.finalize();
     let behind_end_mark: &[u8] = match &unnamed.behind_end_mark {

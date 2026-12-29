@@ -40,6 +40,8 @@ pub struct DwgBitWriter {
     saved_position_in_bits: i64,
     /// Text encoding for non-Unicode strings
     encoding: crate::io::dxf::code_page::LegacyEncoding,
+    /// See [`Self::close_texts`].
+    closes_texts: bool,
 }
 
 impl DwgBitWriter {
@@ -54,6 +56,26 @@ impl DwgBitWriter {
             dxf_version,
             saved_position_in_bits: -1,
             encoding: encoding_rs::WINDOWS_1252.into(),
+            closes_texts: false,
+        }
+    }
+
+    /// Whether each text before R2007 that is not empty gets a zero behind its
+    /// last letter, which its length counts.
+    pub(crate) fn close_texts(&mut self, closes_texts: bool) {
+        self.closes_texts = closes_texts;
+    }
+
+    /// Write the bytes of a text before R2007 behind their number, closed if
+    /// the drawing's texts are and the number has room for one more.
+    fn write_legacy_bytes(&mut self, bytes: &[u8]) {
+        let closes = self.closes_texts
+            && bytes.last().is_some_and(|&last| last != 0)
+            && bytes.len() < i16::MAX as usize;
+        self.write_bit_short((bytes.len() + usize::from(closes)) as i16);
+        self.write_bytes(bytes);
+        if closes {
+            self.write_byte(0);
         }
     }
 
@@ -94,8 +116,7 @@ impl DwgBitWriter {
             // are better than no text.
             bytes = self.encode_legacy_text(text);
         }
-        self.write_bit_short(bytes.len() as i16);
-        self.write_bytes(&bytes);
+        self.write_legacy_bytes(&bytes);
     }
 
     /// Get the DWG version.
@@ -619,8 +640,7 @@ impl DwgBitWriter {
         } else {
             // Pre-R2007: Write byte count, then encoded bytes
             let encoded = crate::io::dxf::code_page::encode_legacy_string(text, self.encoding);
-            self.write_bit_short(encoded.len() as i16);
-            self.write_bytes(&encoded);
+            self.write_legacy_bytes(&encoded);
         }
     }
 

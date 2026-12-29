@@ -397,7 +397,8 @@ impl<'a> DwgObjectWriter<'a> {
         let encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(
             crate::io::dxf::code_page::dwg_code_page_index(&document.header.code_page),
         );
-        let writer = DwgMergedWriter::with_encoding(version, dxf_version, encoding);
+        let mut writer = DwgMergedWriter::with_encoding(version, dxf_version, encoding);
+        writer.close_texts(document.closes_texts(dxf_version));
 
         // Compute safe starting handle for allocation.
         // document.header.handle_seed may be stale (e.g. DWG roundtrip
@@ -2899,6 +2900,7 @@ impl<'a> DwgObjectWriter<'a> {
             eed_cut: std::sync::OnceLock::new(),
             refused_eed: Vec::new(),
         };
+        worker.writer.close_texts(self.document.closes_texts(self.dxf_version));
         for handle in handles {
             if let Some(&idx) = worker.document.entity_index.get(handle) {
                 worker.write_listed_entity(&worker.document.entities[idx], record);

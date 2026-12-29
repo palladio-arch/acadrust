@@ -19,6 +19,7 @@ use crate::document::{
 };
 use crate::entities::*;
 use crate::entities::mtext::{ReadFrameForm, ReadTextBytes};
+use crate::io::dwg::dwg_stream_readers::bit_reader::TextEnds;
 use crate::io::dwg::dwg_stream_readers::merged_reader::DwgMergedReader;
 use crate::io::dwg::dwg_stream_readers::object_reader::common::*;
 use crate::io::dwg::dwg_stream_readers::object_reader::entities;
@@ -1678,6 +1679,7 @@ impl DwgDocumentBuilder {
         let mut parsed_entries: Vec<ParsedEntry> = Vec::new();
         // The entries whose record says that something used them.
         let mut used_entries: HashSet<u64> = HashSet::new();
+        let mut text_ends = TextEnds::default();
         let catalog_started = web_time::Instant::now();
         enum CatalogFailure {
             MissingOffset,
@@ -2058,6 +2060,8 @@ impl DwgDocumentBuilder {
                         if reader.is_used_entry {
                             used_entries.insert(obj_handle);
                         }
+                        text_ends.closed |= reader.text_ends().closed;
+                        text_ends.open |= reader.text_ends().open;
                         // Populate handle→name maps (needed by Pass 2)
                         match &mut entry {
                             ParsedEntry::Layer(h, data) => {
@@ -2169,6 +2173,12 @@ impl DwgDocumentBuilder {
                     }
                 }
             }
+        }
+
+        // Every drawing has texts in its tables, and no drawing mixes the two
+        // ways of storing one.
+        if !self.obj_reader.version().r2007_plus() {
+            document.keep_text_ends(text_ends.closed && !text_ends.open);
         }
 
         // ── Deduplicate block names ────────────────────────────────────

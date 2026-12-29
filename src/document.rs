@@ -2521,6 +2521,9 @@ struct RecordNotes {
     /// How many records the file has of each type code that is of a class.
     /// `None` where its list of classes states no such numbers.
     classes: Option<HashMap<i16, i32>>,
+    /// The drawing was read in a format before AC1021 and stores a text there
+    /// with a zero behind the last letter, which the text's length counts.
+    closes_texts: bool,
 }
 
 impl PartialEq for RecordNotes {
@@ -7690,6 +7693,17 @@ impl CadDocument {
     /// its list of classes states a number for each.
     pub(crate) fn class_records_read(&self) -> Option<&HashMap<i16, i32>> {
         self.as_read.records.classes.as_ref()
+    }
+
+    pub(crate) fn keep_text_ends(&mut self, closes_texts: bool) {
+        Arc::make_mut(&mut self.as_read).records.closes_texts = closes_texts;
+    }
+
+    /// Whether a DWG of `version` gets a zero behind each text that is not
+    /// empty, as the drawing that was read stores its texts. From AC1021 on
+    /// none has one.
+    pub(crate) fn closes_texts(&self, version: DxfVersion) -> bool {
+        version < DxfVersion::AC1021 && self.as_read.records.closes_texts
     }
 
     /// Let go of the notes that [`Self::keep_as_read`] took of the drawn

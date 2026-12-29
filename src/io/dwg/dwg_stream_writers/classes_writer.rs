@@ -54,6 +54,18 @@ pub fn write_classes_with_encoding(
     maintenance_version: u8,
     encoding: impl Into<crate::io::dxf::code_page::LegacyEncoding>,
 ) -> Vec<u8> {
+    write_classes_closing_texts(version, classes, maintenance_version, encoding, false)
+}
+
+/// [`write_classes_with_encoding`], with `closes_texts` for
+/// [`DwgMergedWriter::close_texts`].
+pub(crate) fn write_classes_closing_texts(
+    version: DxfVersion,
+    classes: &[DxfClass],
+    maintenance_version: u8,
+    encoding: impl Into<crate::io::dxf::code_page::LegacyEncoding>,
+    closes_texts: bool,
+) -> Vec<u8> {
     let encoding = encoding.into();
     let dwg_version = DwgVersion::from_dxf_version(version).unwrap_or(DwgVersion::AC15);
 
@@ -99,6 +111,7 @@ pub fn write_classes_with_encoding(
     } else {
         // Pre-R2007: use DwgMergedWriter (two-stream mode, text inline)
         let mut writer = DwgMergedWriter::with_encoding(dwg_version, version, encoding);
+        writer.close_texts(closes_texts);
 
         // R2004+: section header
         if version >= DxfVersion::AC1018 {

@@ -81,6 +81,17 @@ pub struct DwgBitReader {
     end_bit: i64,
     /// First decoding error; checked before accepting a decoded record.
     error: std::sync::OnceLock<String>,
+    text_ends: TextEnds,
+}
+
+/// How the texts that [`DwgBitReader::read_legacy_text`] has read end. An empty
+/// one says nothing.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TextEnds {
+    /// One had a zero behind its last letter that its length counts.
+    pub(crate) closed: bool,
+    /// One had none.
+    pub(crate) open: bool,
 }
 
 impl DwgBitReader {
@@ -106,6 +117,7 @@ impl DwgBitReader {
             is_empty: false,
             text_stream_pos: -1,
             text_stream_end_pos: -1,
+            text_ends: TextEnds::default(),
         }
     }
 
@@ -993,6 +1005,11 @@ impl DwgBitReader {
             return String::new();
         }
         let bytes = self.read_bytes(length as usize);
+        match bytes[..] {
+            [] | [0] => {}
+            [.., 0] => self.text_ends.closed = true,
+            _ => self.text_ends.open = true,
+        }
         let (decoded, _, _) = self.encoding.decode(&bytes);
         // Legacy strings may embed CIF \U+XXXX escapes for characters
         // outside the code page — decode them into Unicode chars.
@@ -1000,6 +1017,10 @@ impl DwgBitReader {
             &decoded.replace('\0', ""),
             self.encoding,
         )
+    }
+
+    pub(crate) fn text_ends(&self) -> TextEnds {
+        self.text_ends
     }
 
     /// [`Self::read_legacy_text`] for the text of an MTEXT, and its bytes where

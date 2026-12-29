@@ -565,6 +565,11 @@ impl DwgMergedReader {
         }
     }
 
+    /// How the texts read so far from the main stream end, before R2007.
+    pub(crate) fn text_ends(&self) -> super::bit_reader::TextEnds {
+        self.main.text_ends()
+    }
+
     /// Read a variable-length text string.
     ///
     /// For R2007+, this reads from the separate text stream (UTF-16LE).

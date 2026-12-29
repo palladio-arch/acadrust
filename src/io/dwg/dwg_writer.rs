@@ -2699,13 +2699,19 @@ fn write_ac15<W: Write + Seek>(
         document.dwg_header_unnamed_for(version),
         maint,
         header_encoding,
+        document.closes_texts(version),
     );
     fhw.add_section(section_names::HEADER, header_data);
 
     // ── Section: Classes ──
     let classes = reconciled_classes(document, &class_instance_counts, class_counts_complete);
-    let classes_data =
-        classes_writer::write_classes_with_encoding(version, &classes, maint, header_encoding);
+    let classes_data = classes_writer::write_classes_closing_texts(
+        version,
+        &classes,
+        maint,
+        header_encoding,
+        document.closes_texts(version),
+    );
     fhw.add_section(section_names::CLASSES, classes_data);
 
     // ── Section: AcDbObjects (pre-computed) ──
@@ -2828,13 +2834,19 @@ fn write_ac18<W: Write + Seek>(
         document.dwg_header_unnamed_for(version),
         maint,
         header_encoding,
+        document.closes_texts(version),
     );
     fhw.add_section(output, section_names::HEADER, &header_data, true, PAGE_SIZE)?;
 
     // ── Section: Classes ──
     let classes = reconciled_classes(document, &class_instance_counts, class_counts_complete);
-    let classes_data =
-        classes_writer::write_classes_with_encoding(version, &classes, maint, header_encoding);
+    let classes_data = classes_writer::write_classes_closing_texts(
+        version,
+        &classes,
+        maint,
+        header_encoding,
+        document.closes_texts(version),
+    );
     fhw.add_section(
         output,
         section_names::CLASSES,
@@ -3093,8 +3105,13 @@ fn write_ac21_impl<W: Write + Seek>(
     let header_encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(
         crate::io::dxf::code_page::dwg_code_page_index(&document.header.code_page),
     );
-    let classes_data =
-        classes_writer::write_classes_with_encoding(version, &classes, maint, header_encoding);
+    let classes_data = classes_writer::write_classes_closing_texts(
+        version,
+        &classes,
+        maint,
+        header_encoding,
+        document.closes_texts(version),
+    );
     fhw.add_section(output, section_names::CLASSES, &classes_data)?;
 
     // AuxHeader (uses corrected HANDSEED)
@@ -3113,6 +3130,7 @@ fn write_ac21_impl<W: Write + Seek>(
         document.dwg_header_unnamed_for(version),
         maint,
         header_encoding,
+        document.closes_texts(version),
     );
     fhw.add_section(output, section_names::HEADER, &header_data)?;
 
