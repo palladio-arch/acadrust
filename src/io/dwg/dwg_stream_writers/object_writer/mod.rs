@@ -702,7 +702,12 @@ impl<'a> DwgObjectWriter<'a> {
             &[]
         };
         let is_new_there = |member: &Handle| self.changed_reactors.contains(member) && read.contains(member);
-        let is_written = |member: &Handle| match missing {
+        let is_asked = |member: &Handle| {
+            list == DwgList::ObjectReactors
+                && self.live_handles.contains(&member.value())
+                && self.document.is_asked_reactor(record, *member)
+        };
+        let is_written = |member: &Handle| is_asked(member) || match missing {
             Some(missing) if missing.contains(member) => {
                 self.is_format_read() && !self.taken_handles.contains(member)
             }

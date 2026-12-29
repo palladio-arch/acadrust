@@ -2435,6 +2435,9 @@ pub(crate) struct AsRead {
     /// Each of those reactors, and whether it named something at the end of
     /// the read.
     reactor_standing: SeededMap<Handle, bool>,
+    /// The reactors that a caller asked for in a document that was read, each
+    /// behind its object.
+    asked_reactors: HashSet<(Handle, Handle), SeededState>,
     /// The ids of the nodes of the constraint groups, in their order.
     group_nodes: SeededMap<Handle, Box<[i32]>>,
     /// The vertex ids of the polylines for which the file has a record of ids,
@@ -7590,6 +7593,7 @@ impl CadDocument {
         as_read.formed = formed;
         as_read.kept_reactors = kept_reactors;
         as_read.reactor_standing = reactor_standing;
+        as_read.asked_reactors = HashSet::default();
         as_read.group_nodes = group_nodes;
     }
 
@@ -7709,6 +7713,12 @@ impl CadDocument {
     pub(crate) fn has_read_reactors(&self, handle: Handle, object: &ObjectType) -> bool {
         let read = self.as_read.kept_reactors.get(&handle);
         read.is_none_or(|read| *read == self.reactors_of(handle, object))
+    }
+
+    /// Whether a caller asked for this reactor of an object, also where the
+    /// object had its number before.
+    pub(crate) fn is_asked_reactor(&self, object: Handle, reactor: Handle) -> bool {
+        self.as_read.asked_reactors.contains(&(object, reactor))
     }
 
     /// Whether each of these numbers names something that a save writes.
@@ -7973,6 +7983,7 @@ impl CadDocument {
             bodies: _,
             kept_reactors: _,
             reactor_standing: _,
+            asked_reactors: _,
             group_nodes: _,
             substituted: _,
             vertex_ids: _,
@@ -8333,6 +8344,9 @@ impl CadDocument {
         let reactors = self.reactors_by_handle.entry(object).or_default();
         if !reactors.contains(&reactor) {
             reactors.push(reactor);
+        }
+        if self.dwg_source_version.is_some() {
+            Arc::make_mut(&mut self.as_read).asked_reactors.insert((object, reactor));
         }
         // The writers go by the list in the object where that has a member, or
         // had one when it was read, and with a toolset's record in any case.
