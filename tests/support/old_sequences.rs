@@ -5,22 +5,26 @@
 
 #![allow(dead_code, reason = "each test file uses a part of it")]
 
-use crate::dwg_records::{bits, framed, with_records, write, Records};
+#[path = "record_bits.rs"]
+pub mod record_bits;
+
+use crate::dwg_records::{bits, framed, read, read_without_bytes, with_records, write, Reading, Records};
 use acadrust::entities::{
     AttributeEntity, EntityCommon, Insert, PolyfaceFace, PolyfaceMesh, PolyfaceVertex, PolygonMeshEntity,
     PolygonMeshVertex, Polyline2D, Polyline3D, SubentityData, Vertex2D, Vertex3DPolyline,
 };
 use acadrust::io::dwg::dwg_reference_type::DwgReferenceType::{HardOwnership, HardPointer, SoftPointer};
 use acadrust::io::dwg::dwg_stream_readers::object_reader::common::{
-    OBJ_ATTRIB, OBJ_INSERT, OBJ_POLYLINE_2D, OBJ_POLYLINE_3D, OBJ_POLYLINE_MESH, OBJ_POLYLINE_PFACE, OBJ_SEQEND,
+    OBJ_ATTRIB, OBJ_INSERT, OBJ_MINSERT, OBJ_POLYLINE_2D, OBJ_POLYLINE_3D, OBJ_POLYLINE_MESH, OBJ_POLYLINE_PFACE, OBJ_SEQEND,
     OBJ_VERTEX_2D, OBJ_VERTEX_3D, OBJ_VERTEX_MESH, OBJ_VERTEX_PFACE, OBJ_VERTEX_PFACE_FACE,
 };
 use acadrust::io::dwg::dwg_stream_writers::DwgMergedWriter;
 use acadrust::io::dwg::DwgVersion;
 use acadrust::objects::{BookColor, Dictionary, Material, ObjectType, PlaceHolder, VisualStyle, XRecord};
 use acadrust::tables::{AppId, BlockRecord, Layer, LineType, TextStyle};
-use acadrust::types::{Color, Vector3};
+use acadrust::types::{Color, LineWeight, Vector3};
 use acadrust::{CadDocument, DxfVersion, EntityType, Handle};
+use record_bits::{Common, Record, StoredColor};
 
 /// An entity and the records behind it: its corners, faces or attributes and
 /// its end marker, by their handles.
@@ -685,3 +689,433 @@ pub fn kind_of(sequence: &Sequence) -> i16 {
         _ => OBJ_INSERT,
     }
 }
+
+// ── The same drawing with other common values ───────────────────────────────
+
+/// The drawing with other common values in the records of its rows: `change`
+/// gets each record's handle, the common values of its owner, or its own for
+/// an owner, and those that it is to state.
+pub fn source_with(version: DxfVersion, change: impl Fn(u64, &Common, &mut Common)) -> Vec<u8> {
+    let file = source(version);
+    let records = Records::of(&file);
+    let mut replaced = Vec::new();
+    for sequence in &SEQUENCES {
+        let owner = Record::of(&records, sequence.owner).common;
+        for handle in sequence.records() {
+            let mut record = Record::of(&records, handle);
+            change(handle, &owner, &mut record.common);
+            replaced.push((handle, record));
+        }
+    }
+    let encoded: Vec<_> = replaced.iter().map(|(handle, record)| (*handle, record.encoded())).collect();
+    let file = with_records(&file, &encoded);
+    let held = Records::of(&file);
+    for (handle, record) in &replaced {
+        assert_eq!(Record::of(&held, *handle), *record, "{version:?}: {handle:X} is in the source");
+    }
+    file
+}
+
+/// A true colour's 32 bits with this byte for its kind. Of the kind `C3` the
+/// lowest byte is an index.
+pub const fn long_of_kind(kind: u8, rgb: u32) -> u32 {
+    (kind as u32) << 24 | if kind == 0xc3 { 5 } else { rgb }
+}
+
+/// The drawing with this byte for the kind of every true colour. The library
+/// itself writes `C2` for a true colour, and an index without these bits.
+pub fn source_of_kind(version: DxfVersion, kind: u8) -> Vec<u8> {
+    source_with(version, |_, _, common| {
+        common.color.long = common.color.long.map(|long| long_of_kind(kind, long & 0x00ff_ffff));
+    })
+}
+
+// ── What a changed row is to state ──────────────────────────────────────────
+
+/// The records of a row that have no common values which a caller can reach:
+/// the corners of a 2D and a 3D polyline, and the end marker of every owner.
+pub fn folded(sequence: &Sequence) -> Vec<u64> {
+    let corners = matches!(sequence.owner, POLYLINE | POLYLINE_3D);
+    sequence.parts.iter().copied().filter(|_| corners).chain([sequence.end]).collect()
+}
+
+/// The others: the owner, and a mesh's corners and faces or a reference's
+/// attributes. All their common values but three numbers are in fields.
+pub fn unfolded(sequence: &Sequence) -> Vec<u64> {
+    let folded = folded(sequence);
+    sequence.records().filter(|record| !folded.contains(record)).collect()
+}
+
+/// A drawing three times: as it was read, saved after a change, and saved
+/// after the same change where no stored record could be used.
+pub struct Saved<'s> {
+    pub before: &'s Records,
+    pub anew: Records,
+    pub written: Records,
+}
+
+impl<'s> Saved<'s> {
+    /// `file` read, changed by `act` and saved, with its stored bytes and
+    /// without them.
+    pub fn after(file: &[u8], before: &'s Records, reading: Reading, act: impl Fn(&mut CadDocument)) -> Self {
+        Self::of(before, |without| {
+            let mut doc = read_either(file, reading, without);
+            act(&mut doc);
+            doc
+        })
+    }
+
+    /// The same with the changed drawing from `change`, which is told whether
+    /// to read without the bytes.
+    pub fn of(before: &'s Records, change: impl Fn(bool) -> CadDocument) -> Self {
+        let [anew, written] = [true, false].map(|without| Records::of(&write(&change(without))));
+        Self { before, anew, written }
+    }
+
+    /// What of these folded records is otherwise than it is to be. The values
+    /// that a caller can reach are to be as he left them, and the record's own
+    /// data with them. Every other value is to be the source's, but for what
+    /// `change` says.
+    pub fn wrong_folded(&self, what: &str, records: &[u64], change: impl Fn(u64, &mut Common)) -> Vec<String> {
+        self.wrong(what, records, |record, anew, stored| {
+            let mut wanted = Common {
+                data: anew.data.clone(),
+                // It would show the row as it was.
+                picture: None,
+                mode: anew.mode,
+                owner: anew.owner,
+                reactors: anew.reactors.clone(),
+                dictionary: anew.dictionary,
+                in_store: anew.in_store,
+                ..stored.clone()
+            };
+            change(record, &mut wanted);
+            wanted
+        })
+    }
+
+    /// The same of records with all their values but the three numbers in
+    /// fields, of which nobody changed the colour, the visibility or the line
+    /// weight.
+    pub fn wrong_numbers(&self, what: &str, records: &[u64]) -> Vec<String> {
+        self.wrong(what, records, |_, anew, stored| anew.with_numbers_of(stored))
+    }
+
+    /// What of the row at `owner` is otherwise than a changed row is to be. Its
+    /// owner lists what it lists in a save that knows no stored bytes, and each
+    /// record has the data of its own that it has there. A record that is new is
+    /// that save's as a whole. Any other states the source's common values, but
+    /// for what the caller's fields say, what follows its owner, and what names
+    /// a number of which `is_gone` says so.
+    ///
+    /// Not held: what stands in the place of a line type, a plot style or a
+    /// dictionary that is gone, where a field of the caller's names it.
+    pub fn wrong_row(&self, what: &str, owner: u64, is_gone: impl Fn(u64) -> bool) -> Vec<String> {
+        let listed = |records: &Records| records.holds(owner).then(|| Record::of(records, owner).own_targets());
+        let (has, wanted) = (listed(&self.written), listed(&self.anew));
+        if has != wanted {
+            return vec![format!("{what}: {owner:X} names {has:X?} and not {wanted:X?}")];
+        }
+        let is_part_of_row = |record: &u64| {
+            self.anew.holds(*record)
+                && is_part(self.anew.kind(*record))
+                && Record::of(&self.anew, *record).common.owner == owner
+        };
+        let parts = wanted.into_iter().flatten().filter(is_part_of_row);
+        let mut wrong = Vec::new();
+        for record in std::iter::once(owner).chain(parts) {
+            let kind = self.anew.kind(record);
+            if !self.is_of_source(record, owner) {
+                if self.written.bytes(record) != self.anew.bytes(record) {
+                    wrong.push(format!("{what}: {record:X} is not as a new one"));
+                }
+                continue;
+            }
+            let written = Record::of(&self.written, record).common;
+            wrong.extend(self.wrong(what, &[record], |_, anew, stored| {
+                let mut wanted = if matches!(kind, OBJ_VERTEX_2D | OBJ_VERTEX_3D | OBJ_SEQEND) {
+                    self.folded_values(owner, kind, anew, [stored, &written], &is_gone)
+                } else {
+                    let mut wanted = with_kept_numbers(anew, stored);
+                    if is_gone(anew.line_type.1) {
+                        wanted.line_type = written.line_type;
+                    }
+                    if is_gone(anew.plot_style.1) {
+                        wanted.plot_style = written.plot_style;
+                    }
+                    wanted
+                };
+                wanted.reactors.retain(|reactor| !is_gone(*reactor));
+                if anew.dictionary.is_some_and(&is_gone) {
+                    wanted.dictionary = written.dictionary;
+                }
+                wanted
+            }));
+        }
+        wrong
+    }
+
+    /// Whether the record was in the source as the same part of this owner. A
+    /// block reference that is one in rows and columns now is still the same.
+    fn is_of_source(&self, record: u64, owner: u64) -> bool {
+        if !self.before.holds(record) {
+            return false;
+        }
+        let kinds = [self.before, &self.anew].map(|records| records.kind(record));
+        if record == owner {
+            return kinds[0] == kinds[1] || kinds == [OBJ_INSERT, OBJ_MINSERT];
+        }
+        kinds[0] == kinds[1] && Record::of(self.before, record).common.owner == owner
+    }
+
+    /// What a corner or an end marker is to state whose values no field holds.
+    fn folded_values(
+        &self,
+        owner: u64,
+        kind: i16,
+        anew: &Common,
+        [stored, written]: [&Common; 2],
+        is_gone: &impl Fn(u64) -> bool,
+    ) -> Common {
+        let before = Record::of(self.before, owner).common;
+        let now = Record::of(&self.anew, owner).common;
+        let mut wanted = Common {
+            data: anew.data.clone(),
+            picture: None,
+            mode: anew.mode,
+            owner,
+            reactors: anew.reactors.clone(),
+            dictionary: anew.dictionary,
+            in_store: anew.in_store,
+            ..stored.clone()
+        };
+        if kind == OBJ_VERTEX_3D {
+            // Its layer is in a field.
+            wanted.layer = anew.layer;
+        } else if stored.layer == before.layer || is_gone(stored.layer) {
+            wanted.layer = now.layer;
+        }
+        if stored.color == before.color && !is_same_color(now.color, before.color) {
+            wanted.color = now.color;
+        }
+        if stored.color.book.is_some_and(is_gone) {
+            // The colour stays; how it is stated without its book is not held.
+            wanted.color = written.color;
+        }
+        if stored.line_type == before.line_type && stored.line_type.0 == 3 {
+            wanted.line_type = now.line_type;
+        } else if stored.line_type.0 == 3 && is_gone(stored.line_type.1) {
+            wanted.line_type = if kind == OBJ_SEQEND { (0, 0) } else { now.line_type };
+        }
+        for named in [&mut wanted.material, &mut wanted.plot_style] {
+            if named.0 == 3 && is_gone(named.1) {
+                *named = (0, 0);
+            }
+        }
+        for style in &mut wanted.visual_styles {
+            *style = style.filter(|style| !is_gone(*style));
+        }
+        // The line weight of a 2D corner and of its polyline's end marker is in
+        // a field.
+        let is_in_field = self.anew.kind(owner) == OBJ_POLYLINE_2D;
+        if is_in_field && !is_same_weight(anew.line_weight, stored.line_weight) {
+            wanted.line_weight = anew.line_weight;
+        }
+        wanted
+    }
+
+    fn wrong(&self, what: &str, records: &[u64], wanted: impl Fn(u64, &Common, &Common) -> Common) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for &record in records {
+            if !self.written.holds(record) {
+                wrong.push(format!("{what}: {record:X} is not in the file"));
+                continue;
+            }
+            let [before, anew, written] =
+                [self.before, &self.anew, &self.written].map(|records| Record::of(records, record));
+            let wanted = wanted(record, &anew.common, &before.common);
+            wrong.extend(
+                written.common.other_than(&wanted).iter().map(|other| format!("{what}: {record:X} states {other}")),
+            );
+            if !written.has_own_data_of(&anew) {
+                wrong.push(format!("{what}: {record:X} has other data of its own"));
+            }
+        }
+        wrong
+    }
+}
+
+fn is_part(kind: i16) -> bool {
+    matches!(
+        kind,
+        OBJ_ATTRIB
+            | OBJ_SEQEND
+            | OBJ_VERTEX_2D
+            | OBJ_VERTEX_3D
+            | OBJ_VERTEX_MESH
+            | OBJ_VERTEX_PFACE
+            | OBJ_VERTEX_PFACE_FACE
+    )
+}
+
+/// Whether two numbers of a line weight say the same.
+fn is_same_weight(one: u8, other: u8) -> bool {
+    LineWeight::from_dwg_index(one) == LineWeight::from_dwg_index(other)
+}
+
+/// Whether two colours say the same, neither by a book.
+fn is_same_color(one: StoredColor, other: StoredColor) -> bool {
+    let says = |color: StoredColor| match color.long {
+        Some(long) if long >> 24 == 0xc3 => (false, long & 0xff),
+        Some(long) => (true, long & 0x00ff_ffff),
+        None => (false, u32::from(color.word & 0x1fff)),
+    };
+    one.book.is_none() && other.book.is_none() && says(one) == says(other)
+}
+
+/// `anew` with each of the three numbers of `stored` whose value it still has.
+fn with_kept_numbers(anew: &Common, stored: &Common) -> Common {
+    let mut wanted = anew.clone();
+    if is_same_color(anew.color, stored.color) {
+        wanted.color = stored.color;
+    }
+    if anew.invisibility & 1 == stored.invisibility & 1 {
+        wanted.invisibility = stored.invisibility;
+    }
+    if is_same_weight(anew.line_weight, stored.line_weight) {
+        wanted.line_weight = stored.line_weight;
+    }
+    wanted
+}
+
+pub fn read_either(file: &[u8], reading: Reading, without: bool) -> CadDocument {
+    if without { read_without_bytes(file, reading) } else { read(file, reading) }
+}
+
+/// The common values of the record with this handle, the entity's own or one
+/// of a mesh's corners, a face's or an attribute's.
+pub fn common_of(entity: &mut EntityType, record: u64) -> &mut EntityCommon {
+    let handle = Handle::new(record);
+    if entity.common().handle == handle {
+        return entity.common_mut();
+    }
+    let found = match entity {
+        EntityType::PolygonMesh(mesh) => {
+            mesh.vertices.iter_mut().map(|corner| &mut corner.common).find(|common| common.handle == handle)
+        }
+        EntityType::PolyfaceMesh(faces) => faces
+            .vertices
+            .iter_mut()
+            .map(|corner| &mut corner.common)
+            .chain(faces.faces.iter_mut().map(|face| &mut face.common))
+            .find(|common| common.handle == handle),
+        EntityType::Insert(reference) => {
+            reference.attributes.iter_mut().map(|part| &mut part.common).find(|common| common.handle == handle)
+        }
+        _ => None,
+    };
+    found.unwrap_or_else(|| panic!("{record:X} has common values of its own"))
+}
+
+/// A change of the row at one of its corners, or at an attribute.
+pub fn move_a_part(entity: &mut EntityType) {
+    let moved = Vector3::new(7.5, -2.0, 0.0);
+    match entity {
+        EntityType::Polyline2D(polyline) => polyline.vertices[1].location = moved,
+        EntityType::Polyline3D(polyline) => polyline.vertices[1].position = moved,
+        EntityType::PolygonMesh(mesh) => mesh.vertices[1].location = moved,
+        EntityType::PolyfaceMesh(faces) => faces.vertices[1].location = moved,
+        // A reading's visitor gets the reference before its attributes.
+        EntityType::Insert(reference) => match reference.attributes.get_mut(1) {
+            Some(attribute) => attribute.insertion_point = moved,
+            None => reference.insert_point = moved,
+        },
+        other => panic!("{other:?} is no row"),
+    }
+}
+
+/// `act` on the entity with this handle, by the ordinary call.
+pub fn edit(doc: &mut CadDocument, owner: u64, act: impl FnOnce(&mut EntityType)) {
+    act(doc.get_entity_mut(Handle::new(owner)).expect("the entity is in the document"));
+}
+
+/// An object put into the drawing under this number.
+pub fn put_object(doc: &mut CadDocument, name: &str, number: u64) {
+    let root = doc.header.named_objects_dict_handle;
+    let mut record = XRecord::named(name);
+    (record.handle, record.owner) = (Handle::new(number), root);
+    let Some(ObjectType::Dictionary(entries)) = doc.objects.get_mut(&root) else { panic!("root") };
+    entries.add_entry(name, Handle::new(number));
+    doc.objects.insert(Handle::new(number), ObjectType::XRecord(record));
+}
+
+/// A layer that takes this number, and a repair, which gives the object that
+/// had it another one.
+pub fn renumber_object(doc: &mut CadDocument, number: u64) {
+    let mut clash = Layer::new("Clash");
+    clash.handle = Handle::new(number);
+    doc.layers.add(clash).unwrap();
+    doc.resolve_references();
+    assert!(!doc.objects.contains_key(&Handle::new(number)), "the repair gave the object another handle");
+}
+
+/// A new entity of the kind of the row at `owner`, with new parts, all under
+/// the numbers that the row had. It has the row's layer, line type and colour,
+/// and so has each part that can: only a number of the file's can be other.
+pub fn new_row(version: DxfVersion, owner: u64) -> EntityType {
+    let mut entity = plain(version, false).remove_entity(Handle::new(owner)).expect("the plain drawing has it");
+    fn free(data: &mut Option<Box<SubentityData>>) {
+        *data = None;
+    }
+    let paint = |common: &mut EntityCommon| {
+        common.color = Color::Rgb { r: 0x11, g: 0x22, b: 0x33 };
+        common.layer = OWNER_LAYER.into();
+        common.xdictionary_handle = None;
+        common.owner_handle = Handle::NULL;
+    };
+    paint(entity.common_mut());
+    match &mut entity {
+        EntityType::Polyline2D(polyline) => {
+            polyline.vertices.iter_mut().for_each(|corner| free(&mut corner.subentity));
+            free(&mut polyline.seqend_data);
+        }
+        EntityType::Polyline3D(polyline) => {
+            for corner in &mut polyline.vertices {
+                free(&mut corner.subentity);
+                corner.layer = OWNER_LAYER.into();
+            }
+            free(&mut polyline.seqend_data);
+        }
+        EntityType::PolygonMesh(mesh) => {
+            mesh.vertices.iter_mut().for_each(|corner| paint(&mut corner.common));
+            free(&mut mesh.seqend_data);
+        }
+        EntityType::PolyfaceMesh(faces) => {
+            faces.vertices.iter_mut().for_each(|corner| paint(&mut corner.common));
+            faces.faces.iter_mut().for_each(|face| paint(&mut face.common));
+            free(&mut faces.seqend_data);
+        }
+        EntityType::Insert(reference) => {
+            reference.attributes.iter_mut().for_each(|attribute| paint(&mut attribute.common));
+            free(&mut reference.seqend_data);
+        }
+        other => panic!("{other:?} is no row"),
+    }
+    entity
+}
+
+/// The ways to put a new entity in the place of an old one, under its number.
+pub const REPLACEMENTS: [(&str, fn(&mut CadDocument, EntityType)); 3] = [
+    ("taken out for good, a new one added", |doc, new| {
+        doc.remove_entity(new.common().handle).expect("take out");
+        doc.add_entity(new).expect("add");
+    }),
+    ("taken out for an undo, a new one added", |doc, new| {
+        doc.remove_entity_arc(new.common().handle).expect("take out");
+        doc.add_entity(new).expect("add");
+    }),
+    ("taken out for good, a new one added to paper space", |doc, new| {
+        doc.remove_entity(new.common().handle).expect("take out");
+        doc.add_paper_space_entity(new).expect("add");
+    }),
+];
