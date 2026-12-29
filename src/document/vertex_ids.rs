@@ -267,7 +267,7 @@ fn prepare(document: &mut Cow<'_, CadDocument>, version: DxfVersion, keeps_recor
             if older {
                 if polyline.vertices.iter().any(|vertex| vertex.vertex_id != 0) {
                     ids.extend(polyline.vertices.iter().map(|vertex| vertex.vertex_id));
-                } else if !(keeps_records && document.has_cleared_vertex_ids(polyline)) {
+                } else if !document.has_cleared_vertex_ids(polyline) {
                     return None; // a record it has stays
                 }
             }
