@@ -252,6 +252,41 @@ fn an_attribute_with_another_text_leaves_the_end_marker_its_values() {
     check(source, &cases);
 }
 
+/// Every record of a row states a true colour of its own, each another, with an
+/// index beside it: the owner, all of its corners, faces or attributes, and the
+/// end marker. The library writes 0 for the index. One corner is moved, or the
+/// words of one attribute are changed, and nobody touches a colour: each record
+/// keeps its own with the index, and the rest of what it states. Today every
+/// index is 0.
+#[test]
+fn every_record_of_a_changed_row_keeps_the_index_beside_a_colour_of_its_own() {
+    let color_of = |record: u64| StoredColor::long(0xc200_0000 | record as u32, 100 + (record >> 4 & 0x7f) as u16);
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let file = source_with(version, |record, _, common| common.color = color_of(record));
+        let before = Records::of(&file);
+        for reading in READINGS {
+            for row in &SEQUENCES {
+                let saved = Saved::after(&file, &before, reading, |doc| {
+                    edit(doc, row.owner, |entity| match entity {
+                        EntityType::Insert(reference) => reference.attributes[0].set_value("changed"),
+                        other => move_a_part(other),
+                    });
+                });
+                let what = format!("{version:?} {reading:?} {}", row.what);
+                for record in row.records() {
+                    let has = Record::of(&saved.written, record).common.color;
+                    if has != color_of(record) {
+                        wrong.push(format!("{what}: {record:X} has the colour {has:X?} and not {:X?}", color_of(record)));
+                    }
+                }
+                wrong.extend(saved.wrong_row(&what, row.owner, None));
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
 /// A true colour of another kind than the library writes. `C3` is the kind of
 /// an index in the place of a colour.
 #[test]
