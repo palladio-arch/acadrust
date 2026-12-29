@@ -7750,10 +7750,12 @@ impl CadDocument {
     /// objects that still have them and that a save writes. The reactor still
     /// names something.
     pub(crate) fn asked_reactors(&self) -> impl Iterator<Item = (Handle, Handle)> + '_ {
+        let named = self.as_read.asked_reactors.iter().map(|(_, reactor)| (*reactor, ()));
+        let kinds = self.kinds_of(&named.filter(|(reactor, ())| !reactor.is_null()).collect());
         self.as_read.asked_reactors.iter().copied().filter(move |(object, reactor)| {
             self.objects.get(object).is_some_and(|held| {
                 !self.is_unwritten_object(held) && self.reactors_of(*object, held).contains(reactor)
-            }) && (self.get_entity(*reactor).is_some() || self.names_object_or_table_record(*reactor))
+            }) && kinds.contains_key(reactor)
         })
     }
 
