@@ -220,18 +220,31 @@ fn listing_two(file: &[u8]) -> Vec<u8> {
     let [_, second, third] = PLAIN_PARTS;
     record.own_references.remove(1);
     (record.own_references[1], record.own_references[2]) = (reference(3, third), reference(3, second));
-    // The count ends the record's own data. From AC1021 on one bit behind it
-    // says that the record has no text.
+    stating_two(&mut record, records.version);
+    with_records(file, &[(PLAIN, record.encoded())])
+}
+
+/// The record of a reference that states three attributes states two.
+fn stating_two(record: &mut Record, version: DxfVersion) {
+    // The count ends the data of a plain reference. From AC1021 on one bit
+    // behind all of it says that the record has no text.
     let count = |value: u32| {
         let mut bits = Written::default();
         bits.bit_long(value);
         bits.0
     };
-    let end = record.own.len() - usize::from(records.version >= DxfVersion::AC1021);
+    let mut behind = Written::default();
+    if record.handle == ARRAY {
+        // Its columns and rows, and how far they are apart.
+        behind.bit_short(2);
+        behind.bit_short(3);
+        behind.bit_double(4.0);
+        behind.bit_double(5.0);
+    }
+    let end = record.own.len() - behind.0.len() - usize::from(version >= DxfVersion::AC1021);
     let start = end - count(3).len();
     assert_eq!(record.own[start..end], count(3), "the count of the attributes");
     record.own.splice(start..end, count(2));
-    with_records(file, &[(PLAIN, record.encoded())])
 }
 
 /// What the reading says, each up to its first number: the places in a file
@@ -269,6 +282,42 @@ fn control_a_list_that_does_not_agree_gives_the_order_of_the_numbers() {
             }
         }
     }
+}
+
+/// The record states two attributes and lists all three, the highest number
+/// first. Its count and its list do not agree, so the list gives no order, and
+/// the reading says nothing new. This fails where the list is taken without a
+/// look at the count.
+#[test]
+fn a_list_that_is_longer_than_the_count_gives_no_order() {
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let made = write(&drawing(version));
+        let file = listing(&made, |parts| [parts[2], parts[1], parts[0]]);
+        let records = Records::of(&file);
+        let changed: Vec<(u64, Vec<u8>)> = ROWS
+            .iter()
+            .map(|(_, owner, parts)| {
+                let mut record = Record::of(&records, *owner);
+                stating_two(&mut record, version);
+                assert_eq!(record.own_targets().len(), 5, "the block, three attributes and the end marker");
+                assert_eq!(record.own_targets()[1..4], [parts[2], parts[1], parts[0]], "the list is whole");
+                (*owner, record.encoded())
+            })
+            .collect();
+        let file = with_records(&file, &changed);
+        for reading in READINGS {
+            let (doc, right) = (read(&file, reading), read(&made, reading));
+            for (what, owner, parts) in ROWS {
+                let has = numbers(&doc, owner);
+                if has != parts {
+                    wrong.push(format!("{version:?} {reading:?} {what}: {has:X?} and not {parts:X?}"));
+                }
+            }
+            assert_eq!(told(&doc), told(&right), "{version:?} {reading:?}");
+        }
+    }
+    assert_none(&wrong);
 }
 
 /// In AC1015 a reference names its first and its last attribute, and each

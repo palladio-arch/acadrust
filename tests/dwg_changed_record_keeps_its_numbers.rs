@@ -24,17 +24,18 @@ mod old_sequences;
 use acadrust::entities::{
     AttributeEntity, Circle, Dimension, DimensionLinear, EntityCommon, Insert, Line, LwPolyline, MText, Text, Viewport,
 };
-use acadrust::objects::{BookColor, ObjectType};
+use acadrust::objects::{BookColor, Dictionary, ObjectType, XRecord};
 use acadrust::tables::BlockRecord;
 use acadrust::types::{Color, Vector2, Vector3};
 use acadrust::{CadDocument, DxfVersion, EntityType, Handle};
 use dwg_records::{
-    assert_none, read_visiting, read_visiting_without_bytes, with_records, write, Reading, Records, FORMATS, READINGS,
+    assert_none, framed, read, read_visiting, read_visiting_without_bytes, with_records, write, Reading, Records, FORMATS, READINGS,
 };
-use old_sequences::record_bits::{Common, Record, StoredColor, CHANGES};
+use old_sequences::record_bits::{record_bits, Common, Record, StoredColor, Written, CHANGES};
 use old_sequences::{
-    common_of, edit, long_of_kind, move_a_part, put_object, read_either, renumber_object, Saved, ATTRIBUTES, NOBODY,
-    PART_LAYER, PART_LAYER_NAME, PART_LINE_TYPE, PART_LINE_TYPE_NAME, PLOT_STYLE, REFERENCE, REPLACEMENTS,
+    build_again, common_of, edit, long_of_kind, move_a_part, put_object, read_either, renumber_object, renumbered,
+    Saved, ATTRIBUTES, MATERIAL, NOBODY, PART_LAYER, PART_LAYER_NAME, PART_LINE_TYPE, PART_LINE_TYPE_NAME, PLOT_STYLE,
+    REFERENCE, REPLACEMENTS, VISUAL_STYLES,
 };
 use std::ptr::from_ref;
 use std::sync::Arc;
@@ -350,6 +351,126 @@ fn a_record_that_a_readings_visitor_changed_keeps_its_numbers() {
     assert_none(&wrong);
 }
 
+/// A drawing with a block of its own and a viewport in paper space, of which
+/// the block's beginning and end and the viewport state the numbers, and these
+/// three. The reading touches the first and the last by itself.
+fn marks_and_viewport(version: DxfVersion) -> (Vec<u8>, [u64; 3]) {
+    let (mut doc, ..) = plain(version);
+    let mut viewport = Viewport::new();
+    viewport.common.color = COLOR;
+    let viewport = doc.add_paper_space_entity(EntityType::Viewport(Box::new(viewport))).unwrap();
+    let own = doc.block_records.get("Own block").expect("block");
+    let marks = [own.block_entity_handle.value(), own.block_end_handle.value()];
+    let records = [marks[0], marks[1], viewport.value()];
+    let made = write(&doc);
+    // The marks have the layer's colour until they are encoded anew.
+    let painted: Vec<(u64, Vec<u8>)> = marks
+        .iter()
+        .map(|mark| {
+            let mut record = Record::of(&Records::of(&made), *mark);
+            record.common.color = MADE_ANEW;
+            (*mark, record.encoded())
+        })
+        .collect();
+    (stating(&with_records(&made, &painted), &records, STATED), records)
+}
+
+/// The three of them changed one by one. This fails where the reading takes
+/// the bytes of an entity that it touches and leaves no note of them.
+#[test]
+fn a_changed_viewport_and_the_marks_of_a_block_keep_their_numbers() {
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let (file, records) = marks_and_viewport(version);
+        let before = Records::of(&file);
+        for reading in READINGS {
+            for (what, record) in ["the beginning of a block", "its end", "the viewport"].into_iter().zip(records) {
+                let saved = Saved::after(&file, &before, reading, |doc| {
+                    edit(doc, record, |entity| match entity {
+                        EntityType::Viewport(viewport) => viewport.width += 1.0,
+                        other => other.common_mut().linetype_scale = 2.0,
+                    });
+                });
+                wrong.extend(saved.wrong_numbers(&format!("{version:?} {reading:?}, {what}"), &[record]));
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// The key that the library gives the dictionary of a later line of a
+/// multiline attribute, and one of the same length that it lets be.
+const LINE_KEY: &str = "ACAD_MLATT_LINE_1";
+const OTHER_KEY: &str = "ACAD_MLATT_XINE_1";
+
+/// A line with a dictionary that has only an entry for the later line of a
+/// multiline attribute. The library's writer leaves such an entry out, so it is
+/// put into the file under another key, and the key is changed there.
+fn line_with_such_a_dictionary(version: DxfVersion) -> (Vec<u8>, u64) {
+    let mut doc = CadDocument::with_version(version);
+    let [dictionary, entry] = [(); 2].map(|()| doc.allocate_handle());
+    let mut line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+    line.common.color = COLOR;
+    line.common.xdictionary_handle = Some(dictionary);
+    let line = doc.add_entity(EntityType::Line(line)).unwrap();
+    let mut held = XRecord::named(OTHER_KEY);
+    (held.handle, held.owner) = (entry, dictionary);
+    doc.objects.insert(entry, ObjectType::XRecord(held));
+    let mut holder = Dictionary::new();
+    (holder.handle, holder.owner, holder.hard_owner) = (dictionary, line, true);
+    holder.add_entry(OTHER_KEY, entry);
+    doc.objects.insert(dictionary, ObjectType::Dictionary(holder));
+
+    let file = stating(&write(&doc), &[line.value()], STATED);
+    let (mut all, references) = record_bits(&Records::of(&file), dictionary.value());
+    let key = |key: &str| {
+        let mut bits = Written::default();
+        for letter in key.bytes() {
+            bits.bytes(&[letter]);
+            if version >= DxfVersion::AC1021 {
+                bits.bytes(&[0]);
+            }
+        }
+        bits.0
+    };
+    let (other, wanted) = (key(OTHER_KEY), key(LINE_KEY));
+    let at = all.windows(other.len()).position(|bits| bits == other).expect("the key is in the record");
+    all.splice(at..at + other.len(), wanted);
+    let bytes: Vec<u8> =
+        all.chunks(8).map(|byte| byte.iter().fold(0, |value, bit| value << 1 | u8::from(*bit))).collect();
+    let record = framed(version, &bytes, references.unwrap_or(0) as i64);
+    (with_records(&file, &[(dictionary.value(), record)]), line.value())
+}
+
+/// Nobody changes the drawing. In the ordinary way of reading a save leaves
+/// that dictionary out, so the line that names it is made anew: it keeps its
+/// numbers. Today it loses them.
+#[test]
+fn a_line_whose_dictionary_a_save_leaves_out_keeps_its_numbers() {
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let (file, line) = line_with_such_a_dictionary(version);
+        let before = Records::of(&file);
+        let named = Record::of(&before, line).common.dictionary;
+        for reading in READINGS {
+            let held = read(&file, reading);
+            let dictionary = Handle::new(named.expect("the line names it"));
+            let Some(ObjectType::Dictionary(entries)) = held.objects.get(&dictionary) else { panic!("dictionary") };
+            assert!(entries.get(LINE_KEY).is_some(), "{version:?} {reading:?}: the entry as it is read");
+            let written = Record::of(&Records::of(&write(&held)), line).common;
+            if reading == Reading::Ordinary {
+                assert_eq!(written.dictionary, None, "{version:?}: the save leaves the dictionary out");
+            }
+            let wanted = Record::of(&before, line).common;
+            let states = |common: &Common| (common.color, common.invisibility, common.line_weight);
+            if states(&written) != states(&wanted) {
+                wrong.push(format!("{version:?} {reading:?}: it states {:X?}", states(&written)));
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
 // ── A caller's value wins ───────────────────────────────────────────────────
 
 /// Each record of each kind after `act` on its common values, where `is_right`
@@ -507,6 +628,64 @@ fn a_new_entity_under_an_old_number_gets_none_of_its_numbers() {
     assert_none(&wrong);
 }
 
+/// A visitor changes an entity, the caller puts a new one under its number, and
+/// more records are built into the document. The new one is still new. This
+/// fails where the old record, kept for the visitor's change, counts again
+/// after the second build.
+#[test]
+fn a_new_entity_gets_no_numbers_of_one_that_a_visitor_changed_after_a_second_build() {
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let source = drawing(version, STATED);
+        // The same drawing without these entities.
+        let (mut others, drawn, _) = plain(version);
+        for drawn in &drawn {
+            others.remove_entity(drawn.entity).expect("the made drawing has it");
+        }
+        let others = write(&others);
+        for drawn in source.drawn.iter().filter(|drawn| drawn.kind != "attribute") {
+            let visit = |_: &CadDocument, mut entity: EntityType| {
+                if entity.common().handle == drawn.entity {
+                    change(&mut entity);
+                }
+                Some(entity)
+            };
+            for (way, replace) in REPLACEMENTS {
+                let mut doc = read_visiting(&source.file, Reading::Ordinary, visit);
+                let new = built_anew(&doc, drawn.entity);
+                replace(&mut doc, new);
+                build_again(&mut doc, &others);
+                let what = format!("{version:?} {}, {way}", drawn.kind);
+                let written = Records::of(&write(&doc));
+                assert!(written.holds(drawn.entity.value()), "{what}: the new one is in the file");
+                wrong.extend(wrong_numbers_of_new(&what, &written, &drawn.records));
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// The entity of another reading of the same drawing, put in the place of this
+/// one's as a shared image. It is not the one that this document read.
+#[test]
+fn an_entity_of_another_reading_gets_no_numbers_of_the_one_it_replaces() {
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let source = drawing(version, STATED);
+        for reading in READINGS {
+            let other = read(&source.file, reading);
+            for drawn in &source.drawn {
+                let mut doc = read(&source.file, reading);
+                let image = other.get_entity_arc(drawn.entity).expect("the other drawing has it");
+                assert!(doc.replace_entity_arc(drawn.entity, image).is_some());
+                let what = format!("{version:?} {reading:?} {}", drawn.kind);
+                wrong.extend(wrong_numbers_of_new(&what, &Records::of(&write(&doc)), &drawn.records));
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
 /// A copy under a number of its own is a new entity, beside its original. This
 /// passes today, and fails where an entity carries its numbers along.
 #[test]
@@ -603,24 +782,7 @@ fn a_first_edit_copies_nothing() {
 fn control_an_unchanged_drawing_keeps_its_measured_bytes() {
     let mut wrong = Vec::new();
     for version in FORMATS {
-        let (mut doc, ..) = plain(version);
-        let mut viewport = Viewport::new();
-        viewport.common.color = COLOR;
-        let viewport = doc.add_paper_space_entity(EntityType::Viewport(Box::new(viewport))).unwrap();
-        let own = doc.block_records.get("Own block").expect("block");
-        let marks = [own.block_entity_handle.value(), own.block_end_handle.value()];
-        let records = [marks[0], marks[1], viewport.value()];
-        let made = write(&doc);
-        // The marks have the layer's colour until they are encoded anew.
-        let painted: Vec<(u64, Vec<u8>)> = marks
-            .iter()
-            .map(|mark| {
-                let mut record = Record::of(&Records::of(&made), *mark);
-                record.common.color = MADE_ANEW;
-                (*mark, record.encoded())
-            })
-            .collect();
-        let file = stating(&with_records(&made, &painted), &records, STATED);
+        let (file, records) = marks_and_viewport(version);
         let before = Records::of(&file);
         for reading in READINGS {
             let saved = Saved::after(&file, &before, reading, |_| {});
@@ -640,8 +802,9 @@ fn control_an_unchanged_drawing_keeps_its_measured_bytes() {
 // ── What an attribute names ─────────────────────────────────────────────────
 
 /// The attributes of a changed block reference name nothing that was taken out
-/// or has another number now. What they name stands in fields, so this holds
-/// of the fields too. Today they name the old number of a line type that was
+/// or has another number now, and a plot style that a repair renumbered by its
+/// new number. What they name stands in fields, so this holds of the fields
+/// too. Today they name the old number of a line type that was
 /// taken out and of a plot style that a repair renumbered, and in the ordinary
 /// way of reading a new object under the number of a missing reactor.
 #[test]
@@ -658,14 +821,20 @@ fn a_changed_references_attributes_name_nothing_that_is_gone() {
         let file = old_sequences::source(version);
         let before = Records::of(&file);
         for reading in READINGS {
+            let plot_style = renumbered(&mut read_either(&file, reading, false), PLOT_STYLE);
             for (place, number, take) in gone {
                 let saved = Saved::after(&file, &before, reading, |doc| {
                     take(doc);
                     edit(doc, REFERENCE, move_a_part);
                 });
                 for record in ATTRIBUTES {
-                    if Record::of(&saved.written, record).common.names(place, number) {
+                    let common = Record::of(&saved.written, record).common;
+                    if common.names(place, number) {
                         wrong.push(format!("{version:?} {reading:?}: {record:X} still names {number:X} as its {place}"));
+                    }
+                    let is_moved = place == "plot style" && Record::of(&before, record).common.names(place, number);
+                    if is_moved && !common.names(place, plot_style) {
+                        wrong.push(format!("{version:?} {reading:?}: {record:X} does not name the {place} {plot_style:X}"));
                     }
                 }
             }
@@ -704,23 +873,45 @@ fn a_changed_references_attributes_whose_layer_is_gone_are_on_layer_0() {
 #[test]
 #[ignore = "waits for a change that gives an entity's own field the new number of a plot style"]
 fn a_changed_line_names_no_plot_style_that_a_repair_renumbered() {
+    // It names the object by its new number, and so with a material and with
+    // each of the three visual styles, one renumbered after the other.
+    let [full, face, edge] = VISUAL_STYLES;
     let mut wrong = Vec::new();
     for version in FORMATS {
         let mut doc = read_either(&old_sequences::source(version), Reading::Stored, false);
         let mut line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
         line.common.plotstyle_flags = 3;
         line.common.plotstyle_handle = Some(Handle::new(PLOT_STYLE));
+        let mut named = vec![PLOT_STYLE];
+        if version >= DxfVersion::AC1021 {
+            line.common.material_flags = 3;
+            line.common.material_handle = Some(Handle::new(MATERIAL));
+            named.push(MATERIAL);
+        }
+        if version >= DxfVersion::AC1024 {
+            line.common.full_visual_style_handle = Some(Handle::new(full));
+            line.common.face_visual_style_handle = Some(Handle::new(face));
+            line.common.edge_visual_style_handle = Some(Handle::new(edge));
+            named.extend(VISUAL_STYLES);
+        }
         let line = doc.add_entity(EntityType::Line(line)).unwrap().value();
         let file = write(&doc);
-        let named = Record::of(&Records::of(&file), line).common.plot_style;
-        assert_eq!(named, (3, PLOT_STYLE), "{version:?}: the source");
+        let names = |file: &[u8]| {
+            let common = Record::of(&Records::of(file), line).common;
+            [Some(common.plot_style.1), Some(common.material.1)].into_iter().chain(common.visual_styles).flatten()
+                .filter(|number| *number != 0).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&file), named, "{version:?}: the source");
         for reading in READINGS {
-            let mut doc = read_either(&file, reading, false);
-            renumber_object(&mut doc, PLOT_STYLE);
-            edit(&mut doc, line, change);
-            let named = Record::of(&Records::of(&write(&doc)), line).common.plot_style;
-            if named == (3, PLOT_STYLE) {
-                wrong.push(format!("{version:?} {reading:?}: the line still names {PLOT_STYLE:X}"));
+            for moved in &named {
+                let mut doc = read_either(&file, reading, false);
+                let now = renumbered(&mut doc, *moved);
+                edit(&mut doc, line, change);
+                let wanted: Vec<u64> = named.iter().map(|number| if number == moved { now } else { *number }).collect();
+                let has = names(&write(&doc));
+                if has != wanted {
+                    wrong.push(format!("{version:?} {reading:?}, {moved:X} renumbered: it names {has:X?} and not {wanted:X?}"));
+                }
             }
         }
     }

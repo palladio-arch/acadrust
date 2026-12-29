@@ -34,7 +34,8 @@ use acadrust::types::{Color, LineWeight, Transparency, Vector3};
 use acadrust::xdata::{ExtendedDataRecord, XDataValue};
 use acadrust::{CadDocument, DxfVersion, EntityType, Handle};
 use dwg_records::{
-    assert_none, read_visiting, read_visiting_without_bytes, write, Reading, Records, FORMATS, READINGS,
+    assert_none, named_in, read, read_visiting, read_visiting_without_bytes, with_records, write, Reading, Records,
+    FORMATS, READINGS,
 };
 use old_sequences::record_bits::{Common, Record, StoredColor};
 use old_sequences::*;
@@ -566,6 +567,152 @@ fn a_missing_number_given_to_a_new_object_is_named_by_no_part() {
     assert_none(&wrong_beside_gone(&named, false, |_, _, _| {}));
 }
 
+/// The corner of a 2D or a 3D polyline with this number: the data that stand in
+/// a field for it.
+fn corner_data(entity: &mut EntityType, number: u64) -> &mut Option<Box<SubentityData>> {
+    let handle = Handle::new(number);
+    let found = match entity {
+        EntityType::Polyline2D(row) => {
+            row.vertices.iter_mut().find(|corner| corner.handle == handle).map(|corner| &mut corner.subentity)
+        }
+        EntityType::Polyline3D(row) => {
+            row.vertices.iter_mut().find(|corner| corner.handle == handle).map(|corner| &mut corner.subentity)
+        }
+        other => panic!("{other:?} is no polyline"),
+    };
+    found.expect("the polyline has the corner")
+}
+
+/// A named limit, shown as it is: the one exception to "a caller's change
+/// always wins". A corner names an object as a reactor that is not in the file.
+/// A caller makes an object under that very number and names it in that corner:
+/// the save leaves the link out, since the corner's record named the number when
+/// it led to nothing. The object is in the file, and a corner whose record did
+/// not name the number is linked to it. A stage in which a caller's own link
+/// can be told from the file's takes this up.
+#[test]
+fn limit_a_link_to_a_new_object_under_a_missing_ones_number_is_left_out() {
+    for version in FORMATS {
+        let file = source(version);
+        let before = Records::of(&file);
+        assert!(!before.holds(NOBODY), "{version:?}: the object is missing");
+        for reading in READINGS {
+            for (owner, corners) in [(POLYLINE, CORNERS), (POLYLINE_3D, CORNERS_3D)] {
+                let [other, named, _] = corners;
+                let reactors = |records: &Records, corner: u64| Record::of(records, corner).common.reactors;
+                assert!(reactors(&before, named).contains(&NOBODY), "{version:?}: the corner names it");
+                assert!(!reactors(&before, other).contains(&NOBODY), "{version:?}: the other one does not");
+                let mut doc = read_either(&file, reading, false);
+                put_object(&mut doc, "NEW", NOBODY);
+                edit(&mut doc, owner, |entity| {
+                    for corner in [other, named] {
+                        attached(corner_data(entity, corner)).reactors = vec![Handle::new(NOBODY)];
+                    }
+                });
+                let written = Records::of(&write(&doc));
+                let what = format!("{version:?} {reading:?} {}", sequence(owner).what);
+                assert!(written.holds(NOBODY), "{what}: the new object is in the file");
+                assert_eq!(reactors(&written, other), [NOBODY], "{what}: the corner that did not name it");
+                assert_eq!(reactors(&written, named), [0; 0], "{what}: the corner that named it");
+            }
+        }
+    }
+}
+
+/// An object to which the library gives a number itself never meets that limit
+/// in a drawing whose next number is right: that lies above every number that
+/// the drawing names, one of a missing object among them that is above all
+/// records. The new object gets a number above all of these, and the link to it
+/// is written.
+#[test]
+fn an_object_that_the_library_numbers_never_gets_a_missing_ones_number() {
+    for version in FORMATS {
+        // A number that the drawing gives out and that nothing has then.
+        let mut doc = read(&source(version), Reading::Stored);
+        let missing = doc.allocate_handle().value();
+        let file = write(&doc);
+        let records = Records::of(&file);
+        let naming: Vec<(u64, Vec<u8>)> = [CORNERS[1], CORNERS_3D[1]]
+            .into_iter()
+            .map(|corner| {
+                let mut record = Record::of(&records, corner);
+                record.common.reactors.push(missing);
+                (corner, record.encoded())
+            })
+            .collect();
+        let file = with_records(&file, &naming);
+        let before = Records::of(&file);
+        let highest_record = before.index.keys().max().expect("the drawing has records");
+        assert!(*highest_record < missing, "{version:?}: {missing:X} is above all records, {highest_record:X} the highest");
+        let named = SEQUENCES.iter().flat_map(|row| row.records()).flat_map(|record| {
+            let record = Record::of(&before, record);
+            named_in(&before.common(record.handle)).into_iter().map(|(_, number)| number).chain(record.own_targets())
+        });
+        let highest = named.chain(before.index.keys().copied()).max().expect("the drawing names something");
+        assert_eq!(highest, missing, "{version:?}: no number is above it");
+        for reading in READINGS {
+            for (owner, corners) in [(POLYLINE, CORNERS), (POLYLINE_3D, CORNERS_3D)] {
+                let what = format!("{version:?} {reading:?} {}", sequence(owner).what);
+                let mut doc = read_either(&file, reading, false);
+                let new = doc.allocate_handle();
+                assert!(new.value() > highest, "{what}: {new:X} is above {highest:X}");
+                put_object(&mut doc, "NEW", new.value());
+                edit(&mut doc, owner, |entity| {
+                    attached(corner_data(entity, corners[1])).reactors.push(new);
+                });
+                let written = Records::of(&write(&doc));
+                assert!(written.holds(new.value()), "{what}: the new object is in the file");
+                let reactors = Record::of(&written, corners[1]).common.reactors;
+                assert!(reactors.contains(&new.value()), "{what}: the corner names {reactors:X?}");
+            }
+        }
+    }
+}
+
+/// The named limit in a faulty drawing, shown as it is: a corner names a missing
+/// object by a number at or above the drawing's next one. A reading lifts the
+/// next number above every record and not above what is only named. In the
+/// ordinary way of reading the library itself then comes to give that number to
+/// a new object, and the link to it is left out at the save as a caller's own
+/// is. A drawing read as it is stored holds the numbers of missing reactors
+/// back: the new object gets the one behind, and the link is written.
+#[test]
+fn limit_in_a_drawing_whose_next_number_is_too_low_a_new_object_gets_a_missing_ones_number() {
+    // Above all that the source has given out.
+    const MISSING: u64 = 0x9_0000;
+    for version in FORMATS {
+        let file = source_with(version, |record, _, common| {
+            if record == CORNERS[1] || record == CORNERS_3D[1] {
+                common.reactors.push(MISSING);
+            }
+        });
+        for reading in READINGS {
+            for (owner, corners) in [(POLYLINE, CORNERS), (POLYLINE_3D, CORNERS_3D)] {
+                let what = format!("{version:?} {reading:?} {}", sequence(owner).what);
+                let mut doc = read_either(&file, reading, false);
+                let next = doc.header.handle_seed;
+                assert!(next <= MISSING, "{what}: the next number is {next:X}");
+                let given = std::iter::repeat_with(|| doc.allocate_handle()).find(|given| given.value() >= MISSING);
+                let is_held = reading == Reading::Stored;
+                let new = if is_held { MISSING + 1 } else { MISSING };
+                assert_eq!(given, Some(Handle::new(new)), "{what}: the number that the library comes to give");
+                put_object(&mut doc, "NEW", new);
+                edit(&mut doc, owner, |entity| {
+                    for corner in [corners[0], corners[1]] {
+                        attached(corner_data(entity, corner)).reactors = vec![Handle::new(new)];
+                    }
+                });
+                let written = Records::of(&write(&doc));
+                assert!(written.holds(new), "{what}: the new object is in the file");
+                let reactors = |corner: u64| Record::of(&written, corner).common.reactors;
+                assert_eq!(reactors(corners[0]), [new], "{what}: the corner that did not name it");
+                let wanted = if is_held { vec![new] } else { Vec::new() };
+                assert_eq!(reactors(corners[1]), wanted, "{what}: the corner that named it");
+            }
+        }
+    }
+}
+
 /// Another line type of the old one's name has taken its place: an end marker
 /// that had the old one names it. This passes today, and fails where a number
 /// that is gone is taken for "by the layer" without a look at the name.
@@ -762,6 +909,217 @@ fn a_new_row_under_old_numbers_gets_no_values_that_the_document_kept() {
             })
             .collect()
     });
+}
+
+/// A new row under the number of an old one, its parts under numbers of their
+/// own. Later its end marker gets the old one's number, and a corner that of an
+/// old corner: neither takes anything from it. This fails where only what the
+/// new row has the numbers of is forgotten when it is added.
+#[test]
+fn a_part_that_gets_an_old_number_later_gets_no_values_of_the_old_one() {
+    let shift = |handle: &mut Handle| *handle = Handle::new(handle.value() + 0x2_0000);
+    let shift_end = |end: &mut Option<Handle>| end.iter_mut().for_each(shift);
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let file = source(version);
+        for reading in READINGS {
+            for row in &SEQUENCES {
+                for (way, replace) in REPLACEMENTS {
+                    let mut doc = read_either(&file, reading, false);
+                    let mut new = new_row(version, row.owner);
+                    match &mut new {
+                        EntityType::Polyline2D(polyline) => {
+                            polyline.vertices.iter_mut().for_each(|corner| shift(&mut corner.handle));
+                            shift_end(&mut polyline.seqend_handle);
+                        }
+                        EntityType::Polyline3D(polyline) => {
+                            polyline.vertices.iter_mut().for_each(|corner| shift(&mut corner.handle));
+                            shift_end(&mut polyline.seqend_handle);
+                        }
+                        EntityType::PolygonMesh(mesh) => shift_end(&mut mesh.seqend_handle),
+                        EntityType::PolyfaceMesh(faces) => shift_end(&mut faces.seqend_handle),
+                        EntityType::Insert(reference) => shift_end(&mut reference.seqend_handle),
+                        other => panic!("{other:?} is no row"),
+                    }
+                    replace(&mut doc, new);
+                    let end = Some(Handle::new(row.end));
+                    edit(&mut doc, row.owner, |entity| match entity {
+                        EntityType::Polyline2D(polyline) => {
+                            for (corner, handle) in polyline.vertices.iter_mut().zip(CORNERS) {
+                                corner.handle = Handle::new(handle);
+                            }
+                            polyline.seqend_handle = end;
+                        }
+                        EntityType::Polyline3D(polyline) => {
+                            for (corner, handle) in polyline.vertices.iter_mut().zip(CORNERS_3D) {
+                                corner.handle = Handle::new(handle);
+                            }
+                            polyline.seqend_handle = end;
+                        }
+                        EntityType::PolygonMesh(mesh) => mesh.seqend_handle = end,
+                        EntityType::PolyfaceMesh(faces) => faces.seqend_handle = end,
+                        EntityType::Insert(reference) => reference.seqend_handle = end,
+                        other => panic!("{other:?} is no row"),
+                    });
+                    let written = Records::of(&write(&doc));
+                    let owner = Record::of(&written, row.owner).common;
+                    for record in folded(row) {
+                        let wanted = new_part(row.owner, &owner, record == row.end);
+                        let other = Record::of(&written, record).common.other_than(&wanted);
+                        wrong.extend(other.iter().map(|other| {
+                            format!("{version:?} {reading:?} {}, {way}: {record:X} states {other}", row.what)
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// A visitor changes a row, the caller puts a new one under all its numbers,
+/// and more records are built into the document. The build knows nothing of the
+/// old row, and the new one is still new.
+#[test]
+fn a_new_row_gets_no_values_of_one_that_a_visitor_changed_after_a_second_build() {
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let file = source(version);
+        let others = source_without_rows(version);
+        for row in &SEQUENCES {
+            let visit = |_: &CadDocument, mut entity: EntityType| {
+                if entity.common().handle.value() == row.owner {
+                    move_a_part(&mut entity);
+                }
+                Some(entity)
+            };
+            for (way, replace) in REPLACEMENTS {
+                let mut doc = read_visiting(&file, Reading::Ordinary, visit);
+                replace(&mut doc, new_row(version, row.owner));
+                build_again(&mut doc, &others);
+                let what = format!("{version:?} {}, {way}", row.what);
+                let written = Records::of(&write(&doc));
+                assert!(written.holds(row.owner), "{what}: the new row is in the file");
+                let owner = Record::of(&written, row.owner).common;
+                for record in folded(row) {
+                    let wanted = new_part(row.owner, &owner, record == row.end);
+                    let other = Record::of(&written, record).common.other_than(&wanted);
+                    wrong.extend(other.iter().map(|other| format!("{what}: {record:X} states {other}")));
+                }
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// The polyline of another reading of the same drawing, put in the place of
+/// this one's by the calls that take a shared image. It is not the entity that
+/// this document read: what its fields hold goes with it, and its corners and
+/// its end marker take nothing from the records here.
+#[test]
+fn a_polyline_of_another_reading_takes_no_values_of_the_one_it_replaces() {
+    let ways: [(&str, fn(&mut CadDocument, Arc<EntityType>)); 2] = [
+        ("replace_entity_arc", |doc, image| {
+            assert!(doc.replace_entity_arc(image.common().handle, image).is_some());
+        }),
+        ("remove_entity_arc, restore_entity_arc", |doc, image| {
+            assert!(doc.remove_entity_arc(image.common().handle).is_some());
+            assert!(doc.restore_entity_arc(image).is_some());
+        }),
+    ];
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let file = source(version);
+        let before = Records::of(&file);
+        for reading in READINGS {
+            for owner in [POLYLINE, POLYLINE_3D] {
+                for (way, put) in ways {
+                    let row = sequence(owner);
+                    let what = format!("{version:?} {reading:?} {}, {way}", row.what);
+                    let saved = Saved::after(&file, &before, reading, |doc| {
+                        let other = read(&file, reading);
+                        put(doc, other.get_entity_arc(Handle::new(owner)).expect("the other drawing has it"));
+                    });
+                    let of_owner = Record::of(&saved.written, owner).common;
+                    let wanted = StoredColor::long(0xc211_2233, 0);
+                    if (of_owner.color, of_owner.invisibility, of_owner.line_weight) != (wanted, 0, 29) {
+                        wrong.push(format!("{what}: {owner:X} states a number of the old one"));
+                    }
+                    let of_owner = Record::of(&saved.anew, owner).common;
+                    for record in folded(row) {
+                        let fields = Record::of(&saved.anew, record).common;
+                        let mut wanted = Common {
+                            data: fields.data,
+                            reactors: fields.reactors,
+                            dictionary: fields.dictionary,
+                            in_store: fields.in_store,
+                            ..new_part(owner, &of_owner, record == row.end)
+                        };
+                        // A field: a 3D corner's layer, and the line weight of
+                        // a 2D corner and of its polyline's end marker.
+                        if CORNERS_3D.contains(&record) {
+                            wanted.layer = fields.layer;
+                        }
+                        if owner == POLYLINE {
+                            wanted.line_weight = fields.line_weight;
+                        }
+                        let other = Record::of(&saved.written, record).common.other_than(&wanted);
+                        wrong.extend(other.iter().map(|other| format!("{what}: {record:X} states {other}")));
+                    }
+                }
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// Two line types have one name, a polyline names the second by its number,
+/// and that one is renamed. The number says which was meant: the row names the
+/// second, by its bytes, made anew beside a corner that moved, and without
+/// stored bytes. Today a row made anew names the first.
+#[test]
+fn a_row_names_the_renamed_one_of_two_line_types_by_its_number() {
+    let [first, second] = [0x7_0050, 0x7_0060];
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let mut doc = read_either(&source_without_rows(version), Reading::Ordinary, false);
+        for handle in [first, second] {
+            let mut line_type = LineType::new("Twice");
+            line_type.handle = Handle::new(handle);
+            doc.line_types.add_allow_duplicate(line_type);
+        }
+        let EntityType::Polyline2D(mut polyline) = new_row(version, POLYLINE) else { panic!("a 2D polyline") };
+        polyline.common.linetype = "Twice".into();
+        polyline.common.linetype_handle = Some(Handle::new(second));
+        doc.add_entity(EntityType::Polyline2D(polyline)).unwrap();
+        let file = write(&doc);
+        let before = Records::of(&file);
+        let line_type = |records: &Records, record: u64| Record::of(records, record).common.line_type;
+        for record in [POLYLINE].into_iter().chain(CORNERS) {
+            assert_eq!(line_type(&before, record), (3, second), "{version:?}: {record:X} in the source");
+        }
+        for reading in READINGS {
+            for (way, without, is_moved) in
+                [("nobody changed the row", false, false), ("a corner moved", false, true), ("no stored bytes", true, false)]
+            {
+                let mut doc = read_either(&file, reading, without);
+                let renamed = doc.line_types.iter_mut().find(|line_type| line_type.handle == Handle::new(second));
+                renamed.expect("the second").name = "Renamed".into();
+                doc.resync_table_keys();
+                if is_moved {
+                    edit(&mut doc, POLYLINE, move_a_part);
+                }
+                let written = Records::of(&write(&doc));
+                for record in sequence(POLYLINE).records() {
+                    let (has, wanted) = (line_type(&written, record), line_type(&before, record));
+                    if has != wanted {
+                        wrong.push(format!("{version:?} {reading:?}, {way}: {record:X} names {has:X?} and not {wanted:X?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert_none(&wrong);
 }
 
 /// The stored bytes are of one format and give no value to another.

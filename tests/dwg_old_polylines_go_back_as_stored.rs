@@ -79,9 +79,9 @@ fn rows(records: &Records) -> BTreeMap<u64, Vec<u64>> {
 /// What of the row at `owner` is otherwise in a drawing `written` after a
 /// change than it is to be, with the source and the save that knows no stored
 /// record.
-fn wrong_row(what: &str, owner: u64, files: [&[u8]; 3], is_gone: impl Fn(u64) -> bool) -> Vec<String> {
+fn wrong_row(what: &str, owner: u64, files: [&[u8]; 3], gone: Option<Gone>) -> Vec<String> {
     let [before, without, written] = files.map(Records::of);
-    Saved { before: &before, anew: without, written }.wrong_row(what, owner, is_gone)
+    Saved { before: &before, anew: without, written }.wrong_row(what, owner, gone)
 }
 
 /// What of the row at `owner` is other in one file than in another.
@@ -364,7 +364,7 @@ fn check_cases(source: impl Fn(DxfVersion) -> Vec<u8>, cases: &[Case]) {
                 }
                 let mut without = read_without_bytes(&file, reading);
                 (case.act)(&mut without);
-                wrong.extend(wrong_row(&what, case.owner, [&file, &write(&without), &written], |_| false));
+                wrong.extend(wrong_row(&what, case.owner, [&file, &write(&without), &written], None));
             }
         }
     }
@@ -510,23 +510,30 @@ fn an_erased_polyline_leaves_no_record() {
 /// number, that parts of the rows name at that `place` and nobody else. Each
 /// record of a row is then what one made anew is to be, and none names it.
 fn check_named(what: &str, from: DxfVersion, place: &str, number: u64, act: impl Fn(&mut CadDocument)) {
-    check_around(what, from, place, number, true, act);
+    check_around(what, from, place, number, true, |doc| {
+        act(doc);
+        Gone::out(number)
+    });
 }
 
 /// The same where a record that is made anew can still name it. No stored
 /// record goes out.
 fn check_made_anew(what: &str, from: DxfVersion, place: &str, number: u64, act: impl Fn(&mut CadDocument)) {
-    check_around(what, from, place, number, false, act);
+    check_around(what, from, place, number, false, |doc| {
+        act(doc);
+        Gone::out(number)
+    });
 }
 
-fn check_around(what: &str, from: DxfVersion, place: &str, number: u64, is_left: bool, act: impl Fn(&mut CadDocument)) {
+/// `act` says what became of the number.
+fn check_around(what: &str, from: DxfVersion, place: &str, number: u64, is_left: bool, act: impl Fn(&mut CadDocument) -> Gone) {
     let mut wrong = Vec::new();
     for version in FORMATS.into_iter().filter(|version| *version >= from) {
         let file = source(version);
         let before = Records::of(&file);
         for reading in READINGS {
             let mut doc = read(&file, reading);
-            act(&mut doc);
+            let gone = act(&mut doc);
             let mut without = read_without_bytes(&file, reading);
             act(&mut without);
             let saved = Saved { before: &before, anew: Records::of(&write(&without)), written: Records::of(&write(&doc)) };
@@ -540,7 +547,7 @@ fn check_around(what: &str, from: DxfVersion, place: &str, number: u64, is_left:
                 if is_left && !naming.is_empty() {
                     wrong.push(format!("{what}: {naming:X?} still name {number:X} as {place}"));
                 }
-                wrong.extend(saved.wrong_row(&what, sequence.owner, |gone| gone == number));
+                wrong.extend(saved.wrong_row(&what, sequence.owner, Some(gone)));
             }
         }
     }
@@ -610,7 +617,7 @@ fn a_dictionary_that_is_taken_out_is_named_by_no_part() {
                     wrong.push(format!("{what} is still named"));
                 }
                 let owner = Records::of(&file).common(part).owner_handle;
-                wrong.extend(wrong_row(&what, owner, [&file, &without, &written], |gone| gone == dictionary));
+                wrong.extend(wrong_row(&what, owner, [&file, &without, &written], Some(Gone::out(dictionary))));
             }
         }
     }
@@ -650,7 +657,7 @@ fn a_row_that_names_a_missing_number_is_made_anew_when_something_gets_it() {
             for sequence in &SEQUENCES {
                 let what = format!("{version:?} {reading:?} {}, the missing dictionary's number", sequence.what);
                 let files = [&file[..], &without, &written];
-                wrong.extend(wrong_row(&what, sequence.owner, files, |gone| gone == NO_DICTIONARY));
+                wrong.extend(wrong_row(&what, sequence.owner, files, Some(Gone::out(NO_DICTIONARY))));
             }
         }
     }
@@ -658,21 +665,20 @@ fn a_row_that_names_a_missing_number_is_made_anew_when_something_gets_it() {
 }
 
 /// A repair gives an object another handle where a layer has the same. The
-/// number in the stored bytes then leads to the layer.
+/// number in the stored bytes then leads to the layer. A part with a field for
+/// it names the object by its new number, any other names nothing.
 #[test]
 fn a_row_that_names_an_object_that_a_repair_renumbered_is_made_anew() {
     for (from, place, number) in [
         (DxfVersion::AC1021, "material", MATERIAL),
         (DxfVersion::AC1018, "book colour", BOOK_COLOR),
         (DxfVersion::AC1018, "plot style", PLOT_STYLE),
+        (DxfVersion::AC1024, "full visual style", VISUAL_STYLES[0]),
+        (DxfVersion::AC1024, "face visual style", VISUAL_STYLES[1]),
+        (DxfVersion::AC1024, "edge visual style", VISUAL_STYLES[2]),
     ] {
-        // A plot style's old number stays in a record that is made anew.
-        check_around(&format!("the {place} renumbered"), from, place, number, place != "plot style", |doc| {
-            let mut clash = Layer::new("Clash");
-            clash.handle = Handle::new(number);
-            doc.layers.add(clash).unwrap();
-            doc.resolve_references();
-            assert!(!doc.objects.contains_key(&Handle::new(number)), "the repair gave the object another handle");
+        check_around(&format!("the {place} renumbered"), from, place, number, true, |doc| {
+            Gone::moved(number, renumbered(doc, number))
         });
     }
 }
@@ -710,7 +716,7 @@ fn check_taken_number(what: &str, kind: Option<i16>, take: impl Fn(&mut CadDocum
                 {
                     wrong.push(format!("{what}: a corner is elsewhere"));
                 }
-                wrong.extend(wrong_row(&what, owner, [&file, &write(&without), &written], |_| false));
+                wrong.extend(wrong_row(&what, owner, [&file, &write(&without), &written], None));
             }
         }
     }
@@ -776,7 +782,7 @@ fn another_polylines_corner_that_takes_a_corners_number_is_written_as_the_new_on
             }
             let saved = Saved { before: &before, anew: without, written };
             for owner in [POLYLINE, new] {
-                wrong.extend(saved.wrong_row(&what, owner, |_| false));
+                wrong.extend(saved.wrong_row(&what, owner, None));
             }
         }
     }
@@ -815,7 +821,7 @@ fn a_copy_before_its_original_gets_no_stored_record() {
                     if count != sequence.records().count() {
                         wrong.push(format!("{what}: {owner:X} has {count} records"));
                     }
-                    wrong.extend(wrong_row(&what, owner, [&file, &without, &written], |_| false));
+                    wrong.extend(wrong_row(&what, owner, [&file, &without, &written], None));
                 }
             }
         }
@@ -1123,7 +1129,7 @@ fn attributes_in_another_order_are_listed_in_it() {
             if now != [third, second, first, end] {
                 wrong.push(format!("{what}: the reference lists {now:X?}"));
             }
-            wrong.extend(wrong_row(&what, REFERENCE, [&file, &without, &written], |_| false));
+            wrong.extend(wrong_row(&what, REFERENCE, [&file, &without, &written], None));
         }
     }
     assert_none(&wrong);
@@ -1180,7 +1186,7 @@ fn check_moved_outside(way: impl Fn(&[u8], Reading, Handle, bool) -> CadDocument
                     wrong.push(format!("{what}: the file says {saved}, the drawing {now}"));
                 }
                 let without = write(&way(&file, reading, owner, true));
-                wrong.extend(wrong_row(&what, sequence.owner, [&file, &without, &written], |_| false));
+                wrong.extend(wrong_row(&what, sequence.owner, [&file, &without, &written], None));
             }
         }
     }
@@ -1244,7 +1250,7 @@ fn a_row_that_was_handed_out_is_made_anew_as_a_whole() {
             let (written, without) = (write(&doc), write(&without));
             for sequence in &SEQUENCES {
                 let what = format!("{version:?} {reading:?}, {}", sequence.what);
-                wrong.extend(wrong_row(&what, sequence.owner, [&file, &without, &written], |_| false));
+                wrong.extend(wrong_row(&what, sequence.owner, [&file, &without, &written], None));
             }
         }
     }
@@ -1316,7 +1322,7 @@ fn check_unfit(
                 let what = format!("{version:?} {reading:?} {}", sequence.what);
                 // Otherwise a stored row could pass for one made anew.
                 assert!(!other_records(&what, sequence.owner, &before, &saved.anew).is_empty(), "{what}: it shows");
-                wrong.extend(saved.wrong_row(&what, sequence.owner, |_| false));
+                wrong.extend(saved.wrong_row(&what, sequence.owner, None));
             }
         }
     }
@@ -1376,8 +1382,9 @@ fn a_row_whose_mark_for_the_data_store_was_let_go_is_made_anew() {
 
 /// Extended data names a layer by its number, where no reference of a record
 /// does. The save lets such a block stand as it was read, also in a record it
-/// makes anew, so what is held here is that the row is made anew: in the source
-/// each record of a row differs from the one the library makes.
+/// makes anew, so what is held here is that the row is made anew. A row is made
+/// anew as a whole, and one of its records that keeps all its values can come
+/// out as it was: so it is asked of the row, by any record that is another.
 #[test]
 fn a_row_whose_data_names_a_layer_that_is_taken_out_is_made_anew() {
     let mut wrong = Vec::new();
@@ -1397,10 +1404,10 @@ fn a_row_whose_data_names_a_layer_that_is_taken_out_is_made_anew() {
                 for sequence in &SEQUENCES {
                     let stored: Vec<_> =
                         sequence.records().filter(|record| written.bytes(*record) == before.bytes(*record)).collect();
-                    let wanted = if is_taken_out { 0 } else { sequence.records().count() };
-                    if stored.len() != wanted {
+                    let is_as_stored = stored.len() == sequence.records().count();
+                    if is_as_stored == is_taken_out {
                         wrong.push(format!(
-                            "{version:?} {reading:?} {}, taken out {is_taken_out}: stored bytes in {stored:X?}, {wanted} wanted",
+                            "{version:?} {reading:?} {}, taken out {is_taken_out}: stored bytes in {stored:X?}",
                             sequence.what
                         ));
                     }

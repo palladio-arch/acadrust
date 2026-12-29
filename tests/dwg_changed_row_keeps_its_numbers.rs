@@ -186,8 +186,9 @@ fn a_new_row_under_old_numbers_gets_none_of_its_numbers() {
 }
 
 /// The corners and faces of a changed mesh name nothing that was taken out or
-/// has another number now. What they name stands in fields, so this holds of
-/// the fields too. Today they name the old number of a line type that was
+/// has another number now, and a plot style that a repair renumbered by its new
+/// number. What they name stands in fields, so this holds of the fields too.
+/// Today they name the old number of a line type that was
 /// taken out and of a plot style that a repair renumbered, and in the ordinary
 /// way of reading a new object under the number of a missing reactor.
 #[test]
@@ -204,14 +205,20 @@ fn a_changed_meshs_parts_name_nothing_that_is_gone() {
         let file = source(version);
         let before = Records::of(&file);
         for reading in READINGS {
+            let plot_style = renumbered(&mut read_either(&file, reading, false), PLOT_STYLE);
             for (place, number, take) in gone {
                 let saved = Saved::after(&file, &before, reading, |doc| {
                     take(doc);
                     MESHES.into_iter().for_each(|owner| edit(doc, owner, move_a_part));
                 });
                 for record in MESHES.into_iter().flat_map(|owner| unfolded(sequence(owner))) {
-                    if Record::of(&saved.written, record).common.names(place, number) {
+                    let common = Record::of(&saved.written, record).common;
+                    if common.names(place, number) {
                         wrong.push(format!("{version:?} {reading:?}: {record:X} still names {number:X} as its {place}"));
+                    }
+                    let is_moved = place == "plot style" && Record::of(&before, record).common.names(place, number);
+                    if is_moved && !common.names(place, plot_style) {
+                        wrong.push(format!("{version:?} {reading:?}: {record:X} does not name the {place} {plot_style:X}"));
                     }
                 }
             }

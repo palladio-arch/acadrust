@@ -8,16 +8,18 @@
 #[path = "record_bits.rs"]
 pub mod record_bits;
 
-use crate::dwg_records::{bits, framed, read, read_without_bytes, with_records, write, Reading, Records};
+use crate::dwg_records::{bits, framed, read, read_without_bytes, section, with_records, write, Reading, Records};
 use acadrust::entities::{
     AttributeEntity, EntityCommon, Insert, PolyfaceFace, PolyfaceMesh, PolyfaceVertex, PolygonMeshEntity,
     PolygonMeshVertex, Polyline2D, Polyline3D, SubentityData, Vertex2D, Vertex3DPolyline,
 };
+use acadrust::io::dwg::dwg_document_builder::DwgDocumentBuilder;
 use acadrust::io::dwg::dwg_reference_type::DwgReferenceType::{HardOwnership, HardPointer, SoftPointer};
 use acadrust::io::dwg::dwg_stream_readers::object_reader::common::{
     OBJ_ATTRIB, OBJ_INSERT, OBJ_MINSERT, OBJ_POLYLINE_2D, OBJ_POLYLINE_3D, OBJ_POLYLINE_MESH, OBJ_POLYLINE_PFACE, OBJ_SEQEND,
     OBJ_VERTEX_2D, OBJ_VERTEX_3D, OBJ_VERTEX_MESH, OBJ_VERTEX_PFACE, OBJ_VERTEX_PFACE_FACE,
 };
+use acadrust::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
 use acadrust::io::dwg::dwg_stream_writers::DwgMergedWriter;
 use acadrust::io::dwg::DwgVersion;
 use acadrust::objects::{BookColor, Dictionary, Material, ObjectType, PlaceHolder, VisualStyle, XRecord};
@@ -746,6 +748,32 @@ pub fn unfolded(sequence: &Sequence) -> Vec<u64> {
     sequence.records().filter(|record| !folded.contains(record)).collect()
 }
 
+/// A number that no longer leads to what it led to when the drawing was read.
+#[derive(Clone, Copy)]
+pub struct Gone {
+    number: u64,
+    /// The number that a repair gave the object since.
+    now: Option<u64>,
+}
+
+impl Gone {
+    /// The number of something that was taken out, or that named nothing and
+    /// is given to something new.
+    pub const fn out(number: u64) -> Self {
+        Self { number, now: None }
+    }
+
+    pub const fn moved(number: u64, now: u64) -> Self {
+        Self { number, now: Some(now) }
+    }
+
+    /// What stands in a field that named it: the object's new number, or
+    /// nothing.
+    fn in_field(self, named: (u8, u64), otherwise: (u8, u64)) -> (u8, u64) {
+        if named == (3, self.number) { self.now.map_or(otherwise, |now| (3, now)) } else { named }
+    }
+}
+
 /// A drawing three times: as it was read, saved after a change, and saved
 /// after the same change where no stored record could be used.
 pub struct Saved<'s> {
@@ -806,11 +834,11 @@ impl<'s> Saved<'s> {
     /// record has the data of its own that it has there. A record that is new is
     /// that save's as a whole. Any other states the source's common values, but
     /// for what the caller's fields say, what follows its owner, and what names
-    /// a number of which `is_gone` says so.
-    ///
-    /// Not held: what stands in the place of a line type, a plot style or a
-    /// dictionary that is gone, where a field of the caller's names it.
-    pub fn wrong_row(&self, what: &str, owner: u64, is_gone: impl Fn(u64) -> bool) -> Vec<String> {
+    /// a number that is `gone`. A field that named it has the object's new
+    /// number, if a repair gave it one; else nothing is named there. A value
+    /// that no field holds names nothing in either case.
+    pub fn wrong_row(&self, what: &str, owner: u64, gone: Option<Gone>) -> Vec<String> {
+        let is_gone = |number: u64| gone.is_some_and(|gone| gone.number == number);
         let listed = |records: &Records| records.holds(owner).then(|| Record::of(records, owner).own_targets());
         let (has, wanted) = (listed(&self.written), listed(&self.anew));
         if has != wanted {
@@ -831,28 +859,57 @@ impl<'s> Saved<'s> {
                 }
                 continue;
             }
-            let written = Record::of(&self.written, record).common;
             wrong.extend(self.wrong(what, &[record], |_, anew, stored| {
                 let mut wanted = if matches!(kind, OBJ_VERTEX_2D | OBJ_VERTEX_3D | OBJ_SEQEND) {
-                    self.folded_values(owner, kind, anew, [stored, &written], &is_gone)
+                    self.folded_values(owner, kind, anew, stored, &is_gone)
                 } else {
-                    let mut wanted = with_kept_numbers(anew, stored);
-                    if is_gone(anew.line_type.1) {
-                        wanted.line_type = written.line_type;
+                    let wanted = with_kept_numbers(anew, stored);
+                    match gone {
+                        Some(gone) => self.without(gone, owner, kind, wanted, stored),
+                        None => wanted,
                     }
-                    if is_gone(anew.plot_style.1) {
-                        wanted.plot_style = written.plot_style;
-                    }
-                    wanted
                 };
                 wanted.reactors.retain(|reactor| !is_gone(*reactor));
-                if anew.dictionary.is_some_and(&is_gone) {
-                    wanted.dictionary = written.dictionary;
-                }
+                wanted.dictionary = wanted.dictionary.filter(|dictionary| !is_gone(*dictionary));
                 wanted
             }));
         }
         wrong
+    }
+
+    /// `wanted` where its fields named what is gone. A corner of a polygon mesh
+    /// whose line type is gone has its mesh's, any other record the layer's.
+    fn without(&self, gone: Gone, owner: u64, kind: i16, mut wanted: Common, stored: &Common) -> Common {
+        if stored.line_type == (3, gone.number) {
+            let is_corner = kind == OBJ_VERTEX_MESH;
+            let otherwise = if is_corner { Record::of(&self.anew, owner).common.line_type } else { (0, 0) };
+            wanted.line_type = gone.in_field(stored.line_type, otherwise);
+        }
+        if stored.material == (3, gone.number) {
+            wanted.material = gone.in_field(stored.material, (0, 0));
+        }
+        if stored.plot_style == (3, gone.number) {
+            wanted.plot_style = gone.in_field(stored.plot_style, (0, 0));
+        }
+        for (style, named) in wanted.visual_styles.iter_mut().zip(stored.visual_styles) {
+            if named == Some(gone.number) {
+                *style = gone.now;
+            }
+        }
+        if stored.color.book == Some(gone.number) {
+            if gone.now.is_some() {
+                wanted.color.book = gone.now;
+            } else if kind == OBJ_ATTRIB {
+                // An entity has the book's name beside the colour, and the save
+                // makes the book's object again under a new number.
+                let again = wanted.color.book.expect("the save makes the book again");
+                assert!(again != gone.number && !self.before.holds(again), "{again:X} is the number of a new object");
+            } else {
+                // The index that the record has beside its book.
+                wanted.color = StoredColor::index(stored.color.word & 0x1fff);
+            }
+        }
+        wanted
     }
 
     /// Whether the record was in the source as the same part of this owner. A
@@ -874,7 +931,7 @@ impl<'s> Saved<'s> {
         owner: u64,
         kind: i16,
         anew: &Common,
-        [stored, written]: [&Common; 2],
+        stored: &Common,
         is_gone: &impl Fn(u64) -> bool,
     ) -> Common {
         let before = Record::of(self.before, owner).common;
@@ -899,8 +956,8 @@ impl<'s> Saved<'s> {
             wanted.color = now.color;
         }
         if stored.color.book.is_some_and(is_gone) {
-            // The colour stays; how it is stated without its book is not held.
-            wanted.color = written.color;
+            // The index that the record has beside its book.
+            wanted.color = StoredColor::index(stored.color.word & 0x1fff);
         }
         if stored.line_type == before.line_type && stored.line_type.0 == 3 {
             wanted.line_type = now.line_type;
@@ -1050,13 +1107,47 @@ pub fn put_object(doc: &mut CadDocument, name: &str, number: u64) {
 }
 
 /// A layer that takes this number, and a repair, which gives the object that
-/// had it another one.
-pub fn renumber_object(doc: &mut CadDocument, number: u64) {
+/// had it another one: that one, by the dictionary that lists the object.
+pub fn renumbered(doc: &mut CadDocument, number: u64) -> u64 {
+    let old = Handle::new(number);
+    let entry = doc.objects.iter().find_map(|(holder, object)| match object {
+        ObjectType::Dictionary(held) => {
+            held.entries.iter().find(|(_, handle)| *handle == old).map(|(key, _)| (*holder, key.clone()))
+        }
+        _ => None,
+    });
+    let (holder, key) = entry.expect("a dictionary lists the object");
     let mut clash = Layer::new("Clash");
-    clash.handle = Handle::new(number);
+    clash.handle = old;
     doc.layers.add(clash).unwrap();
     doc.resolve_references();
-    assert!(!doc.objects.contains_key(&Handle::new(number)), "the repair gave the object another handle");
+    assert!(!doc.objects.contains_key(&old), "the repair gave the object another handle");
+    let Some(ObjectType::Dictionary(held)) = doc.objects.get(&holder) else { panic!("the dictionary is still there") };
+    let now = held.get(&key).expect("the object is still listed");
+    assert!(now != old && doc.objects.contains_key(&now), "the new number is the object's");
+    now.value()
+}
+
+pub fn renumber_object(doc: &mut CadDocument, number: u64) {
+    renumbered(doc, number);
+}
+
+/// The records of `file` built into a document that has been read, by the
+/// public builder.
+pub fn build_again(doc: &mut CadDocument, file: &[u8]) {
+    let places = Records::of(file).index.into_iter().map(|(handle, place)| (handle, place as i64)).collect();
+    let objects = DwgObjectReader::new(section(file, "AcDb:AcDbObjects"), doc.version, places).expect("records");
+    DwgDocumentBuilder::new(objects).build(doc);
+}
+
+/// The drawing without its rows: the same tables and objects under the same
+/// numbers.
+pub fn source_without_rows(version: DxfVersion) -> Vec<u8> {
+    let mut doc = plain(version, false);
+    for sequence in &SEQUENCES {
+        doc.remove_entity(Handle::new(sequence.owner)).expect("the plain drawing has it");
+    }
+    write(&doc)
 }
 
 /// A new entity of the kind of the row at `owner`, with new parts, all under

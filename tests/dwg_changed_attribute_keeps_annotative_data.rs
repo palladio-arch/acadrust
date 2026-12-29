@@ -43,6 +43,8 @@ const LINE_TYPE: u64 = 0x63120;
 const MATERIAL: u64 = 0x63130;
 const APPLICATION: u64 = 0x63140;
 const OTHER_LAYER: u64 = 0x63150;
+const OTHER_LINE_TYPE: u64 = 0x63160;
+const OTHER_MATERIAL: u64 = 0x63170;
 
 const DATA: [u8; 6] = [70, 1, 0, 70, 1, 0];
 /// The short number behind the application.
@@ -229,19 +231,23 @@ fn source() -> Vec<u8> {
         layer.handle = Handle::new(handle);
         doc.layers.add(layer).unwrap();
     }
-    let mut line_type = LineType::new("Inside line");
-    line_type.handle = Handle::new(LINE_TYPE);
-    doc.line_types.add(line_type).unwrap();
+    for (name, handle) in [("Inside line", LINE_TYPE), ("Other line", OTHER_LINE_TYPE)] {
+        let mut line_type = LineType::new(name);
+        line_type.handle = Handle::new(handle);
+        doc.line_types.add(line_type).unwrap();
+    }
     let mut application = AppId::new("INSIDE_DATA");
     application.handle = Handle::new(APPLICATION);
     doc.app_ids.add(application).unwrap();
     let holder = doc.ensure_subdictionary("INSIDE_OBJECTS");
-    let mut material = Material::new();
-    material.name = "Inside".into();
-    (material.handle, material.owner) = (Handle::new(MATERIAL), holder);
-    let Some(ObjectType::Dictionary(entries)) = doc.objects.get_mut(&holder) else { panic!("dictionary") };
-    entries.add_entry("MATERIAL", material.handle);
-    doc.objects.insert(material.handle, ObjectType::Material(Box::new(material)));
+    for (name, handle) in [("Inside", MATERIAL), ("Other", OTHER_MATERIAL)] {
+        let mut material = Material::new();
+        material.name = name.into();
+        (material.handle, material.owner) = (Handle::new(handle), holder);
+        let Some(ObjectType::Dictionary(entries)) = doc.objects.get_mut(&holder) else { panic!("dictionary") };
+        entries.add_entry(name, material.handle);
+        doc.objects.insert(material.handle, ObjectType::Material(Box::new(material)));
+    }
 
     let mut block = BlockRecord::new("Tagged");
     block.handle = doc.allocate_handle();
@@ -260,9 +266,11 @@ fn source() -> Vec<u8> {
 
     let mut reference = Insert::new("Tagged", Vector3::new(3.0, 4.0, 0.0));
     reference.common.handle = Handle::new(REFERENCE);
+    reference.common.layer = "Other".into();
     for (handle, annotative) in [(SINGLE, None), (WITH_DATA, Some(true)), (WITHOUT_DATA, Some(false))] {
         let mut attribute = AttributeEntity::simple(format!("TAG{handle:X}"), "as read");
         attribute.common.handle = Handle::new(handle);
+        attribute.common.layer = "Other".into();
         attribute.flags.verify = true;
         if let Some(annotative) = annotative {
             attribute.value = "as read\\Psecond".into();
@@ -392,13 +400,55 @@ fn a_changed_multiline_attribute_does_not_keep_what_stood_behind_its_text() {
     assert_none(&wrong);
 }
 
-/// What a caller sets on the text inside is written: a layer, a colour, and
-/// that it is not annotative any more, and then nothing says that it is. This
-/// passes today, and fails where the file's values go over the caller's.
+/// A named limit, shown as it is: a changed drawn record keeps what the file
+/// stored, but for this one place. A caller changes the attribute itself, its
+/// text or its place, and the line type and the material that the file states
+/// for the text inside it are gone, though nobody changed those. The change is
+/// written. A stage which lets a user edit the text of such an attribute takes
+/// it up first.
+#[test]
+fn limit_a_changed_multiline_attribute_loses_its_inner_texts_line_type_and_material() {
+    let changes: [(&str, fn(&mut AttributeEntity)); 2] = [
+        ("another text", |attribute| attribute.set_value("first\\Pas changed")),
+        ("another place", |attribute| attribute.insertion_point = Vector3::new(9.0, 9.0, 0.0)),
+    ];
+    let file = source();
+    let before = Records::of(&file);
+    for reading in READINGS {
+        for (what, act) in changes {
+            for handle in [WITH_DATA, WITHOUT_DATA] {
+                let what = format!("{reading:?}, {what} for {handle:X}");
+                let stated = |records: &Records| {
+                    let common = inside(&Record::of(records, handle)).0.common;
+                    (common.line_type, common.material)
+                };
+                assert_eq!(stated(&before), ((3, LINE_TYPE), (3, MATERIAL)), "{what}: the source");
+                let mut doc = read(&file, reading);
+                edit(&mut doc, REFERENCE, |entity| act(attribute(entity, handle)));
+                let written = write(&doc);
+                assert_eq!(stated(&Records::of(&written)), ((0, 0), (0, 0)), "{what}: what is lost");
+                let mut saved = read(&written, Reading::Ordinary);
+                let values = |doc: &mut CadDocument| {
+                    let entity = doc.get_entity_mut(Handle::new(REFERENCE)).expect("the reference");
+                    let attribute = attribute(entity, handle);
+                    (attribute.value.clone(), attribute.insertion_point)
+                };
+                assert_eq!(values(&mut saved), values(&mut doc), "{what}: the change is in the file");
+            }
+        }
+    }
+}
+
+/// What a caller sets on the text inside is written: a layer, a line type, a
+/// material, a colour, a visibility, and that it is not annotative any more, and
+/// then nothing says that it is. Today a line type and a material are written
+/// as none; the rest passes, and fails where the file's values go over the
+/// caller's.
 #[test]
 fn what_a_caller_set_in_the_inner_text_wins() {
     let file = source();
     let before = Records::of(&file);
+    let mut wrong = Vec::new();
     for reading in READINGS {
         let given = |act: fn(&mut MText)| {
             let saved = Saved::after(&file, &before, reading, |doc| {
@@ -410,22 +460,41 @@ fn what_a_caller_set_in_the_inner_text_wins() {
         };
         let on_a_layer = given(|text| text.common.layer = "Other".into());
         assert_eq!(on_a_layer.common.layer, OTHER_LAYER, "{reading:?}: the layer");
+        let with_line_type = given(|text| {
+            text.common.linetype = "Other line".into();
+            text.common.linetype_handle = Some(Handle::new(OTHER_LINE_TYPE));
+        });
+        let of_a_material = given(|text| {
+            text.common.material_flags = 3;
+            text.common.material_handle = Some(Handle::new(OTHER_MATERIAL));
+        });
         let coloured = given(|text| text.common.color = Color::Index(5));
         assert_eq!(coloured.common.color, StoredColor::index(5), "{reading:?}: the colour");
         let hidden = given(|text| text.common.invisible = true);
         assert_eq!(hidden.common.invisibility, 1, "{reading:?}: the visibility");
         let not_annotative = given(|text| text.is_annotative = false);
-        for text in [on_a_layer, coloured, hidden, not_annotative] {
+        for text in [&on_a_layer, &with_line_type, &of_a_material, &coloured, &hidden, &not_annotative] {
             assert_eq!(text.behind, None, "{reading:?}: nothing behind a changed text");
         }
+        for (what, has, wanted) in [
+            ("line type", with_line_type.common.line_type, OTHER_LINE_TYPE),
+            ("material", of_a_material.common.material, OTHER_MATERIAL),
+        ] {
+            if has != (3, wanted) {
+                wrong.push(format!("{reading:?}: the {what} is {has:X?} and not {wanted:X}"));
+            }
+        }
     }
+    assert_none(&wrong);
 }
 
 /// An attribute nobody touched, beside a changed one, names no line type, no
 /// material and no application that was taken out of the drawing or has
-/// another number, and has no data without the application they belong to.
-/// This passes today, and fails where the references are taken from the stored
-/// bytes without a look at what became of them.
+/// another number, and has no data without the application they belong to. The
+/// rest of what it states stays: the text is then on the layer that its own
+/// field names, and in the place of the others stands nothing. The references
+/// are taken from the stored bytes, so one to a renumbered object is left out.
+/// Today the rest is lost.
 #[test]
 fn nothing_behind_the_text_names_what_is_gone() {
     let gone: [(&str, fn(&mut CadDocument)); 5] = [
@@ -448,6 +517,7 @@ fn nothing_behind_the_text_names_what_is_gone() {
     let before = Records::of(&file);
     let mut wrong = Vec::new();
     for reading in READINGS {
+        let zero = read(&file, reading).layers.get("0").expect("layer 0").handle.value();
         for ((what, take), number) in gone.into_iter().zip(numbers) {
             let saved = Saved::after(&file, &before, reading, |doc| {
                 take(doc);
@@ -460,9 +530,119 @@ fn nothing_behind_the_text_names_what_is_gone() {
                 }
                 // It reads the record to its end, whatever stands there.
                 let text = inside(&record).0;
-                if number == APPLICATION && text.behind.is_some() {
-                    wrong.push(format!("{reading:?}, {what}: {handle:X} has data of nobody"));
+                let mut wanted = inside(&Record::of(&before, handle)).0;
+                match number {
+                    LAYER => wanted.common.layer = zero,
+                    LINE_TYPE => wanted.common.line_type = (0, 0),
+                    MATERIAL => wanted.common.material = (0, 0),
+                    _ => wanted.behind = None,
                 }
+                let other = text.common.other_than(&wanted.common);
+                wrong.extend(other.iter().map(|other| format!("{reading:?}, {what}: the text in {handle:X} states {other}")));
+                if text.behind != wanted.behind {
+                    wrong.push(format!("{reading:?}, {what}: behind {handle:X} stands {:X?}", text.behind));
+                }
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// The text inside is on the layer "0", and a caller renames that one and puts
+/// no other in its place. The layer is still in the drawing under its number,
+/// and the text of an attribute beside a changed one still names it.
+#[test]
+fn a_text_on_layer_0_still_names_that_layer_after_it_is_renamed() {
+    let file = source();
+    let zero = read(&file, Reading::Ordinary).layers.get("0").expect("layer 0").handle.value();
+    let records = Records::of(&file);
+    let on_zero: Vec<(u64, Vec<u8>)> = [WITH_DATA, WITHOUT_DATA]
+        .into_iter()
+        .map(|handle| {
+            let record = Record::of(&records, handle);
+            let Inside { common, behind, .. } = inside(&record).0;
+            let common = Common { layer: zero, ..common };
+            let behind = behind.as_ref().map(|(data, owner, number)| (data.as_slice(), *owner, *number));
+            (handle, with_inside(record, &common, behind).encoded())
+        })
+        .collect();
+    let file = with_records(&file, &on_zero);
+    let before = Records::of(&file);
+    let mut wrong = Vec::new();
+    for reading in READINGS {
+        let saved = Saved::after(&file, &before, reading, |doc| {
+            doc.layers.rename("0", "Zero before").unwrap();
+            edit(doc, REFERENCE, |entity| attribute(entity, SINGLE).set_value("as changed"));
+        });
+        for handle in [WITH_DATA, WITHOUT_DATA] {
+            let [has, wanted] = [&saved.written, &before].map(|records| inside(&Record::of(records, handle)).0);
+            assert_eq!(wanted.common.layer, zero, "{handle:X}: the source");
+            let other = has.common.other_than(&wanted.common);
+            wrong.extend(other.iter().map(|other| format!("{reading:?}: the text in {handle:X} states {other}")));
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// An attribute is taken out of its reference, and the one of another reading of
+/// the drawing comes in under its number, equal in every field and with the
+/// record it was read from. That is not this drawing's record: nothing stands
+/// behind the text, and the text states what its fields say. A mere copy, which
+/// has no record, cannot be told from the attribute itself, and nothing is held
+/// of it here.
+#[test]
+fn an_attribute_of_another_reading_under_an_old_number_has_nothing_of_the_old_one() {
+    check_replaced(|doc, other, handle| {
+        let mut taken = None;
+        edit(other, REFERENCE, |entity| {
+            let EntityType::Insert(reference) = entity else { panic!("a block reference") };
+            taken = Some(reference.attributes.remove(place_of(reference, handle)));
+        });
+        let taken = taken.expect("the other drawing has it");
+        assert!(taken.common.raw_record.is_some(), "it has its record");
+        let mut at = 0;
+        edit(doc, REFERENCE, |entity| {
+            let EntityType::Insert(reference) = entity else { panic!("a block reference") };
+            at = place_of(reference, handle);
+            reference.attributes.remove(at);
+        });
+        edit(doc, REFERENCE, |entity| {
+            let EntityType::Insert(reference) = entity else { panic!("a block reference") };
+            reference.attributes.insert(at, taken);
+        });
+    });
+}
+
+/// The whole reference is taken out, and that of another reading is added under
+/// all its numbers. This fails where the old one is not forgotten.
+#[test]
+fn a_new_reference_under_old_numbers_has_nothing_behind_its_texts() {
+    check_replaced(|doc, other, _| {
+        let new = other.remove_entity(Handle::new(REFERENCE)).expect("the other drawing has it");
+        doc.remove_entity(Handle::new(REFERENCE)).expect("take out");
+        doc.add_entity(new).expect("add");
+    });
+}
+
+fn place_of(reference: &Insert, handle: u64) -> usize {
+    let is_it = |held: &AttributeEntity| held.common.handle.value() == handle;
+    reference.attributes.iter().position(is_it).expect("the attribute is in the reference")
+}
+
+/// `replace` puts something of another reading of the drawing, its second
+/// argument, in the place of the attribute with this number.
+fn check_replaced(replace: impl Fn(&mut CadDocument, &mut CadDocument, u64)) {
+    let file = source();
+    let before = Records::of(&file);
+    let mut wrong = Vec::new();
+    for reading in READINGS {
+        for handle in [WITH_DATA, WITHOUT_DATA] {
+            let saved = Saved::after(&file, &before, reading, |doc| replace(doc, &mut read(&file, reading), handle));
+            let [has, anew] = [&saved.written, &saved.anew].map(|records| inside(&Record::of(records, handle)).0);
+            let what = format!("{reading:?}: the text in {handle:X}");
+            wrong.extend(has.common.other_than(&anew.common).iter().map(|other| format!("{what} states {other}")));
+            if has.behind.is_some() {
+                wrong.push(format!("{what} has behind it {:X?}", has.behind));
             }
         }
     }
