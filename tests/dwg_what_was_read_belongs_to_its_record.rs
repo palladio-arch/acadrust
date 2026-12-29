@@ -500,19 +500,19 @@ fn with_own_values(file: &[u8], corner: u64, heavy: bool) -> Vec<u8> {
     file
 }
 
-/// In a drawing of AC1015 no record goes back by its bytes. What a corner has
-/// of its own is still there when its polyline comes back.
-#[test]
-fn a_polyline_of_ac1015_that_comes_back_has_its_corners_own_values() {
-    let version = DxfVersion::AC1015;
-    let new = |owner: u64| {
-        let mut new = new_row(version, owner);
-        new.common_mut().color = Color::Index(5);
-        new
-    };
-    let mut doc = read(&source_without_rows(version), Reading::Ordinary);
+/// A polyline for a drawing of AC1015, with the index 5 for its colour.
+fn polyline_of_ac1015(owner: u64) -> EntityType {
+    let mut new = new_row(DxfVersion::AC1015, owner);
+    new.common_mut().color = Color::Index(5);
+    new
+}
+
+/// A drawing of AC1015 with a 2D and a 3D polyline, whose corners have a colour
+/// of their own, and those of the 3D one a line weight.
+fn polylines_of_ac1015() -> Vec<u8> {
+    let mut doc = read(&source_without_rows(DxfVersion::AC1015), Reading::Ordinary);
     for owner in [POLYLINE, POLYLINE_3D] {
-        doc.add_entity(new(owner)).expect("add");
+        doc.add_entity(polyline_of_ac1015(owner)).expect("add");
     }
     let mut file = write(&doc);
     for corner in CORNERS {
@@ -521,6 +521,14 @@ fn a_polyline_of_ac1015_that_comes_back_has_its_corners_own_values() {
     for corner in CORNERS_3D {
         file = with_own_values(&file, corner, true);
     }
+    file
+}
+
+/// In a drawing of AC1015 no record goes back by its bytes. What a corner has
+/// of its own is still there when its polyline comes back.
+#[test]
+fn a_polyline_of_ac1015_that_comes_back_has_its_corners_own_values() {
+    let file = polylines_of_ac1015();
     let mut wrong = Vec::new();
     for reading in READINGS {
         let stated = |doc: &CadDocument, corner: u64| {
@@ -530,7 +538,7 @@ fn a_polyline_of_ac1015_that_comes_back_has_its_corners_own_values() {
         for (owner, corners) in [(POLYLINE, CORNERS), (POLYLINE_3D, CORNERS_3D)] {
             let untouched = read(&file, reading);
             let mut doc = read(&file, reading);
-            out_and_back(&mut doc, owner, new(owner));
+            out_and_back(&mut doc, owner, polyline_of_ac1015(owner));
             for corner in corners {
                 let (has, wanted) = (stated(&doc, corner), stated(&untouched, corner));
                 assert_eq!(wanted.0, Color::Index(3), "{reading:?}: {corner:X} of a drawing nobody changed");
@@ -820,6 +828,163 @@ fn a_part_that_a_caller_made_takes_nothing_in_an_old_entity() {
     assert_none(&wrong);
 }
 
+// ── What a caller built again ───────────────────────────────────────────────
+
+/// The entity built again with every value it has.
+type Rebuild = fn(&EntityType) -> EntityType;
+
+const REBUILDINGS: &[(&str, Rebuild)] = &[
+    ("field by field", |entity| {
+        let mut new = entity.clone();
+        let of = entity.common().clone();
+        // Whatever is not named here has the default.
+        *new.common_mut() = EntityCommon {
+            handle: of.handle,
+            layer: of.layer,
+            layer_handle: of.layer_handle,
+            color: of.color,
+            line_weight: of.line_weight,
+            linetype: of.linetype,
+            linetype_handle: of.linetype_handle,
+            linetype_scale: of.linetype_scale,
+            transparency: of.transparency,
+            invisible: of.invisible,
+            extended_data: of.extended_data,
+            owner_handle: of.owner_handle,
+            material_flags: of.material_flags,
+            shadow_flags: of.shadow_flags,
+            plotstyle_flags: of.plotstyle_flags,
+            entity_mode: of.entity_mode,
+            extras: of.extras,
+            ..EntityCommon::default()
+        };
+        new
+    }),
+    #[cfg(feature = "serde")]
+    ("by its serialized form", |entity| {
+        let form = serde_json::to_string(entity).expect("the serialized form");
+        serde_json::from_str(&form).expect("the entity again")
+    }),
+];
+
+/// The drawing read, and the entity with this number built again and assigned in
+/// place, after it was given the old one's storage data if `is_told` says so.
+fn rebuilt(file: &[u8], reading: Reading, handle: u64, rebuild: Rebuild, is_told: bool) -> Records {
+    let mut doc = read(file, reading);
+    edit(&mut doc, handle, |entity| {
+        let mut new = rebuild(entity);
+        if is_told {
+            new.preserve_storage_data_from(entity);
+        }
+        *entity = new;
+    });
+    Records::of(&write(&doc))
+}
+
+/// What a line states beside its values, what the corners of polylines of
+/// AC1015 have of their own, and which parts of a polyline say that they have
+/// data in the store: kept if `is_told` says so, and otherwise as of something
+/// new.
+fn check_rebuilt(is_told: bool) {
+    let mut wrong = Vec::new();
+    let mut hold = |what: String, has: String, wanted: String| {
+        if has != wanted {
+            wrong.push(format!("{what} states {has} and not {wanted}"));
+        }
+    };
+    for (way, rebuild) in REBUILDINGS {
+        for reading in READINGS {
+            for version in FORMATS {
+                let mut line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+                line.common.color = COLOR;
+                let (file, handle) = with_entity(version, EntityType::Line(line));
+                let file = stating(&file, handle, None);
+                let states = numbers_of(&rebuilt(&file, reading, handle, *rebuild, is_told), handle);
+                let wanted = if is_told { STATED } else { OF_A_NEW_ONE };
+                hold(format!("{version:?} {reading:?}, {way}: the line"), format!("{states:X?}"), format!("{wanted:X?}"));
+            }
+            let file = polylines_of_ac1015();
+            for (owner, corners) in [(POLYLINE, CORNERS), (POLYLINE_3D, CORNERS_3D)] {
+                let written = rebuilt(&file, reading, owner, *rebuild, is_told);
+                for corner in corners {
+                    let wanted = Color::Index(if is_told { 3 } else { 5 });
+                    let has = written.common(corner).color;
+                    hold(format!("AC1015 {reading:?}, {way}: {corner:X}"), format!("{has:?}"), format!("{wanted:?}"));
+                }
+            }
+            for version in WITH_STORE {
+                let file = source(version);
+                let before = Records::of(&file);
+                for (owner, corners) in [(POLYLINE, CORNERS), (POLYLINE_3D, CORNERS_3D)] {
+                    let marked = |records: &Records, corner: u64| Record::of(records, corner).common.in_store;
+                    assert!(marked(&before, corners[2]), "{version:?}: the source");
+                    let written = rebuilt(&file, reading, owner, *rebuild, is_told);
+                    for corner in corners {
+                        let wanted = is_told && marked(&before, corner);
+                        let has = marked(&written, corner);
+                        let what = format!("{version:?} {reading:?}, {way}: for data in the store {corner:X}");
+                        hold(what, has.to_string(), wanted.to_string());
+                    }
+                }
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// A named limit, shown as it is. A caller builds an entity again, by its
+/// serialized form or field by field, and assigns it in the place of the old
+/// one. Nothing says that it is the one that was read, so it is new: a line
+/// loses the numbers beside its values, 28 for its weight among them, a corner
+/// of AC1015 its own colour, and from AC1027 on a corner its mark for the data
+/// store. The next test has what a caller does against it. A stage in which an
+/// editor changes entities by their serialized form takes it up.
+#[test]
+fn limit_an_entity_that_a_caller_built_again_is_new() {
+    check_rebuilt(false);
+}
+
+/// The same entity after `preserve_storage_data_from` with the old one is the
+/// one that was read, and keeps all of that.
+#[test]
+fn an_entity_built_again_with_the_old_ones_storage_data_keeps_what_was_read() {
+    check_rebuilt(true);
+}
+
+/// The method alone makes the difference: a line that a caller made from
+/// nothing but a number and a colour is new without it, and with it the one
+/// that was read. This fails where the method does not say so.
+#[test]
+fn preserve_storage_data_from_says_that_an_entity_is_the_one_read() {
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let mut line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+        line.common.color = COLOR;
+        let (file, handle) = with_entity(version, EntityType::Line(line));
+        let file = stating(&file, handle, None);
+        for reading in READINGS {
+            for (is_told, wanted) in [(false, OF_A_NEW_ONE), (true, STATED)] {
+                let mut doc = read(&file, reading);
+                edit(&mut doc, handle, |entity| {
+                    let mut line = Line::from_coords(0.0, 0.0, 0.0, 12.0, 0.0, 0.0);
+                    line.common = made_by_a_caller(handle, COLOR);
+                    line.common.owner_handle = entity.common().owner_handle;
+                    let mut new = EntityType::Line(line);
+                    if is_told {
+                        new.preserve_storage_data_from(entity);
+                    }
+                    *entity = new;
+                });
+                let states = numbers_of(&Records::of(&write(&doc)), handle);
+                if states != wanted {
+                    wrong.push(format!("{version:?} {reading:?}, told {is_told}: the line states {states:X?}"));
+                }
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
 // ── Classes ─────────────────────────────────────────────────────────────────
 
 /// A block reference that names a view is of one of two classes, and the
@@ -861,9 +1026,10 @@ fn a_moved_block_reference_of_the_second_class_keeps_its_numbers() {
     assert_none(&wrong);
 }
 
-/// A light, and in its place under its number a wipeout, which has the number of
-/// a class as well: another kind of record, which takes nothing. This fails
-/// where every class counts as the same kind.
+/// A light, and in its place a wipeout that a caller gave the whole common part
+/// of the light. So it says that it is what was read, and it has the number of a
+/// class as well: only that it is another class stands between them, and it
+/// takes nothing. This fails where every class counts as the same kind.
 #[test]
 fn a_record_of_another_class_takes_no_numbers() {
     let mut wrong = Vec::new();
@@ -876,9 +1042,7 @@ fn a_record_of_another_class_takes_no_numbers() {
         for reading in READINGS {
             let mut doc = read(&file, reading);
             let mut wipeout = Wipeout::new();
-            wipeout.common.color = COLOR;
-            wipeout.common.handle = Handle::new(handle);
-            wipeout.common.owner_handle = doc.get_entity(Handle::new(handle)).expect("the light").common().owner_handle;
+            wipeout.common = doc.get_entity(Handle::new(handle)).expect("the light").common().clone();
             let image = Arc::new(EntityType::Wipeout(wipeout));
             assert!(doc.replace_entity_arc(Handle::new(handle), image).is_some());
             let written = Records::of(&write(&doc));

@@ -699,3 +699,74 @@ fn a_copy_of_a_multiline_attribute_has_nothing_behind_its_text() {
         assert!(record.has_own_data_of(&Record::of(&saved.anew, new)), "{reading:?}: as made anew");
     }
 }
+
+/// The line type and the material that the text inside each of the attributes
+/// of several lines states after `act` on that text, where they are not
+/// `wanted`.
+fn wrong_inner_styles(what: &str, wanted: [(u8, u64); 2], act: fn(&mut AttributeEntity)) -> Vec<String> {
+    let file = source();
+    let before = Records::of(&file);
+    let styles = |records: &Records, handle: u64| {
+        let common = inside(&Record::of(records, handle)).0.common;
+        [common.line_type, common.material]
+    };
+    let mut wrong = Vec::new();
+    for reading in READINGS {
+        for handle in [WITH_DATA, WITHOUT_DATA] {
+            assert_eq!(styles(&before, handle), [(3, LINE_TYPE), (3, MATERIAL)], "{handle:X}: the source");
+            let mut doc = read(&file, reading);
+            edit(&mut doc, REFERENCE, |entity| act(attribute(entity, handle)));
+            let has = styles(&Records::of(&write(&doc)), handle);
+            if has != wanted {
+                wrong.push(format!("{reading:?}, {what}: the text in {handle:X} has {has:X?} and not {wanted:X?}"));
+            }
+        }
+    }
+    wrong
+}
+
+/// A caller puts a text of his own into an old attribute. It is not the one
+/// that was read, and the line type and the material that the file states for
+/// that one are not its.
+#[test]
+fn a_fresh_inner_text_takes_no_line_type_or_material_of_the_old_one() {
+    let wrong = wrong_inner_styles("a fresh text inside", [(0, 0); 2], |attribute| {
+        let fresh = MText::with_value("first\\Pas changed", Vector3::new(1.0, 2.0, 0.0));
+        attribute.embedded_mtext = Some(Box::new(fresh));
+    });
+    assert_none(&wrong);
+}
+
+/// The other half: the text that was read, with other words, keeps both.
+#[test]
+fn an_inner_text_with_other_words_keeps_its_line_type_and_material() {
+    let wrong = wrong_inner_styles("other words inside", [(3, LINE_TYPE), (3, MATERIAL)], |attribute| {
+        text_of(attribute).value = "first\\Pas changed".into();
+    });
+    assert_none(&wrong);
+}
+
+/// A named limit, shown as it is. The reading leaves the two fields of the text
+/// inside at their defaults, so a caller who sets the default changes nothing,
+/// and the file's line type and material stay. By the name `ByLayer`, and by a
+/// handle of nothing for the material, he takes them away. A stage in which the
+/// reading fills these fields takes it up.
+#[test]
+fn limit_the_default_takes_no_line_type_or_material_from_an_inner_text() {
+    let changes: [(&str, [(u8, u64); 2], fn(&mut AttributeEntity)); 3] = [
+        ("the defaults", [(3, LINE_TYPE), (3, MATERIAL)], |attribute| {
+            let common = &mut text_of(attribute).common;
+            (common.linetype, common.linetype_handle) = (String::new(), None);
+            (common.material_flags, common.material_handle) = (0, None);
+        }),
+        ("the name ByLayer", [(0, 0), (3, MATERIAL)], |attribute| {
+            text_of(attribute).common.linetype = "ByLayer".into();
+        }),
+        ("a material of nothing", [(3, LINE_TYPE), (0, 0)], |attribute| {
+            text_of(attribute).common.material_handle = Some(Handle::NULL);
+        }),
+    ];
+    let wrong: Vec<String> =
+        changes.into_iter().flat_map(|(what, wanted, act)| wrong_inner_styles(what, wanted, act)).collect();
+    assert_none(&wrong);
+}
