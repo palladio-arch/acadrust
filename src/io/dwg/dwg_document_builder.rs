@@ -1494,6 +1494,7 @@ impl DwgDocumentBuilder {
     /// paper-space viewport, the authored ones follow in entity order, and an
     /// ID already in use is skipped. DWG keeps no viewport IDs; a consumer
     /// telling the overall viewport from the authored ones needs them (#67).
+    /// So the number is no change of a viewport, which keeps its stored record.
     ///
     /// The overall viewport heads the layout's viewport list; the layout's
     /// own link only stands in without that list (pre-R2004), as it names the
@@ -1560,7 +1561,7 @@ impl DwgDocumentBuilder {
                 )
                 .collect();
             for handle in order {
-                if let Some(EntityType::Viewport(viewport)) = document.get_entity_mut(handle) {
+                if let Some(EntityType::Viewport(viewport)) = document.get_loaded_entity_mut(handle) {
                     if viewport.id == 0 {
                         viewport.id = available_ids.next().unwrap_or(0);
                     }

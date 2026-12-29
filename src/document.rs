@@ -2493,8 +2493,8 @@ struct RecordNotes {
     /// The records of the entities that a reading's visitor changed.
     changed_in_read: SeededMap<Handle, Arc<RawRecord>>,
     /// The records of the entities that the reading itself filled something in
-    /// on and took their record from: a viewport of a paper space, the
-    /// beginning of a block that it gave another name.
+    /// on and took their record from: the beginning of a block that it gave
+    /// another name, a polyline whose vertices it numbered.
     filled_in_read: SeededMap<Handle, Arc<RawRecord>>,
     /// The last reading that built this document.
     reading: Option<NonZeroU64>,

@@ -248,7 +248,15 @@ impl<'a> DwgObjectWriter<'a> {
                     return;
                 }
             } else if ok && self.document.is_as_read(entity) && !self.names_gone(raw) {
+                let is_complete = self.class_counts_complete;
                 self.register_raw_entity(handle, &raw.data, raw.handle_bits);
+                // A viewport of a sheet, to which the read gave a number: the
+                // objects it names and the counts of the classes are those of
+                // one made anew.
+                if matches!(entity, EntityType::Viewport(viewport) if viewport.id != 0) {
+                    self.queue_named_objects(entity.common().xdictionary_handle, Some(entity.common()));
+                    self.class_counts_complete = is_complete;
+                }
                 return;
             }
         }

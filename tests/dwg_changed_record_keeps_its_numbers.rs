@@ -775,10 +775,8 @@ fn a_first_edit_copies_nothing() {
 }
 
 /// What a drawing that nobody changed costs in bytes. A block's beginning and
-/// end were made anew too when it was first measured; they go back by their
-/// records now, and the bytes are the source's. A viewport on a sheet is made
-/// anew and written as before. This fails where the numbers are taken for an
-/// entity that is the very one read and is made anew.
+/// end and a viewport on a sheet were made anew when it was first measured;
+/// they go back by their records now, and the bytes are the source's.
 #[test]
 fn control_an_unchanged_drawing_keeps_its_measured_bytes() {
     let mut wrong = Vec::new();
@@ -787,10 +785,10 @@ fn control_an_unchanged_drawing_keeps_its_measured_bytes() {
         let before = Records::of(&file);
         for reading in READINGS {
             let saved = Saved::after(&file, &before, reading, |_| {});
-            for (record, wanted) in records.into_iter().zip([&before, &before, &saved.anew]) {
+            for record in records {
                 let what = format!("{version:?} {reading:?}: {record:X}");
                 assert_ne!(saved.anew.bytes(record), before.bytes(record), "{what}: another when it is made anew");
-                if saved.written.bytes(record) != wanted.bytes(record) {
+                if saved.written.bytes(record) != before.bytes(record) {
                     let common = Record::of(&saved.written, record).common;
                     wrong.push(format!("{what} states {:X?} and {}", common.color, common.invisibility));
                 }
