@@ -38,8 +38,9 @@ impl DwgWriter {
     /// - an entity that a new hatch follows does not name that hatch among its
     ///   reactors;
     /// - a layer or any other entry of a table that was added without a handle
-    ///   gets one in a file. Here it has none, and a record that names it names
-    ///   none: give every entry that a record names its handle before the call.
+    ///   gets one in a file. Here it has none, and a record that names it does
+    ///   not lead to it, on such a layer to the layer `0`: give every entry that
+    ///   a record names its handle before the call.
     ///
     /// A record that cannot be written at this version, or whose content is
     /// stored outside it, is not in the result. Nor is one for which
