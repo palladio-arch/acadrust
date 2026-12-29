@@ -5606,8 +5606,8 @@ mod added {
                         panic!("{version:?}, {label}: no reference")
                     };
                     assert_eq!(insert.attributes.len(), usize::from(attribute), "{version:?}, {label}");
-                    // Before AC1018 and with attributes it is never copied.
-                    if class == VIEW && viewport || version >= AC1018 && !attribute {
+                    // Before AC1018 it is never copied.
+                    if class == VIEW && viewport || version >= AC1018 {
                         check_index_is_kept(&source);
                     } else {
                         only_stored_read_refuses(&source, &label, &[&[&hex(RAW_HANDLE)], &[class.0], &["INSERT"]])?;
@@ -5640,11 +5640,7 @@ mod added {
         check_classed_row(read_ordinary);
     }
 
-    /// The reading refuses it, since a save used to write it as a plain INSERT:
-    /// `a_block_reference_of_a_class_keeps_it_or_is_refused` holds that until
-    /// the reading asks what a save now does.
     #[test]
-    #[ignore = "waits for the reading as stored to take a block reference of a class that has attributes"]
     fn an_untouched_block_reference_of_a_class_read_as_stored_goes_back_with_its_attribute() {
         check_classed_row(|source| read_as_stored(source, ReadMode::Ordinary).expect("the drawing is read as it is stored"));
     }

@@ -269,13 +269,15 @@ impl DwgObjectWriter<'_> {
         let Some(named) = table.get(name) else {
             return original;
         };
-        // An explicit handle can select another record of the same name.
-        // A changed name still takes precedence over a stale handle.
+        // An explicit handle can select another record of the same name, also
+        // where that record was renamed since the read. A changed name still
+        // takes precedence over a stale handle.
         if let Some(h) = original.filter(|h| *h != named.handle) {
             if table.iter().any(|lt| {
                 lt.handle == h
-                    && crate::tables::normalize_name(&lt.name)
+                    && (crate::tables::normalize_name(&lt.name)
                         == crate::tables::normalize_name(&named.name)
+                        || self.document.is_line_type_by_number(name, h))
             }) {
                 return Some(h);
             }

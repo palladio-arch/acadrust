@@ -3469,10 +3469,12 @@ impl<R: Read + Seek> DwgReader<R> {
         );
         stats.consumed_source_records = consumed_source_records;
         stats.ignored_source_records = ignored_source_records;
-        let outcome = crate::io::read::ReadOutcome::new(document, stats);
+        let mut outcome = crate::io::read::ReadOutcome::new(document, stats);
         // What a save would not write back as the file has it, asked of the
-        // save, of the document as the caller gets it.
+        // save, of the document as the caller gets it: with the notes of what
+        // was read, by which a record goes back as it is stored.
         if stored && whole_drawing {
+            outcome.document.keep_as_read();
             let check_started = web_time::Instant::now();
             let changes = records_changed_by_a_save(&outcome.document, stored_records)
                 .map_err(|error| stored_form_error(format_args!("a save of it fails: {error}")))?;
@@ -3485,6 +3487,8 @@ impl<R: Read + Seek> DwgReader<R> {
             if let Some(cause) = joined_faults(changes) {
                 return Err(stored_form_error(cause));
             }
+            // The last step of every way of reading takes them anew.
+            outcome.document.release_drawn_notes();
         }
         Ok(outcome)
     }

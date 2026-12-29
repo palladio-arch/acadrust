@@ -1559,6 +1559,7 @@ impl DwgDocumentBuilder {
         document.unresolved_dictionary_slots.clear();
         document.source_orphan_xrecords.clear();
         document.folded_records.clear();
+        document.note_records_before_build();
         let mut handles = self.obj_reader.handles();
         // Decode records in handle order. Polyline children are put back into
         // drawing order afterwards: the owned-handle list on R2004+, or the

@@ -110,6 +110,100 @@ pub(crate) fn for_each_part_common(entity: &mut EntityType, visit: &mut dyn FnMu
     }
 }
 
+/// Visits each reference to an object that an entity holds in a field: those of
+/// its common data in the first function, those of its own in the second.
+macro_rules! object_references {
+    ($of_common:ident, $of_entity:ident, $as_deref:ident $(, $mutable:tt)?) => {
+        fn $of_common(
+            common: &$($mutable)? EntityCommon,
+            visit: &mut dyn FnMut(&$($mutable)? Handle),
+        ) {
+            let Some(extras) = common.extras.$as_deref() else {
+                return;
+            };
+            let named = [
+                &$($mutable)? extras.color_book_handle,
+                &$($mutable)? extras.xdictionary_handle,
+                &$($mutable)? extras.material_handle,
+                &$($mutable)? extras.plotstyle_handle,
+                &$($mutable)? extras.full_visual_style_handle,
+                &$($mutable)? extras.face_visual_style_handle,
+                &$($mutable)? extras.edge_visual_style_handle,
+            ];
+            for handle in named.into_iter().flatten() {
+                visit(handle);
+            }
+        }
+
+        fn $of_entity(
+            entity: &$($mutable)? EntityType,
+            visit: &mut dyn FnMut(&$($mutable)? Handle),
+        ) {
+            use crate::entities::ExtendedEntityData;
+            match entity {
+                EntityType::Insert(insert) => {
+                    if let Some(handle) = &$($mutable)? insert.view_rep_handle {
+                        visit(handle);
+                    }
+                }
+                EntityType::Underlay(underlay) => visit(&$($mutable)? underlay.definition_handle),
+                EntityType::RasterImage(image) => {
+                    if let Some(handle) = &$($mutable)? image.definition_handle {
+                        visit(handle);
+                    }
+                }
+                EntityType::SectionSymbol(symbol) => {
+                    visit(&$($mutable)? symbol.style_handle);
+                    visit(&$($mutable)? symbol.view_rep_handle);
+                }
+                EntityType::ViewBorder(border) => {
+                    visit(&$($mutable)? border.active_viewport);
+                    visit(&$($mutable)? border.scale_handle);
+                }
+                EntityType::Extended(entity) => match &$($mutable)? entity.data {
+                    ExtendedEntityData::RegisteredClass(value) => {
+                        for property in &$($mutable)? value.properties {
+                            if let crate::objects::SemanticPropertyValue::Handle(handle) =
+                                &$($mutable)? property.value
+                            {
+                                visit(handle);
+                            }
+                        }
+                        for reference in &$($mutable)? value.object_ids {
+                            visit(&$($mutable)? reference.handle);
+                        }
+                    }
+                    ExtendedEntityData::Proxy(value) => {
+                        for reference in &$($mutable)? value.object_ids {
+                            visit(&$($mutable)? reference.handle);
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    };
+}
+
+object_references!(objects_of_common, objects_of_entity, as_deref);
+object_references!(objects_of_common_mut, objects_of_entity_mut, as_deref_mut, mut);
+
+/// Give `visit` each reference to an object that the entity or one of its parts
+/// holds in a field.
+fn for_each_named_object(entity: &EntityType, visit: &mut dyn FnMut(&Handle)) {
+    objects_of_common(entity.common(), visit);
+    part_commons(entity).for_each(|part| objects_of_common(part, visit));
+    objects_of_entity(entity, visit);
+}
+
+/// [`for_each_named_object`], to change them.
+fn for_each_named_object_mut(entity: &mut EntityType, visit: &mut dyn FnMut(&mut Handle)) {
+    objects_of_common_mut(entity.common_mut(), visit);
+    for_each_part_common(entity, &mut |part| objects_of_common_mut(part, visit));
+    objects_of_entity_mut(entity, visit);
+}
+
 /// Which of its records an entity brings a handle for.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum OwnedRecord {
@@ -253,6 +347,8 @@ mod evaluated_block_tests;
 #[cfg(test)]
 #[path = "document/map_seed_tests.rs"]
 mod map_seed_tests;
+#[cfg(test)]
+mod stored_parts_tests;
 
 /// foldhash under a seed drawn for each map and kept in the map. A file cannot
 /// be crafted in advance to collide, as it can against a fixed seed, and a
@@ -2358,6 +2454,12 @@ struct RecordNotes {
     named: SeededMap<Handle, Named>,
     /// What each name in the tables led to, if there are such records.
     names: SeededMap<(NameTable, String), Handle>,
+    /// The line types that no name led to, each with the name that it shared
+    /// with another.
+    hidden_line_types: SeededMap<Handle, String>,
+    /// The records that entities had before the last build added to them, and
+    /// whether each was still what its entity said.
+    before_build: Vec<(Arc<RawRecord>, bool)>,
 }
 
 impl PartialEq for RecordNotes {
@@ -7367,6 +7469,7 @@ impl CadDocument {
             .filter_map(|entity| {
                 let common = entity.common();
                 let note = match &common.raw_record {
+                    Some(_) if !self.has_read_record(entity) => return None,
                     Some(_) => DrawnRecord::Entity(Arc::clone(entity)),
                     None => {
                         let record = filled.get(&common.handle)?;
@@ -7381,6 +7484,7 @@ impl CadDocument {
         drawn.sort_unstable_by_key(|(handle, _)| *handle);
         let named = self.named_now();
         let names = self.names_now();
+        let hidden_line_types = self.hidden_line_types();
         let as_read = Arc::make_mut(&mut self.as_read);
         as_read.layer_names = layer_names;
         as_read.object_xdata = object_xdata;
@@ -7391,6 +7495,7 @@ impl CadDocument {
         as_read.records.replaced = HashSet::default();
         as_read.records.named = named;
         as_read.records.names = names;
+        as_read.records.hidden_line_types = hidden_line_types;
     }
 
     /// Let go of the notes that [`Self::keep_as_read`] took of the drawn
@@ -10382,104 +10487,15 @@ impl CadDocument {
             // definition object stays linked (RasterImage/Underlay renderers
             // look the definition up by this handle to find the file path).
             for shared in self.entities.iter_mut() {
-                let may_name_object = shared.common().has_extras()
-                    || matches!(
-                        **shared,
-                        EntityType::Insert(_)
-                            | EntityType::PolygonMesh(_)
-                            | EntityType::PolyfaceMesh(_)
-                            | EntityType::Underlay(_)
-                            | EntityType::RasterImage(_)
-                            | EntityType::SectionSymbol(_)
-                            | EntityType::ViewBorder(_)
-                            | EntityType::Extended(_)
-                    );
-                if !may_name_object {
-                    continue;
-                }
-                // Changed on a copy: one that names no moved object stays the
-                // entity that was read, with its record.
-                let mut renamed = (**shared).clone();
-                let entity = &mut renamed;
-                let mut rename = |common: &mut EntityCommon| {
-                    if let Some(extras) = common.extras.as_deref_mut() {
-                        let named = [
-                            &mut extras.color_book_handle,
-                            &mut extras.xdictionary_handle,
-                            &mut extras.material_handle,
-                            &mut extras.plotstyle_handle,
-                            &mut extras.full_visual_style_handle,
-                            &mut extras.face_visual_style_handle,
-                            &mut extras.edge_visual_style_handle,
-                        ];
-                        named.into_iter().flatten().for_each(&mut remap_object_handle);
-                    }
-                };
-                rename(entity.common_mut());
-                for_each_part_common(entity, &mut rename);
-                match entity {
-                    EntityType::Insert(insert) => {
-                        if let Some(handle) = &mut insert.view_rep_handle {
-                            remap_object_handle(handle);
-                        }
-                    }
-                    EntityType::Underlay(u) => {
-                        if let Some(new_h) = remap_map.get(&u.definition_handle.value()) {
-                            u.definition_handle = *new_h;
-                        }
-                    }
-                    EntityType::RasterImage(img) => {
-                        if let Some(dh) = img.definition_handle {
-                            if let Some(new_h) = remap_map.get(&dh.value()) {
-                                img.definition_handle = Some(*new_h);
-                            }
-                        }
-                    }
-                    EntityType::SectionSymbol(symbol) => {
-                        if let Some(new_handle) = remap_map.get(&symbol.style_handle.value()) {
-                            symbol.style_handle = *new_handle;
-                        }
-                        if let Some(new_handle) = remap_map.get(&symbol.view_rep_handle.value()) {
-                            symbol.view_rep_handle = *new_handle;
-                        }
-                    }
-                    EntityType::ViewBorder(border) => {
-                        if let Some(new_handle) = remap_map.get(&border.active_viewport.value()) {
-                            border.active_viewport = *new_handle;
-                        }
-                        if let Some(new_handle) = remap_map.get(&border.scale_handle.value()) {
-                            border.scale_handle = *new_handle;
-                        }
-                    }
-                    EntityType::Extended(entity) => match &mut entity.data {
-                        crate::entities::ExtendedEntityData::RegisteredClass(value) => {
-                            for property in &mut value.properties {
-                                if let crate::objects::SemanticPropertyValue::Handle(handle) =
-                                    &mut property.value
-                                {
-                                    if let Some(new_handle) = remap_map.get(&handle.value()) {
-                                        *handle = *new_handle;
-                                    }
-                                }
-                            }
-                            for reference in &mut value.object_ids {
-                                if let Some(new_handle) = remap_map.get(&reference.handle.value()) {
-                                    reference.handle = *new_handle;
-                                }
-                            }
-                        }
-                        crate::entities::ExtendedEntityData::Proxy(value) => {
-                            for reference in &mut value.object_ids {
-                                if let Some(new_handle) = remap_map.get(&reference.handle.value()) {
-                                    reference.handle = *new_handle;
-                                }
-                            }
-                        }
-                        _ => {}
-                    },
-                    _ => {}
-                }
-                if renamed != **shared {
+                // Looked at before it is copied: one that names no moved object
+                // stays the entity that was read, with its record.
+                let mut names_moved = false;
+                for_each_named_object(shared, &mut |handle| {
+                    names_moved |= remap_map.contains_key(&handle.value());
+                });
+                if names_moved {
+                    let mut renamed = (**shared).clone();
+                    for_each_named_object_mut(&mut renamed, &mut remap_object_handle);
                     *shared = Arc::new(renamed);
                 }
             }

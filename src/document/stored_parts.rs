@@ -182,6 +182,7 @@ fn each_carried_name(entity: &EntityType, note: &mut impl FnMut(NameTable, &str)
                 note(NameTable::TextStyles, &attribute.text_style);
                 if let Some(text) = &attribute.embedded_mtext {
                     note(NameTable::TextStyles, &text.style);
+                    note(NameTable::Layers, &text.common.layer);
                 }
             }
         }
@@ -276,9 +277,12 @@ impl CadDocument {
         if self.as_read.records.drawn.is_some() {
             return;
         }
-        let common = self.entities[index].common();
-        if let Some(record) = common.raw_record.clone() {
-            let entity = common.handle;
+        let entity = &self.entities[index];
+        if !self.has_read_record(entity) {
+            return;
+        }
+        if let Some(record) = entity.common().raw_record.clone() {
+            let entity = entity.common().handle;
             Arc::make_mut(&mut self.as_read).records.filled_in_read.insert(entity, record);
         }
     }
@@ -380,21 +384,86 @@ impl CadDocument {
     }
 
     /// The names that lead to another record now than at the read, or to one
-    /// where they led to none. One that leads nowhere any more is not among
-    /// them: its record was renamed, and the number in the bytes is right, or
-    /// taken out, and [`Self::kinds_of_named`] lacks the number.
+    /// where they led to none. One that leads nowhere any more is among them
+    /// where the record it led to was taken out: the number in the bytes can be
+    /// that of a layer's hidden record for one viewport, which is still there.
+    /// Where it was renamed, the number is right.
     pub(crate) fn moved_names(&self) -> HashSet<(NameTable, String)> {
-        let mut moved = HashSet::new();
-        if !self.as_read.records.stored_parts.is_empty() {
-            let read = &self.as_read.records.names;
-            self.each_table_name(|table, name, handle| {
-                let name = (table, name);
-                if read.get(&name) != Some(&handle) {
-                    moved.insert(name);
-                }
-            });
+        let read = &self.as_read.records.names;
+        let now = self.names_now();
+        let gone = read.iter().filter(|(name, record)| {
+            !now.contains_key(*name) && !self.has_table_record(name.0, **record)
+        });
+        now.iter()
+            .filter(|(name, record)| read.get(*name) != Some(*record))
+            .chain(gone)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    fn has_table_record(&self, table: NameTable, record: Handle) -> bool {
+        fn holds<T: TableEntry>(table: &Table<T>, record: Handle) -> bool {
+            table.iter().any(|entry| entry.handle() == record)
         }
-        moved
+
+        match table {
+            NameTable::Layers => holds(&self.layers, record),
+            NameTable::LineTypes => holds(&self.line_types, record),
+            NameTable::TextStyles => holds(&self.text_styles, record),
+            NameTable::Blocks => holds(&self.block_records, record),
+            NameTable::Applications => holds(&self.app_ids, record),
+        }
+    }
+
+    /// The line types that share their name with one that the table finds in
+    /// their place, by that name.
+    pub(super) fn hidden_line_types(&self) -> SeededMap<Handle, String> {
+        self.line_types
+            .iter()
+            .filter(|entry| {
+                self.line_types.get(entry.name()).is_some_and(|found| found.handle() != entry.handle())
+            })
+            .map(|entry| (entry.handle(), normalize_name(entry.name())))
+            .collect()
+    }
+
+    /// Whether an entity that says `name` and this number for its line type
+    /// means the record of the number, although that has another name now. At
+    /// the read the name led to another line type of the same name, so it was
+    /// the number that told them apart, and it still does.
+    pub(crate) fn is_line_type_by_number(&self, name: &str, number: Handle) -> bool {
+        let hidden = self.as_read.records.hidden_line_types.get(&number);
+        hidden.is_some_and(|read| *read == normalize_name(name))
+    }
+
+    /// Note what stored records the entities have before a build adds to them:
+    /// the build did not decode those, so it does not vouch for them. An entity
+    /// that is still what an earlier read left counts as such.
+    pub(crate) fn note_records_before_build(&mut self) {
+        let mut before: Vec<(Arc<RawRecord>, bool)> = self
+            .entities
+            .iter()
+            .filter_map(|entity| {
+                let record = entity.common().raw_record.as_ref()?;
+                Some((Arc::clone(record), self.as_read.unchanged(entity).is_some()))
+            })
+            .collect();
+        before.sort_unstable_by_key(|(record, _)| Arc::as_ptr(record));
+        if !before.is_empty() || !self.as_read.records.before_build.is_empty() {
+            Arc::make_mut(&mut self.as_read).records.before_build = before;
+        }
+    }
+
+    /// Whether the record that this entity has at the end of a read is what the
+    /// entity was read from.
+    pub(super) fn has_read_record(&self, entity: &EntityType) -> bool {
+        entity.common().raw_record.as_ref().is_some_and(|record| {
+            let before = &self.as_read.records.before_build;
+            match before.binary_search_by_key(&Arc::as_ptr(record), |(other, _)| Arc::as_ptr(other)) {
+                Ok(index) => before[index].1,
+                Err(_not_there_before) => true,
+            }
+        })
     }
 
     /// The numbers that the kept records name, with what each stood for.
