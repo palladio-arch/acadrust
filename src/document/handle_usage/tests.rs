@@ -705,6 +705,12 @@ fn a_block_that_a_field_stands_for_is_passed_over() {
         assert_eq!(asks(&d), (!wide, wide), "{version:?}: the units");
         d.eed_by_handle.insert(record, Vec::new());
         assert_eq!(asks(&d), (true, false), "{version:?}: no block left");
+        // The reservation has to know of every handle that a block names.
+        for named in [XDataValue::Handle(Handle::new(HIGH)), XDataValue::LayerName("GONE".into())] {
+            let bytes = block(wide, &[text("Arial"), named, XDataValue::Integer32(34)]);
+            d.eed_by_handle.insert(style, vec![(acad, bytes)]);
+            assert_eq!(asks(&d), (false, false), "{version:?}: a font beside a handle");
+        }
         for blocks in [vec![(acad, font.clone()), (acad, mark.clone())], vec![(acad + 1, font.clone())], vec![(acad, vec![99])]] {
             d.eed_by_handle.insert(style, blocks);
             assert_eq!(asks(&d), (false, true), "{version:?}: another block");

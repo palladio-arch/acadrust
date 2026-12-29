@@ -7,14 +7,17 @@
 #[path = "support/dwg_records.rs"]
 mod dwg_records;
 
+use acadrust::entities::Line;
 use acadrust::objects::{
     Dictionary, DictionaryCloningFlags, Material, ObjectType, ProxyObjectReference, ProxyReferenceKind, XRecord,
     XRecordEntry, XRecordValue,
 };
 use acadrust::tables::{BlockRecord, TextStyle};
+#[cfg(feature = "serde")]
+use acadrust::types::Vector3;
 use acadrust::xdata::{ExtendedDataRecord, XDataValue};
 use acadrust::DxfVersion::{self, AC1012, AC1014, AC1015, AC1018, AC1032};
-use acadrust::{CadDocument, DxfReader, DxfWriter, Handle};
+use acadrust::{CadDocument, DxfReader, DxfWriter, EntityType, Handle};
 use dwg_records::{read, read_without_bytes, write, Reading, READINGS};
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -188,6 +191,68 @@ fn an_extension_record_of_a_dxf_that_a_caller_empties_holds_nothing() {
         assert_eq!(record_of(&mut doc, handle).entries.len(), 1, "the source");
         empty(record_of(&mut doc, handle));
         assert_empty(&doc, handle, what);
+    }
+}
+
+/// An item of a kind that the library does not know, and all behind it.
+const UNKNOWN: [u8; 5] = [0xF4, 1, 7, 7, 7];
+
+/// A record that is not read whole keeps its bytes: where a call takes nothing
+/// out of it, and where one takes out the only item that was read.
+#[test]
+fn a_record_that_is_not_read_whole_keeps_its_bytes_when_items_are_taken_out() {
+    let ways: [(&str, fn(&mut XRecord)); 3] = [
+        ("a code", |record| record.remove_by_code(1)),
+        ("a code of a handle", |record| record.remove_by_code(330)),
+        ("the coordinates", |record| record.set_mesh_texture_coordinates(&[])),
+    ];
+    let (nothing, number) = (Vec::new(), real_item(43, 2.0));
+    for version in FORMATS {
+        let text = if version == AC1032 { vec![1, 0, 1, 0, b'A', 0] } else { vec![1, 0, 1, 0, 30, b'A'] };
+        for before in [&nothing, &text, &number] {
+            let given = [&before[..], &UNKNOWN].concat();
+            let (source, handle) = with_bytes(version, &given);
+            for (what, take_out) in ways {
+                let mut doc = read(&source, Reading::Ordinary);
+                let record = record_of(&mut doc, handle);
+                assert!(!record.entries_complete, "{version:?}: the source");
+                take_out(record);
+                let mut back = read(&write(&doc), Reading::Ordinary);
+                assert_eq!(record_of(&mut back, handle).raw_data, given, "{version:?}, {what} from {before:02X?}");
+            }
+        }
+    }
+}
+
+/// A call that takes nothing out leaves the record as it is.
+#[test]
+fn a_call_that_takes_nothing_out_changes_nothing() {
+    for version in FORMATS {
+        let (source, handle) = with_record(version);
+        let mut doc = read(&source, Reading::Ordinary);
+        let record = record_of(&mut doc, handle);
+        let before = record.clone();
+        record.remove_by_code(70);
+        record.remove_by_code(340);
+        record.set_mesh_texture_coordinates(&[]);
+        assert_eq!(*record, before, "{version:?}");
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn emptied_texture_coordinates_of_a_mesh_stay_away_through_a_copy_by_json() {
+    for version in FORMATS {
+        let mut doc = CadDocument::with_version(version);
+        // Any object can have the record; here it is a layer.
+        let holder = doc.layers.get("0").expect("the layer").handle;
+        doc.set_mesh_texture_coordinates(holder, &[Vector3::new(1.0, 2.0, 3.0)]);
+        let mut doc = read(&write(&doc), Reading::Ordinary);
+        assert_eq!(doc.mesh_texture_coordinates(holder).len(), 1, "{version:?}: the source");
+        doc.set_mesh_texture_coordinates(holder, &[]);
+        let copy: CadDocument = serde_json::from_str(&serde_json::to_string(&doc).unwrap()).unwrap();
+        let back = read(&write(&copy), Reading::Ordinary);
+        assert_eq!(back.mesh_texture_coordinates(holder), [], "{version:?}");
     }
 }
 
@@ -371,6 +436,30 @@ fn a_changed_sign_of_zero_beside_the_font_or_the_units_is_in_the_file() {
     }
 }
 
+/// The same on an entity.
+#[test]
+fn a_changed_sign_of_zero_in_the_data_of_an_entity_is_in_the_file() {
+    let data = |real: f64| {
+        let mut data = ExtendedDataRecord::new("ACAD");
+        data.values = vec![XDataValue::Real(real)];
+        data
+    };
+    for version in FORMATS {
+        let mut doc = CadDocument::with_version(version);
+        let line = doc.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0))).unwrap();
+        doc.get_entity_mut(line).expect("the line").common_mut().extended_data.add_record(data(0.0));
+        let source = write(&doc);
+        for reading in READINGS {
+            let mut doc = read(&source, reading);
+            doc.get_entity_mut(line).expect("the line").common_mut().extended_data.upsert_record(data(-0.0));
+            let back = read(&write(&doc), Reading::Ordinary);
+            let held = back.get_entity(line).expect("the line").common().extended_data.get_record("ACAD");
+            let [XDataValue::Real(real)] = held.expect("the data").values[..] else { panic!("one real") };
+            assert!(real.is_sign_negative(), "{version:?}, {reading:?}");
+        }
+    }
+}
+
 /// The items stay by their bytes, and what goes with the record is written as
 /// a caller left it.
 #[test]
@@ -507,6 +596,25 @@ fn a_materials_changed_value_moves_no_other() {
             [XRecordEntry::double(460, 7.0), XRecordEntry::double(461, 50.0), XRecordEntry::double(464, 3.0)];
         assert_eq!(entries[1..], expected, "{reading:?}");
     }
+}
+
+/// The least change of a factor is one, and of two items under one code it
+/// lands in the one that is read.
+#[test]
+fn control_a_materials_least_change_and_one_under_a_code_twice_are_in_the_file() {
+    let (source, material, handle) = with_material(&[&FOREIGN_ITEM[..], &real_item(460, 7.0)].concat());
+    let mut doc = read(&source, Reading::Ordinary);
+    let scale = &mut material_of(&mut doc, material).color_bleed_scale;
+    *scale = f64::from_bits(scale.to_bits() + 1);
+    let mut back = read(&write(&doc), Reading::Ordinary);
+    let percentage = record_of(&mut back, handle).entries[1].value.as_double().expect("the percentage");
+    assert_ne!(percentage.to_bits(), 7.0_f64.to_bits());
+
+    let (source, material, _) = with_material(&[real_item(460, 50.0), real_item(460, 7.0)].concat());
+    let mut doc = read(&source, Reading::Ordinary);
+    material_of(&mut doc, material).color_bleed_scale = 0.25;
+    let mut back = read(&write(&doc), Reading::Ordinary);
+    assert_eq!(material_of(&mut back, material).color_bleed_scale, 0.25);
 }
 
 /// Before AC1021 a block's units are in its extended data, and the library
