@@ -1144,15 +1144,30 @@ impl DwgObjectWriter<'_> {
             .collect()
     }
 
+    /// Whether this save writes the stored blocks of extended data by their
+    /// bytes. Its texts are Unicode from AC1021 on and have a code page before.
+    fn copies_eed(&self) -> bool {
+        self.document.dwg_source_version.is_none_or(|source| {
+            (source >= crate::types::DxfVersion::AC1021)
+                == (self.dxf_version >= crate::types::DxfVersion::AC1021)
+        })
+    }
+
     /// As [`Self::existing_xdata_records`], and where a caller took the record
     /// of an only block out of the decoded data, the values of that block: it
     /// is still written ([`standing_eed::stand`]), so a field that it stands
-    /// for has to be held against it.
+    /// for has to be held against it. In a save that cannot write the stored
+    /// blocks they stand for nothing.
     pub(super) fn standing_xdata_records(
         &self,
         handle: Handle,
         application: &str,
     ) -> Vec<Cow<'_, [crate::xdata::XDataValue]>> {
+        let data = self.document.object_xdata.get(&handle);
+        let is_decoded = data.is_some_and(|data| data.get_record(application).is_some());
+        if !is_decoded && !self.copies_eed() {
+            return Vec::new();
+        }
         let records = self.existing_xdata_records(handle, application);
         if !records.is_empty() {
             return records;
@@ -1823,13 +1838,7 @@ impl DwgObjectWriter<'_> {
         // UTF-16 in R2007+, so verbatim `raw_dwg_eed` bytes captured from a
         // different encoding family garble and desync the record. Drop them on
         // an incompatible cross-version save (write no EED) rather than corrupt.
-        let eed_compatible = match self.document.dwg_source_version {
-            None => true,
-            Some(src) => {
-                (src >= crate::types::DxfVersion::AC1021)
-                    == (self.dxf_version >= crate::types::DxfVersion::AC1021)
-            }
-        };
+        let eed_compatible = self.copies_eed();
 
         // Verbatim blobs captured on read. Dropped on a cross-version save whose
         // string encoding family differs (they'd garble); freshly-encoded

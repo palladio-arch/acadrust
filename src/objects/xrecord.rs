@@ -579,19 +579,37 @@ impl XRecord {
 
     /// Take out the entries for which `goes` holds, and say whether there were
     /// any. With the last one the bytes go that they were read from, but where
-    /// these hold more than was decoded: then they are still what is written.
+    /// these hold more than was decoded: then they are what is written.
     fn take_out(&mut self, goes: impl Fn(&XRecordEntry) -> bool) -> bool {
-        let before = self.entries.len();
-        self.entries.retain(|entry| !goes(entry));
-        if self.entries.len() == before {
+        if !self.entries.iter().any(&goes) {
             return false;
         }
-        if !self.entries.is_empty() {
-            self.entries_complete = true;
-        } else if self.entries_complete {
+        let holds_more = self.entries.iter().all(&goes) && self.holds_more_than_entries();
+        self.entries.retain(|entry| !goes(entry));
+        if self.entries.is_empty() && !holds_more {
             self.raw_data.clear();
         }
+        self.entries_complete = !holds_more;
         true
+    }
+
+    /// Whether the bytes of the record did not decode whole when it was read.
+    /// Asked of the bytes themselves, since each call that puts an entry in
+    /// says of the record that its entries are all.
+    fn holds_more_than_entries(&self) -> bool {
+        use crate::io::dwg::dwg_stream_readers::object_reader::objects::decode_xrecord_entries;
+
+        let is_whole = |unicode: bool| decode_xrecord_entries(&self.raw_data, unicode).1;
+        if let Some(version) = self.raw_dwg_version {
+            return !is_whole(version >= crate::types::DxfVersion::AC1021);
+        }
+        // A copy has lost the format. From a DXF the bytes are those of the
+        // chunks alone, one behind the other.
+        let chunks = self.entries.iter().filter_map(|entry| match &entry.value {
+            XRecordValue::Chunk(bytes) => Some(bytes),
+            _ => None,
+        });
+        !is_whole(false) && !is_whole(true) && !chunks.flatten().eq(&self.raw_data)
     }
 
     /// Remove all entries with a specific code. Of a record that did not decode

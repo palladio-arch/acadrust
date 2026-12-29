@@ -788,6 +788,28 @@ impl Material {
         }
     }
 
+    /// Take the values that the items of the material's own extension record
+    /// have; of several under one code the last. Four are percentages there.
+    pub(crate) fn take_advanced_values(&mut self, items: &[crate::objects::XRecordEntry]) {
+        use crate::objects::XRecordValue::{Bool, Double, Int16};
+
+        for item in items {
+            match (item.code, &item.value) {
+                (460, Double(value)) => self.color_bleed_scale = *value / 100.0,
+                (461, Double(value)) => self.indirect_bump_scale = *value / 100.0,
+                (462, Double(value)) => self.reflectance_scale = *value / 100.0,
+                (463, Double(value)) => self.transmittance_scale = *value / 100.0,
+                (464, Double(value)) => self.luminance = *value,
+                (270, Int16(value)) => self.luminance_mode = *value,
+                (290, Bool(value)) => self.two_sided_material = *value,
+                (293, Bool(value)) => self.is_anonymous = *value,
+                (272, Int16(value)) => self.global_illumination = *value,
+                (273, Int16(value)) => self.final_gather = *value,
+                _ => {}
+            }
+        }
+    }
+
     pub(crate) fn has_advanced_data(&self) -> bool {
         self.advanced_data_present
             || self.indirect_bump_scale != 1.0

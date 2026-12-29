@@ -9255,41 +9255,7 @@ impl CadDocument {
             };
             if let Some(entries) = advanced_values.get(&dictionary) {
                 material.advanced_data_present = true;
-                for entry in entries {
-                    match (entry.code, &entry.value) {
-                        (460, crate::objects::XRecordValue::Double(value)) => {
-                            material.color_bleed_scale = *value / 100.0;
-                        }
-                        (461, crate::objects::XRecordValue::Double(value)) => {
-                            material.indirect_bump_scale = *value / 100.0;
-                        }
-                        (462, crate::objects::XRecordValue::Double(value)) => {
-                            material.reflectance_scale = *value / 100.0;
-                        }
-                        (463, crate::objects::XRecordValue::Double(value)) => {
-                            material.transmittance_scale = *value / 100.0;
-                        }
-                        (464, crate::objects::XRecordValue::Double(value)) => {
-                            material.luminance = *value;
-                        }
-                        (270, crate::objects::XRecordValue::Int16(value)) => {
-                            material.luminance_mode = *value;
-                        }
-                        (290, crate::objects::XRecordValue::Bool(value)) => {
-                            material.two_sided_material = *value;
-                        }
-                        (293, crate::objects::XRecordValue::Bool(value)) => {
-                            material.is_anonymous = *value;
-                        }
-                        (272, crate::objects::XRecordValue::Int16(value)) => {
-                            material.global_illumination = *value;
-                        }
-                        (273, crate::objects::XRecordValue::Int16(value)) => {
-                            material.final_gather = *value;
-                        }
-                        _ => {}
-                    }
-                }
+                material.take_advanced_values(entries);
             }
 
             for (name, map) in [

@@ -360,27 +360,21 @@ fn is_emptied(record: &XRecord) -> bool {
         .is_some_and(|stored| stored.entries_complete && stored.raw_data == record.raw_data)
 }
 
-/// The items of the record that holds a material's advanced values, with those
-/// the material has now. The record holds four of them as percentages and the
-/// material as factors, and such a number divided by 100 and taken times 100
-/// can come back another: one that still gives the factor stays as it is.
+/// The items of the record that holds a material's advanced values, in a save
+/// as `version`. A value that a caller changed on the material since the read
+/// goes into them; where he did not, the record's own items stand as they are,
+/// and one that the record lacks is added for another format alone.
 ///
-/// With `is_read` a value that the record does not have is added only where it
-/// is not the one a read takes for it.
-fn advanced_material_items(material: &Material, record: &XRecord, is_read: bool) -> Vec<XRecordEntry> {
-    let percentage = |code: i32, factor: f64| {
-        let stored = record.entries.iter().rfind(|entry| entry.code == code);
-        let same = stored
-            .and_then(|entry| entry.value.as_double())
-            .filter(|percentage| (percentage / 100.0).to_bits() == factor.to_bits());
-        XRecordEntry::double(code, same.unwrap_or(factor * 100.0))
-    };
+/// The record holds four of the values as percentages and the material as
+/// factors, and such a number divided by 100 and taken times 100 can come back
+/// another: one that still gives the factor stays too.
+fn advanced_material_items(material: &Material, record: &XRecord, version: DxfVersion) -> Vec<XRecordEntry> {
     let values = |material: &Material| {
         [
-            percentage(460, material.color_bleed_scale),
-            percentage(461, material.indirect_bump_scale),
-            percentage(462, material.reflectance_scale),
-            percentage(463, material.transmittance_scale),
+            XRecordEntry::double(460, material.color_bleed_scale),
+            XRecordEntry::double(461, material.indirect_bump_scale),
+            XRecordEntry::double(462, material.reflectance_scale),
+            XRecordEntry::double(463, material.transmittance_scale),
             XRecordEntry::bool(290, material.two_sided_material),
             XRecordEntry::int16(270, material.luminance_mode),
             XRecordEntry::double(464, material.luminance),
@@ -389,13 +383,26 @@ fn advanced_material_items(material: &Material, record: &XRecord, is_read: bool)
             XRecordEntry::int16(273, material.final_gather),
         ]
     };
+    let stored = record.raw_dwg_version.and_then(|source| stored_record(record, source));
+    let read = stored.map(|stored| {
+        let mut read = Material::new();
+        read.take_advanced_values(&stored.entries);
+        values(&read)
+    });
     let mut items = record.entries.clone();
-    for (value, unset) in values(material).into_iter().zip(values(&Material::new())) {
+    for (index, value) in values(material).into_iter().enumerate() {
+        let is_as_read = read.as_ref().is_some_and(|read| is_same_value(&read[index].value, &value.value));
+        let factor = value.value.as_double().filter(|_| (460..=463).contains(&value.code));
+        let written = factor.map_or(value.value, |factor| XRecordValue::Double(factor * 100.0));
         // Of several under one code the last is the one that is read.
-        if let Some(existing) = items.iter_mut().rfind(|entry| entry.code == value.code) {
-            existing.value = value.value;
-        } else if !is_read || !is_same_value(&value.value, &unset.value) {
-            items.push(value);
+        if let Some(item) = items.iter_mut().rfind(|item| item.code == value.code) {
+            let gives = item.value.as_double().map(|percentage| (percentage / 100.0).to_bits());
+            let gives_factor = factor.is_some() && gives == factor.map(f64::to_bits);
+            if !is_as_read && !gives_factor {
+                item.value = written;
+            }
+        } else if !is_as_read || record.raw_dwg_version != Some(version) {
+            items.push(XRecordEntry { code: value.code, value: written });
         }
     }
     items
@@ -2996,8 +3003,7 @@ impl DwgObjectWriter<'_> {
                             if material.xdictionary_handle == Some(xrec.owner)
                                 && material.has_advanced_data() =>
                         {
-                            let is_read = xrec.raw_dwg_version == Some(self.dxf_version);
-                            Some(advanced_material_items(material, xrec, is_read))
+                            Some(advanced_material_items(material, xrec, self.dxf_version))
                         }
                         _ => None,
                     })
