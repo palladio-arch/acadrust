@@ -87,9 +87,12 @@ pub fn block_instances(doc: &CadDocument, area: Option<&[[f64; 2]]>) -> Vec<Bloc
         let Some(record) = doc.block_records.get(&insert.block_name) else {
             continue;
         };
-        if record.name.starts_with('*')
-            || record.flags.anonymous
-            || record.flags.is_xref
+        let name: &str = match doc.hidden_block_name(record) {
+            Some(name) => name,
+            None if record.name.starts_with('*') || record.flags.anonymous => continue,
+            None => &record.name,
+        };
+        if record.flags.is_xref
             || record.flags.is_xref_overlay
             || record.flags.is_external
         {
@@ -106,7 +109,7 @@ pub fn block_instances(doc: &CadDocument, area: Option<&[[f64; 2]]>) -> Vec<Bloc
         let p = insert.insert_point;
         let n = insert.normal;
         let key = (
-            record.name.to_ascii_uppercase(),
+            name.to_ascii_uppercase(),
             [
                 r(p.x),
                 r(p.y),
@@ -130,7 +133,7 @@ pub fn block_instances(doc: &CadDocument, area: Option<&[[f64; 2]]>) -> Vec<Bloc
         };
         out.push(BlockInstance {
             handle,
-            name: record.name.clone(),
+            name: name.to_owned(),
             layer: insert.common.layer.clone(),
             scale: [sx.abs(), sy.abs(), sz.abs()],
             mirrored: sx * sy * sz < 0.0,

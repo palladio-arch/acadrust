@@ -535,6 +535,18 @@ impl CadDocument {
         entity.common().raw_record.is_some() && self.is_from_reading(entity.common())
     }
 
+    pub(crate) fn keep_hidden_block_names(&mut self, names: impl Iterator<Item = (Handle, String)>) {
+        Arc::make_mut(&mut self.as_read).records.hidden_block_names.extend(names);
+    }
+
+    /// The name that the author gave an unnamed block, where a drawing read as
+    /// it is stored keeps the block's own: the one by which the ordinary
+    /// reading knows it.
+    pub(crate) fn hidden_block_name(&self, block: &BlockRecord) -> Option<&str> {
+        let name = self.as_read.records.hidden_block_names.get(&block.handle)?;
+        block.name.starts_with("*U").then_some(name)
+    }
+
     /// Note of each block what a save writes at its beginning by it now.
     pub(crate) fn note_begins(&mut self) {
         if self.version < DxfVersion::AC1018 {

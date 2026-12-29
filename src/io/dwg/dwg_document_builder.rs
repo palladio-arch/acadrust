@@ -2222,14 +2222,16 @@ impl DwgDocumentBuilder {
             // Down-saved dynamic definitions use an anonymous table name and
             // preserve their public name in AcDbDynamicBlockTrueName XData.
             // Restore it before deduplication and INSERT name resolution. A
-            // drawing read as it is stored keeps the name and the mark it has.
+            // drawing read as it is stored keeps the name and the mark it has,
+            // and the document notes the public name beside them.
+            let mut hidden_names: Vec<(Handle, String)> = Vec::new();
             let true_name_app = parsed_entries.iter().find_map(|entry| match entry {
                 ParsedEntry::AppId(handle, data) if data.name == "AcDbDynamicBlockTrueName" => {
                     Some(*handle)
                 }
                 _ => None,
             });
-            if let Some(app) = true_name_app.filter(|_| !self.stored_form) {
+            if let Some(app) = true_name_app {
                 for entry in &mut parsed_entries {
                     if let ParsedEntry::Block(handle, data) = entry {
                         if !data.name.starts_with("*U") {
@@ -2263,7 +2265,12 @@ impl DwgDocumentBuilder {
                                 .blocks
                                 .iter()
                                 .any(|(h, n)| h != handle && n.eq_ignore_ascii_case(&name))
+                                || hidden_names.iter().any(|(_, n)| n.eq_ignore_ascii_case(&name))
                             {
+                                continue;
+                            }
+                            if self.stored_form {
+                                hidden_names.push((Handle::from(*handle), name));
                                 continue;
                             }
                             data.name = name.clone();
@@ -2273,6 +2280,9 @@ impl DwgDocumentBuilder {
                         }
                     }
                 }
+            }
+            if !hidden_names.is_empty() {
+                document.keep_hidden_block_names(hidden_names.into_iter());
             }
 
             // The header names the model and paper space records by handle. A damaged name

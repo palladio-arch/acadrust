@@ -2529,6 +2529,9 @@ struct RecordNotes {
     /// read, and the name that a save would have given its beginning, where
     /// that is not the block's own. A block without either is not listed.
     begins: SeededMap<Handle, (bool, Option<String>)>,
+    /// The hidden true name of each unnamed block to which the reading would
+    /// have given it, had it not kept the name that is stored.
+    hidden_block_names: SeededMap<Handle, String>,
     /// What the tables and the objects held at the end of the read, if there
     /// are stored records that can name them.
     numbers: Option<Arc<gone_names::NumbersRead>>,
