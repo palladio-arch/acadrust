@@ -8453,11 +8453,12 @@ impl CadDocument {
     ///
     /// An object that was read from a DWG and that the library keeps only as the
     /// bytes of its record can take none that these bytes do not name already: a
-    /// save in the format of the file then returns an error that names both.
-    /// Where the object had reactors in a public list of its own, taking the new
-    /// one out of that list takes it back. Where it had none, it cannot be taken
-    /// back, and the save goes through once the object or what the reactor names
-    /// is taken out of the document.
+    /// save in the format of the file then returns an error that names both, as
+    /// long as the reactor names something in the document. Where the object had
+    /// reactors in a public list of its own, taking the new one out of that list
+    /// takes it back. Where it had none, it cannot be taken back, and the save
+    /// goes through once the object or what the reactor names is taken out of
+    /// the document.
     pub fn add_object_reactor(&mut self, object: Handle, reactor: Handle) {
         let reactors = self.reactors_by_handle.entry(object).or_default();
         if !reactors.contains(&reactor) {
