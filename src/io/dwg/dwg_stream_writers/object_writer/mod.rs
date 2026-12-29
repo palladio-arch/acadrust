@@ -3202,8 +3202,8 @@ impl<'a> DwgObjectWriter<'a> {
     /// Write a block's beginning, to which a save gives the name `name`, or
     /// its end, without one, by the record it was read from, if that still says
     /// what the drawing does. It does not where a caller changed the marker or
-    /// put it in another block's place, where the block has another name or
-    /// base point or is another record, and for the number of an unnamed block
+    /// put it in another block's place, where the block has another name, mark
+    /// or base point or is another record, and for the number of an unnamed block
     /// or the name of a sheet where the blocks before it or the sheet that is
     /// shown are others. Where the answer is no, nothing is written.
     fn write_stored_marker(&mut self, record: &BlockRecord, marker: Handle, name: Option<&str>) -> bool {
@@ -3215,12 +3215,8 @@ impl<'a> DwgObjectWriter<'a> {
         let Some(raw) = &common.raw_record else {
             return false;
         };
-        let bits = |point: crate::types::Vector3| [point.x, point.y, point.z].map(f64::to_bits);
         let is_of_the_block = match (entity, name) {
-            (EntityType::Block(begin), Some(name)) => {
-                let read = document.begin_name_read(record.handle).unwrap_or(&begin.name);
-                bits(begin.base_point) == bits(record.base_point) && name == read
-            }
+            (EntityType::Block(begin), Some(name)) => document.is_begin_of(begin, record, name),
             (EntityType::BlockEnd(_), None) => true,
             _ => false,
         };

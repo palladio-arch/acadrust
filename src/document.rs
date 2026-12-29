@@ -2525,9 +2525,10 @@ struct RecordNotes {
     /// The drawing was read in a format before AC1021 and stores a text there
     /// with a zero behind the last letter, which the text's length counts.
     closes_texts: bool,
-    /// By the block's record, the name that a save would have given the block's
-    /// beginning at the read, where that is not the block's own name.
-    begin_names: SeededMap<Handle, String>,
+    /// By the block's record, whether the block was marked as unnamed at the
+    /// read, and the name that a save would have given its beginning, where
+    /// that is not the block's own. A block without either is not listed.
+    begins: SeededMap<Handle, (bool, Option<String>)>,
     /// What the tables and the objects held at the end of the read, if there
     /// are stored records that can name them.
     numbers: Option<Arc<gone_names::NumbersRead>>,

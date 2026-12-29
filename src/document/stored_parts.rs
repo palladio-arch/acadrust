@@ -8,13 +8,13 @@ use super::{
     for_each_owned_handle, part_commons, subentity_records, AsRead, CadDocument, DrawnRecord,
     OwnedRecord, RecordNotes, SeededMap,
 };
-use crate::entities::{AttributeEntity, EntityCommon, EntityType, RawRecord};
+use crate::entities::{AttributeEntity, Block, EntityCommon, EntityType, RawRecord};
 use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
 use crate::io::dwg::dwg_stream_writers::object_writer::begin_names;
 use crate::io::dwg::parallel::map_slice;
 use crate::objects::ObjectType;
-use crate::tables::{normalize_name, Table, TableEntry};
-use crate::types::{DxfVersion, Handle};
+use crate::tables::{normalize_name, BlockRecord, Table, TableEntry};
+use crate::types::{DxfVersion, Handle, Vector3};
 use crate::xdata::{ExtendedData, XDataValue};
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
@@ -535,23 +535,34 @@ impl CadDocument {
         entity.common().raw_record.is_some() && self.is_from_reading(entity.common())
     }
 
-    /// Note what a save would call the beginning of each block now, where that
-    /// is not the block's own name.
-    pub(crate) fn note_begin_names(&mut self) {
+    /// Note of each block what a save writes at its beginning by it now.
+    pub(crate) fn note_begins(&mut self) {
         if self.version < DxfVersion::AC1018 {
             return;
         }
-        let names = begin_names(self)
-            .filter(|(block, name)| *name != block.name)
-            .map(|(block, name)| (block.handle, name.into_owned()))
+        let begins = begin_names(self)
+            .map(|(block, name)| {
+                let other_name = (*name != block.name).then(|| name.into_owned());
+                (block.handle, (block.flags.anonymous, other_name))
+            })
+            .filter(|(_, (is_unnamed, other_name))| *is_unnamed || other_name.is_some())
             .collect();
-        Arc::make_mut(&mut self.as_read).records.begin_names = names;
+        Arc::make_mut(&mut self.as_read).records.begins = begins;
     }
 
-    /// What a save would have called the beginning of the block at the read,
-    /// where that was not the block's own name.
-    pub(crate) fn begin_name_read(&self, block: Handle) -> Option<&str> {
-        self.as_read.records.begin_names.get(&block).map(String::as_str)
+    /// Whether `begin`, which is as it was read, still stands for the block, to
+    /// whose beginning a save gives `name` now. The name alone does not tell: a
+    /// block that is unnamed no more can keep it, while the number in the
+    /// stored record was one that readers count anew for an unnamed block.
+    pub(crate) fn is_begin_of(&self, begin: &Block, block: &BlockRecord, name: &str) -> bool {
+        let bits = |point: Vector3| [point.x, point.y, point.z].map(f64::to_bits);
+        let (was_unnamed, name_read) = match self.as_read.records.begins.get(&block.handle) {
+            Some((was_unnamed, other_name)) => (*was_unnamed, other_name.as_deref()),
+            None => (false, None),
+        };
+        block.flags.anonymous == was_unnamed
+            && name == name_read.unwrap_or(&begin.name)
+            && bits(begin.base_point) == bits(block.base_point)
     }
 
     /// The numbers that the kept records name, with what each stood for.

@@ -1441,7 +1441,7 @@ impl DwgDocumentBuilder {
     /// an earlier reading, or where the read gave the block another name, for
     /// those in `renamed`.
     fn hydrate_block_markers(document: &mut CadDocument, renamed: &HashSet<Handle>) {
-        document.note_begin_names();
+        document.note_begins();
         let records: Vec<(Handle, Handle, String, crate::types::Vector3)> = document
             .block_records
             .iter()
