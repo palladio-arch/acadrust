@@ -613,14 +613,12 @@ impl DwgObjectWriter<'_> {
         // One of the toolset hands over a header of its own.
         let records = self.records_read.clone().filter(|_| self.pending_stored_header.is_none());
         let read = records.as_deref().and_then(|records| records.record(type_code, handle, owner_handle));
-        let gone = read.map(|read| self.gone_from(read)).unwrap_or_default();
+        let row = records.as_deref().filter(|records| records.is_row);
+        let gone = row.and(read).map(|read| self.gone_from(read)).unwrap_or_default();
         let is_left = |named: &Handle| !gone.contains(named);
         let is_folded = matches!(type_code, OBJ_VERTEX_2D | OBJ_VERTEX_3D | OBJ_SEQEND);
-        let part = records
-            .as_deref()
-            .zip(read)
-            .filter(|_| is_folded)
-            .map(|(records, read)| self.part_values(records, read));
+        let part =
+            row.zip(read).filter(|_| is_folded).map(|(row, read)| self.part_values(row, read));
         let part = part.as_ref();
         let color = part.map_or(color, |part| &part.color);
         let color_book_handle = part.map_or(color_book_handle, |part| &part.book);
@@ -644,9 +642,9 @@ impl DwgObjectWriter<'_> {
                 |part| part.visual_styles,
             );
         let mut stated_line_type = None;
-        let (linetype, linetype_handle) = match (part.map(|part| &part.line_type), records.as_deref()) {
-            (Some(PartLineType::Owners), Some(records)) => {
-                (records.line_type.0.as_str(), &records.line_type.1)
+        let (linetype, linetype_handle) = match (part.map(|part| &part.line_type), row) {
+            (Some(PartLineType::Owners), Some(row)) => {
+                (row.line_type.0.as_str(), &row.line_type.1)
             }
             (Some(PartLineType::Stated(flags, named)), _) => {
                 stated_line_type = Some((*flags, *named));
@@ -654,9 +652,9 @@ impl DwgObjectWriter<'_> {
             }
             // A field with the number of a line type that is gone. A mesh's
             // corner then has the one of its mesh, any other the layer's.
-            (_, Some(records)) if self.is_line_type_gone(linetype, *linetype_handle) => {
+            (_, Some(row)) if self.is_line_type_gone(linetype, *linetype_handle) => {
                 if type_code == OBJ_VERTEX_MESH {
-                    (records.line_type.0.as_str(), &records.line_type.1)
+                    (row.line_type.0.as_str(), &row.line_type.1)
                 } else {
                     ("", &None)
                 }

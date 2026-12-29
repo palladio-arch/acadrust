@@ -2345,6 +2345,10 @@ struct RecordNotes {
     drawn: Option<Arc<[DrawnNote]>>,
     /// The records of the entities that a reading's visitor changed.
     changed_in_read: SeededMap<Handle, Arc<RawRecord>>,
+    /// The records of the entities that the reading itself filled something in
+    /// on and took their record from: a block's beginning, a viewport of a
+    /// paper space.
+    filled_in_read: SeededMap<Handle, Arc<RawRecord>>,
     /// The handles in `drawn` under which something new was added since.
     replaced: HashSet<Handle, SeededState>,
     /// The records of the corners and end markers in those entities, by the
@@ -2377,6 +2381,10 @@ enum DrawnRecord {
     /// The entity as it was at the end of the read. The document shares it, so
     /// as long as it is held here nothing changes it in place.
     Entity(Arc<EntityType>),
+    /// The same of an entity that has its record no more, since the reading
+    /// filled in what the record does not say, with that record. It is always
+    /// made anew.
+    Filled(Box<(Arc<EntityType>, Arc<RawRecord>)>),
     /// Its record alone, once the entity was handed out to be changed or is
     /// gone. It never counts as unchanged then.
     Bytes(Arc<RawRecord>),
@@ -2424,10 +2432,9 @@ impl AsRead {
     /// an image for an undo for one, it is copied in any case and the note
     /// stays: the image may be put back.
     fn release_drawn(this: &mut Arc<Self>, entity: &Arc<EntityType>) {
-        let Some(record) = entity.common().raw_record.as_ref() else {
-            return;
-        };
-        if Arc::strong_count(entity) != 2 {
+        let has_note =
+            entity.common().raw_record.is_some() || !this.records.filled_in_read.is_empty();
+        if !has_note || Arc::strong_count(entity) != 2 {
             return;
         }
         let drawn = Arc::get_mut(this).and_then(|read| read.records.drawn.as_mut()).and_then(Arc::get_mut);
@@ -2436,8 +2443,17 @@ impl AsRead {
         };
         let range = drawn_range(drawn, entity.common().handle);
         for (_, note) in &mut drawn[range] {
-            if matches!(note, DrawnRecord::Entity(read) if Arc::ptr_eq(read, entity)) {
-                *note = DrawnRecord::Bytes(Arc::clone(record));
+            let record = match note {
+                DrawnRecord::Entity(read) if Arc::ptr_eq(read, entity) => {
+                    read.common().raw_record.clone()
+                }
+                DrawnRecord::Filled(read) if Arc::ptr_eq(&read.0, entity) => {
+                    Some(Arc::clone(&read.1))
+                }
+                _ => None,
+            };
+            if let Some(record) = record {
+                *note = DrawnRecord::Bytes(record);
             }
         }
     }
@@ -5996,6 +6012,7 @@ impl CadDocument {
         let idx = *self.entity_index.get(&handle)?;
         self.record_entity_before(handle, Some(Arc::clone(&self.entities[idx])));
         AsRead::release_drawn(&mut self.as_read, &self.entities[idx]);
+        self.note_filled_in(idx);
         let entity = Arc::make_mut(&mut self.entities[idx]);
         entity.common_mut().raw_record = None; // may be modified: verbatim bytes no longer trustworthy
         Some(entity)
@@ -7343,11 +7360,21 @@ impl CadDocument {
             .collect();
         let formed = self.formed_records();
         let layer_names = self.layers.iter().map(|layer| (layer.handle, layer.name.clone())).collect();
+        let filled = &self.as_read.records.filled_in_read;
         let mut drawn: Vec<DrawnNote> = self
             .entities
             .iter()
-            .filter(|entity| entity.common().raw_record.is_some())
-            .map(|entity| (entity.common().handle, DrawnRecord::Entity(Arc::clone(entity))))
+            .filter_map(|entity| {
+                let common = entity.common();
+                let note = match &common.raw_record {
+                    Some(_) => DrawnRecord::Entity(Arc::clone(entity)),
+                    None => {
+                        let record = filled.get(&common.handle)?;
+                        DrawnRecord::Filled(Box::new((Arc::clone(entity), Arc::clone(record))))
+                    }
+                };
+                Some((common.handle, note))
+            })
             .collect();
         let changed = &self.as_read.records.changed_in_read;
         drawn.extend(changed.iter().map(|(handle, record)| (*handle, DrawnRecord::Bytes(Arc::clone(record)))));
@@ -9140,6 +9167,7 @@ impl CadDocument {
         }
 
         for (index, chain) in renumbered {
+            self.note_filled_in(index);
             let before = Arc::clone(&self.entities[index]);
             let polyline = before.common().handle;
             self.record_entity_before(polyline, Some(before));
@@ -10358,6 +10386,8 @@ impl CadDocument {
                     || matches!(
                         **shared,
                         EntityType::Insert(_)
+                            | EntityType::PolygonMesh(_)
+                            | EntityType::PolyfaceMesh(_)
                             | EntityType::Underlay(_)
                             | EntityType::RasterImage(_)
                             | EntityType::SectionSymbol(_)
@@ -10371,14 +10401,22 @@ impl CadDocument {
                 // entity that was read, with its record.
                 let mut renamed = (**shared).clone();
                 let entity = &mut renamed;
-                if let Some(extras) = entity.common_mut().extras.as_deref_mut() {
-                    if let Some(handle) = &mut extras.color_book_handle {
-                        remap_object_handle(handle);
+                let mut rename = |common: &mut EntityCommon| {
+                    if let Some(extras) = common.extras.as_deref_mut() {
+                        let named = [
+                            &mut extras.color_book_handle,
+                            &mut extras.xdictionary_handle,
+                            &mut extras.material_handle,
+                            &mut extras.plotstyle_handle,
+                            &mut extras.full_visual_style_handle,
+                            &mut extras.face_visual_style_handle,
+                            &mut extras.edge_visual_style_handle,
+                        ];
+                        named.into_iter().flatten().for_each(&mut remap_object_handle);
                     }
-                    if let Some(handle) = &mut extras.xdictionary_handle {
-                        remap_object_handle(handle);
-                    }
-                }
+                };
+                rename(entity.common_mut());
+                for_each_part_common(entity, &mut rename);
                 match entity {
                     EntityType::Insert(insert) => {
                         if let Some(handle) = &mut insert.view_rep_handle {

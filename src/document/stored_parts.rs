@@ -268,6 +268,21 @@ impl CadDocument {
         Arc::make_mut(&mut self.as_read).records.changed_in_read.insert(entity, record);
     }
 
+    /// Keep the record of an entity that is about to lose it, while a reading
+    /// goes on: what the reading fills in is no change, and once a caller
+    /// changes the entity, the numbers beside its values are in the record
+    /// alone.
+    pub(super) fn note_filled_in(&mut self, index: usize) {
+        if self.as_read.records.drawn.is_some() {
+            return;
+        }
+        let common = self.entities[index].common();
+        if let Some(record) = common.raw_record.clone() {
+            let entity = common.handle;
+            Arc::make_mut(&mut self.as_read).records.filled_in_read.insert(entity, record);
+        }
+    }
+
     /// Keep the records of the parts that `owner` took in, if it is in the
     /// document and its own record is kept.
     pub(crate) fn keep_stored_parts(&mut self, owner: Handle, mut parts: StoredParts) {
@@ -485,11 +500,15 @@ impl CadDocument {
         match self.as_read.drawn_record(handle)? {
             DrawnRecord::Bytes(record) => Some((record, false)),
             DrawnRecord::Entity(read) => {
-                let is_as_read =
-                    self.get_entity(handle).is_some_and(|now| std::ptr::eq(Arc::as_ptr(read), now));
-                Some((read.common().raw_record.as_deref()?, is_as_read))
+                Some((read.common().raw_record.as_deref()?, self.is_held(handle, read)))
             }
+            DrawnRecord::Filled(read) => Some((&read.1, self.is_held(handle, &read.0))),
         }
+    }
+
+    /// Whether the document holds this very entity under the handle.
+    fn is_held(&self, handle: Handle, entity: &Arc<EntityType>) -> bool {
+        self.get_entity(handle).is_some_and(|now| std::ptr::eq(Arc::as_ptr(entity), now))
     }
 
     /// Something new is added under the handle of `entity`: what was read under

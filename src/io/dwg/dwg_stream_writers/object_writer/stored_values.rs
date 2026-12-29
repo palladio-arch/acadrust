@@ -11,8 +11,8 @@
 //! number for the visibility, and the one of two that says the line weight.
 //! Each is taken only while the value it belongs to is what the record says.
 //!
-//! What a field or a stored record names and is gone is not written, whichever
-//! of the two it comes from.
+//! What the records of a polyline, a mesh or a block reference name and is gone
+//! is not written, whether the number comes from a record or from a field.
 //!
 //! Nothing is taken for a new entity, in another format than the one read or
 //! before R2004, after a read without the stored bytes, for a corner that got
@@ -21,7 +21,7 @@
 //! and a reference to an object that a repair gave another number.
 
 use super::common::{
-    OBJ_ATTRIB, OBJ_INSERT, OBJ_MINSERT, OBJ_POLYLINE_2D, OBJ_SEQEND, OBJ_VERTEX_2D, OBJ_VERTEX_3D,
+    OBJ_INSERT, OBJ_MINSERT, OBJ_POLYLINE_2D, OBJ_SEQEND, OBJ_VERTEX_2D, OBJ_VERTEX_3D,
 };
 use super::DwgObjectWriter;
 use crate::document::{NameTable, Named};
@@ -85,6 +85,8 @@ impl StoredRecord {
 /// has now of what a part can follow.
 pub(super) struct RecordsRead {
     owner: StoredRecord,
+    /// Whether the records of the parts were kept, and what all of them name.
+    pub(super) is_row: bool,
     parts: HashMap<u64, StoredRecord>,
     color: Color,
     book: Option<Handle>,
@@ -102,9 +104,6 @@ impl RecordsRead {
         handle: Handle,
         owner: Handle,
     ) -> Option<&StoredRecord> {
-        if matches!(type_code, OBJ_INSERT | OBJ_MINSERT | OBJ_ATTRIB) || type_code >= FIRST_CLASS {
-            return None;
-        }
         let own = Handle::new(self.owner.data.common.handle);
         let stored = if handle == own {
             &self.owner
@@ -162,7 +161,7 @@ impl DwgObjectWriter<'_> {
         }
         let common = entity.common();
         let (own, is_as_read) = self.document.record_read(common.handle)?;
-        let parts = self.document.stored_parts(common.handle)?;
+        let parts = self.document.stored_parts(common.handle);
         if own.version != self.dxf_version || is_as_read && !self.is_changed_around(entity) {
             return None;
         }
@@ -173,8 +172,10 @@ impl DwgObjectWriter<'_> {
             (!reader.has_error()).then_some(StoredRecord { data, numbers })
         };
         let owner = read(&own.data, own.handle_bits)?;
+        let is_row = parts.is_some();
         let parts = parts
-            .all_records()
+            .into_iter()
+            .flat_map(|parts| parts.all_records())
             .filter_map(|(data, handle_bits)| read(data, handle_bits))
             .map(|record| (record.data.common.handle, record))
             .collect();
@@ -195,7 +196,8 @@ impl DwgObjectWriter<'_> {
         } else {
             (common.linetype.clone(), common.linetype_handle)
         };
-        Some(RecordsRead { owner, parts, color: common.color, book, has_color_read, line_type })
+        let color = common.color;
+        Some(RecordsRead { owner, is_row, parts, color, book, has_color_read, line_type })
     }
 
     /// Whether an entity's line type is one that its record names and that is

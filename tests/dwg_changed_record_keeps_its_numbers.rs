@@ -869,9 +869,8 @@ fn a_changed_references_attributes_whose_layer_is_gone_are_on_layer_0() {
 
 /// The same of a line, which holds its plot style in a field as an attribute
 /// does: the repair gave the style its new number, so a changed line does not
-/// name the old one. Today it does.
+/// name the old one.
 #[test]
-#[ignore = "waits for a change that gives an entity's own field the new number of a plot style"]
 fn a_changed_line_names_no_plot_style_that_a_repair_renumbered() {
     // It names the object by its new number, and so with a material and with
     // each of the three visual styles, one renumbered after the other.

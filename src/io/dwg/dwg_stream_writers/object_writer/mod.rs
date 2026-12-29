@@ -3115,6 +3115,7 @@ impl<'a> DwgObjectWriter<'a> {
         // loosely decoded BLOCK marker carried a different common owner.
         common.owner_handle = record.handle;
 
+        self.records_read = self.find_marker_read(common.handle);
         self.write_common_entity_data(
             common::OBJ_BLOCK,
             common.handle,
@@ -3142,6 +3143,7 @@ impl<'a> DwgObjectWriter<'a> {
             &common.face_visual_style_handle,
             &common.edge_visual_style_handle,
         );
+        self.records_read = None;
 
         // An anonymous header stores the bare name (`*U`); its marker keeps the
         // number (`*U2`), as AutoCAD writes them, so readers that name a
@@ -3161,6 +3163,13 @@ impl<'a> DwgObjectWriter<'a> {
         self.writer.write_variable_text(&marker_name);
 
         self.register_object(common.handle);
+    }
+
+    /// What a block's begin or end was read from, if a caller changed it. These
+    /// are written with their block and not by [`Self::write_entity`].
+    fn find_marker_read(&self, marker: Handle) -> Option<std::sync::Arc<stored_values::RecordsRead>> {
+        let marker = self.document.get_entity(marker)?;
+        self.find_records_read(marker).map(std::sync::Arc::new)
     }
 
     /// Write ENDBLK entity (block end).
@@ -3189,6 +3198,7 @@ impl<'a> DwgObjectWriter<'a> {
             });
         common.owner_handle = record.handle;
 
+        self.records_read = self.find_marker_read(common.handle);
         self.write_common_entity_data(
             common::OBJ_ENDBLK,
             common.handle,
@@ -3216,6 +3226,7 @@ impl<'a> DwgObjectWriter<'a> {
             &common.face_visual_style_handle,
             &common.edge_visual_style_handle,
         );
+        self.records_read = None;
 
         self.register_object(common.handle);
     }
