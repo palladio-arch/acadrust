@@ -1415,8 +1415,12 @@ fn a_record_of_another_class_takes_no_numbers() {
             let written = Records::of(&write(&doc));
             let now = written.kind(handle);
             assert!(before >= 500 && now >= 500 && before != now, "{version:?}: the classes {before} and {now}");
+            // Read as stored, the form of a line weight goes with the record's
+            // number: 28 there and 29 else, and both say "by the layer".
+            let (color, invisibility, new_weight) = OF_A_NEW_ONE;
+            let line_weight = if reading == Reading::Stored { 28 } else { new_weight };
             let states = numbers_of(&written, handle);
-            if states != OF_A_NEW_ONE {
+            if states != (color, invisibility, line_weight) {
                 wrong.push(format!("{version:?} {reading:?}: the wipeout states {states:X?}"));
             }
         }
