@@ -179,6 +179,7 @@ fn an_extension_record_of_a_dxf_that_a_caller_empties_holds_nothing() {
     record.handle = doc.allocate_handle();
     record.owner = root;
     record.add_entry(XRecordEntry { code: 310, value: XRecordValue::Chunk(vec![1, 0, 2, 0, 30, 65, 66]) });
+    record.add_entry(XRecordEntry { code: 310, value: XRecordValue::Chunk(UNKNOWN.to_vec()) });
     let handle = record.handle;
     doc.objects.insert(handle, ObjectType::XRecord(record));
     let Some(ObjectType::Dictionary(entries)) = doc.objects.get_mut(&root) else { panic!("the root dictionary") };
@@ -188,7 +189,7 @@ fn an_extension_record_of_a_dxf_that_a_caller_empties_holds_nothing() {
         [("cleared", XRecord::clear), ("its code taken out", |record| record.remove_by_code(310))];
     for (what, empty) in ways {
         let mut doc = DxfReader::from_reader(Cursor::new(dxf.clone())).unwrap().read().unwrap();
-        assert_eq!(record_of(&mut doc, handle).entries.len(), 1, "the source");
+        assert_eq!(record_of(&mut doc, handle).entries.len(), 2, "the source");
         empty(record_of(&mut doc, handle));
         assert_empty(&doc, handle, what);
     }
@@ -221,6 +222,35 @@ fn a_record_that_is_not_read_whole_keeps_its_bytes_when_items_are_taken_out() {
                 assert_eq!(record_of(&mut back, handle).raw_data, given, "{version:?}, {what} from {before:02X?}");
             }
         }
+    }
+}
+
+/// The same where the items go one after the other, and where a caller put the
+/// item in himself. While another item is left his removal shows.
+#[test]
+fn a_record_that_is_not_read_whole_keeps_its_bytes_however_its_last_item_goes() {
+    let number = [70, 0, 5, 0];
+    for version in FORMATS {
+        let text = if version == AC1032 { vec![1, 0, 1, 0, b'A', 0] } else { vec![1, 0, 1, 0, 30, b'A'] };
+        let given = [&text[..], &number, &UNKNOWN].concat();
+        let (source, handle) = with_bytes(version, &given);
+        let mut doc = read(&source, Reading::Ordinary);
+        record_of(&mut doc, handle).remove_by_code(1);
+        let mut back = read(&write(&doc), Reading::Ordinary);
+        assert_eq!(record_of(&mut back, handle).raw_data, number, "{version:?}: one item left");
+        record_of(&mut doc, handle).remove_by_code(70);
+        let mut back = read(&write(&doc), Reading::Ordinary);
+        assert_eq!(record_of(&mut back, handle).raw_data, given, "{version:?}: one after the other");
+
+        let (source, handle) = with_bytes(version, &UNKNOWN);
+        let mut doc = read(&source, Reading::Ordinary);
+        let record = record_of(&mut doc, handle);
+        record.add_int16(70, 5);
+        record.remove_by_code(70);
+        let mut back = read(&write(&doc), Reading::Ordinary);
+        assert_eq!(record_of(&mut back, handle).raw_data, UNKNOWN, "{version:?}: put in and taken out");
+        record_of(&mut doc, handle).clear();
+        assert_empty(&doc, handle, &format!("{version:?}: cleared"));
     }
 }
 
@@ -406,6 +436,33 @@ fn a_changed_font_and_changed_units_are_in_the_file_without_their_values_beside(
                 if units == 4 {
                     assert_eq!([style, block].map(|handle| data_of(&back, handle)), stored, "{what}");
                 }
+            }
+        }
+    }
+}
+
+/// The same with nothing changed, saved in a format that cannot hold the
+/// stored bytes: the font and the units are written all the same.
+#[test]
+fn a_font_and_units_without_their_values_beside_go_into_another_format() {
+    for (from, to) in [(AC1015, AC1032), (AC1018, AC1032), (AC1015, AC1018), (AC1032, AC1015), (AC1032, AC1018)] {
+        let (source, style, block) = with_a_real_beside(from);
+        for reading in READINGS {
+            for takes_all in [false, true] {
+                let mut doc = read(&source, reading);
+                for handle in [style, block] {
+                    if takes_all {
+                        doc.object_xdata.remove(&handle).expect("the data");
+                    } else {
+                        let data = doc.object_xdata.get_mut(&handle).expect("the data");
+                        data.remove_record("ACAD").expect("the record");
+                    }
+                }
+                doc.version = to;
+                let back = read(&write(&doc), Reading::Ordinary);
+                let what = format!("{from:?} to {to:?}, {reading:?}, {takes_all}");
+                assert_eq!(back.text_styles.get("Holder").expect("the style").true_type_font, "Arial", "{what}");
+                assert_eq!(back.block_records.get("Holder").expect("the block").units, 4, "{what}");
             }
         }
     }
@@ -615,6 +672,24 @@ fn control_a_materials_least_change_and_one_under_a_code_twice_are_in_the_file()
     material_of(&mut doc, material).color_bleed_scale = 0.25;
     let mut back = read(&write(&doc), Reading::Ordinary);
     assert_eq!(material_of(&mut back, material).color_bleed_scale, 0.25);
+}
+
+/// A caller changes the item in the record and not the material: the item goes
+/// out as he left it, alone under its code or the last of two.
+#[test]
+fn a_changed_item_of_a_materials_record_is_in_the_file() {
+    for before in [Vec::new(), real_item(460, 50.0)] {
+        let (source, material, handle) = with_material(&[&before[..], &real_item(460, 7.0)].concat());
+        for reading in READINGS {
+            let mut doc = read(&source, reading);
+            let last = record_of(&mut doc, handle).entries.last_mut().expect("the item");
+            last.value = XRecordValue::Double(25.0);
+            let mut back = read(&write(&doc), Reading::Ordinary);
+            let expected = [&before[..], &real_item(460, 25.0)].concat();
+            assert_eq!(record_of(&mut back, handle).raw_data, expected, "{reading:?}");
+            assert_eq!(material_of(&mut back, material).color_bleed_scale, 0.25, "{reading:?}");
+        }
+    }
 }
 
 /// Before AC1021 a block's units are in its extended data, and the library
