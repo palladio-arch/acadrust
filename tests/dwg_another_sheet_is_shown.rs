@@ -15,6 +15,8 @@ mod dwg_records;
 mod old_sequences;
 
 use acadrust::entities::Line;
+use acadrust::objects::ObjectType;
+use acadrust::tables::BlockRecord;
 use acadrust::types::Color;
 use acadrust::{CadDocument, DxfVersion, EntityType, Handle};
 use dwg_records::{assert_none, read, with_records, write, Reading, Records, FORMATS, READINGS};
@@ -116,33 +118,90 @@ fn control_what_stands_on_the_shown_sheet_goes_back_as_stored() {
     }
 }
 
-/// A damaged drawing: the second sheet lists the line, and the line's record
-/// says that it is on the shown one. The reading goes by the list, so the
-/// record is made anew without any act of a caller, and takes nothing. This
-/// passes today. The line weight's 28 stays in the reading as stored by a way
-/// of its own, and says what 29 does.
+/// A damaged drawing of three sheets: the second one lists the line, and the
+/// line's record says that it is on the shown one, which is the first. The
+/// beginning of a block of its own states the three numbers too.
+struct Damaged {
+    file: Vec<u8>,
+    second: Handle,
+    third: Handle,
+    beginning: u64,
+}
+
+fn damaged(version: DxfVersion) -> Damaged {
+    let mut doc = CadDocument::with_version(version);
+    doc.header.handle_seed = 0x8_0000;
+    let mut block = BlockRecord::new("Own block");
+    block.handle = doc.allocate_handle();
+    block.block_entity_handle = doc.allocate_handle();
+    block.block_end_handle = doc.allocate_handle();
+    let beginning = block.block_entity_handle.value();
+    doc.block_records.add(block).expect("a block");
+    let [second, third] = ["Another sheet", "A third sheet"].map(|name| {
+        let layout = doc.add_layout(name).expect("a sheet");
+        let Some(ObjectType::Layout(layout)) = doc.objects.get(&layout) else { panic!("the sheet {name}") };
+        layout.block_record
+    });
+    doc.add_entity_to_layout(line(), "Another sheet").expect("on the second sheet");
+    let made = stating(&write(&doc));
+    let records = Records::of(&made);
+    let mut mark = Record::of(&records, beginning);
+    (mark.common.color, mark.common.invisibility, mark.common.line_weight) = STATED;
+    let stated = [(LINE, records.with_owner(LINE, 1, None)), (beginning, mark.encoded())];
+    let file = with_records(&made, &stated);
+    let held = Records::of(&file);
+    assert_eq!([LINE, beginning].map(|record| numbers_of(&held, record)), [STATED; 2], "{version:?}: the source");
+    for reading in READINGS {
+        let doc = read(&file, reading);
+        let common = doc.get_entity(Handle::new(LINE)).expect("the line").common();
+        assert_eq!((common.owner_handle, common.entity_mode), (second, Some(1)), "{version:?} {reading:?}: as read");
+        let shown = doc.header.paper_space_block_handle;
+        assert!(shown != second && shown != third, "{version:?} {reading:?}: the first sheet is shown");
+    }
+    Damaged { file, second, third, beginning }
+}
+
+/// The numbers of something that takes nothing. The line weight's 28 stays in
+/// the reading as stored by a way of its own, and says what 29 does.
+fn taking_nothing(reading: Reading) -> (StoredColor, u16, u8) {
+    let (color, invisibility, new_weight) = MADE_ANEW;
+    (color, invisibility, if reading == Reading::Stored { 28 } else { new_weight })
+}
+
+/// The reading goes by the second sheet's list, so the line's record is made
+/// anew without any act of a caller, and takes nothing. This passes today.
 #[test]
 fn control_a_line_that_the_reading_moves_to_another_sheet_takes_nothing() {
     for version in FORMATS {
-        let mut doc = CadDocument::with_version(version);
-        doc.header.handle_seed = 0x8_0000;
-        doc.add_layout("Another sheet").expect("a second sheet");
-        doc.add_entity_to_layout(line(), "Another sheet").expect("on the second sheet");
-        let made = stating(&write(&doc));
-        let records = Records::of(&made);
-        let sheet = Record::of(&records, LINE).common.owner;
-        let file = with_records(&made, &[(LINE, records.with_owner(LINE, 1, None))]);
-        assert_eq!(numbers_of(&Records::of(&file), LINE), STATED, "{version:?}: the source");
+        let Damaged { file, .. } = damaged(version);
         for reading in READINGS {
-            let doc = read(&file, reading);
-            let common = doc.get_entity(Handle::new(LINE)).expect("the line").common();
-            let place = (common.owner_handle.value(), common.entity_mode);
-            assert_eq!(place, (sheet, Some(1)), "{version:?} {reading:?}: as read");
-            assert_ne!(doc.header.paper_space_block_handle.value(), sheet, "{version:?}: the first sheet is shown");
-            let (color, invisibility, new_weight) = MADE_ANEW;
-            let line_weight = if reading == Reading::Stored { 28 } else { new_weight };
+            let written = Records::of(&write(&read(&file, reading)));
+            assert_eq!(numbers_of(&written, LINE), taking_nothing(reading), "{version:?} {reading:?}");
+        }
+    }
+}
+
+/// The same drawing, and the caller shows the third sheet. The line was never
+/// on the sheet that was shown, whatever its record says, so the caller's act is
+/// not why it is made anew. Neither is it for the beginning of a block, which
+/// every save makes anew: it is as in a save without the act. This passes today,
+/// and fails where another sheet alone lets an entity take values.
+#[test]
+fn control_a_third_sheet_gives_nothing_to_what_was_not_on_the_shown_one() {
+    for version in FORMATS {
+        let Damaged { file, second, third, beginning } = damaged(version);
+        for reading in READINGS {
+            let what = format!("{version:?} {reading:?}");
+            let mut doc = read(&file, reading);
+            let untouched = Records::of(&write(&doc));
+            doc.header.paper_space_block_handle = third;
             let written = Records::of(&write(&doc));
-            assert_eq!(numbers_of(&written, LINE), (color, invisibility, line_weight), "{version:?} {reading:?}");
+            let common = Record::of(&written, LINE).common;
+            assert_eq!((common.mode, common.owner), (0, second.value()), "{what}: the line is on the second sheet");
+            assert_eq!(numbers_of(&written, LINE), taking_nothing(reading), "{what}: the line");
+            let mark = numbers_of(&written, beginning);
+            assert_eq!((mark.0, mark.1), (MADE_ANEW.0, MADE_ANEW.1), "{what}: the block's beginning");
+            assert_eq!(mark, numbers_of(&untouched, beginning), "{what}: the beginning without the act");
         }
     }
 }
