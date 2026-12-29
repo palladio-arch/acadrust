@@ -11,6 +11,8 @@
 //! wrapped in the [`EntityType`] enum for heterogeneous collections.
 
 use crate::types::{BoundingBox3D, Color, Handle, LineWeight, Transform, Transparency, Vector3};
+use std::collections::HashMap;
+use std::num::NonZeroU64;
 
 pub mod acis;
 pub mod arc;
@@ -544,11 +546,102 @@ pub struct EntityCommon {
     /// re-encoding the entity (same target version only), and in a document
     /// that was read only where the entity still equals the one read with it.
     pub raw_record: Option<std::sync::Arc<RawRecord>>,
+    /// Which record of a DWG reading this came from. A copy has it too, an
+    /// entity that is added to a document is new and has it not, and two
+    /// entities that differ in it alone are equal. What a save knows of a
+    /// record beside its values goes to the entity that came from it, and to no
+    /// other that has its handle.
+    ///
+    /// It is in the serialized form, as a text or nothing, so an entity that is
+    /// read back from that form is the one that was read, while its document is
+    /// open. What is in the text can change: keep it and give it back, and read
+    /// nothing out of it.
+    ///
+    /// An entity that is built anew field by field is a new one, also under the
+    /// old handle, until [`EntityType::preserve_storage_data_from`] is called on
+    /// it with the old one.
+    ///
+    /// Code that names every field has to name this one:
+    ///
+    /// ```compile_fail,E0063
+    /// use acadrust::entities::EntityCommon;
+    /// let of = EntityCommon::default();
+    /// let made = EntityCommon {
+    ///     handle: of.handle, layer: of.layer, layer_handle: of.layer_handle, color: of.color,
+    ///     line_weight: of.line_weight, linetype: of.linetype, linetype_handle: of.linetype_handle,
+    ///     linetype_scale: of.linetype_scale, transparency: of.transparency, invisible: of.invisible,
+    ///     extended_data: of.extended_data, owner_handle: of.owner_handle, material_flags: of.material_flags,
+    ///     shadow_flags: of.shadow_flags, plotstyle_flags: of.plotstyle_flags, entity_mode: of.entity_mode,
+    ///     has_ds_data: of.has_ds_data, raw_record: of.raw_record, extras: of.extras,
+    /// };
+    /// ```
+    ///
+    /// With one line more it builds:
+    ///
+    /// ```
+    /// use acadrust::entities::EntityCommon;
+    /// let of = EntityCommon::default();
+    /// let made = EntityCommon {
+    ///     read_as: Default::default(),
+    ///     handle: of.handle, layer: of.layer, layer_handle: of.layer_handle, color: of.color,
+    ///     line_weight: of.line_weight, linetype: of.linetype, linetype_handle: of.linetype_handle,
+    ///     linetype_scale: of.linetype_scale, transparency: of.transparency, invisible: of.invisible,
+    ///     extended_data: of.extended_data, owner_handle: of.owner_handle, material_flags: of.material_flags,
+    ///     shadow_flags: of.shadow_flags, plotstyle_flags: of.plotstyle_flags, entity_mode: of.entity_mode,
+    ///     has_ds_data: of.has_ds_data, raw_record: of.raw_record, extras: of.extras,
+    /// };
+    /// ```
+    pub read_as: ReadAs,
     /// The box of the rarely set fields, `None` until one of them is written.
     /// It is public so that code which accounts for every field can take this
     /// struct and [`EntityExtras`] apart without `..`; to read or write one
     /// field, use it as a field of this struct.
     pub extras: Option<Box<EntityExtras>>,
+}
+
+/// A record of a DWG reading, or none. Only the reader makes one that is not
+/// empty, and what is in it has a meaning for the library alone.
+///
+/// With the `serde` feature it is a text or nothing. What comes back from that
+/// form means the same as long as the document is open that it was read into,
+/// and nothing in any other.
+#[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "Option<String>", into = "Option<String>"))]
+pub struct ReadAs(Option<(NonZeroU64, Handle)>);
+
+#[cfg(feature = "serde")]
+impl From<ReadAs> for Option<String> {
+    fn from(mark: ReadAs) -> Self {
+        mark.0.map(|(reading, record)| format!("{reading:x}:{:x}", record.value()))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<Option<String>> for ReadAs {
+    type Error = &'static str;
+
+    fn try_from(text: Option<String>) -> Result<Self, Self::Error> {
+        let Some(text) = text else {
+            return Ok(Self::default());
+        };
+        let mark = text.split_once(':').and_then(|(reading, record)| {
+            let reading = NonZeroU64::new(u64::from_str_radix(reading, 16).ok()?)?;
+            Some((reading, Handle::new(u64::from_str_radix(record, 16).ok()?)))
+        });
+        mark.map(|mark| Self(Some(mark))).ok_or("not the mark of a record that was read")
+    }
+}
+
+impl ReadAs {
+    pub(crate) fn new(reading: NonZeroU64, record: Handle) -> Self {
+        Self(Some((reading, record)))
+    }
+
+    /// The reading that `record` is of, if that is the record.
+    pub(crate) fn reading_of(self, record: Handle) -> Option<NonZeroU64> {
+        self.0.filter(|(_, read)| *read == record).map(|(reading, _)| reading)
+    }
 }
 
 /// The fields of [`EntityCommon`] that are empty on nearly every entity.
@@ -662,6 +755,8 @@ mod wire {
         entity_mode: Option<u8>,
         #[serde(default)]
         r12_metadata: Option<R12EntityMetadata>,
+        #[serde(default)]
+        read_as: super::ReadAs,
     }
 
     impl From<super::EntityCommon> for EntityCommon {
@@ -694,6 +789,7 @@ mod wire {
                 plotstyle_handle: extras.plotstyle_handle,
                 entity_mode: common.entity_mode,
                 r12_metadata: extras.r12_metadata,
+                read_as: common.read_as,
             }
         }
     }
@@ -732,6 +828,7 @@ mod wire {
                 entity_mode: wire.entity_mode,
                 has_ds_data: false,
                 raw_record: None,
+                read_as: wire.read_as,
                 extras: Some(Box::new(extras)),
             };
             common.release_empty_extras();
@@ -768,6 +865,7 @@ impl Clone for EntityCommon {
             entity_mode,
             has_ds_data,
             raw_record: _,
+            read_as,
             extras,
         } = self;
         Self {
@@ -789,6 +887,7 @@ impl Clone for EntityCommon {
             entity_mode: *entity_mode,
             has_ds_data: *has_ds_data,
             raw_record: None,
+            read_as: *read_as,
             extras: extras.as_ref().filter(|extras| ***extras != EntityExtras::EMPTY).cloned(),
         }
     }
@@ -796,8 +895,9 @@ impl Clone for EntityCommon {
 
 impl PartialEq for EntityCommon {
     /// Equality of the entity data. [`raw_record`](Self::raw_record) is a
-    /// cache of the source bytes, not part of that data: an entity and its
-    /// copy are equal.
+    /// cache of the source bytes, and [`read_as`](Self::read_as) says where the
+    /// entity is from: neither is part of that data. An entity and its copy
+    /// are equal.
     fn eq(&self, other: &Self) -> bool {
         let Self {
             handle,
@@ -818,6 +918,7 @@ impl PartialEq for EntityCommon {
             entity_mode,
             has_ds_data,
             raw_record: _,
+            read_as: _,
             extras,
         } = self;
         *handle == other.handle
@@ -848,12 +949,14 @@ impl EntityCommon {
             self.r12_metadata = source.r12_metadata.clone();
         }
         self.has_ds_data = source.has_ds_data;
+        self.read_as = source.read_as;
     }
 
     /// Create new common entity data with defaults
     pub fn new() -> Self {
         EntityCommon {
             raw_record: None,
+            read_as: ReadAs::default(),
             extras: None,
             handle: Handle::NULL,
             layer: "0".to_string(),
@@ -1026,11 +1129,26 @@ impl EntityType {
     /// their edited values, including `None` and zero. For legacy R12 editing,
     /// source `r12_metadata` is still restored even though it is serialized.
     /// The source `raw_record` replay cache is not restored.
+    ///
+    /// It restores [`EntityCommon::read_as`] too, also that of an attribute and
+    /// of a mesh's corner or face that has the same handle in both. Without
+    /// this call an entity that was built field by field is a new one: a save
+    /// gives it, and what it owns, nothing of what the stored records state
+    /// beside the fields.
+    ///
     /// The source and destination must have the same variant and identity;
     /// callers remain responsible for that check.
     pub fn preserve_storage_data_from(&mut self, source: &Self) {
         self.common_mut()
             .preserve_storage_data_from(source.common());
+        let marks: HashMap<Handle, ReadAs> = crate::document::part_commons(source)
+            .map(|part| (part.handle, part.read_as))
+            .collect();
+        crate::document::for_each_part_common(self, &mut |part| {
+            if let Some(read_as) = marks.get(&part.handle) {
+                part.read_as = *read_as;
+            }
+        });
         match (self, source) {
             (Self::Extended(value), Self::Extended(source)) => {
                 value.data.preserve_storage_data_from(&source.data);

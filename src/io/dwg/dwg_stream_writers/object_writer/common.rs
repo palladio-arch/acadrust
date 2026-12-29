@@ -595,6 +595,7 @@ impl DwgObjectWriter<'_> {
                 .folded_records
                 .get(&handle)
                 .filter(|record| record.owner == owner_handle && record.kind == type_code)
+                .filter(|_| self.document.is_read_owner(owner_handle))
         } else {
             None
         };
@@ -762,7 +763,9 @@ impl DwgObjectWriter<'_> {
         // modeler writer sets it immediately before this call.
         let own_mark = self.pending_has_ds_data.take();
         if self.version.r2013_plus(self.dxf_version) {
-            let has_ds = own_mark.unwrap_or_else(|| self.has_kept_store_data(handle));
+            let has_ds = own_mark.unwrap_or_else(|| {
+                self.has_kept_store_data(handle) && self.is_noted_record(handle, owner_handle)
+            });
             self.writer.write_bit(has_ds);
         }
 
@@ -950,13 +953,11 @@ impl DwgObjectWriter<'_> {
         self.writer.write_bit_short(invisibility);
 
         // ── R2000+: Lineweight (5-bit DWG index) ──
-        // A block's marker that is not in the document is made here and is new.
-        let marker = matches!(type_code, OBJ_BLOCK | OBJ_ENDBLK);
         let stated = || {
             self.stated_forms()
                 .filter(|_| *line_weight == crate::types::LineWeight::ByLayer)
                 .and_then(|forms| forms.line_weights.get(&handle).copied())
-                .filter(|_| !marker || self.document.entity_index.contains_key(&handle))
+                .filter(|_| self.is_noted_record(handle, owner_handle))
         };
         let number = read
             .and_then(|read| read.line_weight(*line_weight))

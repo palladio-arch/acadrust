@@ -20,7 +20,7 @@
 use crate::classes::DxfClassCollection;
 use crate::entities::solid3d::AcisData;
 use crate::entities::{
-    Dimension, EntityCommon, EntityExtras, EntityType, RawRecord, SubentityData, Vertex2D,
+    Dimension, EntityCommon, EntityExtras, EntityType, RawRecord, ReadAs, SubentityData, Vertex2D,
     Vertex3DPolyline,
 };
 use crate::io::dwg::dwg_document_builder::{viewport_override_base_layer, DECOMPOSITION_APP};
@@ -43,6 +43,7 @@ use std::hash::BuildHasher;
 /// Maps the read path fills on every record, keyed by values from the file.
 /// See [`SeededState`].
 pub(crate) type SeededMap<K, V> = HashMap<K, V, SeededState>;
+use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, Weak};
 
 /// The entries of `map`, lowest key first. A map iterates in an order of its
@@ -1928,6 +1929,12 @@ pub(crate) struct ReadUnderlay {
 impl DwgStatedForms {
     pub(crate) fn forget(&mut self, record: Handle) {
         self.line_weights.remove(&record);
+        self.forget_solid(record);
+    }
+
+    /// Forget all but the line weight's number, which is asked for by where the
+    /// entity comes from.
+    fn forget_solid(&mut self, record: Handle) {
         self.histories.remove(&record);
         self.underlays.remove(&record);
         self.materials.remove(&record);
@@ -2445,12 +2452,12 @@ struct RecordNotes {
     /// on and took their record from: a block's beginning, a viewport of a
     /// paper space.
     filled_in_read: SeededMap<Handle, Arc<RawRecord>>,
-    /// The handles in `drawn` under which something new was added since.
-    replaced: HashSet<Handle, SeededState>,
-    /// The polylines, meshes and block references that were taken out. What
-    /// [`CadDocument::folded_records`] has of their parts stays for an undo,
-    /// until something new gets the handle. With each, the parts it had.
-    taken_out: SeededMap<Handle, HashSet<Handle, SeededState>>,
+    /// The readings that built this document.
+    readings: Vec<NonZeroU64>,
+    /// The owner of each part, at the end of its reading, of which something is
+    /// kept by its handle beside its record: that it has data in the data
+    /// store, a number for its line weight, an empty slot for a plot style.
+    noted_parts: SeededMap<Handle, Handle>,
     /// The records of the corners and end markers in those entities, by the
     /// handle of the polyline, the mesh or the block reference.
     stored_parts: SeededMap<Handle, Arc<StoredParts>>,
@@ -2526,12 +2533,11 @@ impl AsRead {
         })
     }
 
-    /// The one note under this handle, unless what stands under it now was
-    /// added since.
+    /// The one note under this handle.
     fn drawn_record(&self, handle: Handle) -> Option<&DrawnRecord> {
         let drawn = self.records.drawn.as_deref()?;
         match &drawn[drawn_range(drawn, handle)] {
-            [(_, record)] if !self.records.replaced.contains(&handle) => Some(record),
+            [(_, record)] => Some(record),
             _ => None,
         }
     }
@@ -2706,6 +2712,7 @@ fn stored_entity_changes(
         entity_mode,
         has_ds_data,
         raw_record: _,
+        read_as: _,
         extras: _,
     } = read.common();
     let EntityExtras {
@@ -2874,12 +2881,9 @@ impl DwgReadNotes {
         let own = new.common().handle;
         self.missing.remove(&(own, DwgList::EntityReactors));
         self.references.remove(&own);
-        self.empty_plot_styles.remove(&own);
         let mut gone = HashSet::new();
         for_each_owned_handle(new, |handle, _| {
-            if self.empty_plot_styles.contains(&handle)
-                || self.missing.contains_key(&(handle, DwgList::EntityReactors))
-            {
+            if self.missing.contains_key(&(handle, DwgList::EntityReactors)) {
                 gone.insert(handle);
             }
         });
@@ -2894,7 +2898,6 @@ impl DwgReadNotes {
         }
         gone.iter().for_each(|record| {
             self.missing.remove(&(*record, DwgList::EntityReactors));
-            self.empty_plot_styles.remove(record);
         });
     }
 
@@ -4655,7 +4658,7 @@ impl CadDocument {
     }
 
     /// Forget how the records of `entity` stated what they state: it has left the
-    /// document for good, or comes in as a new one. A record it owns can share its
+    /// document for good. A record it owns can share its
     /// handle with one still there, as a copy's do: what that one stated is kept.
     fn forget_stated_forms(&mut self, entity: &EntityType) {
         let forms = &mut self.dwg_stated_forms;
@@ -4719,12 +4722,11 @@ impl CadDocument {
             }
         }
         self.raise_count(highest, count);
-        self.forget_stated_forms(entity);
-        self.forget_store_marks(entity, owner);
+        self.dwg_stated_forms.forget_solid(own);
         Ok(())
     }
 
-    /// Forget the data-store marks of an entity that is new or goes for good, and of the
+    /// Forget the data-store marks of an entity that goes for good, and of the
     /// records it owns, but not where another has the handle, as the original of a copy.
     fn forget_store_marks(&mut self, entity: &EntityType, owner: Handle) {
         let mut marks = std::mem::take(&mut self.dwg_data_store_handles);
@@ -5959,6 +5961,7 @@ impl CadDocument {
         entity.common_mut().release_empty_extras();
         forget_read_form(&mut entity);
         entity.common_mut().raw_record = None; // (re)placed in the document: owner/handle may differ from the source bytes
+        entity.common_mut().read_as = ReadAs::default();
                                                // Allocate a handle if the entity doesn't have one
         let handle = if entity.common().handle.is_null() {
             let h = self.allocate_handle();
@@ -5979,7 +5982,6 @@ impl CadDocument {
         self.forget_solid_point(handle);
         self.dwg_read_notes.forget_before(&entity, &self.entities);
         self.forget_stored_loft(handle);
-        self.forget_stored_record(&entity);
 
         let owner = self.owner_or_space(entity.common());
         entity.common_mut().owner_handle = owner;
@@ -6143,9 +6145,7 @@ impl CadDocument {
             return None;
         }
         self.count_brought(&entity)?;
-        let before = self.replace_loaded_entity(handle, Arc::clone(&entity))?;
-        self.note_image(&entity, Some(&before));
-        Some(before)
+        self.replace_loaded_entity(handle, entity)
     }
 
     /// [`replace_entity_arc`](Self::replace_entity_arc) for the readers, with
@@ -6188,9 +6188,8 @@ impl CadDocument {
         self.count_brought(&entity)?;
         self.record_entity_before(handle, None);
         let idx = self.entities.len();
-        self.entities.push(Arc::clone(&entity));
+        self.entities.push(entity);
         self.entity_index.insert(handle, idx);
-        self.note_image(&entity, None);
         Some(handle)
     }
 
@@ -6390,6 +6389,7 @@ impl CadDocument {
         self.admit(&entity, owner)?;
         forget_read_form(&mut entity);
         entity.common_mut().raw_record = None;
+        entity.common_mut().read_as = ReadAs::default();
         entity.common_mut().owner_handle = owner;
         // Allocate a handle if the entity doesn't have one
         let handle = if entity.common().handle.is_null() {
@@ -6403,7 +6403,6 @@ impl CadDocument {
         self.forget_solid_point(handle);
         self.dwg_read_notes.forget_before(&entity, &self.entities);
         self.forget_stored_loft(handle);
-        self.forget_stored_record(&entity);
 
         // Route entity handle to the block record
         let mut added_to_block = false;
@@ -6439,7 +6438,6 @@ impl CadDocument {
         self.record_entity_before(handle, Some(Arc::clone(&self.entities[idx])));
         self.entity_index.remove(&handle);
         let entity = self.entities.swap_remove(idx);
-        self.note_taken_out(&entity);
         // If the swap moved an element, update its index
         if idx < self.entities.len() {
             let moved_handle = self.entities[idx].common().handle;
@@ -6528,8 +6526,12 @@ impl CadDocument {
             self.forget_stored_loft(handle);
             AsRead::release_drawn(&mut self.as_read, &entity);
             let entity = Arc::try_unwrap(entity).unwrap_or_else(|arc| (*arc).clone());
-            self.forget_stated_forms(&entity);
-            self.forget_store_marks(&entity, entity.common().owner_handle);
+            // Of a new one nothing is kept: what is there under its handles is
+            // of the record that was read, which can come back.
+            if self.is_from_reading(entity.common()) {
+                self.forget_stated_forms(&entity);
+                self.forget_store_marks(&entity, entity.common().owner_handle);
+            }
             listed.push((handle, entity.common().owner_handle));
             if matches!(entity, EntityType::Viewport(_)) {
                 viewports.push(handle);
@@ -7490,6 +7492,7 @@ impl CadDocument {
         let names = self.names_now();
         let hidden_line_types = self.hidden_line_types();
         let multiline_attributes = self.multiline_attributes();
+        let noted_parts = self.noted_parts();
         let as_read = Arc::make_mut(&mut self.as_read);
         as_read.layer_names = layer_names;
         as_read.object_xdata = object_xdata;
@@ -7497,7 +7500,7 @@ impl CadDocument {
         as_read.formed = formed;
         as_read.substituted = HashSet::default();
         as_read.records.drawn = Some(drawn.into());
-        as_read.records.replaced = HashSet::default();
+        as_read.records.noted_parts = noted_parts;
         as_read.records.named = named;
         as_read.records.names = names;
         as_read.records.hidden_line_types = hidden_line_types;

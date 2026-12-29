@@ -1180,6 +1180,8 @@ impl UnplacedRecords {
 
 /// Handle-to-name resolution maps built from table entries.
 struct HandleMaps {
+    /// The number of this reading, which each entity it makes carries.
+    reading: std::num::NonZeroU64,
     /// handle → layer name
     layers: HashMap<u64, String>,
     /// handle → block name
@@ -1199,8 +1201,9 @@ struct HandleMaps {
 }
 
 impl HandleMaps {
-    fn new() -> Self {
+    fn new(reading: std::num::NonZeroU64) -> Self {
         Self {
+            reading,
             layers: HashMap::new(),
             blocks: HashMap::new(),
             text_styles: HashMap::new(),
@@ -1599,7 +1602,7 @@ impl DwgDocumentBuilder {
         document.unresolved_dictionary_slots.clear();
         document.source_orphan_xrecords.clear();
         document.folded_records.clear();
-        document.note_records_before_build();
+        let reading = document.note_records_before_build();
         let mut handles = self.obj_reader.handles();
         // Decode records in handle order. Polyline children are put back into
         // drawing order afterwards: the owned-handle list on R2004+, or the
@@ -1641,7 +1644,7 @@ impl DwgDocumentBuilder {
         // (Layer, BlockRecord, TextStyle, LineType, DimStyle) and
         // populate the document tables.  This mirrors what the DXF
         // reader does in its TABLES section reader.
-        let mut maps = HandleMaps::new();
+        let mut maps = HandleMaps::new(reading);
 
         // Parsed table entries collected for post-loop domain-object creation.
         // We collect first and create domain objects after the loop so that
@@ -10482,6 +10485,7 @@ fn map_entity_common(
 ) -> EntityCommon {
     let mut common = EntityCommon::new();
     common.handle = Handle::from(data.common.handle);
+    common.read_as = ReadAs::new(maps.reading, common.handle);
     // Resolve owner from entity_mode:
     //   0 = explicit owner (handle read from stream)
     //   1 = paper space (implicit)
@@ -10745,7 +10749,7 @@ mod layer_handle_tests {
 
     #[test]
     fn unresolved_layer_keeps_its_handle_apart_from_layer_zero() {
-        let mut maps = HandleMaps::new();
+        let mut maps = HandleMaps::new(std::num::NonZeroU64::MIN);
         maps.layers.insert(0x10, "0".to_string());
 
         let on_zero = map(0x10, &maps);

@@ -5,19 +5,23 @@
 //! what no field holds.
 
 use super::{
-    drawn_range, for_each_owned_handle, part_commons, subentity_records, AsRead, CadDocument,
-    DrawnRecord, DwgList, OwnedRecord, SeededMap,
+    for_each_owned_handle, part_commons, subentity_records, AsRead, CadDocument, DrawnRecord,
+    OwnedRecord, SeededMap,
 };
-use crate::entities::{AttributeEntity, EntityType, RawRecord};
+use crate::entities::{AttributeEntity, EntityCommon, EntityType, RawRecord};
 use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
 use crate::io::dwg::parallel::map_slice;
 use crate::objects::ObjectType;
 use crate::tables::{normalize_name, Table, TableEntry};
 use crate::types::{DxfVersion, Handle};
 use crate::xdata::{ExtendedData, XDataValue};
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
 use std::mem::Discriminant;
-use std::sync::Arc;
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// A record's bytes as [`crate::entities::RawRecord`] has them.
 #[derive(Clone)]
@@ -34,6 +38,28 @@ struct StoredPart {
     end: usize,
     handle_bits: i64,
     has_store_data: bool,
+}
+
+/// The number of a reading that begins. An entity can come over from another
+/// document, or back from its serialized form in another process, and must not
+/// be taken for one that this reading read. So each process counts on from a
+/// start of its own: a hash with a random seed, over the time for a platform
+/// that has no source of chance.
+fn new_reading() -> NonZeroU64 {
+    static START: OnceLock<u64> = OnceLock::new();
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let start = START.get_or_init(|| {
+        let since = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH);
+        RandomState::new().hash_one(since.map_or(0, |since| since.as_nanos()))
+    });
+    reading_number(*start, COUNT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// The number of the reading `count` in a process that counts from `start`: no
+/// two counts below the highest have one number, whatever the start.
+pub(super) fn reading_number(start: u64, count: u64) -> NonZeroU64 {
+    let number = (u128::from(start) + u128::from(count)) % u128::from(u64::MAX);
+    NonZeroU64::MIN.saturating_add(number as u64)
 }
 
 /// The records of the parts of an entity.
@@ -464,11 +490,8 @@ impl CadDocument {
         attribute: &AttributeEntity,
     ) -> Option<&RawRecord> {
         let note = self.as_read.records.multiline_attributes.get(&attribute.common.handle)?;
-        // One that came from another reading has the record of that one.
-        let record = attribute.common.raw_record.as_ref();
-        let is_of_the_read = record.is_none_or(|record| Arc::ptr_eq(record, &note.record));
-        (note.owner == owner && is_of_the_read && note.read == *attribute)
-            .then_some(note.record.as_ref())
+        let is_as_read = self.is_from_reading(&attribute.common) && note.read == *attribute;
+        (note.owner == owner && is_as_read).then_some(note.record.as_ref())
     }
 
     /// Whether an entity that says `name` and this number for its line type
@@ -484,8 +507,9 @@ impl CadDocument {
     /// the build did not decode those, so it does not vouch for them. An entity
     /// that is still what an earlier read left counts as such. The records of
     /// changed entities that an earlier build kept are forgotten: something new
-    /// can have their numbers by now.
-    pub(crate) fn note_records_before_build(&mut self) {
+    /// can have their numbers by now. Gives the number of the reading that
+    /// begins.
+    pub(crate) fn note_records_before_build(&mut self) -> NonZeroU64 {
         let mut before: Vec<(Arc<RawRecord>, bool)> = self
             .entities
             .iter()
@@ -496,15 +520,13 @@ impl CadDocument {
             .collect();
         before.sort_unstable_by_key(|(record, _)| Arc::as_ptr(record));
         let records = &mut Arc::make_mut(&mut self.as_read).records;
-        let taken_out = std::mem::take(&mut records.taken_out);
-        let entities = &self.entity_index;
-        self.folded_records.retain(|_, record| {
-            entities.contains_key(&record.owner) || !taken_out.contains_key(&record.owner)
-        });
         records.before_build = before;
         records.drawn = None;
         records.changed_in_read = SeededMap::default();
         records.filled_in_read = SeededMap::default();
+        let reading = new_reading();
+        records.readings.push(reading);
+        reading
     }
 
     /// Whether the record that this entity has at the end of a read is what the
@@ -617,8 +639,11 @@ impl CadDocument {
 
     /// The record that the entity under this handle was read from, changed or
     /// not, and whether the document still holds the very entity of the read.
-    /// `None` for one that was added since, also under an old handle.
+    /// `None` for one that is new, also under an old handle.
     pub(crate) fn record_read(&self, handle: Handle) -> Option<(&RawRecord, bool)> {
+        if !self.is_read_owner(handle) {
+            return None;
+        }
         match self.as_read.drawn_record(handle)? {
             DrawnRecord::Bytes(record) => Some((record, false)),
             DrawnRecord::Entity(read) => {
@@ -633,119 +658,68 @@ impl CadDocument {
         self.get_entity(handle).is_some_and(|now| std::ptr::eq(entity, now))
     }
 
-    /// Something new is added under the handle of `entity`: what was read under
-    /// it is another's, and what is kept of its parts by their handles is too.
-    pub(super) fn forget_stored_record(&mut self, entity: &EntityType) {
-        let owner = entity.common().handle;
-        if self.as_read.drawn_record(owner).is_some() {
-            Arc::make_mut(&mut self.as_read).records.replaced.insert(owner);
-        }
-        // Also of the parts that the new one does not bring: it can get one
-        // under such a handle later.
-        let mut gone: HashSet<Handle> = HashSet::new();
-        if self.as_read.records.taken_out.contains_key(&owner) {
-            let taken_out = Arc::make_mut(&mut self.as_read).records.taken_out.remove(&owner);
-            gone.extend(taken_out.into_iter().flatten());
-            self.folded_records.retain(|part, record| {
-                let is_left = record.owner != owner;
-                if !is_left {
-                    gone.insert(*part);
-                }
-                is_left
-            });
-        } else if self.as_read.records.drawn.is_none() {
-            // While a drawing is being read, what is noted is of the new one.
-            return;
-        }
-        gone.insert(owner);
-        for_each_owned_handle(entity, |part, _| {
-            gone.insert(part);
-        });
-        gone.retain(|record| self.has_note_by_number(*record));
-        // A copy brings the handles of its original's parts, and a part can
-        // have gone from one polyline to another: what is noted stays theirs.
-        for other in self.entities.iter().filter(|other| other.common().handle != owner) {
-            if gone.is_empty() {
-                return;
+    /// Whether this is what a reading of this document read under its handle,
+    /// changed or not. Anything else is new, also where it has the handle.
+    pub(crate) fn is_from_reading(&self, common: &EntityCommon) -> bool {
+        common
+            .read_as
+            .reading_of(common.handle)
+            .is_some_and(|reading| self.as_read.records.readings.contains(&reading))
+    }
+
+    /// Whether what is kept under the number `record`, beside the bytes, is of
+    /// the record that is being written there: of an entity that was read, or
+    /// of a part that such an `owner` had at the read.
+    pub(crate) fn is_noted_record(&self, record: Handle, owner: Handle) -> bool {
+        match self.get_entity(record) {
+            Some(entity) => self.is_from_reading(entity.common()),
+            None => {
+                self.as_read.records.noted_parts.get(&record) == Some(&owner)
+                    && self.is_read_owner(owner)
             }
-            gone.remove(&other.common().handle);
-            for_each_owned_handle(other, |part, _| {
-                gone.remove(&part);
-            });
         }
-        gone.iter().for_each(|record| {
-            self.dwg_stated_forms.forget(*record);
-            self.dwg_read_notes.empty_plot_styles.remove(record);
-            self.dwg_read_notes.missing.remove(&(*record, DwgList::EntityReactors));
-            self.dwg_data_store_handles.remove(record);
-        });
     }
 
-    /// Whether something is kept of how the record of this number was stored,
-    /// beside its bytes.
-    fn has_note_by_number(&self, record: Handle) -> bool {
-        self.dwg_data_store_handles.contains(&record)
-            || self.dwg_stated_forms.line_weights.contains_key(&record)
-            || self.dwg_stated_forms.histories.contains_key(&record)
-            || self.dwg_stated_forms.underlays.contains_key(&record)
-            || self.dwg_read_notes.empty_plot_styles.contains(&record)
-            || self.dwg_read_notes.missing.contains_key(&(record, DwgList::EntityReactors))
+    /// Whether the entity under this handle is what was read there.
+    pub(crate) fn is_read_owner(&self, owner: Handle) -> bool {
+        self.get_entity(owner).is_some_and(|entity| self.is_from_reading(entity.common()))
     }
 
-    /// Whether an image that takes the place of an entity, or comes back for
-    /// one, is of another reading and so something new. One that has a stored
-    /// record of its own says it by that; `false` where it has none.
-    pub(super) fn is_of_another_reading(&self, image: &EntityType) -> bool {
-        let Some(record) = &image.common().raw_record else {
-            return false;
-        };
-        let drawn = self.as_read.records.drawn.as_deref().unwrap_or_default();
-        !drawn[drawn_range(drawn, image.common().handle)].iter().any(|(_, note)| {
-            let read = match note {
-                DrawnRecord::Entity(read) => read.common().raw_record.as_ref(),
-                DrawnRecord::Filled(read) => Some(&read.1),
-                DrawnRecord::Bytes(read) => Some(read),
-            };
-            read.is_some_and(|read| Arc::ptr_eq(read, record))
-        })
+    /// The parts of this entity that have common data of their own and were not
+    /// read under their handles: they are new in it. None where it is new itself.
+    pub(crate) fn new_parts(&self, entity: &EntityType) -> HashSet<Handle> {
+        if !self.is_from_reading(entity.common()) {
+            return HashSet::new();
+        }
+        part_commons(entity)
+            .filter(|part| !self.is_from_reading(part))
+            .map(|part| part.handle)
+            .collect()
     }
 
-    /// An image is in the document now, in the place of `before` or as one that
-    /// comes back.
-    pub(super) fn note_image(&mut self, image: &EntityType, before: Option<&EntityType>) {
-        let handle = image.common().handle;
-        if self.is_of_another_reading(image) {
-            if let Some(before) = before {
-                self.note_taken_out(before);
+    /// See [`RecordNotes::noted_parts`](super::RecordNotes): those of an earlier
+    /// reading, and those of the entities that the last one read.
+    pub(super) fn noted_parts(&self) -> SeededMap<Handle, Handle> {
+        let mut noted = self.as_read.records.noted_parts.clone();
+        let marks = &self.dwg_data_store_handles;
+        let weights = &self.dwg_stated_forms.line_weights;
+        let slots = &self.dwg_read_notes.empty_plot_styles;
+        if marks.is_empty() && weights.is_empty() && slots.is_empty() {
+            return noted;
+        }
+        let last = self.as_read.records.readings.last().copied();
+        for entity in &self.entities {
+            let common = entity.common();
+            if common.read_as.reading_of(common.handle) != last {
+                continue;
             }
-            self.forget_stored_record(image);
-        } else if image.common().raw_record.is_some()
-            && self.as_read.records.replaced.contains(&handle)
-        {
-            Arc::make_mut(&mut self.as_read).records.replaced.remove(&handle);
-        }
-    }
-
-    /// An entity was taken out, for good or for an undo.
-    pub(super) fn note_taken_out(&mut self, entity: &EntityType) {
-        let was_read = self.as_read.records.drawn.is_some() || !self.folded_records.is_empty();
-        // It can have lost its parts before.
-        let can_have_parts = matches!(
-            entity,
-            EntityType::Polyline2D(_)
-                | EntityType::Polyline3D(_)
-                | EntityType::PolygonMesh(_)
-                | EntityType::PolyfaceMesh(_)
-                | EntityType::Insert(_)
-        );
-        if was_read && can_have_parts {
-            let owner = entity.common().handle;
-            let taken_out = &mut Arc::make_mut(&mut self.as_read).records.taken_out;
-            let parts = taken_out.entry(owner).or_default();
             for_each_owned_handle(entity, |part, _| {
-                parts.insert(part);
+                if marks.contains(&part) || weights.contains_key(&part) || slots.contains(&part) {
+                    noted.insert(part, common.handle);
+                }
             });
         }
+        noted
     }
 
     /// The name that led to this record of a table at the read.

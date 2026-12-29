@@ -202,6 +202,7 @@ impl DwgObjectWriter<'_> {
             .flat_map(|parts| parts.all_records())
             .filter_map(|(data, handle_bits)| read(data, handle_bits))
             .map(|record| (record.data.common.handle, record))
+            .filter(|(part, _)| !self.new_parts.contains(&Handle::new(*part)))
             .collect();
 
         let book = common.color_book_handle.filter(|book| !book.is_null());
@@ -252,6 +253,12 @@ impl DwgObjectWriter<'_> {
             line_type,
             texts,
         })
+    }
+
+    /// Whether what is kept under this number, beside the bytes, is of the
+    /// record that is written there and not of one that had the number before.
+    pub(super) fn is_noted_record(&self, record: Handle, owner: Handle) -> bool {
+        !self.new_parts.contains(&record) && self.document.is_noted_record(record, owner)
     }
 
     /// Whether an entity's line type is one that its record names and that is

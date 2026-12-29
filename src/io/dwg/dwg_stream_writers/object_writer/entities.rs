@@ -261,9 +261,11 @@ impl<'a> DwgObjectWriter<'a> {
                 return;
             }
         }
+        self.new_parts = self.document.new_parts(entity);
         self.records_read = self.find_records_read(entity).map(std::sync::Arc::new);
         self.write_entity_anew(entity);
         self.records_read = None;
+        self.new_parts.clear();
     }
 
     /// Encode an entity, and with it the records of its parts.
@@ -1522,7 +1524,7 @@ impl<'a> DwgObjectWriter<'a> {
                 0,
                 &None,
                 0,
-                self.plot_style_flags(seqend_handle),
+                self.plot_style_flags(seqend_handle, e.common.handle),
                 &None,
                 &None,
                 &None,
@@ -2918,7 +2920,7 @@ impl<'a> DwgObjectWriter<'a> {
             0,
             &None,
             0,
-            self.plot_style_flags(seqend_handle),
+            self.plot_style_flags(seqend_handle, e.common.handle),
             &None,
             &None,
             &None,
@@ -2956,7 +2958,7 @@ impl<'a> DwgObjectWriter<'a> {
             0,
             &None,
             0,
-            self.plot_style_flags(vertex_handle),
+            self.plot_style_flags(vertex_handle, parent.handle),
             &None,
             &None,
             &None,
@@ -3083,7 +3085,7 @@ impl<'a> DwgObjectWriter<'a> {
             0,
             &None,
             0,
-            self.plot_style_flags(seqend_handle),
+            self.plot_style_flags(seqend_handle, e.common.handle),
             &None,
             &None,
             &None,
@@ -3127,7 +3129,7 @@ impl<'a> DwgObjectWriter<'a> {
             0,
             &None,
             0,
-            self.plot_style_flags(vertex_handle),
+            self.plot_style_flags(vertex_handle, parent.handle),
             &None,
             &None,
             &None,
@@ -3283,7 +3285,7 @@ impl<'a> DwgObjectWriter<'a> {
             0,
             &None,
             0,
-            self.plot_style_flags(seqend_handle),
+            self.plot_style_flags(seqend_handle, e.common.handle),
             &None,
             &None,
             &None,
@@ -3398,7 +3400,7 @@ impl<'a> DwgObjectWriter<'a> {
             0,
             &None,
             0,
-            self.plot_style_flags(seqend_handle),
+            self.plot_style_flags(seqend_handle, e.common.handle),
             &None,
             &None,
             &None,
@@ -3416,9 +3418,10 @@ impl<'a> DwgObjectWriter<'a> {
 
     /// The plot style of an end marker or a polyline's vertex: that a handle
     /// follows, which is null, where the file read had it so.
-    fn plot_style_flags(&self, record: Handle) -> u8 {
+    fn plot_style_flags(&self, record: Handle, owner: Handle) -> u8 {
         let is_empty_slot = self.is_format_read()
-            && self.document.dwg_read_notes.empty_plot_styles.contains(&record);
+            && self.document.dwg_read_notes.empty_plot_styles.contains(&record)
+            && self.is_noted_record(record, owner);
         if is_empty_slot { 0b11 } else { 0 }
     }
 

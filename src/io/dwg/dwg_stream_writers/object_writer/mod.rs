@@ -349,6 +349,8 @@ pub struct DwgObjectWriter<'a> {
     /// What the entity that is being made anew was read from (see
     /// [`Self::find_records_read`]).
     records_read: Option<std::sync::Arc<stored_values::RecordsRead>>,
+    /// The parts of that entity that are new in it.
+    new_parts: HashSet<Handle>,
     /// The extended data written, by application, while
     /// [`Self::written_xdata`] asks for it; a save does not keep it.
     pub(super) kept_xdata: Option<Vec<(u64, Vec<u8>)>>,
@@ -538,6 +540,7 @@ impl<'a> DwgObjectWriter<'a> {
             ),
             broken_names: None,
             records_read: None,
+            new_parts: HashSet::new(),
             kept_xdata: None,
             eed_cut: std::sync::OnceLock::new(),
             refused_eed: Vec::new(),
@@ -2840,6 +2843,7 @@ impl<'a> DwgObjectWriter<'a> {
             is_in_new_object: false,
             broken_names: self.broken_names.clone(),
             records_read: None,
+            new_parts: HashSet::new(),
             block_ordinals: std::sync::Arc::clone(&self.block_ordinals),
             owner_overrides: HashMap::new(),
             linetype_handles: HashMap::new(),

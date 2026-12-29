@@ -52,6 +52,7 @@ fn common(c: &EntityCommon, u: &mut HandleUsage) -> Result<()> {
         entity_mode: _,
         has_ds_data: _,
         raw_record: _,
+        read_as: _,
         extras: _,
     } = c;
     let EntityExtras {
