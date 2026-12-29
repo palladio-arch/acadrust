@@ -309,6 +309,7 @@ fn recompose(
         common.layer = layer;
         common.layer_handle = Some(first.layer);
         common.raw_record = None;
+        common.read_as = decomposed.read_as;
         common.reactors = decomposed.reactors.clone();
     }
     if let EntityType::Insert(insert) = &mut object {

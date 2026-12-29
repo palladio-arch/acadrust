@@ -847,7 +847,7 @@ impl DwgObjectWriter<'_> {
                 .true_color_index
                 .as_ref()
                 .filter(|(stored, _)| stored == color)
-                .map_or(0, |(_, index)| *index);
+                .map_or_else(|| self.new_color_index(color, handle, owner_handle), |(_, index)| *index);
             match read.and_then(|read| read.color(color, color_book_handle)) {
                 Some((long, beside)) => {
                     self.writer.write_en_color_stored(long, beside, transparency);

@@ -701,6 +701,11 @@ impl CadDocument {
         }
     }
 
+    /// Whether the reading kept the records of the entities.
+    pub(crate) fn has_records_read(&self) -> bool {
+        self.as_read.records.drawn.as_deref().is_some_and(|drawn| !drawn.is_empty())
+    }
+
     /// Whether the document holds this very entity under the handle.
     fn is_held(&self, handle: Handle, entity: *const EntityType) -> bool {
         self.get_entity(handle).is_some_and(|now| std::ptr::eq(entity, now))

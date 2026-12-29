@@ -287,6 +287,21 @@ impl DwgObjectWriter<'_> {
         })
     }
 
+    /// The index for a true colour that no stored record states: the nearest of
+    /// the table, the lowest of several, as AutoCAD writes it. It is 0 for what
+    /// was read and takes nothing from its record, since nobody chose its colour;
+    /// but not where the reading kept no records, which would tell what is new.
+    pub(super) fn new_color_index(&self, color: &Color, record: Handle, owner: Handle) -> u16 {
+        let is_read = |entity| self.document.is_read_owner(entity);
+        let takes_nothing = self.records_read.is_none()
+            && self.document.has_records_read()
+            && (is_read(record) || is_read(owner));
+        match color {
+            Color::Rgb { .. } if !takes_nothing => color.approximate_index().unsigned_abs(),
+            _ => 0,
+        }
+    }
+
     /// Whether what is kept under this number, beside the bytes, is of the
     /// record that is written there and not of one that had the number before.
     pub(super) fn is_noted_record(&self, record: Handle, owner: Handle) -> bool {
