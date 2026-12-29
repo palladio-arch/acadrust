@@ -1481,10 +1481,9 @@ fn an_untouched_row_goes_back_whatever_the_order_of_its_owners_list() {
     assert_none(&wrong);
 }
 
-/// Once a row is made anew its owner lists the parts as the document has them.
-/// The corners of a polyline are in the order of the list. A limit of the
-/// reading: attributes are in the order of their numbers, so a reference that
-/// listed them otherwise lists them by their numbers from then on.
+/// Once a row is made anew its owner lists the parts as the document has them:
+/// the corners of a polyline and the attributes of a block reference are in the
+/// order of the file's list.
 #[test]
 fn a_changed_row_lists_its_parts_as_the_document_has_them() {
     let mut wrong = Vec::new();
@@ -1497,9 +1496,6 @@ fn a_changed_row_lists_its_parts_as_the_document_has_them() {
                 let mut before = parts.clone();
                 before.push(sequence.end);
                 assert_eq!(listed(&Records::of(&file), sequence), before, "{version:?}: the source");
-                if owner == REFERENCE {
-                    parts.reverse();
-                }
                 parts.push(sequence.end);
                 let mut doc = read(&file, reading);
                 move_a_corner(doc.get_entity_mut(Handle::new(owner)).expect("owner"));

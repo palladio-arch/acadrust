@@ -559,6 +559,40 @@ fn read_owned_vertex_handles(reader: &mut DwgMergedReader, owned_count: i32) -> 
         .collect()
 }
 
+/// The attributes that the record of a block reference lists from R2004 on,
+/// where that is not the order of their handles, in which they are read. The
+/// reader stands behind the references of the reference itself; what is left
+/// is the list and the end marker. A row that cannot be read to its end gives
+/// no list.
+fn listed_attributes(reader: &DwgMergedReader) -> Option<Vec<u64>> {
+    /// A reference has a code and a length at the least.
+    const LEAST_BITS: i64 = 8;
+
+    // On a copy: what the list lacks is no fault of the record.
+    let mut reader = reader.clone();
+    let mut listed = Vec::new();
+    while reader.handle_remaining_bits() >= LEAST_BITS {
+        listed.push(reader.read_handle());
+    }
+    listed.pop();
+    let is_other_order = listed.windows(2).any(|pair| pair[0] > pair[1]);
+    (is_other_order && !reader.has_error()).then_some(listed)
+}
+
+/// Put the attributes of a block reference into the order of its list, where
+/// that names each of them once and nothing else.
+fn order_attributes(attributes: &mut [AttributeEntity], listed: &[u64]) {
+    let ranks: HashMap<u64, usize> =
+        listed.iter().enumerate().map(|(rank, handle)| (*handle, rank)).collect();
+    let held: HashSet<u64> =
+        attributes.iter().map(|attribute| attribute.common.handle.value()).collect();
+    if [listed.len(), ranks.len(), held.len()] == [attributes.len(); 3]
+        && held.iter().all(|handle| ranks.contains_key(handle))
+    {
+        attributes.sort_by_key(|attribute| ranks[&attribute.common.handle.value()]);
+    }
+}
+
 /// Put collected polyline children into drawing order.
 ///
 /// R2004+ polylines carry that order as their owned-handle list. R13–R2000
@@ -651,6 +685,9 @@ struct PendingPolylines {
     second_seqends: Vec<(u64, [Handle; 2])>,
     /// Owned vertex handles, in list order, keyed by owner (parent polyline) handle.
     vertex_order: HashMap<u64, Vec<u64>>,
+    /// The attributes that a block reference lists, by its handle: see
+    /// [`listed_attributes`].
+    attribute_order: HashMap<u64, Vec<u64>>,
     /// Polyline entities awaiting vertex assembly, keyed by their handle.
     polylines: Vec<(u64, EntityType)>,
 }
@@ -3393,6 +3430,7 @@ impl DwgDocumentBuilder {
                 pending
                     .vertex_order
                     .extend(chunk.pending.vertex_order.drain());
+                pending.attribute_order.extend(chunk.pending.attribute_order.drain());
                 pending.polylines.append(&mut chunk.pending.polylines);
                 #[expect(clippy::iter_over_hash_type, reason = "each owner has its own list")]
                 for (owner, mut attributes) in chunk.pending_attributes.drain() {
@@ -3651,7 +3689,10 @@ impl DwgDocumentBuilder {
                 }
                 if let EntityType::Insert(ins) = std::sync::Arc::make_mut(entity) {
                     let insert_handle = ins.common.handle.value();
-                    if let Some(attribs) = pending_attributes.remove(&insert_handle) {
+                    if let Some(mut attribs) = pending_attributes.remove(&insert_handle) {
+                        if let Some(listed) = pending.attribute_order.get(&insert_handle) {
+                            order_attributes(&mut attribs, listed);
+                        }
                         ins.attributes = attribs;
                     }
                     if let Some(seqend) = pending.seqends.remove(&insert_handle) {
@@ -5551,6 +5592,11 @@ impl DwgDocumentBuilder {
                     e.rotation = data.rotation;
                     e.normal = data.normal;
                     e.view_rep_handle = view_rep_handle;
+                    if data.has_attribs && self.obj_reader.version().r2004_plus() {
+                        if let Some(listed) = listed_attributes(reader) {
+                            pending.attribute_order.insert(handle, listed);
+                        }
+                    }
                     if self.stored_form && data.has_attribs {
                         document.insert_sequences.push(e.common.handle);
                     }
@@ -5573,6 +5619,11 @@ impl DwgDocumentBuilder {
                     e.column_spacing = data.column_spacing;
                     e.row_spacing = data.row_spacing;
                     e.mark_as_minsert();
+                    if data.insert.has_attribs && self.obj_reader.version().r2004_plus() {
+                        if let Some(listed) = listed_attributes(reader) {
+                            pending.attribute_order.insert(handle, listed);
+                        }
+                    }
                     if self.stored_form && data.insert.has_attribs {
                         document.insert_sequences.push(e.common.handle);
                     }
