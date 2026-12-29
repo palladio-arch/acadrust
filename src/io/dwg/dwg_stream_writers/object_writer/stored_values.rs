@@ -349,20 +349,21 @@ impl DwgObjectWriter<'_> {
         let plot_style = (stored.plot_style.0, Some(plot_style).filter(|style| !self.is_broken(*style)));
 
         // The text says the name of the layer "0" whatever its record names, so
-        // the name counts only where the record named that layer.
+        // the name counts only where the record named that layer, and only
+        // while there is one of that name.
+        let by_field = self.document.layers.get(layer).map(|layer| layer.handle);
         let on_layer = Handle::new(stored.layer);
         let name = self.document.layer_name_read(on_layer);
-        let stated = if name.is_some_and(|name| normalize_name(name) == normalize_name(layer)) {
-            None
+        let says_the_field =
+            name.is_some_and(|name| normalize_name(name) == normalize_name(layer));
+        let stated = if says_the_field && by_field.is_some() {
+            by_field
         } else if self.is_there(on_layer) {
             Some(on_layer)
         } else {
             name.and_then(|name| self.document.layers.get(name)).map(|made_again| made_again.handle)
         };
-        let on_layer = stated.filter(|layer| !layer.is_null());
-        let on_layer = on_layer.unwrap_or_else(|| {
-            self.document.layers.get(layer).map_or(Handle::NULL, |layer| layer.handle)
-        });
+        let on_layer = stated.filter(|layer| !layer.is_null()).or(by_field).unwrap_or(Handle::NULL);
 
         let line_type = Handle::new(stored.line_type.1);
         let line_type = if stored.line_type.0 != 0b11 || self.is_there(line_type) {
