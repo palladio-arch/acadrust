@@ -43,8 +43,8 @@ use std::sync::Arc;
 /// The colour of every entity, and of the colour in the book.
 const COLOR: Color = Color::Rgb { r: 10, g: 20, b: 30 };
 const RGB: u32 = 0x000a_141e;
-/// The colour as the library states it.
-const MADE_ANEW: StoredColor = StoredColor::long(0xc200_0000 | RGB, 0);
+/// The colour as the library states it, with the nearest index beside it.
+const MADE_ANEW: StoredColor = StoredColor::long(0xc200_0000 | RGB, 168);
 /// The number beside the colour in the source.
 const BESIDE: u16 = 17;
 

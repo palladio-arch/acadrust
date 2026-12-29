@@ -171,7 +171,7 @@ fn a_new_row_under_old_numbers_gets_none_of_its_numbers() {
                         for record in unfolded(sequence(owner)) {
                             let common = Record::of(&saved.written, record).common;
                             let states = (common.color, common.invisibility, common.line_weight);
-                            if states != (StoredColor::long(0xc211_2233, 0), 0, 29) {
+                            if states != (StoredColor::long(0xc211_2233, 158), 0, 29) {
                                 wrong.push(format!(
                                     "{version:?} {reading:?} {way}, a copy {with_copy}: {record:X} states {states:X?}"
                                 ));

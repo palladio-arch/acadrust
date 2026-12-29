@@ -24,7 +24,8 @@ use old_sequences::record_bits::{Record, StoredColor};
 use old_sequences::*;
 
 const LINE: u64 = 0x7_0070;
-/// The three numbers of the line, and those that the library writes.
+/// The three numbers of the line, and those of one that takes nothing: the
+/// colour is neither new nor a caller's, so no index is chosen for it.
 const STATED: (StoredColor, u16, u8) = (StoredColor::long(0xc20a_141e, 17), 2, 28);
 const MADE_ANEW: (StoredColor, u16, u8) = (StoredColor::long(0xc20a_141e, 0), 0, 29);
 

@@ -79,7 +79,7 @@ fn marking(file: &[u8], handles: &[u64]) -> Vec<u8> {
 
 /// The colour of the single entities here, and as the library states it.
 const COLOR: Color = Color::Rgb { r: 10, g: 20, b: 30 };
-const MADE_ANEW: StoredColor = StoredColor::long(0xc20a_141e, 0);
+const MADE_ANEW: StoredColor = StoredColor::long(0xc20a_141e, 168);
 
 type Numbers = (StoredColor, u16, u8);
 const STATED: Numbers = (StoredColor::long(0xc20a_141e, 17), 2, 28);
@@ -589,10 +589,10 @@ fn an_attribute_of_another_reading_has_none_of_the_old_ones_numbers() {
                 });
                 let what = format!("{version:?} {reading:?}");
                 let has = Record::of(&saved.written, record).common;
-                // What the fields say: the colour without the number beside it,
+                // What the fields say: the colour with the nearest index beside it,
                 // visible, and the weight that the old number means.
                 let (color, line_weight) = match at {
-                    0 => (StoredColor::long(0xc240_80c0, 0), 7),
+                    0 => (StoredColor::long(0xc240_80c0, 163), 7),
                     1 => (has.color, 29),
                     _ => (StoredColor::index(3), 31),
                 };
@@ -803,7 +803,7 @@ fn a_row_that_a_caller_made_takes_nothing_by_any_way() {
 #[test]
 fn a_part_that_a_caller_made_takes_nothing_in_an_old_entity() {
     let color = Color::Rgb { r: 0x40, g: 0x80, b: 0xc0 };
-    let wanted = (StoredColor::long(0xc240_80c0, 0), 0, 29);
+    let wanted = (StoredColor::long(0xc240_80c0, 163), 0, 29);
     let mut wrong = Vec::new();
     for version in FORMATS {
         let file = source(version);
@@ -1298,7 +1298,7 @@ fn limit_a_second_file_ends_what_was_kept_of_the_first() {
         let written = Records::of(&write(&doc));
         for (owner, corners) in [(POLYLINE, CORNERS), (POLYLINE_3D, CORNERS_3D)] {
             let of_owner = Record::of(&written, owner).common;
-            assert_eq!(of_owner.color, StoredColor::long(0xc211_2233, 0), "{version:?}: the colour of {owner:X}");
+            assert_eq!(of_owner.color, StoredColor::long(0xc211_2233, 158), "{version:?}: the colour of {owner:X}");
             for corner in corners {
                 let [has, had] = [&written, &before].map(|records| Record::of(records, corner).common);
                 let what = format!("{version:?}: {corner:X}, which stated {had:X?}");

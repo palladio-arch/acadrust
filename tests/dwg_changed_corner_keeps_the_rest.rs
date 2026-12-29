@@ -968,7 +968,7 @@ fn for_each_new_row(check: impl Fn(&str, &'static Sequence, &Saved<'_>) -> Vec<S
 fn a_new_row_under_old_numbers_gets_no_values_that_the_document_kept() {
     for_each_new_row(|what, row, saved| {
         let owner = Record::of(&saved.anew, row.owner).common;
-        assert_eq!(owner.color, StoredColor::long(0xc211_2233, 0), "{what}: the new owner's colour");
+        assert_eq!(owner.color, StoredColor::long(0xc211_2233, 158), "{what}: the new owner's colour");
         folded(row)
             .into_iter()
             .flat_map(|record| {
@@ -1110,7 +1110,7 @@ fn a_polyline_of_another_reading_takes_no_values_of_the_one_it_replaces() {
                         put(doc, other.get_entity_arc(Handle::new(owner)).expect("the other drawing has it"));
                     });
                     let of_owner = Record::of(&saved.written, owner).common;
-                    let wanted = StoredColor::long(0xc211_2233, 0);
+                    let wanted = StoredColor::long(0xc211_2233, 158);
                     if (of_owner.color, of_owner.invisibility, of_owner.line_weight) != (wanted, 0, 29) {
                         wrong.push(format!("{what}: {owner:X} states a number of the old one"));
                     }

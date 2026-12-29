@@ -605,7 +605,7 @@ pub const CHANGES: [Change; 7] = [
     Change {
         what: "another true colour",
         act: |common| paint(common, Color::Rgb { r: 1, g: 2, b: 3 }),
-        is_stated: |common| common.color == StoredColor::long(0xc201_0203, 0),
+        is_stated: |common| common.color == StoredColor::long(0xc201_0203, 178),
     },
     Change {
         what: "the layer's colour",
