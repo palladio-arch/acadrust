@@ -2432,9 +2432,9 @@ pub(crate) struct AsRead {
     bodies: BodyRecords,
     /// The reactors of every object that a save can copy by its bytes.
     kept_reactors: SeededMap<Handle, Vec<Handle>>,
-    /// Each of those reactors, and whether it named something at the end of
-    /// the read.
-    reactor_standing: SeededMap<Handle, bool>,
+    /// Each of those reactors, and the kind of what it named at the end of the
+    /// read, or nothing.
+    reactor_standing: SeededMap<Handle, Option<NamedKind>>,
     /// The reactors that a caller asked for in a document that was read, each
     /// behind its object.
     asked_reactors: HashSet<(Handle, Handle), SeededState>,
@@ -7574,7 +7574,7 @@ impl CadDocument {
             .map(|(handle, object)| (*handle, self.reactors_of(*handle, object).to_vec()))
             .collect();
         let named = kept_reactors.values().flatten().filter(|reactor| !reactor.is_null());
-        let reactor_standing = self.standing_now(&named.map(|reactor| (*reactor, false)).collect());
+        let reactor_standing = self.standing_now(&named.map(|reactor| (*reactor, None)).collect());
         let group_nodes: SeededMap<Handle, Box<[i32]>> = self
             .objects
             .iter()
@@ -7734,19 +7734,22 @@ impl CadDocument {
         })
     }
 
-    /// Whether each of these numbers names something that a save writes.
-    fn standing_now(&self, asked: &SeededMap<Handle, bool>) -> SeededMap<Handle, bool> {
+    /// The kind of what each of these numbers names now, where a save writes it.
+    fn standing_now(
+        &self,
+        asked: &SeededMap<Handle, Option<NamedKind>>,
+    ) -> SeededMap<Handle, Option<NamedKind>> {
         let kinds = self.kinds_of(asked);
-        let stands = |reactor: &Handle| {
-            kinds.contains_key(reactor)
-                && !self.objects.get(reactor).is_some_and(|object| self.is_unwritten_object(object))
+        let standing = |reactor: &Handle| {
+            let is_unwritten = self.objects.get(reactor).is_some_and(|object| self.is_unwritten_object(object));
+            kinds.get(reactor).copied().filter(|_| !is_unwritten)
         };
-        asked.keys().map(|reactor| (*reactor, stands(reactor))).collect()
+        asked.keys().map(|reactor| (*reactor, standing(reactor))).collect()
     }
 
     /// The reactors of the objects that a save can copy by their bytes which
-    /// named something at the read and name nothing now, or the other way
-    /// round.
+    /// name something of another kind than at the read, or nothing, or something
+    /// where they named nothing.
     pub(crate) fn changed_reactors(&self) -> HashSet<Handle> {
         let read = &self.as_read.reactor_standing;
         if read.is_empty() {

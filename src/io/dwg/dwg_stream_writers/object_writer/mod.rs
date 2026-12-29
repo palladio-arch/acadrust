@@ -726,7 +726,7 @@ impl<'a> DwgObjectWriter<'a> {
 
     /// Whether a reactor in the stored bytes of this object says something else
     /// than at the read: it named nothing and names something now, or what it
-    /// named is gone.
+    /// named is gone, also where another kind of object has the number.
     pub(super) fn has_changed_reactor(&self, object: Handle) -> bool {
         self.has_taken_reactor(object, DwgList::ObjectReactors)
             || (!self.changed_reactors.is_empty()
