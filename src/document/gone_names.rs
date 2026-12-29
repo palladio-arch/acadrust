@@ -77,21 +77,25 @@ impl CadDocument {
     /// asked: its preparation folds objects away and makes others of another
     /// kind, in a drawing that nobody changed too.
     pub(crate) fn note_gone_names(&self, prepared: &mut Cow<'_, Self>) {
-        if self.version < DxfVersion::AC1018 || !self.is_format_read(self.version) {
-            return;
-        }
-        let Some(read) = &self.as_read.records.numbers else {
-            return;
-        };
-        let gone = read.gone_from(self);
+        let gone = self.names_gone_since_read();
         if !gone.is_empty() {
             Arc::make_mut(&mut prepared.to_mut().as_read).records.gone = Arc::new(gone);
         }
     }
 
     /// The numbers that stood for a record of a table or an object at the read
-    /// and no longer do. Empty but in the copy that a save writes.
-    pub(crate) fn gone_names(&self) -> &HashSet<Handle> {
+    /// and no longer do, where this is a caller's document. None in another
+    /// format than the one read, in which no stored record goes out.
+    pub(crate) fn names_gone_since_read(&self) -> HashSet<Handle> {
+        if self.version < DxfVersion::AC1018 || !self.is_format_read(self.version) {
+            return HashSet::new();
+        }
+        self.as_read.records.numbers.as_ref().map_or_else(HashSet::new, |read| read.gone_from(self))
+    }
+
+    /// What [`Self::note_gone_names`] noted, where this is the copy that a save
+    /// writes.
+    pub(crate) fn gone_names(&self) -> &Arc<HashSet<Handle>> {
         &self.as_read.records.gone
     }
 }

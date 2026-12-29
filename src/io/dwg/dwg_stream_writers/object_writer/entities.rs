@@ -193,6 +193,11 @@ impl<'a> DwgObjectWriter<'a> {
             return;
         }
         self.body_record = self.document.body_record(entity.common().handle);
+        // The beginning and the end of a block say what the block is, so they
+        // go out with it (see `write_stored_marker`) and not by themselves.
+        if matches!(entity, EntityType::Block(_) | EntityType::BlockEnd(_)) {
+            return;
+        }
         // Verbatim passthrough: the entity still carries the exact bytes it was read
         // from, the target is the same version, and nothing the writer would
         // rewrite differs. Skipped for pre-R2004 (records embed prev/next entity

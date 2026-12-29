@@ -403,6 +403,9 @@ pub struct DwgObjectWriter<'a> {
     body_record: Option<u64>,
     /// See [`CadDocument::changed_reactors`].
     changed_reactors: std::sync::Arc<HashSet<Handle>>,
+    /// The numbers that no longer stand for what they did at the read (see
+    /// [`Self::names_gone`]).
+    gone_names: std::sync::Arc<HashSet<Handle>>,
     /// See [`Self::find_broken_names`]; `None` where that cannot be asked.
     broken_names: Option<std::sync::Arc<stored_sequence::BrokenNames>>,
     /// What the entity that is being made anew was read from (see
@@ -597,6 +600,7 @@ impl<'a> DwgObjectWriter<'a> {
                 paper_space_block_handle(document),
             )),
             changed_reactors: std::sync::Arc::new(document.changed_reactors()),
+            gone_names: std::sync::Arc::clone(document.gone_names()),
             broken_names: None,
             records_read: None,
             new_parts: HashSet::new(),
@@ -2950,6 +2954,7 @@ impl<'a> DwgObjectWriter<'a> {
             taken_handles: std::sync::Arc::clone(&self.taken_handles),
             body_record: None,
             changed_reactors: std::sync::Arc::clone(&self.changed_reactors),
+            gone_names: std::sync::Arc::clone(&self.gone_names),
             broken_names: self.broken_names.clone(),
             records_read: None,
             new_parts: HashSet::new(),
@@ -3234,6 +3239,20 @@ impl<'a> DwgObjectWriter<'a> {
         self.register_raw_entity(marker, &raw.data, raw.handle_bits);
         self.class_counts_complete = is_complete;
         true
+    }
+
+    /// Write a block's beginning or its end by itself, as the block has it now.
+    /// One that no block names is not written.
+    pub(crate) fn write_marker(&mut self, marker: Handle) {
+        let document = self.document;
+        for block in document.block_records.iter() {
+            if block.block_entity_handle == marker {
+                return self.write_block_begin(block);
+            }
+            if block.block_end_handle == marker {
+                return self.write_block_end(block);
+            }
+        }
     }
 
     /// Write BLOCK entity (block begin).

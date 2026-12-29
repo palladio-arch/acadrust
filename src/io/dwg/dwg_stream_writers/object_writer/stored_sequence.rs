@@ -130,14 +130,21 @@ impl DwgObjectWriter<'_> {
     /// the number itself, of a plot style, a tolerance's dimension style or a
     /// viewport's frozen layers, it states the old one again.
     pub(super) fn names_gone(&self, record: &RawRecord) -> bool {
-        let gone = self.document.gone_names();
-        if gone.is_empty() || !self.version.r2004_plus() {
+        if self.gone_names.is_empty() || !self.version.r2004_plus() {
             return false;
         }
         let objects = DwgObjectReader::new(Vec::new(), record.version, Default::default()).ok();
         let named = objects
             .and_then(|objects| objects.record_references(&record.data, record.handle_bits));
-        named.is_none_or(|(names, _)| names.iter().any(|name| gone.contains(&Handle::new(*name))))
+        named.is_none_or(|(names, _)| {
+            names.iter().any(|name| self.gone_names.contains(&Handle::new(*name)))
+        })
+    }
+
+    /// Write the caller's own document and no copy of it: what is gone from it
+    /// has to be asked first.
+    pub(crate) fn find_gone_names(&mut self) {
+        self.gone_names = std::sync::Arc::new(self.document.names_gone_since_read());
     }
 
     /// Whether something around `entity`, which nobody changed and which was

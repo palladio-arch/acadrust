@@ -61,6 +61,7 @@ impl DwgWriter {
         handles: impl IntoIterator<Item = Handle>,
     ) -> Result<HashMap<Handle, RawRecord>> {
         let mut writer = DwgObjectWriter::new(document)?;
+        writer.find_gone_names();
         let handles: Vec<Handle> = handles.into_iter().collect();
         let left_out = left_out_records(document, &handles)?;
         let mut records = HashMap::new();
@@ -69,8 +70,12 @@ impl DwgWriter {
                 continue;
             }
             let encoded = if let Some(entity) = document.get_entity(handle) {
-                holds_entity(entity, document.version)
-                    .then(|| writer.encode_record(handle, |writer| writer.write_entity(entity)))
+                holds_entity(entity, document.version).then(|| {
+                    writer.encode_record(handle, |writer| match entity {
+                        EntityType::Block(_) | EntityType::BlockEnd(_) => writer.write_marker(handle),
+                        _ => writer.write_entity(entity),
+                    })
+                })
             } else if let Some(object) = document.objects.get(&handle) {
                 holds_object(object, document.version)
                     .then(|| writer.encode_record(handle, |writer| writer.write_object(object)))
