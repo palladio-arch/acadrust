@@ -92,8 +92,8 @@ impl StoredRecord {
 /// has now of what a part can follow.
 pub(super) struct RecordsRead {
     owner: StoredRecord,
-    /// Whether the class of the owner's record is one of a block reference.
-    is_reference_class: bool,
+    /// The numbers of the classes that a block reference can be of.
+    reference_classes: Vec<i16>,
     /// Whether the records of the parts were kept, and what all of them name.
     pub(super) is_row: bool,
     parts: HashMap<u64, StoredRecord>,
@@ -122,12 +122,14 @@ impl RecordsRead {
         } else {
             self.parts.get(&handle.value()).filter(|_| owner == own)?
         };
-        // A block reference can have become one in rows and columns, and one
-        // of a class is written as a plain one.
+        // A block reference can have become one in rows and columns, and one of
+        // a class is written as a plain one or as one of the other class.
         let read = stored.data.common.type_code;
-        let is_reference = |kind| matches!(kind, OBJ_INSERT | OBJ_MINSERT);
-        let was_reference = is_reference(read) || handle == own && self.is_reference_class;
-        (read == type_code || was_reference && is_reference(type_code)).then_some(stored)
+        let is_reference = |kind: i16| {
+            matches!(kind, OBJ_INSERT | OBJ_MINSERT)
+                || handle == own && self.reference_classes.contains(&kind)
+        };
+        (read == type_code || is_reference(read) && is_reference(type_code)).then_some(stored)
     }
 
     pub(super) fn text_values(&self, attribute: Handle) -> Option<&EmbeddedTextValues> {
@@ -183,12 +185,17 @@ impl DwgObjectWriter<'_> {
             (!reader.has_error()).then_some(StoredRecord { data, numbers })
         };
         let owner = read(&own.data, own.handle_bits)?;
-        let is_reference_class = self.document.classes.iter().any(|class| {
-            class.class_number == owner.data.common.type_code
-                && ["ACDBVIEWREPBLOCKREFERENCE", "ACIDBLOCKREFERENCE"]
+        let reference_classes = self
+            .document
+            .classes
+            .iter()
+            .filter(|class| {
+                ["ACDBVIEWREPBLOCKREFERENCE", "ACIDBLOCKREFERENCE"]
                     .iter()
                     .any(|name| class.dxf_name.eq_ignore_ascii_case(name))
-        });
+            })
+            .map(|class| class.class_number)
+            .collect();
         let is_row = parts.is_some();
         let parts = parts
             .into_iter()
@@ -236,7 +243,7 @@ impl DwgObjectWriter<'_> {
         let color = common.color;
         Some(RecordsRead {
             owner,
-            is_reference_class,
+            reference_classes,
             is_row,
             parts,
             color,
