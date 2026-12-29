@@ -3332,8 +3332,10 @@ impl<'a> DwgObjectWriter<'a> {
 
     /// What a block's begin or end was read from, if a caller changed it or the
     /// block. These are written with their block and not by
-    /// [`Self::write_entity`]. One that still has its record was fit to go back
-    /// by it at the end of the read.
+    /// [`Self::write_entity`]. One that still has its record is told as
+    /// unchanged by that alone, also where it was not fit to go back by the
+    /// record at the end of the read, its block's name for one: made anew, it
+    /// takes the numbers of its record all the same, whatever the reason.
     fn find_marker_read(&self, marker: Handle) -> Option<std::sync::Arc<stored_values::RecordsRead>> {
         let marker = self.document.get_entity(marker)?;
         let is_changed = marker.common().raw_record.is_some();

@@ -139,7 +139,10 @@ impl DwgObjectWriter<'_> {
     /// viewport's frozen layers, coordinate systems, background, visual style,
     /// shade plot and sun; a multileader's style, line type, arrowhead, text
     /// style and block; a shape's text style; the style of a multiline; the
-    /// definition of a picture, a wipeout or an underlay.
+    /// definition of a picture, a wipeout or an underlay; a table's style, the
+    /// text style and the block of its cells and the line type of their borders;
+    /// the style of a section's symbol; the scale of a view's border; the text
+    /// style of a remote text.
     pub(super) fn names_gone(&self, record: &RawRecord) -> bool {
         if self.gone_names.is_empty() || !self.version.r2000_plus() {
             return false;

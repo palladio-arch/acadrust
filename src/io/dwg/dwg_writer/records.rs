@@ -29,6 +29,11 @@ impl DwgWriter {
     /// reactors as they are now. Put back as an unknown entity or object
     /// under the same class numbers and handles, they read as the original.
     ///
+    /// A file repairs three links that a record given here does not. Where a
+    /// block was taken out and made again under its name, a table names the old
+    /// block, and an entity in that block the old one as its owner. Where a book
+    /// colour was made again, an entity of that colour names none.
+    ///
     /// A record that cannot be written at this version, or whose content is
     /// stored outside it, is not in the result. Nor is one for which
     /// [`write_to_file`](Self::write_to_file) refuses the document: an object
