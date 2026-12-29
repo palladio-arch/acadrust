@@ -93,7 +93,7 @@ impl DwgObjectWriter<'_> {
             }
             self.queue_named_objects(record);
             // These records have the format's own type codes, but for a block
-            // reference that is of a class: that one is counted as one made anew.
+            // reference that is of a class.
             let is_complete = self.class_counts_complete;
             self.register_raw_object(record.handle, record.data, record.handle_bits);
             self.class_counts_complete = is_complete;
@@ -103,9 +103,7 @@ impl DwgObjectWriter<'_> {
                 .and_then(|objects| objects.read_raw_record(own.data, own.handle_bits))
                 .map(|(code, _)| code);
             if let Some(code) = code.ok().filter(|code| *code >= 500) {
-                let count = self.class_instance_counts.entry(code).or_default();
-                count.copied -= 1;
-                count.anew += 1;
+                self.class_instance_counts.entry(code).or_default().has_sequence = true;
             }
         }
         true

@@ -118,7 +118,8 @@ pub trait TableEntry {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct RecordNote {
     /// Before AC1021: something in the drawing used the entry when the drawing
-    /// was last edited.
+    /// was last edited. Nobody counts the users here, so it stays as it was read
+    /// also where a caller changes the entry or begins or ends to use it.
     pub(crate) is_used: bool,
     /// Of a text style, a last height that the writer has another for.
     pub(crate) last_height: Option<f64>,

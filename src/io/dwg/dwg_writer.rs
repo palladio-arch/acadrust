@@ -2025,15 +2025,20 @@ fn reconciled_classes(
                 document.is_format_read(document.version)
                     && codes.filter_map(|code| records.get(&code)).sum::<i32>() == held
             });
+            if own.anew > 0 || own.has_sequence {
+                class.was_zombie = false;
+            }
             if own.anew > 0 {
                 class.instance_count = held;
-                class.was_zombie = false;
             } else if held > 0 || !counts_complete {
                 if !is_as_read {
                     class.instance_count = held;
                 }
             } else {
-                class.instance_count = 0;
+                // The number of layouts and placeholders stays for none as for any.
+                if fixed.is_none() || !is_as_read {
+                    class.instance_count = 0;
+                }
                 if class.dwg_version == 0
                     && class.maintenance_version == 0
                     && !FIXED_CLASSES

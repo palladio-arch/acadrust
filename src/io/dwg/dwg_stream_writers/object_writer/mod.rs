@@ -188,6 +188,9 @@ pub(crate) struct ClassRecords {
     pub(crate) anew: i32,
     /// Those that went back by the bytes they were read from.
     pub(crate) copied: i32,
+    /// A block reference is among the copied ones that went back with all of its
+    /// attributes. The program of its class counts as loaded, as for one encoded.
+    pub(crate) has_sequence: bool,
 }
 
 /// What [`DwgObjectWriter::write_with_class_metadata`] gives: the records, the
@@ -1769,7 +1772,13 @@ impl<'a> DwgObjectWriter<'a> {
         let last_height = read
             .filter(|read| self.is_format_read() && read.to_bits() == style.last_height.to_bits())
             .unwrap_or_else(|| style.effective_last_height());
-        self.writer.write_bit_double(last_height);
+        if last_height.to_bits() == (-0.0_f64).to_bits() {
+            // The short form of 0 has no sign.
+            self.writer.write_2bits(0);
+            self.writer.write_raw_double(last_height);
+        } else {
+            self.writer.write_bit_double(last_height);
+        }
         // Font name
         self.writer.write_variable_text(&style.font_file);
         // Big font name
@@ -2949,6 +2958,7 @@ impl<'a> DwgObjectWriter<'a> {
             let sum = self.class_instance_counts.entry(type_code).or_default();
             sum.anew += count.anew;
             sum.copied += count.copied;
+            sum.has_sequence |= count.has_sequence;
         }
         self.class_counts_complete &= batch.class_counts_complete;
         self.refused_eed.extend(batch.refused_eed);
