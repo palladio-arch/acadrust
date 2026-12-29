@@ -524,6 +524,7 @@ impl CadDocument {
         let as_read = Arc::make_mut(&mut self.as_read);
         as_read.records = RecordNotes { reading: Some(reading), ..RecordNotes::default() };
         as_read.substituted.clear();
+        as_read.given_handles.clear();
         reading
     }
 
