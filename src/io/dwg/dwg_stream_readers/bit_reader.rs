@@ -32,6 +32,18 @@ pub(crate) fn en_color_names(word: u16) -> u16 {
     }
 }
 
+/// The colour part of an ENC record.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EnColor {
+    /// The R2004+ colour word, 0 before R2004.
+    pub(crate) word: u16,
+    pub(crate) color: Color,
+    /// Whether it refers to a DBCOLOR.
+    pub(crate) has_book: bool,
+    /// The 32 bits of a colour that is stated by more than the word.
+    pub(crate) long: Option<u32>,
+}
+
 /// Bit-level reader for the DWG binary format.
 ///
 /// Reads bits from a byte buffer using MSB-first packing within each byte.
@@ -1118,24 +1130,23 @@ impl DwgBitReader {
     /// can flag ([`en_color_names`]): they are text, which R2007+ records keep
     /// in a separate stream. `DwgMergedReader::read_en_color` reads them.
     pub fn read_en_color(&mut self) -> (Color, Transparency, bool) {
-        let (word, color, has_book) = self.read_en_color_value();
-        (color, self.read_en_transparency(word), has_book)
+        let read = self.read_en_color_value();
+        (read.color, self.read_en_transparency(read.word), read.has_book)
     }
 
-    /// The colour part of an ENC record: the R2004+ colour word (0 before
-    /// R2004), the colour, and whether it refers to a DBCOLOR. The name flags
-    /// a word carries ([`en_color_names`]) are not part of its colour index.
-    pub(crate) fn read_en_color_value(&mut self) -> (u16, Color, bool) {
+    /// The colour part of an ENC record. The name flags a word carries
+    /// ([`en_color_names`]) are not part of its colour index.
+    pub(crate) fn read_en_color_value(&mut self) -> EnColor {
         let word = self.read_bit_short();
         if self.dxf_version < DxfVersion::AC1018 {
-            return (0, Color::from_index(word), false);
+            return EnColor { word: 0, color: Color::from_index(word), has_book: false, long: None };
         }
 
         let word = word as u16;
         let has_book = word & 0x4000 != 0;
         let has_rgb = word & 0x8000 != 0 && !has_book;
-        let color = if has_rgb {
-            let packed = self.read_bit_long() as u32;
+        let long = has_rgb.then(|| self.read_bit_long() as u32);
+        let color = if let Some(packed) = long {
             match packed >> 24 {
                 0xC0 => Color::ByLayer,
                 0xC1 => Color::ByBlock,
@@ -1148,7 +1159,7 @@ impl DwgBitReader {
         } else {
             Color::from_index((word & 0x1FFF) as i16)
         };
-        (word, color, has_book)
+        EnColor { word, color, has_book, long }
     }
 
     /// The transparency of an ENC record, present when its colour word has

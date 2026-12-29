@@ -260,6 +260,13 @@ impl<'a> DwgObjectWriter<'a> {
                 return;
             }
         }
+        self.records_read = self.find_records_read(entity).map(std::sync::Arc::new);
+        self.write_entity_anew(entity);
+        self.records_read = None;
+    }
+
+    /// Encode an entity, and with it the records of its parts.
+    fn write_entity_anew(&mut self, entity: &EntityType) {
         match entity {
             EntityType::Point(e) => self.write_point(e),
             EntityType::Line(e) => self.write_line(e),

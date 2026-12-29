@@ -872,6 +872,25 @@ impl DwgBitWriter {
         }
     }
 
+    /// Write from R2004 on a colour by the bits it was read from: its 32 bits
+    /// and the 13 `beside` them in the colour's word.
+    pub(crate) fn write_en_color_stored(
+        &mut self,
+        long: u32,
+        beside: u16,
+        transparency: &Transparency,
+    ) {
+        let mut word = 0x8000 | (beside & 0x1FFF);
+        if !transparency.is_by_layer() {
+            word |= 0x2000;
+        }
+        self.write_bit_short(word as i16);
+        self.write_bit_long(long as i32);
+        if word & 0x2000 != 0 {
+            self.write_bit_long(transparency.to_alpha_value());
+        }
+    }
+
     // ════════════════════════════════════════════════════════════════════════
     //  Modular encodings
     // ════════════════════════════════════════════════════════════════════════

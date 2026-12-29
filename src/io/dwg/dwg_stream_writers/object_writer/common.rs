@@ -13,6 +13,7 @@ use crate::io::dwg::library_eed;
 use crate::io::dwg::standing_eed::{self, Standing, Unclaimed};
 use crate::types::{Color, Handle, Transparency};
 
+use super::stored_values::PartLineType;
 use super::{DwgObjectWriter, EedCut, StoredHeader};
 
 struct ObjectEedSource<'a> {
@@ -582,7 +583,8 @@ impl DwgObjectWriter<'_> {
         // Folded child records keep independent display or stroke overrides in
         // `folded_records` only where they differed from the parent on read.
         // New children, reused handles, edited parents and cross-version writes
-        // fall through to the caller's derived values.
+        // fall through to the caller's derived values. Where the child's own
+        // record is at hand, it has all of these values and more.
         let folded = if matches!(type_code, OBJ_VERTEX_2D | OBJ_VERTEX_3D | OBJ_SEQEND)
             && self.document.dwg_source_version == Some(self.dxf_version)
             && !handle.is_null()
@@ -604,6 +606,52 @@ impl DwgObjectWriter<'_> {
             .unwrap_or(linetype_scale);
         let (linetype, linetype_handle) = match folded.and_then(|record| record.linetype.as_ref()) {
             Some((name, lt_handle)) if type_code == OBJ_SEQEND => (name.as_str(), lt_handle),
+            _ => (linetype, linetype_handle),
+        };
+
+        // What the record that this one was read from says beside the fields.
+        // One of the toolset hands over a header of its own.
+        let records = self.records_read.clone().filter(|_| self.pending_stored_header.is_none());
+        let read = records.as_deref().and_then(|records| records.record(type_code, handle, owner_handle));
+        let gone = read.map(|read| self.gone_from(read)).unwrap_or_default();
+        let is_left = |named: &Handle| !gone.contains(named);
+        let is_folded = matches!(type_code, OBJ_VERTEX_2D | OBJ_VERTEX_3D | OBJ_SEQEND);
+        let part = records
+            .as_deref()
+            .zip(read)
+            .filter(|_| is_folded)
+            .map(|(records, read)| self.part_values(records, read));
+        let part = part.as_ref();
+        let color = part.map_or(color, |part| &part.color);
+        let color_book_handle = part.map_or(color_book_handle, |part| &part.book);
+        let transparency = part.map_or(transparency, |part| &part.transparency);
+        let linetype_scale = part.map_or(linetype_scale, |part| part.linetype_scale);
+        let invisible = part.map_or(invisible, |part| part.invisible);
+        let line_weight = part.and_then(|part| part.line_weight.as_ref()).unwrap_or(line_weight);
+        let (material_flags, material_handle) =
+            part.map_or((material_flags, material_handle), |part| (part.material.0, &part.material.1));
+        let shadow_flags = part.map_or(shadow_flags, |part| part.shadow);
+        let (plotstyle_flags, plotstyle_handle) = part
+            .map_or((plotstyle_flags, plotstyle_handle), |part| (part.plot_style.0, &part.plot_style.1));
+        let plotstyle_flags = if plotstyle_flags == 0b11 && !plotstyle_handle.as_ref().is_none_or(is_left) {
+            0b00
+        } else {
+            plotstyle_flags
+        };
+        let [full_visual_style_handle, face_visual_style_handle, edge_visual_style_handle] =
+            part.map_or(
+                [*full_visual_style_handle, *face_visual_style_handle, *edge_visual_style_handle],
+                |part| part.visual_styles,
+            );
+        let mut stated_line_type = None;
+        let (linetype, linetype_handle) = match (part.map(|part| &part.line_type), records.as_deref()) {
+            (Some(PartLineType::Owners), Some(records)) => {
+                (records.line_type.0.as_str(), &records.line_type.1)
+            }
+            (Some(PartLineType::Stated(flags, named)), _) => {
+                stated_line_type = Some((*flags, *named));
+                (linetype, linetype_handle)
+            }
             _ => (linetype, linetype_handle),
         };
 
@@ -654,7 +702,8 @@ impl DwgObjectWriter<'_> {
 
         // ── MAIN + HANDLE: reactors + xdic ──
         // Reactor count (MAIN) — dangling reactors dropped (see `live_handles`)
-        let reactors = self.written_members(handle, super::DwgList::EntityReactors, reactors);
+        let mut reactors = self.written_members(handle, super::DwgList::EntityReactors, reactors);
+        reactors.retain(is_left);
         self.writer.write_bit_long(reactors.len() as i32);
         // Reactor handles (HANDLE)
         for r in &reactors {
@@ -671,8 +720,8 @@ impl DwgObjectWriter<'_> {
         // is present in the document but dropped on this save (e.g. an AEC/
         // version-locked object) would leave a dangling handle that ACAD's
         // reader rejects (the object reads as improperly read / erased).
-        let effective_entity_xdic =
-            xdictionary_handle.filter(|xdic| !xdic.is_null() && self.is_writable_object(xdic));
+        let effective_entity_xdic = xdictionary_handle
+            .filter(|xdic| !xdic.is_null() && is_left(xdic) && self.is_writable_object(xdic));
 
         // R2004+: no-xdic flag (MAIN) + conditional xdic handle (HANDLE)
         // Pre-R2004: always write xdic handle (0 if none)
@@ -756,8 +805,9 @@ impl DwgObjectWriter<'_> {
         // ── MAIN: Color (EnColor) ──
         if self.version.r2000_plus() {
             let color_book_handle = if self.version.r2004_plus() {
-                color_book_handle
-                    .filter(|handle| !handle.is_null() && self.is_writable_object(handle))
+                color_book_handle.filter(|handle| {
+                    !handle.is_null() && is_left(handle) && self.is_writable_object(handle)
+                })
             } else {
                 None
             };
@@ -766,12 +816,17 @@ impl DwgObjectWriter<'_> {
                 .as_ref()
                 .filter(|(stored, _)| stored == color)
                 .map_or(0, |(_, index)| *index);
-            self.writer.write_en_color_with_index(
-                color,
-                transparency,
-                color_book_handle.is_some(),
-                true_color_index,
-            );
+            match read.and_then(|read| read.color(color, color_book_handle)) {
+                Some((long, beside)) => {
+                    self.writer.write_en_color_stored(long, beside, transparency);
+                }
+                None => self.writer.write_en_color_with_index(
+                    color,
+                    transparency,
+                    color_book_handle.is_some(),
+                    true_color_index,
+                ),
+            }
             if let Some(book) = color_book_handle {
                 self.write_header_handle(DwgReferenceType::HardPointer, handle, book.value(), &mut stored);
                 self.object_queue.push_back(book);
@@ -792,7 +847,9 @@ impl DwgObjectWriter<'_> {
         }
 
         // ── R2000+: Layer handle (HANDLE: hard pointer) ──
-        let layer_h = self.entity_layer_handle(layer);
+        let layer_h = part
+            .and_then(|part| part.layer)
+            .unwrap_or_else(|| self.entity_layer_handle(layer));
         self.write_header_handle(DwgReferenceType::HardPointer, handle, layer_h.value(), &mut stored);
 
         // ── MAIN: Linetype flags ──
@@ -804,7 +861,12 @@ impl DwgObjectWriter<'_> {
             || lt_lower.is_empty()
             || lt_lower == "byblock"
             || lt_lower == "continuous";
-        if let Some(resolved) = resolved_linetype.filter(|_| has_preserved_handle || !is_builtin) {
+        if let Some((flags, named)) = stated_line_type {
+            self.writer.write_2bits(flags);
+            if flags == 0b11 {
+                self.write_header_handle(DwgReferenceType::HardPointer, handle, named.value(), &mut stored);
+            }
+        } else if let Some(resolved) = resolved_linetype.filter(|_| has_preserved_handle || !is_builtin) {
             self.writer.write_2bits(0b11);
             self.write_header_handle(
                 DwgReferenceType::HardPointer,
@@ -829,7 +891,8 @@ impl DwgObjectWriter<'_> {
         // plotstyle BB. Use the native order where ODA §20.4.1 differs;
         // handle references still follow ODA §20.4.2.
         if self.version.r2007_plus() {
-            let material_handle = material_handle.filter(|handle| self.is_writable_object(handle));
+            let material_handle = material_handle
+                .filter(|handle| is_left(handle) && self.is_writable_object(handle));
             let material_flags = if material_flags == 0b11 && material_handle.is_none() {
                 0b00
             } else {
@@ -860,13 +923,11 @@ impl DwgObjectWriter<'_> {
 
         // ── R2010+: visual-style override handles ──
         if self.version.r2010_plus() {
-            let full = full_visual_style_handle
-                .filter(|handle| !handle.is_null() && self.is_writable_object(handle));
-            let face = face_visual_style_handle
-                .filter(|handle| !handle.is_null() && self.is_writable_object(handle));
-            let edge = edge_visual_style_handle
-                .filter(|handle| !handle.is_null() && self.is_writable_object(handle));
-            for style in [full, face, edge] {
+            let styles = [full_visual_style_handle, face_visual_style_handle, edge_visual_style_handle];
+            for style in styles {
+                let style = style.filter(|handle| {
+                    !handle.is_null() && is_left(handle) && self.is_writable_object(handle)
+                });
                 self.writer.write_bit(style.is_some());
                 if let Some(style) = style {
                     self.write_header_handle(DwgReferenceType::HardPointer, handle, style.value(), &mut stored);
@@ -876,16 +937,21 @@ impl DwgObjectWriter<'_> {
         }
 
         // ── MAIN: Invisibility ──
-        self.writer.write_bit_short(if invisible { 1 } else { 0 });
+        let invisibility = read.map_or(i16::from(invisible), |read| read.invisibility(invisible));
+        self.writer.write_bit_short(invisibility);
 
         // ── R2000+: Lineweight (5-bit DWG index) ──
         // A block's marker that is not in the document is made here and is new.
         let marker = matches!(type_code, OBJ_BLOCK | OBJ_ENDBLK);
-        let number = self
-            .stated_forms()
-            .filter(|_| *line_weight == crate::types::LineWeight::ByLayer)
-            .and_then(|forms| forms.line_weights.get(&handle).copied())
-            .filter(|_| !marker || self.document.entity_index.contains_key(&handle))
+        let stated = || {
+            self.stated_forms()
+                .filter(|_| *line_weight == crate::types::LineWeight::ByLayer)
+                .and_then(|forms| forms.line_weights.get(&handle).copied())
+                .filter(|_| !marker || self.document.entity_index.contains_key(&handle))
+        };
+        let number = read
+            .and_then(|read| read.line_weight(*line_weight))
+            .or_else(stated)
             .unwrap_or_else(|| line_weight.to_dwg_index());
         self.writer.write_byte(number);
     }

@@ -369,6 +369,15 @@ impl DwgMergedWriter {
             .write_en_color_with_index(color, transparency, is_book_color, true_color_index);
     }
 
+    pub(crate) fn write_en_color_stored(
+        &mut self,
+        long: u32,
+        beside: u16,
+        transparency: &Transparency,
+    ) {
+        self.main.write_en_color_stored(long, beside, transparency);
+    }
+
     pub fn write_datetime(&mut self, julian_day: i32, milliseconds: i32) {
         self.main.write_datetime(julian_day, milliseconds);
     }

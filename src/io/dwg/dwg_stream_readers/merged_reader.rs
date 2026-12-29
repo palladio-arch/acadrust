@@ -18,7 +18,7 @@
 //! Based on the reference `DwgMergedReader`.
 
 use crate::io::dwg::dwg_stream_readers::bit_reader::{
-    en_color_names, DwgBitReader, EN_BOOK_NAME, EN_COLOR_NAME,
+    en_color_names, DwgBitReader, EnColor, EN_BOOK_NAME, EN_COLOR_NAME,
 };
 use crate::io::dwg::dwg_version::DwgVersion;
 use crate::types::{Color, DxfVersion, Vector2, Vector3};
@@ -499,20 +499,20 @@ impl DwgMergedReader {
     /// DBCOLOR reference flags, so the fields after the colour are read from
     /// their place. The names are not kept.
     pub fn read_en_color(&mut self) -> (Color, crate::types::Transparency, bool) {
-        let (_, color, transparency, has_book) = self.read_en_color_word();
-        (color, transparency, has_book)
+        let (read, transparency) = self.read_en_color_stored();
+        (read.color, transparency, read.has_book)
     }
 
-    /// [`Self::read_en_color`], with the colour word it read first.
-    pub(crate) fn read_en_color_word(&mut self) -> (u16, Color, crate::types::Transparency, bool) {
-        let (word, color, has_book) = self.main.read_en_color_value();
-        let names = en_color_names(word);
+    /// [`Self::read_en_color`], with the bits that the colour was read from.
+    pub(crate) fn read_en_color_stored(&mut self) -> (EnColor, crate::types::Transparency) {
+        let read = self.main.read_en_color_value();
+        let names = en_color_names(read.word);
         for flag in [EN_COLOR_NAME, EN_BOOK_NAME] {
             if names & flag != 0 {
                 self.read_en_color_name();
             }
         }
-        (word, color, self.main.read_en_transparency(word), has_book)
+        (read, self.main.read_en_transparency(read.word))
     }
 
     /// One name of a DBCOLOR reference: variable text, except in an R2007+

@@ -1,0 +1,277 @@
+//! What a record that is made anew, because a caller changed something, takes
+//! from the record it was read from: the values that no field holds.
+//!
+//! A corner of a 2D or a 3D polyline and an end marker have no fields for most
+//! of their common values, so those come from their records. Each is the part's
+//! own, but for a layer, a colour and a line type that were the owner's: those
+//! follow the owner. A value that a caller can set wins over the stored one.
+//!
+//! Nothing is taken for a new entity, in another format than the one read or
+//! before R2004, after a read without the stored bytes, for a corner that got
+//! another handle, or for a row whose records the read did not keep. What stays
+//! lost of a part is its stored picture, a colour's name in the record itself,
+//! and a reference to an object that a repair gave another number.
+
+use super::common::{
+    OBJ_INSERT, OBJ_MINSERT, OBJ_POLYLINE_2D, OBJ_SEQEND, OBJ_VERTEX_2D, OBJ_VERTEX_3D,
+};
+use super::DwgObjectWriter;
+use crate::document::{NameTable, Named};
+use crate::entities::EntityType;
+use crate::io::dwg::dwg_stream_readers::object_reader::{
+    DwgObjectReader, EntityCommonData, EntityNumbers,
+};
+use crate::objects::ObjectType;
+use crate::types::{Color, Handle, LineWeight, Transparency};
+use std::collections::HashMap;
+
+/// The first number of a record's kind that is one of the file's classes.
+const FIRST_CLASS: i16 = 500;
+
+/// The common data of a record as the file has it.
+pub(super) struct StoredRecord {
+    data: EntityCommonData,
+    numbers: EntityNumbers,
+}
+
+impl StoredRecord {
+    /// The number for the visibility, while the record is as visible as it was.
+    pub(super) fn invisibility(&self, invisible: bool) -> i16 {
+        if self.data.invisible == invisible {
+            self.numbers.invisibility
+        } else {
+            i16::from(invisible)
+        }
+    }
+
+    /// The number for the line weight, while it means the one there is now.
+    pub(super) fn line_weight(&self, line_weight: LineWeight) -> Option<u8> {
+        Some(self.data.line_weight).filter(|number| LineWeight::from_dwg_index(*number) == line_weight)
+    }
+
+    /// The 32 bits of a colour and what stands beside them in its word, while
+    /// it is the colour there is now and that is not of a book.
+    pub(super) fn color(&self, color: &Color, book: Option<Handle>) -> Option<(u32, u16)> {
+        let is_same = self.data.color == *color && book.is_none_or(|book| book.is_null());
+        self.numbers.color.filter(|_| is_same).map(|long| (long, self.data.color_word & 0x1FFF))
+    }
+
+    /// What it names but for its owner, its layer and its extended data.
+    fn references(&self) -> impl Iterator<Item = Handle> + '_ {
+        let data = &self.data;
+        let single = [
+            data.xdictionary_handle,
+            data.color_book_handle,
+            (data.linetype_flags == 0b11).then_some(data.linetype_handle),
+            data.material_handle,
+            data.plotstyle_handle,
+            data.full_visual_style_handle,
+            data.face_visual_style_handle,
+            data.edge_visual_style_handle,
+        ];
+        data.reactors.iter().copied().chain(single.into_iter().flatten()).map(Handle::new)
+    }
+}
+
+/// The records that an entity and its parts were read from, and what the owner
+/// has now of what a part can follow.
+pub(super) struct RecordsRead {
+    owner: StoredRecord,
+    parts: HashMap<u64, StoredRecord>,
+    color: Color,
+    book: Option<Handle>,
+    /// Whether these two still are what the owner's record says.
+    has_color_read: bool,
+    pub(super) line_type: (String, Option<Handle>),
+}
+
+impl RecordsRead {
+    /// The record that this one was read from: of the same handle, the same
+    /// kind and the same owner.
+    pub(super) fn record(
+        &self,
+        type_code: i16,
+        handle: Handle,
+        owner: Handle,
+    ) -> Option<&StoredRecord> {
+        if !matches!(type_code, OBJ_VERTEX_2D | OBJ_VERTEX_3D | OBJ_SEQEND) {
+            return None;
+        }
+        let own = Handle::new(self.owner.data.common.handle);
+        let stored = if handle == own {
+            &self.owner
+        } else {
+            self.parts.get(&handle.value()).filter(|_| owner == own)?
+        };
+        is_same_kind(stored.data.common.type_code, type_code).then_some(stored)
+    }
+}
+
+/// Whether a record of the kind `now` stands for one that was read as `read`.
+/// A block reference can have become one in rows and columns, and one of a
+/// class is written as a plain one.
+fn is_same_kind(read: i16, now: i16) -> bool {
+    let is_reference = |kind| matches!(kind, OBJ_INSERT | OBJ_MINSERT);
+    read == now
+        || is_reference(read) && is_reference(now)
+        || read >= FIRST_CLASS && (now >= FIRST_CLASS || is_reference(now))
+}
+
+/// The line type of a part that has no field for it.
+pub(super) enum PartLineType {
+    /// The one that its owner has now.
+    Owners,
+    /// The flags, and the line type where they are 3.
+    Stated(u8, Handle),
+}
+
+/// The common values of a part that has no fields for them.
+pub(super) struct PartValues {
+    pub(super) color: Color,
+    pub(super) book: Option<Handle>,
+    pub(super) transparency: Transparency,
+    pub(super) linetype_scale: f64,
+    pub(super) invisible: bool,
+    /// `None` where it is the one that the writer of the part gives.
+    pub(super) layer: Option<Handle>,
+    pub(super) line_type: PartLineType,
+    /// `None` where the part has a field for it.
+    pub(super) line_weight: Option<LineWeight>,
+    pub(super) material: (u8, Option<Handle>),
+    pub(super) shadow: u8,
+    pub(super) plot_style: (u8, Option<Handle>),
+    pub(super) visual_styles: [Option<Handle>; 3],
+}
+
+impl DwgObjectWriter<'_> {
+    /// What `entity` and its parts were read from, for a record of them that is
+    /// made anew: where a caller changed the entity or something that its row
+    /// names. An entity that is the very one read, and is made anew for another
+    /// reason, takes nothing.
+    pub(super) fn find_records_read(&self, entity: &EntityType) -> Option<RecordsRead> {
+        if !self.version.r2004_plus() || !self.is_format_read() {
+            return None;
+        }
+        let common = entity.common();
+        let (own, is_as_read) = self.document.record_read(common.handle)?;
+        let parts = self.document.stored_parts(common.handle)?;
+        if own.version != self.dxf_version || is_as_read && !self.is_changed_around(entity) {
+            return None;
+        }
+        let objects = DwgObjectReader::new(Vec::new(), self.dxf_version, Default::default()).ok()?;
+        let read = |data: &[u8], handle_bits: i64| {
+            let (type_code, mut reader) = objects.read_raw_record(data, handle_bits).ok()?;
+            let (data, numbers) = objects.read_common_entity_data_numbered(&mut reader, type_code);
+            (!reader.has_error()).then_some(StoredRecord { data, numbers })
+        };
+        let owner = read(&own.data, own.handle_bits)?;
+        let parts = parts
+            .all_records()
+            .filter_map(|(data, handle_bits)| read(data, handle_bits))
+            .map(|record| (record.data.common.handle, record))
+            .collect();
+
+        let book = common.color_book_handle.filter(|book| !book.is_null());
+        let has_color_read = match named(owner.data.color_book_handle) {
+            None => book.is_none() && owner.data.color == common.color,
+            // The document has the colour that the book gives.
+            Some(read) => {
+                book == Some(read)
+                    && (owner.data.color == common.color
+                        || matches!(self.document.objects.get(&read),
+                            Some(ObjectType::BookColor(of_book)) if of_book.color == common.color))
+            }
+        };
+        let is_line_type_gone = common.linetype_handle.is_some_and(|number| self.is_broken(number))
+            && self.document.line_types.get(&common.linetype).is_none();
+        let line_type = if is_line_type_gone {
+            (String::new(), None)
+        } else {
+            (common.linetype.clone(), common.linetype_handle)
+        };
+        Some(RecordsRead { owner, parts, color: common.color, book, has_color_read, line_type })
+    }
+
+    /// Those of the numbers in a stored record that no longer stand for what
+    /// they did. The same numbers in a field are not to be written either.
+    pub(super) fn gone_from(&self, stored: &StoredRecord) -> Vec<Handle> {
+        stored.references().filter(|number| self.is_broken(*number)).collect()
+    }
+
+    /// Whether a number in a stored record names a record of a table that is
+    /// still there.
+    fn is_there(&self, number: Handle) -> bool {
+        matches!(self.document.named_as_read().get(&number), Some(Named::Record(Some(_))))
+            && !self.is_broken(number)
+    }
+
+    /// The values that a part without fields for them is written with, by what
+    /// its record and its owner's said and what the owner has now. A reference
+    /// among them can be one of [`Self::gone_from`].
+    pub(super) fn part_values(&self, row: &RecordsRead, stored: &StoredRecord) -> PartValues {
+        let (own, owners) = (&stored.data, &row.owner.data);
+        let type_code = own.common.type_code;
+        let is_end = type_code == OBJ_SEQEND;
+
+        let was_owners =
+            own.color == owners.color && named(own.color_book_handle) == named(owners.color_book_handle);
+        let (color, book) = if was_owners && !row.has_color_read {
+            (row.color, row.book)
+        } else {
+            (own.color, named(own.color_book_handle))
+        };
+
+        let layer = Handle::new(own.layer_handle);
+        let layer = if type_code == OBJ_VERTEX_3D || own.layer_handle == owners.layer_handle {
+            None
+        } else if self.is_there(layer) {
+            Some(layer)
+        } else {
+            let name = self.document.layer_name_read(layer);
+            name.and_then(|name| self.document.layers.get(name)).map(|made_again| made_again.handle)
+        };
+
+        let line_type = Handle::new(own.linetype_handle);
+        let was_owners = (own.linetype_flags, line_type)
+            == (owners.linetype_flags, Handle::new(owners.linetype_handle));
+        let line_type = if was_owners && !(is_end && own.linetype_flags == 0) {
+            PartLineType::Owners
+        } else if own.linetype_flags != 0b11 || self.is_there(line_type) {
+            PartLineType::Stated(own.linetype_flags, line_type)
+        } else {
+            let name = self.document.name_read(NameTable::LineTypes, line_type);
+            match name.and_then(|name| self.document.line_types.get(name)) {
+                Some(made_again) => PartLineType::Stated(0b11, made_again.handle),
+                None if is_end => PartLineType::Stated(0, Handle::NULL),
+                None => PartLineType::Owners,
+            }
+        };
+
+        let has_line_weight = type_code == OBJ_VERTEX_2D
+            || is_end && owners.common.type_code == OBJ_POLYLINE_2D;
+        PartValues {
+            color,
+            book,
+            transparency: own.transparency,
+            linetype_scale: own.linetype_scale,
+            invisible: own.invisible,
+            layer: layer.filter(|layer| !layer.is_null()),
+            line_type,
+            line_weight: (!has_line_weight).then(|| LineWeight::from_dwg_index(own.line_weight)),
+            material: (own.material_flags, own.material_handle.map(Handle::new)),
+            shadow: own.shadow_flags,
+            plot_style: (own.plotstyle_flags, own.plotstyle_handle.map(Handle::new)),
+            visual_styles: [
+                own.full_visual_style_handle,
+                own.face_visual_style_handle,
+                own.edge_visual_style_handle,
+            ]
+            .map(|style| style.map(Handle::new)),
+        }
+    }
+}
+
+/// A number that names something.
+fn named(number: Option<u64>) -> Option<Handle> {
+    number.map(Handle::new).filter(|number| !number.is_null())
+}

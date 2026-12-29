@@ -1291,6 +1291,13 @@ fn accept_loaded_entity(
         };
         if !has_its_record || handed.as_ref() != Some(&entity) {
             entity.common_mut().raw_record = None;
+            let is_the_same = handed.as_ref().is_some_and(|handed| {
+                handed.common().handle == entity.common().handle
+                    && std::mem::discriminant(handed) == std::mem::discriminant(&entity)
+            });
+            if let Some(record) = record.filter(|_| is_the_same) {
+                document.keep_changed_record(entity.common().handle, record);
+            }
         }
         document.add_loaded_entity(entity);
     }

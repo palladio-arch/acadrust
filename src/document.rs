@@ -20,7 +20,8 @@
 use crate::classes::DxfClassCollection;
 use crate::entities::solid3d::AcisData;
 use crate::entities::{
-    Dimension, EntityCommon, EntityExtras, EntityType, SubentityData, Vertex2D, Vertex3DPolyline,
+    Dimension, EntityCommon, EntityExtras, EntityType, RawRecord, SubentityData, Vertex2D,
+    Vertex3DPolyline,
 };
 use crate::io::dwg::dwg_document_builder::{viewport_override_base_layer, DECOMPOSITION_APP};
 use crate::io::dwg::dwg_reference_type::DwgReferenceType;
@@ -334,7 +335,7 @@ mod app_id_usage;
 mod legacy_header;
 mod semantic_inventory;
 mod stored_parts;
-pub(crate) use stored_parts::{NameTable, NamedKind, PartRecord, StoredParts};
+pub(crate) use stored_parts::{NameTable, Named, NamedKind, PartRecord, StoredParts};
 pub(crate) use dim_header::{
     apply_dimension_arrow_header, dimension_arrow_dxf_name, sync_dimension_arrow_header,
 };
@@ -2338,14 +2339,19 @@ pub(crate) struct AsRead {
 #[derive(Debug, Clone, Default)]
 struct RecordNotes {
     /// Every entity that has its record ([`EntityCommon::raw_record`]) at the
-    /// end of the read, by its handle in rising order. `None` until then, and
-    /// in a document that was not read from a DWG.
+    /// end of the read, by its handle in rising order, and those of
+    /// `changed_in_read`. `None` until then, and in a document that was not
+    /// read from a DWG.
     drawn: Option<Arc<[DrawnNote]>>,
+    /// The records of the entities that a reading's visitor changed.
+    changed_in_read: SeededMap<Handle, Arc<RawRecord>>,
+    /// The handles in `drawn` under which something new was added since.
+    replaced: HashSet<Handle, SeededState>,
     /// The records of the corners and end markers in those entities, by the
     /// handle of the polyline, the mesh or the block reference.
     stored_parts: SeededMap<Handle, Arc<StoredParts>>,
     /// The numbers that these records and those of their owners name.
-    named: SeededMap<Handle, stored_parts::Named>,
+    named: SeededMap<Handle, Named>,
     /// What each name in the tables led to, if there are such records.
     names: SeededMap<(NameTable, String), Handle>,
 }
@@ -2365,9 +2371,18 @@ struct ReadForm {
     mark: Option<i16>,
 }
 
-/// An entity as it was at the end of the read. The document shares it, so as
-/// long as it is held here nothing changes it in place.
-type DrawnNote = (Handle, Option<Arc<EntityType>>);
+/// What is kept of an entity that was read.
+#[derive(Debug, Clone)]
+enum DrawnRecord {
+    /// The entity as it was at the end of the read. The document shares it, so
+    /// as long as it is held here nothing changes it in place.
+    Entity(Arc<EntityType>),
+    /// Its record alone, once the entity was handed out to be changed or is
+    /// gone. It never counts as unchanged then.
+    Bytes(Arc<RawRecord>),
+}
+
+type DrawnNote = (Handle, DrawnRecord);
 
 /// The notes under one handle.
 fn drawn_range(drawn: &[DrawnNote], handle: Handle) -> std::ops::Range<usize> {
@@ -2383,7 +2398,9 @@ impl AsRead {
         let record = entity.common().raw_record.as_ref()?;
         let drawn = self.records.drawn.as_deref()?;
         drawn[drawn_range(drawn, entity.common().handle)].iter().find_map(|(_, note)| {
-            let read = note.as_ref()?;
+            let DrawnRecord::Entity(read) = note else {
+                return None;
+            };
             let is_same = std::ptr::eq(Arc::as_ptr(read), entity)
                 || read.common().raw_record.as_ref().is_some_and(|read| Arc::ptr_eq(read, record))
                     && **read == *entity;
@@ -2391,12 +2408,26 @@ impl AsRead {
         })
     }
 
+    /// The one note under this handle, unless what stands under it now was
+    /// added since.
+    fn drawn_record(&self, handle: Handle) -> Option<&DrawnRecord> {
+        let drawn = self.records.drawn.as_deref()?;
+        match &drawn[drawn_range(drawn, handle)] {
+            [(_, record)] if !self.records.replaced.contains(&handle) => Some(record),
+            _ => None,
+        }
+    }
+
     /// Let go of an entity that is about to be changed or is gone, so that it
-    /// is not copied for the note alone. Where something else shares it, an
-    /// image for an undo for one, it is copied in any case and the note stays:
-    /// the image may be put back.
+    /// is not copied for the note alone, and keep its record: the numbers that
+    /// stand beside its values are in no field. Where something else shares it,
+    /// an image for an undo for one, it is copied in any case and the note
+    /// stays: the image may be put back.
     fn release_drawn(this: &mut Arc<Self>, entity: &Arc<EntityType>) {
-        if entity.common().raw_record.is_none() || Arc::strong_count(entity) != 2 {
+        let Some(record) = entity.common().raw_record.as_ref() else {
+            return;
+        };
+        if Arc::strong_count(entity) != 2 {
             return;
         }
         let drawn = Arc::get_mut(this).and_then(|read| read.records.drawn.as_mut()).and_then(Arc::get_mut);
@@ -2405,8 +2436,8 @@ impl AsRead {
         };
         let range = drawn_range(drawn, entity.common().handle);
         for (_, note) in &mut drawn[range] {
-            if note.as_ref().is_some_and(|read| Arc::ptr_eq(read, entity)) {
-                *note = None;
+            if matches!(note, DrawnRecord::Entity(read) if Arc::ptr_eq(read, entity)) {
+                *note = DrawnRecord::Bytes(Arc::clone(record));
             }
         }
     }
@@ -3082,7 +3113,7 @@ pub struct CadDocument {
     /// so that a writer defect can be bisected by object type
     /// (`ACADRUST_RAW_EXCLUDE`).
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub(crate) raw_records: SeededMap<u64, (i16, Arc<crate::entities::RawRecord>)>,
+    pub(crate) raw_records: SeededMap<u64, (i16, Arc<RawRecord>)>,
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) original_objects: SeededMap<Handle, ObjectType>,
     /// Child record -> compound entity handle, captured with `raw_records`.
@@ -5830,6 +5861,7 @@ impl CadDocument {
         self.forget_solid_point(handle);
         self.dwg_read_notes.forget_before(&entity, &self.entities);
         self.forget_stored_loft(handle);
+        self.forget_stored_record(&entity);
 
         let owner = self.owner_or_space(entity.common());
         entity.common_mut().owner_handle = owner;
@@ -6249,6 +6281,7 @@ impl CadDocument {
         self.forget_solid_point(handle);
         self.dwg_read_notes.forget_before(&entity, &self.entities);
         self.forget_stored_loft(handle);
+        self.forget_stored_record(&entity);
 
         // Route entity handle to the block record
         let mut added_to_block = false;
@@ -7314,8 +7347,10 @@ impl CadDocument {
             .entities
             .iter()
             .filter(|entity| entity.common().raw_record.is_some())
-            .map(|entity| (entity.common().handle, Some(Arc::clone(entity))))
+            .map(|entity| (entity.common().handle, DrawnRecord::Entity(Arc::clone(entity))))
             .collect();
+        let changed = &self.as_read.records.changed_in_read;
+        drawn.extend(changed.iter().map(|(handle, record)| (*handle, DrawnRecord::Bytes(Arc::clone(record)))));
         drawn.sort_unstable_by_key(|(handle, _)| *handle);
         let named = self.named_now();
         let names = self.names_now();
@@ -7326,6 +7361,7 @@ impl CadDocument {
         as_read.formed = formed;
         as_read.substituted = HashSet::default();
         as_read.records.drawn = Some(drawn.into());
+        as_read.records.replaced = HashSet::default();
         as_read.records.named = named;
         as_read.records.names = names;
     }

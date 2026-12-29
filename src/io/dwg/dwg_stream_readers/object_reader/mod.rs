@@ -120,6 +120,16 @@ pub struct EntityCommonData {
     pub has_ds_data: bool,
 }
 
+/// What an entity's record states beside the values of [`EntityCommonData`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct EntityNumbers {
+    /// The 32 bits of a colour that is neither an index alone nor of a book.
+    /// The highest byte says of which kind it is.
+    pub(crate) color: Option<u32>,
+    /// The number for the visibility, of which the lowest bit alone hides.
+    pub(crate) invisibility: i16,
+}
+
 /// Common non-entity object data.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -549,6 +559,15 @@ impl DwgObjectReader {
         reader: &mut DwgMergedReader,
         type_code: i16,
     ) -> EntityCommonData {
+        self.read_common_entity_data_numbered(reader, type_code).0
+    }
+
+    /// [`Self::read_common_entity_data`], with the numbers beside its values.
+    pub(crate) fn read_common_entity_data_numbered(
+        &self,
+        reader: &mut DwgMergedReader,
+        type_code: i16,
+    ) -> (EntityCommonData, EntityNumbers) {
         let common = self.read_common_data(reader, type_code);
 
         // Graphic presence flag
@@ -632,8 +651,11 @@ impl DwgObjectReader {
         }
 
         // Color
+        let mut numbers = EntityNumbers::default();
         let (color_word, color, transparency, has_color_handle) = if self.version.r2000_plus() {
-            reader.read_en_color_word()
+            let (read, transparency) = reader.read_en_color_stored();
+            numbers.color = read.long;
+            (read.word, read.color, transparency, read.has_book)
         } else {
             (0, reader.read_cm_color(), Transparency::default(), false)
         };
@@ -647,10 +669,9 @@ impl DwgObjectReader {
 
         // R13-R14: invisibility + return early.
         // Only bit 0 hides the entity (issue #175).
-        let invisible;
         if self.version.r13_14_only() {
-            invisible = dwg_entity_invisible(reader.read_bit_short());
-            return EntityCommonData {
+            numbers.invisibility = reader.read_bit_short();
+            let data = EntityCommonData {
                 common,
                 has_graphic,
                 graphic_data,
@@ -663,7 +684,7 @@ impl DwgObjectReader {
                 // R13 and R14 store no lineweight. Index zero means explicit zero.
                 line_weight: crate::types::LineWeight::ByLayer.to_dwg_index(),
                 linetype_scale,
-                invisible,
+                invisible: dwg_entity_invisible(numbers.invisibility),
                 layer_handle,
                 linetype_flags,
                 linetype_handle,
@@ -681,6 +702,7 @@ impl DwgObjectReader {
                 edge_visual_style_handle: None,
                 has_ds_data,
             };
+            return (data, numbers);
         }
 
         // R2000+: Layer handle
@@ -739,7 +761,7 @@ impl DwgObjectReader {
         }
 
         // Invisibility. Only bit 0 hides the entity (issue #175).
-        invisible = dwg_entity_invisible(reader.read_bit_short());
+        numbers.invisibility = reader.read_bit_short();
 
         // R2000+: Lineweight (5-bit DWG index → raw byte value)
         let line_weight = if self.version.r2000_plus() {
@@ -748,7 +770,7 @@ impl DwgObjectReader {
             0
         };
 
-        EntityCommonData {
+        let data = EntityCommonData {
             common,
             has_graphic,
             graphic_data,
@@ -760,7 +782,7 @@ impl DwgObjectReader {
             transparency,
             line_weight,
             linetype_scale,
-            invisible,
+            invisible: dwg_entity_invisible(numbers.invisibility),
             layer_handle,
             linetype_flags,
             linetype_handle,
@@ -777,7 +799,8 @@ impl DwgObjectReader {
             face_visual_style_handle,
             edge_visual_style_handle,
             has_ds_data,
-        }
+        };
+        (data, numbers)
     }
 
     /// Read common non-entity object data.

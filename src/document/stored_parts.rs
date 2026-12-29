@@ -1,12 +1,14 @@
 //! The records that a polyline, a mesh or a block reference was read from, its
 //! own and those of its corners, faces, attributes and end marker, and what
-//! they name. A save writes them back together, or makes all of them anew.
+//! they name. A save writes them back together, or makes all of them anew. A
+//! record that is made anew because a caller changed something takes from them
+//! what no field holds.
 
 use super::{
-    for_each_owned_handle, part_commons, subentity_records, AsRead, CadDocument, OwnedRecord,
-    SeededMap,
+    for_each_owned_handle, part_commons, subentity_records, AsRead, CadDocument, DrawnRecord,
+    OwnedRecord, SeededMap,
 };
-use crate::entities::EntityType;
+use crate::entities::{EntityType, RawRecord};
 use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
 use crate::io::dwg::parallel::map_slice;
 use crate::objects::ObjectType;
@@ -34,16 +36,20 @@ struct StoredPart {
     has_store_data: bool,
 }
 
-/// The records of the parts that an entity holds without a record of their
-/// own: the corners of a 2D and of a 3D polyline in the order of the entity,
-/// and the end marker of every kind, last. In one buffer, since a drawing can
-/// have very many corners.
+/// The records of the parts of an entity.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct StoredParts {
+    /// Of those that it holds without a record of their own: the corners of a
+    /// 2D and of a 3D polyline in the order of the entity, and the end marker
+    /// of every kind, last. In one buffer, since a drawing can have very many
+    /// corners.
     bytes: Vec<u8>,
     parts: Vec<StoredPart>,
     /// Whether a part came without its record.
     lacks_one: bool,
+    /// Of the others, the corners and faces of a mesh and the attributes. They
+    /// share the records with the entity, which loses them when it is changed.
+    with_common: Vec<Arc<RawRecord>>,
 }
 
 impl StoredParts {
@@ -69,6 +75,14 @@ impl StoredParts {
             start = part.end;
             (data, part.handle_bits, part.has_store_data)
         })
+    }
+
+    /// The records of all parts, those of [`Self::records`] last: their bytes
+    /// and the size of their row of references in bits.
+    pub(crate) fn all_records(&self) -> impl Iterator<Item = (&[u8], i64)> {
+        let with_common =
+            self.with_common.iter().map(|record| (record.data.as_slice(), record.handle_bits));
+        with_common.chain(self.records().map(|(data, handle_bits, _)| (data, handle_bits)))
     }
 }
 
@@ -99,6 +113,8 @@ pub(crate) enum Named {
     Nothing,
     /// A record of this kind; `None` where the document does not hold it.
     Record(Option<NamedKind>),
+    /// An object that a repair gave another number since.
+    Moved,
 }
 
 impl Named {
@@ -108,6 +124,7 @@ impl Named {
         match self {
             Self::Nothing => now.is_none(),
             Self::Record(read) => read.is_some() && read == now,
+            Self::Moved => false,
         }
     }
 }
@@ -184,6 +201,26 @@ fn owned_handles(entity: &EntityType) -> Option<Vec<u64>> {
     (given == records && owned.len() == records).then_some(owned)
 }
 
+/// The numbers that the records of a row name whose owner a reading's visitor
+/// changed. They do not stand for the row, but a record made anew takes values
+/// from them.
+fn names_of_changed(entity: &EntityType, own: &RawRecord, parts: &StoredParts) -> Option<Vec<u64>> {
+    let objects = DwgObjectReader::new(Vec::new(), own.version, Default::default()).ok()?;
+    let with_common = part_commons(entity).filter_map(|part| part.raw_record.as_deref());
+    let mut names = Vec::new();
+    for (data, handle_bits) in std::iter::once(own)
+        .chain(with_common)
+        .map(|record| (record.data.as_slice(), record.handle_bits))
+        .chain(parts.records().map(|(data, handle_bits, _)| (data, handle_bits)))
+    {
+        let (named, xdata) = objects.record_references(data, handle_bits)?;
+        names.extend(named.into_iter().chain(xdata).filter(|name| *name != 0));
+    }
+    names.sort_unstable();
+    names.dedup();
+    Some(names)
+}
+
 /// The numbers that the records of `entity` name, but for those of the entity
 /// itself and of its parts, which are held against the entity. `None` where the
 /// records cannot stand for the whole entity: one is missing or cannot be read
@@ -225,11 +262,19 @@ fn names_of(entity: &EntityType, parts: &StoredParts) -> Option<Vec<u64>> {
 }
 
 impl CadDocument {
+    /// Keep the record of an entity that a reading's visitor changed. The
+    /// entity itself has none any more.
+    pub(crate) fn keep_changed_record(&mut self, entity: Handle, record: Arc<RawRecord>) {
+        Arc::make_mut(&mut self.as_read).records.changed_in_read.insert(entity, record);
+    }
+
     /// Keep the records of the parts that `owner` took in, if it is in the
-    /// document with a record of its own.
+    /// document and its own record is kept.
     pub(crate) fn keep_stored_parts(&mut self, owner: Handle, mut parts: StoredParts) {
-        let has_record =
-            self.get_entity(owner).is_some_and(|entity| entity.common().raw_record.is_some());
+        let has_record = self.get_entity(owner).is_some_and(|entity| {
+            entity.common().raw_record.is_some()
+                || self.as_read.records.changed_in_read.contains_key(&owner)
+        });
         if has_record && !parts.lacks_one {
             parts.bytes.shrink_to_fit();
             parts.parts.shrink_to_fit();
@@ -243,18 +288,24 @@ impl CadDocument {
         if self.as_read.records.stored_parts.is_empty() {
             return;
         }
-        let kept: Vec<(Handle, Arc<StoredParts>)> = self
-            .as_read
-            .records
-            .stored_parts
-            .iter()
-            .map(|(owner, parts)| (*owner, Arc::clone(parts)))
-            .collect();
-        let names = map_slice(&kept, |(owner, parts)| names_of(self.get_entity(*owner)?, parts));
+        let kept = std::mem::take(&mut Arc::make_mut(&mut self.as_read).records.stored_parts);
+        let kept: Vec<(Handle, Arc<StoredParts>)> = kept.into_iter().collect();
+        let names = map_slice(&kept, |(owner, parts)| {
+            let entity = self.get_entity(*owner)?;
+            match self.as_read.records.changed_in_read.get(owner) {
+                Some(own) => names_of_changed(entity, own, parts),
+                None => names_of(entity, parts),
+            }
+        });
         let mut named = SeededMap::default();
         let mut stored_parts = SeededMap::default();
-        for ((owner, parts), names) in kept.into_iter().zip(names) {
+        for ((owner, mut parts), names) in kept.into_iter().zip(names) {
             let Some(names) = names else { continue };
+            // Shared only with a document that this one was a clone of.
+            if let (Some(parts), Some(entity)) = (Arc::get_mut(&mut parts), self.get_entity(owner)) {
+                parts.with_common =
+                    part_commons(entity).filter_map(|part| part.raw_record.clone()).collect();
+            }
             stored_parts.insert(owner, parts);
             for name in names.into_iter().map(Handle::new) {
                 named.entry(name).or_insert_with(|| {
@@ -274,6 +325,7 @@ impl CadDocument {
         let now = |(name, named): (&Handle, &Named)| match named {
             Named::Nothing => (*name, Named::Nothing),
             Named::Record(_) => (*name, Named::Record(kinds.get(name).copied())),
+            Named::Moved => (*name, Named::Moved),
         };
         self.as_read.records.named.iter().map(now).collect()
     }
@@ -417,8 +469,53 @@ impl CadDocument {
         &self,
         entity: &EntityType,
     ) -> Option<(&EntityType, &StoredParts)> {
-        let parts = self.as_read.records.stored_parts.get(&entity.common().handle)?;
-        Some((self.as_read.unchanged(entity)?.as_ref(), parts.as_ref()))
+        let parts = self.stored_parts(entity.common().handle)?;
+        Some((self.as_read.unchanged(entity)?.as_ref(), parts))
+    }
+
+    /// The records of the parts of this entity, if they were kept.
+    pub(crate) fn stored_parts(&self, owner: Handle) -> Option<&StoredParts> {
+        self.as_read.records.stored_parts.get(&owner).map(Arc::as_ref)
+    }
+
+    /// The record that the entity under this handle was read from, changed or
+    /// not, and whether the document still holds the very entity of the read.
+    /// `None` for one that was added since, also under an old handle.
+    pub(crate) fn record_read(&self, handle: Handle) -> Option<(&RawRecord, bool)> {
+        match self.as_read.drawn_record(handle)? {
+            DrawnRecord::Bytes(record) => Some((record, false)),
+            DrawnRecord::Entity(read) => {
+                let is_as_read =
+                    self.get_entity(handle).is_some_and(|now| std::ptr::eq(Arc::as_ptr(read), now));
+                Some((read.common().raw_record.as_deref()?, is_as_read))
+            }
+        }
+    }
+
+    /// Something new is added under the handle of `entity`: what was read under
+    /// it is another's, and what is kept of its parts by their handles is too.
+    pub(super) fn forget_stored_record(&mut self, entity: &EntityType) {
+        let owner = entity.common().handle;
+        if self.as_read.drawn_record(owner).is_some() {
+            Arc::make_mut(&mut self.as_read).records.replaced.insert(owner);
+        }
+        if !self.folded_records.is_empty() {
+            let folded = &mut self.folded_records;
+            for_each_owned_handle(entity, |part, _| {
+                if folded.get(&part).is_some_and(|record| record.owner == owner) {
+                    folded.remove(&part);
+                }
+            });
+        }
+    }
+
+    /// The name that led to this record of a table at the read.
+    pub(crate) fn name_read(&self, table: NameTable, record: Handle) -> Option<&str> {
+        let names = &self.as_read.records.names;
+        names
+            .iter()
+            .find(|((of, _), led_to)| *of == table && **led_to == record)
+            .map(|((_, name), _)| name.as_str())
     }
 }
 
@@ -428,7 +525,7 @@ impl AsRead {
     /// to be written.
     pub(super) fn forget_name(this: &mut Arc<Self>, moved: Handle) {
         if this.records.named.contains_key(&moved) {
-            Arc::make_mut(this).records.named.insert(moved, Named::Record(None));
+            Arc::make_mut(this).records.named.insert(moved, Named::Moved);
         }
     }
 }

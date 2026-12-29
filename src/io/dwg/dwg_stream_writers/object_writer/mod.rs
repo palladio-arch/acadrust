@@ -27,6 +27,7 @@ pub mod field;
 pub(crate) mod native_aec;
 pub mod objects;
 mod stored_sequence;
+mod stored_values;
 
 use crate::io::dwg::dwg_reference_type::HandleRefForm;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -345,6 +346,9 @@ pub struct DwgObjectWriter<'a> {
     is_in_new_object: bool,
     /// See [`Self::find_broken_names`]; `None` where that cannot be asked.
     broken_names: Option<std::sync::Arc<stored_sequence::BrokenNames>>,
+    /// What the entity that is being made anew was read from (see
+    /// [`Self::find_records_read`]).
+    records_read: Option<std::sync::Arc<stored_values::RecordsRead>>,
     /// The extended data written, by application, while
     /// [`Self::written_xdata`] asks for it; a save does not keep it.
     pub(super) kept_xdata: Option<Vec<(u64, Vec<u8>)>>,
@@ -533,6 +537,7 @@ impl<'a> DwgObjectWriter<'a> {
                     .collect(),
             ),
             broken_names: None,
+            records_read: None,
             kept_xdata: None,
             eed_cut: std::sync::OnceLock::new(),
             refused_eed: Vec::new(),
@@ -2834,6 +2839,7 @@ impl<'a> DwgObjectWriter<'a> {
             taken_handles: std::sync::Arc::clone(&self.taken_handles),
             is_in_new_object: false,
             broken_names: self.broken_names.clone(),
+            records_read: None,
             block_ordinals: std::sync::Arc::clone(&self.block_ordinals),
             owner_overrides: HashMap::new(),
             linetype_handles: HashMap::new(),

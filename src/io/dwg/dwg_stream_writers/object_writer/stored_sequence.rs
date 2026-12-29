@@ -2,17 +2,19 @@
 //! faces, attributes and end marker by the records it was read from.
 
 use super::DwgObjectWriter;
-use crate::document::{part_commons, subentity_records, NameTable, NamedKind, StoredParts};
+use crate::document::{part_commons, subentity_records, NameTable, Named, NamedKind, StoredParts};
 use crate::entities::{EntityCommon, EntityType};
 use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
 use crate::types::Handle;
 use crate::xdata::ExtendedData;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// What no longer stands in this save for what it did at the read.
 pub(super) struct BrokenNames {
-    /// The numbers in the stored records.
-    numbers: HashSet<Handle>,
+    /// The numbers in the stored records, and whether they stood for something
+    /// that the document has at the end of the read, or for nothing: one that
+    /// did not is broken in a drawing nobody changed too.
+    numbers: HashMap<Handle, bool>,
     /// The names that entities carry.
     names: HashSet<(NameTable, String)>,
 }
@@ -49,7 +51,7 @@ impl DwgObjectWriter<'_> {
                 });
                 !named.holds(now)
             })
-            .map(|(name, _)| *name)
+            .map(|(name, named)| (*name, *named != Named::Record(None)))
             .collect();
         Some(BrokenNames { numbers, names: self.document.moved_names() })
     }
@@ -74,7 +76,9 @@ impl DwgObjectWriter<'_> {
         let Some(records) = sequence_records(read, parts) else {
             return false;
         };
-        if !records.iter().all(|record| self.is_record_fit(record)) || self.names_broken(read, &records) {
+        if !records.iter().all(|record| self.is_record_fit(record))
+            || self.names_broken(read, &records, false)
+        {
             return false;
         }
 
@@ -102,6 +106,26 @@ impl DwgObjectWriter<'_> {
         true
     }
 
+    /// Whether `entity`, which nobody changed, is a row that carries a name or
+    /// a number that stands for something else since the read, or that has data
+    /// in the data store no longer.
+    pub(super) fn is_changed_around(&self, entity: &EntityType) -> bool {
+        self.document
+            .stored_sequence(entity)
+            .and_then(|(read, parts)| Some((read, sequence_records(read, parts)?)))
+            .is_some_and(|(read, records)| {
+                records
+                    .iter()
+                    .any(|record| record.has_store_data && !self.has_kept_store_data(record.handle))
+                    || self.names_broken(read, &records, true)
+            })
+    }
+
+    /// Whether this number in a stored record no longer stands for what it did.
+    pub(super) fn is_broken(&self, number: Handle) -> bool {
+        self.broken_names.as_ref().is_some_and(|broken| broken.numbers.contains_key(&number))
+    }
+
     fn is_record_fit(&self, record: &SequenceRecord<'_>) -> bool {
         !self.raw_excluded_handles.contains(&record.handle.value())
             && !self.registered_handles.contains(&record.handle.value())
@@ -110,9 +134,15 @@ impl DwgObjectWriter<'_> {
     }
 
     /// Whether the entity or a part carries a name, or one of the records a
-    /// number, that no longer stands for what it did. What cannot be asked or
-    /// read counts as one that does.
-    fn names_broken(&self, read: &EntityType, records: &[SequenceRecord<'_>]) -> bool {
+    /// number, that no longer stands for what it did; with `since_read` only
+    /// one that still did at the end of the read. What cannot be asked or read
+    /// counts as one that does.
+    fn names_broken(
+        &self,
+        read: &EntityType,
+        records: &[SequenceRecord<'_>],
+        since_read: bool,
+    ) -> bool {
         let Some(broken) = self.broken_names.as_deref() else {
             return true;
         };
@@ -130,7 +160,8 @@ impl DwgObjectWriter<'_> {
         records.iter().any(|record| {
             objects.record_references(record.data, record.handle_bits).is_none_or(|(names, xdata)| {
                 names.iter().chain(&xdata).any(|name| {
-                    !own.contains(name) && broken.numbers.contains(&Handle::new(*name))
+                    let is_broken = broken.numbers.get(&Handle::new(*name));
+                    !own.contains(name) && is_broken.is_some_and(|since| *since || !since_read)
                 })
             })
         })
