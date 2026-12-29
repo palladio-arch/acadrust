@@ -12,7 +12,10 @@ mod dwg_records;
 #[path = "support/old_sequences.rs"]
 mod old_sequences;
 
-use acadrust::entities::{AttributeEntity, Circle, Insert, Line, Polyline2D, Vertex2D};
+use acadrust::entities::{
+    AttributeDefinition, AttributeEntity, Circle, Insert, Line, MText, MTextFlag, Polyline2D, Vertex2D,
+};
+use acadrust::io::dwg::dwg_stream_readers::object_reader::common::{OBJ_ATTDEF, OBJ_ATTRIB, OBJ_INSERT};
 use acadrust::objects::{ObjectType, Scale, XRecord, XRecordEntry};
 use acadrust::tables::{AppId, BlockRecord, Layer};
 use acadrust::types::{Color, Vector3};
@@ -459,4 +462,143 @@ fn limit_a_colour_set_on_an_object_that_the_reading_put_together_gets_0() {
             assert_eq!(states, case.with_index(0), "{what}");
         }
     }
+}
+
+// ── What the reading joins and the save takes apart ─────────────────────────
+
+/// The block reference with the attributes, the block's definition, and the text
+/// of two lines in both.
+const TAGGED: u64 = 0x7_0080;
+const DEFINITION: u64 = 0x7_0090;
+const TWO_LINES: &str = "first\\Psecond";
+
+fn inner_text() -> Option<Box<MText>> {
+    Some(Box::new(MText::with_value(TWO_LINES, Vector3::new(1.0, 2.0, 0.0))))
+}
+
+/// The numbers of all records of this kind in the file.
+fn all_of(records: &Records, kind: i16) -> Vec<u64> {
+    let mut all: Vec<u64> = records.index.keys().copied().filter(|handle| records.kind(*handle) == kind).collect();
+    all.sort_unstable();
+    all
+}
+
+/// A block reference with an attribute of two lines and one of a single line
+/// beside it, and a definition of two lines in its block, all of this colour. A
+/// format before 2018 stores one record for each line; every one states 17
+/// beside the colour.
+fn with_lines(version: DxfVersion, case: &Case) -> Vec<u8> {
+    let mut doc = CadDocument::with_version(version);
+    doc.header.handle_seed = 0x8_0000;
+    let mut block = BlockRecord::new("Tagged");
+    block.handle = doc.allocate_handle();
+    block.block_entity_handle = doc.allocate_handle();
+    block.block_end_handle = doc.allocate_handle();
+    let owner = block.handle;
+    doc.block_records.add(block).expect("a block");
+    let mut definition = AttributeDefinition::new("NOTE".into(), "Note".into(), TWO_LINES.into());
+    definition.common.handle = Handle::new(DEFINITION);
+    definition.common.owner_handle = owner;
+    definition.common.color = case.color();
+    definition.is_multiline = true;
+    definition.mtext_flag = MTextFlag::MultiLine;
+    definition.embedded_mtext = inner_text();
+    doc.add_entity(EntityType::AttributeDefinition(definition)).expect("the definition");
+    let mut reference = Insert::new("Tagged", Vector3::new(3.0, 4.0, 0.0));
+    reference.common.handle = Handle::new(TAGGED);
+    reference.common.color = case.color();
+    let mut lines = AttributeEntity::simple("NOTE", TWO_LINES);
+    lines.is_multiline = true;
+    lines.mtext_flag = MTextFlag::MultiLine;
+    lines.embedded_mtext = inner_text();
+    for mut attribute in [lines, AttributeEntity::simple("PLAIN", "one line")] {
+        attribute.common.color = case.color();
+        reference.attributes.push(attribute);
+    }
+    doc.add_entity(EntityType::Insert(reference)).expect("the reference");
+
+    let made = write(&doc);
+    let records = Records::of(&made);
+    let [attributes, definitions] = [OBJ_ATTRIB, OBJ_ATTDEF].map(|kind| all_of(&records, kind));
+    assert_eq!((attributes.len(), definitions.len()), (3, 2), "{version:?}: a record for each line");
+    let stated: Vec<(u64, Vec<u8>)> = attributes
+        .into_iter()
+        .chain(definitions)
+        .chain([TAGGED])
+        .map(|record| {
+            let mut stated = Record::of(&records, record);
+            stated.common.color = case.with_index(17);
+            (record, stated.encoded())
+        })
+        .collect();
+    with_records(&made, &stated)
+}
+
+/// The drawing read the ordinary way, where the lines are one text again.
+fn joined(file: &[u8], what: &str) -> CadDocument {
+    let doc = read(file, Reading::Ordinary);
+    let Some(EntityType::Insert(reference)) = doc.get_entity(Handle::new(TAGGED)) else {
+        panic!("{what}: a block reference")
+    };
+    assert_eq!(reference.attributes.len(), 2, "{what}: the lines are joined");
+    assert!(reference.attributes[0].embedded_mtext.is_some(), "{what}: in a text of several lines");
+    doc
+}
+
+/// The reading joins the lines and the save takes them apart, and nobody
+/// chose a colour. In a drawing that nobody changed an attribute's record states
+/// 0, that of each line and that of the attribute beside them, and so does the
+/// definition's later line. The reference and the definition's first line have a
+/// record of their own still, and state the file's number. This fails where what
+/// the save changes on its own copy counts as new or as a caller's.
+#[test]
+fn control_joined_lines_that_nobody_changed_state_what_they_did() {
+    let mut wrong = Vec::new();
+    for version in WITH_COPIES {
+        for case in &CASES {
+            let what = format!("{version:?}, {}", case.what);
+            let written = Records::of(&write(&joined(&with_lines(version, case), &what)));
+            for (name, kind, count) in [("INSERT", OBJ_INSERT, 1), ("ATTRIB", OBJ_ATTRIB, 3), ("ATTDEF", OBJ_ATTDEF, 2)] {
+                let records = all_of(&written, kind);
+                assert_eq!(records.len(), count, "{what}: the {name} records");
+                for (place, record) in records.into_iter().enumerate() {
+                    let states = Record::of(&written, record).common.color;
+                    let wanted = case.with_index(if [TAGGED, DEFINITION].contains(&record) { 17 } else { 0 });
+                    if states != wanted {
+                        wrong.push(format!("{what}: {name} {place}, {record:X}, states {states:X?} and not {wanted:X?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// A caller adds an attribute to that reference, in a colour of its own: it is
+/// new and gets the nearest index. The other attributes are not asked. The
+/// reading lost their index, and in a reference that a caller changed nothing
+/// tells a colour that was set from one that was read.
+#[test]
+fn an_attribute_added_beside_joined_lines_states_the_nearest_index() {
+    let [.., added] = &CASES;
+    let mut wrong = Vec::new();
+    for version in WITH_COPIES {
+        for case in &CASES[..2] {
+            let what = format!("{version:?}, beside {}", case.what);
+            let mut doc = joined(&with_lines(version, case), &what);
+            edit(&mut doc, TAGGED, |entity| {
+                let EntityType::Insert(reference) = entity else { panic!("a block reference") };
+                let mut attribute = AttributeEntity::simple("ADDED", "new");
+                attribute.common.color = added.color();
+                reference.attributes.push(attribute);
+            });
+            let written = Records::of(&write(&doc));
+            let long = added.with_index(0).long;
+            let is_added = |record: &u64| Record::of(&written, *record).common.color.long == long;
+            let records: Vec<u64> = all_of(&written, OBJ_ATTRIB).into_iter().filter(is_added).collect();
+            assert_eq!(records.len(), 1, "{what}: the added attribute is in the file");
+            wrong.extend(added.wrong(&what, &written, &records));
+        }
+    }
+    assert_none(&wrong);
 }
