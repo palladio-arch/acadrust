@@ -1,5 +1,6 @@
 use crate::document::CadDocument;
 use crate::entities::{EntityType, Insert};
+use crate::tables::BlockRecord;
 use crate::types::{Handle, Vector3};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -77,6 +78,16 @@ fn same_scale(a: [f64; 3], b: [f64; 3]) -> bool {
         .all(|(a, b)| (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0))
 }
 
+/// The name by which the references to a block are counted, `None` for one
+/// whose references are not.
+fn counted_name<'a>(doc: &'a CadDocument, block: &'a BlockRecord) -> Option<&'a str> {
+    match doc.hidden_block_name(block) {
+        None if block.name.starts_with('*') || block.flags.anonymous => None,
+        None => Some(&block.name),
+        hidden => hidden,
+    }
+}
+
 pub fn block_instances(doc: &CadDocument, area: Option<&[[f64; 2]]>) -> Vec<BlockInstance> {
     let mut seen: HashMap<(String, [i64; 10]), Handle> = HashMap::new();
     let mut out = Vec::new();
@@ -87,10 +98,8 @@ pub fn block_instances(doc: &CadDocument, area: Option<&[[f64; 2]]>) -> Vec<Bloc
         let Some(record) = doc.block_records.get(&insert.block_name) else {
             continue;
         };
-        let name: &str = match doc.hidden_block_name(record) {
-            Some(name) => name,
-            None if record.name.starts_with('*') || record.flags.anonymous => continue,
-            None => &record.name,
+        let Some(name) = counted_name(doc, record) else {
+            continue;
         };
         if record.flags.is_xref
             || record.flags.is_xref_overlay
@@ -636,12 +645,12 @@ fn evaluate_json(doc: &CadDocument, json: &str) -> Option<usize> {
                     let Some(EntityType::Insert(insert)) = doc.get_entity(*one) else {
                         return Some(group_matches(doc, &targets, None).len());
                     };
+                    let block = doc.block_records.get(&insert.block_name);
+                    let Some(name) = block.and_then(|block| counted_name(doc, block)) else {
+                        return Some(0);
+                    };
                     let instances = block_instances(doc, None);
-                    Some(count_of(
-                        &instances,
-                        &insert.block_name,
-                        &CountKey::default(),
-                    ))
+                    Some(count_of(&instances, name, &CountKey::default()))
                 }
                 [] => Some(0),
                 _ => Some(group_matches(doc, &targets, None).len()),
