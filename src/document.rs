@@ -2448,6 +2448,8 @@ pub(crate) struct AsRead {
     /// The attributes and definitions of an AC1009 drawing whose record has a
     /// second point that their justification does not use.
     pub(crate) r12_second_points: HashSet<Handle, SeededState>,
+    /// The REPEAT records of an AC1009 file that state a handle, by it.
+    pub(crate) r12_stated_repeats: HashSet<Handle, SeededState>,
     records: RecordNotes,
 }
 
@@ -8029,6 +8031,7 @@ impl CadDocument {
             substituted: _,
             vertex_ids: _,
             r12_second_points: _,
+            r12_stated_repeats: _,
             records: _,
         } = &*self.as_read;
         if entities.is_empty() && visited.is_empty() {

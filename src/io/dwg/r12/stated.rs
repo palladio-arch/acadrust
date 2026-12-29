@@ -44,6 +44,29 @@ pub(super) fn note_second_points(document: &mut CadDocument, records: [&[EntityR
     }
 }
 
+/// The handles that REPEAT records state in the file, asked before the import
+/// gives the others one.
+pub(super) fn stated_repeats(records: [&[EntityRecord]; 2]) -> Vec<Handle> {
+    let repeats = records.into_iter().flatten().filter(|record| record.kind == "REPEAT");
+    repeats.filter_map(handle).collect()
+}
+
+pub(super) fn note_stated_repeats(document: &mut CadDocument, stated: Vec<Handle>) {
+    if !stated.is_empty() {
+        Arc::make_mut(&mut document.as_read).r12_stated_repeats.extend(stated);
+    }
+}
+
+/// Take the handle off each REPEAT that did not state it in the file.
+pub(super) fn drop_repeat_handles<'r>(document: &CadDocument, records: impl Iterator<Item = &'r mut EntityRecord>) {
+    let stated = &document.as_read.r12_stated_repeats;
+    for record in records.filter(|record| record.kind == "REPEAT") {
+        if !handle(record).is_some_and(|handle| stated.contains(&handle)) {
+            record.pairs.retain(|(code, _)| *code != 5);
+        }
+    }
+}
+
 /// An attribute of the document or a definition of one.
 struct Attribute {
     handle: Handle,

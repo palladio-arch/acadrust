@@ -410,6 +410,7 @@ fn read_document_with(
                 .push((70, table_record.integer(70, 0).to_string()));
         }
     }
+    let stated_repeats = stated::stated_repeats([&entities, &blocks]);
     let handles = import_handles::ImportHandles::assign(
         header.variables.handle_seed,
         &mut table_records,
@@ -440,6 +441,7 @@ fn read_document_with(
     import_layouts::apply_defaults(&mut document);
     metadata::restore(&mut document, &entities, &blocks, &table_records[2])?;
     stated::note_second_points(&mut document, [&entities, &blocks]);
+    stated::note_stated_repeats(&mut document, stated_repeats);
     let layer_handles: HashMap<_, _> = document
         .layers
         .iter()
@@ -1039,12 +1041,7 @@ pub(crate) fn write_document(document: &CadDocument) -> Result<Vec<u8>> {
     prepare_viewport_xdata(document, &mut records.entities)?;
     prepare_viewport_xdata(document, &mut records.blocks)?;
     stated::restore(document, &mut records)?;
-    // A REPEAT has no handle in such a file; it only takes one in a document.
-    for record in records.entities.iter_mut().chain(&mut records.blocks) {
-        if record.kind == "REPEAT" {
-            record.pairs.retain(|(code, _)| *code != 5);
-        }
-    }
+    stated::drop_repeat_handles(document, records.entities.iter_mut().chain(&mut records.blocks));
     let mut variables = document.header.clone();
     for record in records.entities.iter().chain(records.blocks.iter()) {
         if let Ok(handle) = u64::from_str_radix(record.string(5), 16) {
