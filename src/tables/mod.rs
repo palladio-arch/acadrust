@@ -184,7 +184,9 @@ impl<T: TableEntry> Table<T> {
 
     /// Forget the note under the handle of `new`, which was added and was not
     /// read, and that of an entry whose place it took. One put in the place of
-    /// an entry with the same handle is that entry, changed.
+    /// an entry with the same name and handle is that entry, changed: a caller's
+    /// changed copy of it cannot be told from a new one that was given the
+    /// handle, which so keeps a note that it never had.
     fn forget_for(&mut self, new: Handle, replaced: Option<Handle>) {
         if replaced != Some(new) {
             self.notes.0.remove(&new);

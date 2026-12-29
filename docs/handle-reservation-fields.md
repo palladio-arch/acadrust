@@ -197,6 +197,6 @@ of records that were taken out of it, which it then does not name any more.
 
 `Table.notes`, private like the table's own list, keeps under an entry's handle
 what its DWG record stated beside the entry's fields. For a layer that is the
-visual style its last reference names. A save writes it only while the document
-has a visual style under that handle, which is counted there, so none is counted
-from the note.
+visual style its last reference names. None is counted from the note, which
+needs no refusal of its own: a save writes the handle only while the document has
+a visual style under it, and a document with one is refused for that object.

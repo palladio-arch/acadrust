@@ -30,7 +30,7 @@ fn wipeout() -> EntityType {
 
 /// What the list of a file states for a class, and how many records of it the
 /// file holds.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Class {
     stated: i32,
     held: i32,
@@ -77,7 +77,7 @@ fn with_three(version: DxfVersion, stated: i32) -> (Vec<u8>, [Handle; 3]) {
 }
 
 fn recolour(document: &mut CadDocument, handle: Handle) {
-    document.get_entity_mut(handle).expect("a wipeout").common_mut().color = Color::Index(3);
+    document.get_entity_mut(handle).expect("the entity").common_mut().color = Color::Index(3);
 }
 
 /// The class of the wipeouts after `change`, in each format and way of reading.
@@ -313,6 +313,7 @@ fn a_number_of_placeholders_stays_where_the_file_has_none() {
     for version in FORMATS {
         let mut document = CadDocument::with_version(version);
         // Each gives its place to an empty dictionary: what names it stays right.
+        #[expect(clippy::iter_over_hash_type, reason = "each object is changed on its own")]
         for object in document.objects.values_mut() {
             if let ObjectType::PlaceHolder(placeholder) = object {
                 let mut dictionary = Dictionary::new();
@@ -334,11 +335,11 @@ fn a_number_of_placeholders_stays_where_the_file_has_none() {
 
 /// A block reference that goes back with its attributes by the bytes of them all
 /// is not encoded anew either. That its class's program was not loaded is told
-/// for it as for one that is encoded.
+/// for it as for one that is encoded. Once another one is changed, both count.
 #[test]
 fn a_class_whose_block_reference_is_copied_with_its_attributes_keeps_the_sources_number() {
     const VIEW: (&str, &str) = ("ACDBVIEWREPBLOCKREFERENCE", "AcDbViewRepBlockReference");
-    let expected = Class { stated: 7, held: 1, not_loaded: false };
+    let expected = Class { stated: 7, held: 2, not_loaded: false };
     let mut faults = Vec::new();
     for version in FORMATS {
         let mut document = CadDocument::with_version(version);
@@ -354,15 +355,22 @@ fn a_class_whose_block_reference_is_copied_with_its_attributes_keeps_the_sources
         insert.view_rep_handle = Some(block.block_entity_handle);
         insert.attributes.push(AttributeEntity::simple("TAG", "text"));
         document.block_records.add(block).unwrap();
-        let reference = document.add_entity(EntityType::Insert(insert)).unwrap().value();
+        let references = [(); 2].map(|()| document.add_entity(EntityType::Insert(insert.clone())).unwrap());
         let source = stating(&write(&document), VIEW, 7, true);
         assert_eq!(class(&source, VIEW.1), Class { not_loaded: true, ..expected }, "{version:?}: the source");
-        let written = write(&read(&source, Way::Stored));
-        let [before, after] = [&source, &written].map(|file| Stored::open(file).record(reference));
-        assert_eq!(before, after, "{version:?}: the reference is copied");
-        let now = class(&written, VIEW.1);
-        if now != expected {
-            faults.push(format!("{version:?}: {now:?}"));
+        let mut document = read(&source, Way::Stored);
+        let unchanged = write(&document);
+        recolour(&mut document, references[1]);
+        let changed = write(&document);
+        for (written, copied, expected) in [(unchanged, 2, expected), (changed, 1, Class { stated: 2, ..expected })] {
+            for reference in &references[..copied] {
+                let [before, after] = [&source, &written].map(|file| Stored::open(file).record(reference.value()));
+                assert_eq!(before, after, "{version:?}: the reference is copied");
+            }
+            let now = class(&written, VIEW.1);
+            if now != expected {
+                faults.push(format!("{version:?}, {copied} copied: {now:?}, not {expected:?}"));
+            }
         }
     }
     assert_none(&faults);
