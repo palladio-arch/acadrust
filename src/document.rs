@@ -2452,8 +2452,8 @@ struct RecordNotes {
     /// on and took their record from: a block's beginning, a viewport of a
     /// paper space.
     filled_in_read: SeededMap<Handle, Arc<RawRecord>>,
-    /// The readings that built this document.
-    readings: Vec<NonZeroU64>,
+    /// The last reading that built this document.
+    reading: Option<NonZeroU64>,
     /// The owner of each part, at the end of its reading, of which something is
     /// kept by its handle beside its record: that it has data in the data
     /// store, a number for its line weight, an empty slot for a plot style.
@@ -2468,9 +2468,6 @@ struct RecordNotes {
     /// The line types that no name led to, each with the name that it shared
     /// with another.
     hidden_line_types: SeededMap<Handle, String>,
-    /// The records that entities had before the last build added to them, and
-    /// whether each was still what its entity said.
-    before_build: Vec<(Arc<RawRecord>, bool)>,
     /// The multiline attributes in those block references, from R2018 on: what
     /// their records state of the text inside is in no field, and belongs to
     /// an attribute that nobody changed alone.

@@ -6,7 +6,7 @@
 
 use super::{
     for_each_owned_handle, part_commons, subentity_records, AsRead, CadDocument, DrawnRecord,
-    OwnedRecord, SeededMap,
+    OwnedRecord, RecordNotes, SeededMap,
 };
 use crate::entities::{AttributeEntity, EntityCommon, EntityType, RawRecord};
 use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
@@ -508,42 +508,21 @@ impl CadDocument {
         hidden.is_some_and(|read| *read == normalize_name(name))
     }
 
-    /// Note what stored records the entities have before a build adds to them:
-    /// the build did not decode those, so it does not vouch for them. An entity
-    /// that is still what an earlier read left counts as such. The records of
-    /// changed entities that an earlier build kept are forgotten: something new
-    /// can have their numbers by now. Gives the number of the reading that
-    /// begins.
-    pub(crate) fn note_records_before_build(&mut self) -> NonZeroU64 {
-        let mut before: Vec<(Arc<RawRecord>, bool)> = self
-            .entities
-            .iter()
-            .filter_map(|entity| {
-                let record = entity.common().raw_record.as_ref()?;
-                Some((Arc::clone(record), self.as_read.unchanged(entity).is_some()))
-            })
-            .collect();
-        before.sort_unstable_by_key(|(record, _)| Arc::as_ptr(record));
-        let records = &mut Arc::make_mut(&mut self.as_read).records;
-        records.before_build = before;
-        records.drawn = None;
-        records.changed_in_read = SeededMap::default();
-        records.filled_in_read = SeededMap::default();
+    /// A build begins, and with it a reading, whose number this gives. What is
+    /// kept of an earlier one is void: something new can have the numbers of its
+    /// records by now, and the numbers they name can stand for something else.
+    /// Its entities are new from here on.
+    pub(crate) fn begin_reading(&mut self) -> NonZeroU64 {
         let reading = new_reading();
-        records.readings.push(reading);
+        Arc::make_mut(&mut self.as_read).records =
+            RecordNotes { reading: Some(reading), ..RecordNotes::default() };
         reading
     }
 
     /// Whether the record that this entity has at the end of a read is what the
-    /// entity was read from.
+    /// entity was read from by it.
     pub(super) fn has_read_record(&self, entity: &EntityType) -> bool {
-        entity.common().raw_record.as_ref().is_some_and(|record| {
-            let before = &self.as_read.records.before_build;
-            match before.binary_search_by_key(&Arc::as_ptr(record), |(other, _)| Arc::as_ptr(other)) {
-                Ok(index) => before[index].1,
-                Err(_not_there_before) => true,
-            }
-        })
+        entity.common().raw_record.is_some() && self.is_from_reading(entity.common())
     }
 
     /// The numbers that the kept records name, with what each stood for.
@@ -666,10 +645,8 @@ impl CadDocument {
     /// Whether this is what a reading of this document read under its handle,
     /// changed or not. Anything else is new, also where it has the handle.
     pub(crate) fn is_from_reading(&self, common: &EntityCommon) -> bool {
-        common
-            .read_as
-            .reading_of(common.handle)
-            .is_some_and(|reading| self.as_read.records.readings.contains(&reading))
+        let reading = common.read_as.reading_of(common.handle);
+        reading.is_some() && reading == self.as_read.records.reading
     }
 
     /// Whether what is kept under the number `record`, beside the bytes, is of
@@ -702,25 +679,20 @@ impl CadDocument {
             .collect()
     }
 
-    /// See [`RecordNotes::noted_parts`](super::RecordNotes): those of an earlier
-    /// reading, and those of the entities that the last one read.
+    /// See [`RecordNotes::noted_parts`].
     pub(super) fn noted_parts(&self) -> SeededMap<Handle, Handle> {
-        let mut noted = self.as_read.records.noted_parts.clone();
+        let mut noted = SeededMap::default();
         let marks = &self.dwg_data_store_handles;
         let weights = &self.dwg_stated_forms.line_weights;
         let slots = &self.dwg_read_notes.empty_plot_styles;
         if marks.is_empty() && weights.is_empty() && slots.is_empty() {
             return noted;
         }
-        let last = self.as_read.records.readings.last().copied();
-        for entity in &self.entities {
-            let common = entity.common();
-            if common.read_as.reading_of(common.handle) != last {
-                continue;
-            }
+        for entity in self.entities.iter().filter(|entity| self.is_from_reading(entity.common())) {
+            let owner = entity.common().handle;
             for_each_owned_handle(entity, |part, _| {
                 if marks.contains(&part) || weights.contains_key(&part) || slots.contains(&part) {
-                    noted.insert(part, common.handle);
+                    noted.insert(part, owner);
                 }
             });
         }
