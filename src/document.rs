@@ -2897,7 +2897,8 @@ pub(crate) struct DwgReadNotes {
     /// The references of the drawing, each with the block it named. The list of
     /// that block says which of them it holds; a save adds none to it.
     pub references: HashMap<Handle, Handle>,
-    /// The objects whose own list of reactors was not empty.
+    /// The objects whose own list of reactors was not empty at the end of the
+    /// read, in either way of reading.
     pub own_reactors: HashSet<Handle>,
     /// The end markers and polyline vertices that say a plot style's handle
     /// follows, which is null.
@@ -3550,7 +3551,6 @@ impl CadDocument {
         // An image definition's list is no longer beside it.
         let owns = self.objects.iter().map(|(record, object)| (*record, own_reactors(object)));
         owns.filter(|(_, list)| !list.is_empty()).for_each(|(record, list)| {
-            notes.own_reactors.insert(record);
             notes.note(record, DwgList::ObjectReactors, missing(list));
         });
         for record in self.block_records.iter() {
@@ -7585,6 +7585,8 @@ impl CadDocument {
                 Some((*handle, object.node_ids()?.collect()))
             })
             .collect();
+        let owns = self.objects.iter().filter(|(_, object)| !own_reactors(object).is_empty());
+        self.dwg_read_notes.own_reactors = owns.map(|(handle, _)| *handle).collect();
         let layer_names = self.layers.iter().map(|layer| (layer.handle, layer.name.clone())).collect();
         let as_read = Arc::make_mut(&mut self.as_read);
         as_read.layer_names = layer_names;
