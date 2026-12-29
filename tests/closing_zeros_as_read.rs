@@ -296,6 +296,56 @@ fn control_a_drawing_whose_texts_have_no_zero_gets_none() {
     }
 }
 
+/// A drawing of which one table's record is named without the zero, among texts
+/// that all have it, gets none: no program is known to write such a drawing, and
+/// nobody can say how it would store another text.
+#[test]
+fn control_a_drawing_that_mixes_the_two_gets_no_closing_zero() {
+    for version in FORMATS {
+        let source = Stored::open(&closed_drawing(version)).with_changed(|record| {
+            if record.code == LAYER {
+                let (name, end) = record.name_and_flag();
+                if name == b"Walls\0" {
+                    record.replace(record.own.unwrap()..end, &text(b"Walls", false));
+                }
+            }
+        });
+        for way in WAYS {
+            let mut document = read(&source, way);
+            recolour_note(&mut document);
+            assert_open(&format!("{version:?} {way:?}"), &write(&document));
+        }
+    }
+}
+
+/// The number of a text's bytes has no room for more than 32767. A text of that
+/// length is written without the zero, and one that is a letter shorter with it.
+#[test]
+fn control_a_text_of_the_greatest_length_is_not_closed() {
+    const GREATEST: usize = i16::MAX as usize;
+    for version in FORMATS {
+        for way in WAYS {
+            for (letters, end) in [(GREATEST, b'a'), (GREATEST - 1, 0)] {
+                let mut document = read(&closed_drawing(version), way);
+                let is_note = |entity: &&EntityType| matches!(entity, EntityType::Text(text) if text.value == NOTE);
+                let handle = document.entities().find(is_note).expect("the note").common().handle;
+                let Some(EntityType::Text(note)) = document.get_entity_mut(handle) else { panic!("the note") };
+                note.value = "a".repeat(letters);
+                let written = write(&document);
+                let what = format!("{version:?} {way:?}, {letters} letters");
+                let record = Stored::open(&written).record(handle.value());
+                let begins = [short(i16::MAX), bits_of(b"aaaa")].concat();
+                let at = record.bits.windows(begins.len()).position(|bits| bits == begins).expect(&what);
+                let stored = Walk::new(&record.bits, at).text();
+                assert_eq!((stored.len(), stored.last()), (GREATEST, Some(&end)), "{what}: the bytes");
+                let again = read(&written, way);
+                let Some(EntityType::Text(note)) = again.get_entity(handle) else { panic!("{what}: the note") };
+                assert_eq!(note.value.len(), letters, "{what}: read again");
+            }
+        }
+    }
+}
+
 #[test]
 fn control_a_new_drawing_has_no_closing_zero() {
     for version in FORMATS {
