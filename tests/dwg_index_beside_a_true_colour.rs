@@ -325,6 +325,53 @@ fn limit_a_colour_set_before_a_save_in_another_format_gets_0_beside_it() {
     assert_none(&wrong);
 }
 
+/// A named limit, shown as it is. In a save in another format than the one
+/// read, what a caller puts new into a row that was read gets 0 beside its
+/// colour, though it is new: a corner in a polyline, and an attribute in the
+/// place of an old one and under its number. In the format that was read both
+/// get the nearest.
+#[test]
+fn limit_a_new_part_of_an_old_row_gets_0_beside_it_in_another_format() {
+    for from in FORMATS {
+        let file = source(from);
+        for to in FORMATS.into_iter().filter(|to| *to != from) {
+            for case in &CASES[..2] {
+                for reading in READINGS {
+                    let what = format!("{from:?} to {to:?} {reading:?}, {}", case.what);
+                    let mut doc = read(&file, reading);
+                    edit(&mut doc, POLYLINE, |entity| {
+                        let EntityType::Polyline2D(polyline) = entity else { panic!("a 2D polyline") };
+                        polyline.vertices.insert(1, Vertex2D::new(Vector3::new(9.0, 9.0, 0.0)));
+                    });
+                    edit(&mut doc, REFERENCE, |entity| {
+                        let EntityType::Insert(reference) = entity else { panic!("a block reference") };
+                        let old = &mut reference.attributes[1];
+                        assert_eq!(old.common.handle, Handle::new(ATTRIBUTES[1]));
+                        let mut attribute = AttributeEntity::simple("NEW", "new");
+                        attribute.common.handle = old.common.handle;
+                        attribute.common.color = case.color();
+                        *old = attribute;
+                    });
+                    doc.version = to;
+                    let written = Records::of(&write(&doc));
+                    assert_eq!(written.version, to);
+
+                    let corners = with_its_parts(&written, POLYLINE, 5);
+                    assert!(!sequence(POLYLINE).parts.contains(&corners[2]), "{what}: the new corner is the second");
+                    // It has the colour of its polyline, which nobody changed.
+                    let corner = Record::of(&written, corners[2]).common.color;
+                    assert_eq!(corner, StoredColor::long(0xc211_2233, 0), "{what}: a new corner");
+
+                    let attributes = with_its_parts(&written, REFERENCE, 4);
+                    assert_eq!(attributes[2], ATTRIBUTES[1], "{what}: the new attribute has the old one's number");
+                    let attribute = Record::of(&written, ATTRIBUTES[1]).common.color;
+                    assert_eq!(attribute, case.with_index(0), "{what}: a new attribute in an old one's place");
+                }
+            }
+        }
+    }
+}
+
 // ── What the reading puts together ──────────────────────────────────────────
 
 /// An annotative block reference as an older format stores it: one copy for
