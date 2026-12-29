@@ -180,6 +180,11 @@ pub fn block_counts(instances: &[BlockInstance]) -> Vec<BlockCount> {
     out
 }
 
+/// How many of `instances` have the block name `name` and match `key`, without
+/// the duplicates. An unnamed block with a name of its author's is counted by
+/// that one: in a drawing read as it is stored a reference has the block's own
+/// name, `*U7` for one, and the count of that is 0. Take the name from the
+/// reference's [`BlockInstance`].
 pub fn count_of(instances: &[BlockInstance], name: &str, key: &CountKey) -> usize {
     instances
         .iter()
