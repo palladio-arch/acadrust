@@ -7769,6 +7769,20 @@ impl CadDocument {
         read.iter().filter(|(reactor, stood)| now.get(*reactor) != Some(*stood)).map(|(reactor, _)| *reactor).collect()
     }
 
+    /// This is a copy of `document` for a save. What a step of the save took out
+    /// is no change of what a reactor of the drawing names: an object that is
+    /// copied by its bytes still is.
+    pub(crate) fn keep_standing_of(&mut self, document: &Self) {
+        let mut taken_out = self.changed_reactors();
+        if taken_out.is_empty() {
+            return;
+        }
+        let before = document.changed_reactors();
+        let read = &mut Arc::make_mut(&mut self.as_read).reactor_standing;
+        taken_out.retain(|reactor| !before.contains(reactor) && read.get(reactor).is_some_and(Option::is_some));
+        read.retain(|reactor, _| !taken_out.contains(reactor));
+    }
+
     /// The ids of the nodes that this constraint group was read with.
     pub(crate) fn read_node_ids(&self, group: Handle) -> Option<&[i32]> {
         self.as_read.group_nodes.get(&group).map(|ids| &**ids)

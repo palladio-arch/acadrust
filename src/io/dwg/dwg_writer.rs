@@ -259,6 +259,14 @@ impl DwgWriter {
 /// The drawing as a DWG save writes it: a copy of `document` where a step of
 /// the save has to complete, repair or take out something.
 fn prepared_for_save(document: &CadDocument) -> Result<std::borrow::Cow<'_, CadDocument>> {
+    let mut prepared = with_steps_of_save(document)?;
+    if let std::borrow::Cow::Owned(prepared) = &mut prepared {
+        prepared.keep_standing_of(document);
+    }
+    Ok(prepared)
+}
+
+fn with_steps_of_save(document: &CadDocument) -> Result<std::borrow::Cow<'_, CadDocument>> {
     let held = HeldRecords::of(document);
     let mut prepared = crate::io::loft_parameters::prepared_for_dwg(document);
     prepare_multiline_attributes(&mut prepared, &held);
