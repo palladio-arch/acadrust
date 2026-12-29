@@ -88,7 +88,7 @@ fn a_repair_leaves_an_entity_that_names_no_moved_object_as_it_was_read() {
 #[test]
 fn no_two_readings_have_one_number_where_the_start_stands_still() {
     for start in [0, 1, 0x0123_4567_89ab_cdef, u64::MAX - 1, u64::MAX] {
-        let mut numbers: Vec<_> = (0..10_000).map(|count| super::stored_parts::reading_number(start, count)).collect();
+        let mut numbers: Vec<_> = (0..10_000).map(|count| stored_parts::reading_number(start, count)).collect();
         numbers.sort_unstable();
         numbers.dedup();
         assert_eq!(numbers.len(), 10_000, "from {start:X}");
