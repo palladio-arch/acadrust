@@ -7721,6 +7721,17 @@ impl CadDocument {
         self.as_read.asked_reactors.contains(&(object, reactor))
     }
 
+    /// The reactors that a caller asked for, each behind its object, of the
+    /// objects that still have them and that a save writes. The reactor still
+    /// names something.
+    pub(crate) fn asked_reactors(&self) -> impl Iterator<Item = (Handle, Handle)> + '_ {
+        self.as_read.asked_reactors.iter().copied().filter(move |(object, reactor)| {
+            self.objects.get(object).is_some_and(|held| {
+                !self.is_unwritten_object(held) && self.reactors_of(*object, held).contains(reactor)
+            }) && (self.get_entity(*reactor).is_some() || self.names_object_or_table_record(*reactor))
+        })
+    }
+
     /// Whether each of these numbers names something that a save writes.
     fn standing_now(&self, asked: &SeededMap<Handle, bool>) -> SeededMap<Handle, bool> {
         let kinds = self.kinds_of(asked);
@@ -8340,6 +8351,10 @@ impl CadDocument {
     }
 
     /// Add `reactor` to a non-entity object's reactors, once.
+    ///
+    /// An object that was read from a DWG and that the library keeps only as the
+    /// bytes of its record cannot take one: a save in the format of the file
+    /// then returns an error that names both.
     pub fn add_object_reactor(&mut self, object: Handle, reactor: Handle) {
         let reactors = self.reactors_by_handle.entry(object).or_default();
         if !reactors.contains(&reactor) {

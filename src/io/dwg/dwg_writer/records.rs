@@ -105,6 +105,7 @@ fn left_out_records(document: &CadDocument, handles: &[Handle]) -> Result<HashSe
         let object = document.objects.get(handle);
         object.is_some_and(|object| super::lost_associative_data(document, object).is_some())
     }));
+    left_out.extend(lost_reactors(document).into_iter().map(|(handle, _)| handle));
     let without_handle = |handle: &Handle| {
         let mut names = xdata_applications(document, *handle);
         names.any(|name| document.app_ids.get(name).is_none_or(|app| app.handle.is_null()))
@@ -280,6 +281,31 @@ fn first_refusal(refusals: BTreeMap<Handle, String>) -> Result<()> {
         Some(refusal) => Err(DxfError::NotImplemented(refusal)),
         None => Ok(()),
     }
+}
+
+/// Refuse a save that would lose a reactor which a caller added.
+pub(super) fn validate_asked_reactors(document: &CadDocument) -> Result<()> {
+    match lost_reactors(document).first() {
+        Some((handle, reactor)) => Err(DxfError::NotImplemented(format!(
+            "Cannot write object {handle}: the reactor {reactor} was added to it and cannot be written, because the library keeps the object only as the bytes it was read from"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The reactors that a caller added to an object of which the stored bytes are
+/// the one whole form, and that these bytes do not name, each behind its object.
+fn lost_reactors(document: &CadDocument) -> BTreeSet<(Handle, Handle)> {
+    document
+        .asked_reactors()
+        .filter(|(handle, reactor)| {
+            // One of a class with a name alone is made anew.
+            let object = document.objects.get(handle).filter(|object| !matches!(object, ObjectType::RegisteredClass(_)));
+            object
+                .and_then(|object| stored_record(object, document.version))
+                .is_some_and(|stored| !stored_reactors(stored, document.version).contains(&reactor.value()))
+        })
+        .collect()
 }
 
 /// Every record set through [`CadDocument::set_object_xdata_record`] that the
@@ -673,6 +699,18 @@ fn stored_blocks((stored, handle_bits): (&[u8], i64), version: DxfVersion) -> Ve
             let common = objects.read_common_data(&mut reader, type_code);
             reader.check_error()?;
             Ok(common.eed_raw)
+        })
+        .unwrap_or_default()
+}
+
+/// The reactors in the stored record of an object.
+fn stored_reactors((stored, handle_bits): (&[u8], i64), version: DxfVersion) -> Vec<u64> {
+    DwgObjectReader::new(Vec::new(), version, Default::default())
+        .and_then(|objects| {
+            let (type_code, mut reader) = objects.read_raw_record(stored, handle_bits)?;
+            let common = objects.read_common_non_entity_data(&mut reader, type_code);
+            reader.check_error()?;
+            Ok(common.reactors)
         })
         .unwrap_or_default()
 }

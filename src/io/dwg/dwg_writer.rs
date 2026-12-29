@@ -101,6 +101,7 @@ impl DwgWriter {
             records::validate_stored_entities_with(document, &prepared)?;
         }
         records::validate_object_xdata(document, &prepared)?;
+        records::validate_asked_reactors(document)?;
         validate_data_store(&prepared)?;
         validate_associative_objects(&prepared)?;
         let document = prepared.as_ref();
@@ -184,6 +185,7 @@ impl DwgWriter {
             records::validate_stored_entities_with(document, &prepared)?;
         }
         records::validate_object_xdata(document, &prepared)?;
+        records::validate_asked_reactors(document)?;
         validate_data_store(&prepared)?;
         validate_associative_objects(&prepared)?;
         let objects = SavedObjects::of(&prepared)?;
