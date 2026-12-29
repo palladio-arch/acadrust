@@ -13,7 +13,10 @@ mod dwg_records;
 mod old_sequences;
 
 use acadrust::entities::{AttributeEntity, Circle, Insert, Line, Polyline2D, Vertex2D};
+use acadrust::objects::{ObjectType, Scale, XRecord, XRecordEntry};
+use acadrust::tables::{AppId, BlockRecord, Layer};
 use acadrust::types::{Color, Vector3};
+use acadrust::xdata::{ExtendedDataRecord, XDataValue};
 use acadrust::{CadDocument, DxfVersion, EntityType, Handle};
 use dwg_records::{
     assert_none, read, read_without_bytes, with_records, write, Reading, Records, FORMATS, READINGS,
@@ -313,4 +316,147 @@ fn limit_a_colour_set_before_a_save_in_another_format_gets_0_beside_it() {
         }
     }
     assert_none(&wrong);
+}
+
+// ── What the reading puts together ──────────────────────────────────────────
+
+/// An annotative block reference as an older format stores it: one copy for
+/// each of its two scales, in an unnamed block, and a marked reference of that
+/// block in the object's place. The ordinary reading makes one object of them,
+/// from the first copy and under the number of the marked reference.
+struct TakenApart {
+    file: Vec<u8>,
+    object: u64,
+    copies: Vec<Handle>,
+}
+
+const DECOMPOSITION: &str = "AcadAnnotativeDecomposition";
+
+/// The first copy and its attribute state `color`.
+fn taken_apart(version: DxfVersion, color: StoredColor) -> TakenApart {
+    let mark = || {
+        let mut mark = ExtendedDataRecord::new(DECOMPOSITION);
+        mark.add_value(XDataValue::Integer16(1));
+        mark
+    };
+    let mut doc = CadDocument::with_version(version);
+    let mut application = AppId::new(DECOMPOSITION);
+    application.handle = doc.allocate_handle();
+    doc.app_ids.add(application).expect("the application");
+    let [_, unnamed] = ["Tagged", "*U1"].map(|name| {
+        let mut block = BlockRecord::new(name);
+        block.handle = doc.allocate_handle();
+        block.block_entity_handle = doc.allocate_handle();
+        block.block_end_handle = doc.allocate_handle();
+        let handle = block.handle;
+        doc.block_records.add(block).expect("a block");
+        handle
+    });
+    let original_layer = doc.layers.get("0").expect("layer 0").handle;
+    let mut copies = Vec::new();
+    for (name, units, text) in [("0 @ 2", 2.0, "first copy"), ("0 @ 5", 5.0, "second copy")] {
+        let mut scale = Scale::new(name, 1.0, units);
+        scale.handle = doc.allocate_handle();
+        let scale_handle = scale.handle;
+        doc.objects.insert(scale_handle, ObjectType::Scale(scale));
+        let mut layer = Layer::new(name);
+        layer.handle = doc.allocate_handle();
+        let layer_handle = layer.handle;
+        doc.layers.add(layer).expect("a copy's layer");
+        // Without it the reader takes the name for an override of layer 0.
+        doc.set_object_xdata_record(layer_handle, mark());
+        doc.ensure_xrecord(layer_handle, "ASDK_XREC_ANNO_SCALE_INFO");
+        let of_scale = doc.xrecord_mut(layer_handle, "ASDK_XREC_ANNO_SCALE_INFO").expect("the scale's record");
+        of_scale.entries = vec![
+            XRecordEntry::int16(70, 1),
+            XRecordEntry::handle(340, scale_handle),
+            XRecordEntry::handle(340, original_layer),
+            XRecordEntry::int16(70, -1),
+        ];
+        of_scale.synchronize_object_references();
+
+        let mut copy = Insert::new("Tagged", Vector3::ZERO);
+        copy.common.owner_handle = unnamed;
+        copy.common.layer = name.into();
+        copy.attributes.push(AttributeEntity::simple("TAG", text));
+        copies.push(doc.add_entity(EntityType::Insert(copy)).expect("a copy"));
+    }
+    let mut marked = Insert::new("*U1", Vector3::ZERO);
+    marked.common.extended_data.upsert_record(mark());
+    let object = doc.add_entity(EntityType::Insert(marked)).expect("the marked reference");
+    let mut list = XRecord::named("ACDB_RECOMPOSE_DATA");
+    list.handle = doc.allocate_handle();
+    list.owner = doc.header.named_objects_dict_handle;
+    list.entries = vec![XRecordEntry::int32(90, 1), XRecordEntry::handle(330, object)];
+    list.synchronize_object_references();
+    let list_handle = list.handle;
+    doc.objects.insert(list_handle, ObjectType::XRecord(list));
+    doc.named_objects_dictionary_mut().expect("root").add_entry("ACDB_RECOMPOSE_DATA", list_handle);
+
+    let made = write(&doc);
+    let records = Records::of(&made);
+    let first = with_its_parts(&records, copies[0].value(), 2);
+    let stated: Vec<(u64, Vec<u8>)> = first[..2]
+        .iter()
+        .map(|record| {
+            let mut stated = Record::of(&records, *record);
+            stated.common.color = color;
+            (*record, stated.encoded())
+        })
+        .collect();
+    TakenApart { file: with_records(&made, &stated), object: object.value(), copies }
+}
+
+/// The drawing read the ordinary way, where the object is one again.
+fn put_together(source: &TakenApart, what: &str) -> CadDocument {
+    let doc = read(&source.file, Reading::Ordinary);
+    let Some(EntityType::Insert(reference)) = doc.get_entity(Handle::new(source.object)) else {
+        panic!("{what}: a block reference")
+    };
+    assert_eq!(reference.block_name, "Tagged", "{what}: the object is put together");
+    assert_eq!(reference.attributes[0].value, "first copy", "{what}: from its first copy");
+    assert!(source.copies.iter().all(|copy| doc.get_entity(*copy).is_none()), "{what}: the copies are gone");
+    doc
+}
+
+/// The formats that store such a block reference in copies.
+const WITH_COPIES: [DxfVersion; 4] = [DxfVersion::AC1018, DxfVersion::AC1021, DxfVersion::AC1024, DxfVersion::AC1027];
+
+/// The object is made anew by the reading's own doing, and nobody chose its
+/// colour: in a drawing that nobody changed it states 0 as before, and so does
+/// its attribute. This passes today, and fails where the object counts as new.
+#[test]
+fn control_an_object_that_the_reading_puts_together_states_0() {
+    let mut wrong = Vec::new();
+    for version in WITH_COPIES {
+        for case in &CASES {
+            let source = taken_apart(version, case.with_index(17));
+            let what = format!("{version:?}, {}", case.what);
+            let written = Records::of(&write(&put_together(&source, &what)));
+            for record in &with_its_parts(&written, source.object, 2)[..2] {
+                let states = Record::of(&written, *record).common.color;
+                if states != case.with_index(0) {
+                    wrong.push(format!("{what}: {record:X} states {states:X?}"));
+                }
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// A named limit, shown as it is. A caller sets another true colour on an object
+/// that the reading put together, and it gets 0 beside it. The object has no
+/// record of its own that would tell the caller's colour from the file's.
+#[test]
+fn limit_a_colour_set_on_an_object_that_the_reading_put_together_gets_0() {
+    for version in WITH_COPIES {
+        for case in &CASES {
+            let what = format!("{version:?}, {}", case.what);
+            let source = taken_apart(version, StoredColor::long(0xc27a_7b7c, 17));
+            let mut doc = put_together(&source, &what);
+            edit(&mut doc, source.object, |entity| entity.common_mut().color = case.color());
+            let states = Record::of(&Records::of(&write(&doc)), source.object).common.color;
+            assert_eq!(states, case.with_index(0), "{what}");
+        }
+    }
 }
