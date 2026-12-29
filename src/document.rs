@@ -25,7 +25,7 @@ use crate::entities::{
 };
 use crate::io::dwg::dwg_document_builder::{viewport_override_base_layer, DECOMPOSITION_APP};
 use crate::io::dwg::dwg_reference_type::DwgReferenceType;
-use crate::io::dwg::dwg_stream_writers::object_writer::are_same_items;
+use crate::io::dwg::dwg_stream_writers::object_writer::{are_same_items, paper_space_block_handle};
 use crate::io::dwg::dwg_stream_writers::DwgObjectWriter;
 use crate::objects::{
     AssociativeData, BlockEvaluationEdge, BlockEvaluationGraph, BlockEvaluationNode,
@@ -2458,6 +2458,9 @@ struct RecordNotes {
     /// kept by its handle beside its record: that it has data in the data
     /// store, a number for its line weight, an empty slot for a plot style.
     noted_parts: SeededMap<Handle, Handle>,
+    /// The sheet that was shown at the end of the read. A record can say that
+    /// it lies on the shown one without a name for it.
+    shown_sheet: Handle,
     /// The records of the corners and end markers in those entities, by the
     /// handle of the polyline, the mesh or the block reference.
     stored_parts: SeededMap<Handle, Arc<StoredParts>>,
@@ -7501,6 +7504,7 @@ impl CadDocument {
         let hidden_line_types = self.hidden_line_types();
         let multiline_attributes = self.multiline_attributes();
         let noted_parts = self.noted_parts();
+        let shown_sheet = paper_space_block_handle(self);
         let as_read = Arc::make_mut(&mut self.as_read);
         as_read.layer_names = layer_names;
         as_read.object_xdata = object_xdata;
@@ -7509,6 +7513,7 @@ impl CadDocument {
         as_read.substituted = HashSet::default();
         as_read.records.drawn = Some(drawn.into());
         as_read.records.noted_parts = noted_parts;
+        as_read.records.shown_sheet = shown_sheet;
         as_read.records.named = named;
         as_read.records.names = names;
         as_read.records.hidden_line_types = hidden_line_types;

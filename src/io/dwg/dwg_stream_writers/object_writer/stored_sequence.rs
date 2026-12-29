@@ -111,8 +111,12 @@ impl DwgObjectWriter<'_> {
 
     /// Whether `entity`, which nobody changed, is a row that carries a name or
     /// a number that stands for something else since the read, or that has data
-    /// in the data store no longer.
+    /// in the data store no longer; or lies, as any entity can, on the sheet
+    /// that was shown at the read, and another is shown now.
     pub(super) fn is_changed_around(&self, entity: &EntityType) -> bool {
+        if self.document.is_on_sheet_shown_before(entity.common(), self.paper_space_block_handle) {
+            return true;
+        }
         self.document
             .stored_sequence(entity)
             .and_then(|(read, parts)| Some((read, sequence_records(read, parts)?)))

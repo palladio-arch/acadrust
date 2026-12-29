@@ -665,6 +665,13 @@ impl CadDocument {
         }
     }
 
+    /// Whether an entity whose record says that it lies on the shown sheet lies
+    /// on the one that was shown at the end of the read, and `shown` is another.
+    pub(crate) fn is_on_sheet_shown_before(&self, common: &EntityCommon, shown: Handle) -> bool {
+        let before = self.as_read.records.shown_sheet;
+        common.entity_mode == Some(1) && common.owner_handle == before && before != shown
+    }
+
     /// Whether the entity under this handle is what was read there.
     pub(crate) fn is_read_owner(&self, owner: Handle) -> bool {
         self.get_entity(owner).is_some_and(|entity| self.is_from_reading(entity.common()))
