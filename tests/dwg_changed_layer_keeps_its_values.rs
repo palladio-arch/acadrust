@@ -247,3 +247,38 @@ fn a_layer_with_another_colour_keeps_its_first_flag() {
 fn a_layer_with_another_colour_keeps_its_visual_style() {
     check(DxfVersion::AC1027, DxfVersion::AC1032, |_| {});
 }
+
+/// The word beside a layer's true colour is 0, for a layer that is new and for
+/// one whose colour a caller set. AutoCAD writes it so for layers, other than
+/// for drawn records, which have the nearest index there. This passes today,
+/// and fails where a layer gets an index too.
+#[test]
+fn control_a_layer_states_0_beside_a_true_colour() {
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let file = source(version);
+        for (r, g, b) in [(200, 100, 50), (255, 0, 0), (35, 35, 0)] {
+            let color = Color::Rgb { r, g, b };
+            let wanted = (0, u32::from_be_bytes([0xc2, r, g, b]), 0);
+            let mut hold = |what: &str, doc: &CadDocument| {
+                let states = stated(&Records::of(&write(doc))).0.color;
+                if states != wanted {
+                    wrong.push(format!("{version:?}, {what}: it states {states:X?} and not {wanted:X?}"));
+                }
+            };
+            let mut doc = CadDocument::with_version(version);
+            doc.header.handle_seed = 0x80000;
+            let mut layer = Layer::new(NAME);
+            layer.handle = Handle::new(LAYER);
+            layer.color = color;
+            doc.layers.add(layer).unwrap();
+            hold("a new layer", &doc);
+            for reading in READINGS {
+                let mut doc = read(&file, reading);
+                doc.layers.get_mut(NAME).expect("the layer").color = color;
+                hold(&format!("{reading:?}, a caller's colour"), &doc);
+            }
+        }
+    }
+    assert_none(&wrong);
+}
