@@ -584,13 +584,35 @@ impl XRecord {
         if !self.entries.iter().any(&goes) {
             return false;
         }
-        let holds_more = self.entries.iter().all(&goes) && self.holds_more_than_entries();
+        let is_of_chunks = self.holds_chunks_alone();
+        let holds_more = !is_of_chunks && self.entries.iter().all(&goes) && self.holds_more_than_entries();
         self.entries.retain(|entry| !goes(entry));
-        if self.entries.is_empty() && !holds_more {
+        if is_of_chunks {
+            // The bytes of those that are left, to be known by the next time.
+            self.raw_data = self.chunk_bytes().copied().collect();
+        } else if self.entries.is_empty() && !holds_more {
             self.raw_data.clear();
         }
         self.entries_complete = !holds_more;
         true
+    }
+
+    fn chunk_bytes(&self) -> impl Iterator<Item = &u8> {
+        let chunks = self.entries.iter().filter_map(|entry| match &entry.value {
+            XRecordValue::Chunk(bytes) => Some(bytes),
+            _ => None,
+        });
+        chunks.flatten()
+    }
+
+    /// Whether the record has the bytes that the DXF reader gives one: those of
+    /// its chunks one behind the other, without a code or a length. They hold
+    /// nothing that did not decode. A chunk put in since stands behind them.
+    fn holds_chunks_alone(&self) -> bool {
+        let mut chunks = self.chunk_bytes();
+        self.raw_dwg_version.is_none()
+            && !self.raw_data.is_empty()
+            && self.raw_data.iter().all(|byte| chunks.next() == Some(byte))
     }
 
     /// Whether the bytes of the record did not decode whole when it was read.
@@ -603,13 +625,8 @@ impl XRecord {
         if let Some(version) = self.raw_dwg_version {
             return !is_whole(version >= crate::types::DxfVersion::AC1021);
         }
-        // A copy has lost the format. From a DXF the bytes are those of the
-        // chunks alone, one behind the other.
-        let chunks = self.entries.iter().filter_map(|entry| match &entry.value {
-            XRecordValue::Chunk(bytes) => Some(bytes),
-            _ => None,
-        });
-        !is_whole(false) && !is_whole(true) && !chunks.flatten().eq(&self.raw_data)
+        // A copy has lost the format.
+        !is_whole(false) && !is_whole(true)
     }
 
     /// Remove all entries with a specific code. Of a record that did not decode
