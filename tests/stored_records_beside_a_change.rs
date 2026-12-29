@@ -269,6 +269,22 @@ fn a_reference_in_a_drawing_read_as_stored_has_the_same_count_of_its_block() {
     }
 }
 
+/// A block whose hidden name a caller takes off is counted no more, as after a
+/// save and an ordinary reading.
+#[test]
+fn a_block_whose_hidden_name_is_taken_off_is_not_counted_by_it() {
+    let counted = |doc: &CadDocument| -> Vec<String> {
+        block_counts(&block_instances(doc, None)).into_iter().map(|block| block.name).collect()
+    };
+    for version in FORMATS {
+        let mut doc = read(&with_hidden_names(version), Reading::Stored);
+        let block = doc.block_records.get("*U2").expect("block").handle;
+        assert!(doc.remove_object_xdata_record(block, TRUE_NAME), "{version:?}");
+        assert_eq!(counted(&doc), ["Door", "Plain"], "{version:?}");
+        assert_eq!(counted(&read(&write(&doc), Reading::Ordinary)), ["Door", "Plain"], "{version:?}: saved");
+    }
+}
+
 /// Whatever is made from a drawing that was read as it is stored has the block
 /// under the name and the mark that stand in it: a DXF, and a DWG of another
 /// format.
