@@ -6,7 +6,7 @@
 
 use super::{
     drawn_range, for_each_owned_handle, part_commons, subentity_records, AsRead, CadDocument,
-    DrawnRecord, OwnedRecord, SeededMap,
+    DrawnRecord, DwgList, OwnedRecord, SeededMap,
 };
 use crate::entities::{AttributeEntity, EntityType, RawRecord};
 use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
@@ -496,6 +496,11 @@ impl CadDocument {
             .collect();
         before.sort_unstable_by_key(|(record, _)| Arc::as_ptr(record));
         let records = &mut Arc::make_mut(&mut self.as_read).records;
+        let taken_out = std::mem::take(&mut records.taken_out);
+        let entities = &self.entity_index;
+        self.folded_records.retain(|_, record| {
+            entities.contains_key(&record.owner) || !taken_out.contains_key(&record.owner)
+        });
         records.before_build = before;
         records.drawn = None;
         records.changed_in_read = SeededMap::default();
@@ -637,39 +642,93 @@ impl CadDocument {
         }
         // Also of the parts that the new one does not bring: it can get one
         // under such a handle later.
-        if self.as_read.records.taken_out.contains(&owner) {
-            Arc::make_mut(&mut self.as_read).records.taken_out.remove(&owner);
-            self.folded_records.retain(|_, record| record.owner != owner);
+        let mut gone: HashSet<Handle> = HashSet::new();
+        if self.as_read.records.taken_out.contains_key(&owner) {
+            let taken_out = Arc::make_mut(&mut self.as_read).records.taken_out.remove(&owner);
+            gone.extend(taken_out.into_iter().flatten());
+            self.folded_records.retain(|part, record| {
+                let is_left = record.owner != owner;
+                if !is_left {
+                    gone.insert(*part);
+                }
+                is_left
+            });
+        } else if self.as_read.records.drawn.is_none() {
+            // While a drawing is being read, what is noted is of the new one.
+            return;
         }
+        gone.insert(owner);
+        for_each_owned_handle(entity, |part, _| {
+            gone.insert(part);
+        });
+        gone.retain(|record| self.has_note_by_number(*record));
+        // A copy brings the handles of its original's parts, and a part can
+        // have gone from one polyline to another: what is noted stays theirs.
+        for other in self.entities.iter().filter(|other| other.common().handle != owner) {
+            if gone.is_empty() {
+                return;
+            }
+            gone.remove(&other.common().handle);
+            for_each_owned_handle(other, |part, _| {
+                gone.remove(&part);
+            });
+        }
+        gone.iter().for_each(|record| {
+            self.dwg_stated_forms.forget(*record);
+            self.dwg_read_notes.empty_plot_styles.remove(record);
+            self.dwg_read_notes.missing.remove(&(*record, DwgList::EntityReactors));
+            self.dwg_data_store_handles.remove(record);
+        });
     }
 
-    /// An image takes the place of an entity, or comes back for one. One that
-    /// has a stored record of its own says by it whether it is the one that was
-    /// read: with another it comes from another reading and is something new.
-    pub(super) fn note_image(&mut self, image: &EntityType) {
-        let handle = image.common().handle;
+    /// Whether something is kept of how the record of this number was stored,
+    /// beside its bytes.
+    fn has_note_by_number(&self, record: Handle) -> bool {
+        self.dwg_data_store_handles.contains(&record)
+            || self.dwg_stated_forms.line_weights.contains_key(&record)
+            || self.dwg_stated_forms.histories.contains_key(&record)
+            || self.dwg_stated_forms.underlays.contains_key(&record)
+            || self.dwg_read_notes.empty_plot_styles.contains(&record)
+            || self.dwg_read_notes.missing.contains_key(&(record, DwgList::EntityReactors))
+    }
+
+    /// Whether an image that takes the place of an entity, or comes back for
+    /// one, is of another reading and so something new. One that has a stored
+    /// record of its own says it by that; `false` where it has none.
+    pub(super) fn is_of_another_reading(&self, image: &EntityType) -> bool {
         let Some(record) = &image.common().raw_record else {
-            return;
+            return false;
         };
         let drawn = self.as_read.records.drawn.as_deref().unwrap_or_default();
-        let is_of_the_read = drawn[drawn_range(drawn, handle)].iter().any(|(_, note)| {
+        !drawn[drawn_range(drawn, image.common().handle)].iter().any(|(_, note)| {
             let read = match note {
                 DrawnRecord::Entity(read) => read.common().raw_record.as_ref(),
                 DrawnRecord::Filled(read) => Some(&read.1),
                 DrawnRecord::Bytes(read) => Some(read),
             };
             read.is_some_and(|read| Arc::ptr_eq(read, record))
-        });
-        if !is_of_the_read {
-            self.note_taken_out(image);
+        })
+    }
+
+    /// An image is in the document now, in the place of `before` or as one that
+    /// comes back.
+    pub(super) fn note_image(&mut self, image: &EntityType, before: Option<&EntityType>) {
+        let handle = image.common().handle;
+        if self.is_of_another_reading(image) {
+            if let Some(before) = before {
+                self.note_taken_out(before);
+            }
             self.forget_stored_record(image);
-        } else if self.as_read.records.replaced.contains(&handle) {
+        } else if image.common().raw_record.is_some()
+            && self.as_read.records.replaced.contains(&handle)
+        {
             Arc::make_mut(&mut self.as_read).records.replaced.remove(&handle);
         }
     }
 
     /// An entity was taken out, for good or for an undo.
     pub(super) fn note_taken_out(&mut self, entity: &EntityType) {
+        let was_read = self.as_read.records.drawn.is_some() || !self.folded_records.is_empty();
         // It can have lost its parts before.
         let can_have_parts = matches!(
             entity,
@@ -679,9 +738,13 @@ impl CadDocument {
                 | EntityType::PolyfaceMesh(_)
                 | EntityType::Insert(_)
         );
-        if can_have_parts && !self.folded_records.is_empty() {
+        if was_read && can_have_parts {
             let owner = entity.common().handle;
-            Arc::make_mut(&mut self.as_read).records.taken_out.insert(owner);
+            let taken_out = &mut Arc::make_mut(&mut self.as_read).records.taken_out;
+            let parts = taken_out.entry(owner).or_default();
+            for_each_owned_handle(entity, |part, _| {
+                parts.insert(part);
+            });
         }
     }
 

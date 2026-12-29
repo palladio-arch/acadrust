@@ -2449,8 +2449,8 @@ struct RecordNotes {
     replaced: HashSet<Handle, SeededState>,
     /// The polylines, meshes and block references that were taken out. What
     /// [`CadDocument::folded_records`] has of their parts stays for an undo,
-    /// until something new gets the handle.
-    taken_out: HashSet<Handle, SeededState>,
+    /// until something new gets the handle. With each, the parts it had.
+    taken_out: SeededMap<Handle, HashSet<Handle, SeededState>>,
     /// The records of the corners and end markers in those entities, by the
     /// handle of the polyline, the mesh or the block reference.
     stored_parts: SeededMap<Handle, Arc<StoredParts>>,
@@ -6151,8 +6151,9 @@ impl CadDocument {
             return None;
         }
         self.count_brought(&entity)?;
-        self.note_image(&entity);
-        self.replace_loaded_entity(handle, entity)
+        let before = self.replace_loaded_entity(handle, Arc::clone(&entity))?;
+        self.note_image(&entity, Some(&before));
+        Some(before)
     }
 
     /// [`replace_entity_arc`](Self::replace_entity_arc) for the readers, with
@@ -6193,11 +6194,11 @@ impl CadDocument {
             return None;
         }
         self.count_brought(&entity)?;
-        self.note_image(&entity);
         self.record_entity_before(handle, None);
         let idx = self.entities.len();
-        self.entities.push(entity);
+        self.entities.push(Arc::clone(&entity));
         self.entity_index.insert(handle, idx);
+        self.note_image(&entity, None);
         Some(handle)
     }
 
