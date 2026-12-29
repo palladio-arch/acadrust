@@ -194,3 +194,9 @@ document. `held` has the handles of all of them and is P: a list can still name
 one, so no range that is given out holds it. The other handles in it are those
 of records and of block references of the drawing, which are counted there, or
 of records that were taken out of it, which it then does not name any more.
+
+`Table.notes`, private like the table's own list, keeps under an entry's handle
+what its DWG record stated beside the entry's fields. For a layer that is the
+visual style its last reference names. A save writes it only while the document
+has a visual style under that handle, which is counted there, so none is counted
+from the note.
