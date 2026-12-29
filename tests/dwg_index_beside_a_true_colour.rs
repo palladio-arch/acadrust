@@ -15,7 +15,9 @@ mod old_sequences;
 use acadrust::entities::{AttributeEntity, Circle, Insert, Line, Polyline2D, Vertex2D};
 use acadrust::types::{Color, Vector3};
 use acadrust::{CadDocument, DxfVersion, EntityType, Handle};
-use dwg_records::{assert_none, read, with_records, write, Reading, Records, FORMATS, READINGS};
+use dwg_records::{
+    assert_none, read, read_without_bytes, with_records, write, Reading, Records, FORMATS, READINGS,
+};
 use old_sequences::record_bits::{Record, StoredColor};
 use old_sequences::{edit, sequence, source, source_without_rows, ATTRIBUTES, POLYLINE, REFERENCE};
 
@@ -241,6 +243,71 @@ fn control_a_row_with_a_moved_corner_keeps_the_files_index() {
                 let [states, stated] = [&written, &before].map(|records| Record::of(records, record).common.color);
                 if stated.long.is_some() && states != stated {
                     wrong.push(format!("{version:?} {reading:?}: {record:X} states {states:X?} and not {stated:X?}"));
+                }
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// In a drawing read without its stored bytes the library cannot tell a colour
+/// that a caller set from one that nobody changed, or a new corner from an old
+/// one. The file's indexes are let go there by the reading, so every record
+/// states the nearest: one that was read, changed or not, one that is added, and
+/// a new corner in an old polyline. Today each states 0.
+#[test]
+fn every_record_states_the_nearest_index_after_a_reading_without_stored_bytes() {
+    // The source's circle is nearest to 8, (128, 128, 128): 36 + 25 + 16. Its
+    // polyline is nearest to 158, (0, 38, 76): 289 + 16 + 625.
+    let circles = Case { what: "nobody's change", rgb: (0x7a, 0x7b, 0x7c), nearest: 8 };
+    let polylines = Case { what: "the polyline's colour", rgb: (0x11, 0x22, 0x33), nearest: 158 };
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let (file, [line, circle]) = source_of_old_ones(version, circles.with_index(251));
+        for case in &CASES {
+            for reading in READINGS {
+                let what = format!("{version:?} {reading:?}");
+                let mut doc = read_without_bytes(&file, reading);
+                edit(&mut doc, line, |entity| entity.common_mut().color = case.color());
+                edit(&mut doc, POLYLINE, |entity| {
+                    let EntityType::Polyline2D(polyline) = entity else { panic!("a 2D polyline") };
+                    polyline.vertices.insert(1, Vertex2D::new(Vector3::new(9.0, 9.0, 0.0)));
+                });
+                let (written, mut records) = with_new_entities(doc, case.color());
+                records.push(line);
+                wrong.extend(case.wrong(&what, &written, &records));
+                wrong.extend(circles.wrong(&what, &written, &[circle]));
+                let corner = Record::of(&written, POLYLINE).own_targets()[1];
+                wrong.extend(polylines.wrong(&what, &written, &[POLYLINE, corner]));
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// A named limit, shown as it is. In a save in another format than the one
+/// read, a colour that a caller set on a record that was read gets 0 beside it,
+/// as one that nobody changed does. A record that is added gets the nearest
+/// there too: that part fails before the change.
+#[test]
+fn limit_a_colour_set_before_a_save_in_another_format_gets_0_beside_it() {
+    let stated = StoredColor::long(0xc27a_7b7c, 251);
+    let mut wrong = Vec::new();
+    for from in FORMATS {
+        let (file, [line, circle]) = source_of_old_ones(from, stated);
+        for to in FORMATS.into_iter().filter(|to| *to != from) {
+            for case in &CASES[..2] {
+                for reading in READINGS {
+                    let what = format!("{from:?} to {to:?} {reading:?}, {}", case.what);
+                    let mut doc = read(&file, reading);
+                    edit(&mut doc, line, |entity| entity.common_mut().color = case.color());
+                    doc.version = to;
+                    let (written, added) = with_new_entities(doc, case.color());
+                    assert_eq!(written.version, to);
+                    let [set, unchanged] = [line, circle].map(|record| Record::of(&written, record).common.color);
+                    assert_eq!(set, case.with_index(0), "{what}: a colour that was set");
+                    assert_eq!(unchanged, StoredColor::long(0xc27a_7b7c, 0), "{what}: one that nobody changed");
+                    wrong.extend(case.wrong(&format!("{from:?} to {to:?} {reading:?}, added"), &written, &added));
                 }
             }
         }

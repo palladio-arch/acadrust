@@ -573,11 +573,15 @@ fn built_anew(doc: &CadDocument, entity: Handle) -> EntityType {
 
 /// What of these records states a number of the file's.
 fn wrong_numbers_of_new(what: &str, written: &Records, records: &[u64]) -> Vec<String> {
+    other_than((MADE_ANEW, 0, 29), what, written, records)
+}
+
+fn other_than(wanted: (StoredColor, u16, u8), what: &str, written: &Records, records: &[u64]) -> Vec<String> {
     let mut wrong = Vec::new();
     for record in records {
         let common = Record::of(written, *record).common;
         let states = (common.color, common.invisibility, common.line_weight);
-        if states != (MADE_ANEW, 0, 29) {
+        if states != wanted {
             wrong.push(format!("{what}: {record:X} states {states:X?}"));
         }
     }
@@ -720,7 +724,8 @@ fn a_copy_of_an_entity_gets_none_of_its_numbers() {
     assert_none(&wrong);
 }
 
-/// The numbers are those of one format, and a save in another takes none.
+/// The numbers are those of one format, and a save in another takes none. The
+/// colour has 0 beside it there, since the record was read.
 #[test]
 fn a_changed_record_in_another_format_takes_no_stored_number() {
     let mut wrong = Vec::new();
@@ -737,7 +742,8 @@ fn a_changed_record_in_another_format_takes_no_stored_number() {
                 assert_eq!(written.version, to);
                 for drawn in &source.drawn {
                     let what = format!("{from:?} to {to:?} {reading:?} {}", drawn.kind);
-                    wrong.extend(wrong_numbers_of_new(&what, &written, &drawn.records));
+                    let wanted = (StoredColor::long(0xc200_0000 | RGB, 0), 0, 29);
+                    wrong.extend(other_than(wanted, &what, &written, &drawn.records));
                 }
             }
         }
