@@ -20447,6 +20447,26 @@ mod untouched {
         );
     }
 
+    /// The end marker of a polyline has the number of the circle, which stays
+    /// where the polyline goes, and so does what the caller asked for.
+    #[test]
+    fn a_reactor_that_a_caller_asks_for_stays_where_a_part_with_its_number_goes() {
+        check_reactors(
+            |doc| {
+                add_circle(doc, NO_ONES);
+                doc.add_object_reactor(Handle::new(RAW_HANDLE), Handle::new(NO_ONES));
+                let mut line = Polyline2D::new();
+                line.vertices = [0.0, 5.0].map(|x| Vertex2D::new(Vector3::new(x, 0.0, 0.0))).into();
+                let line = doc.add_entity(EntityType::Polyline2D(line)).unwrap();
+                let Some(EntityType::Polyline2D(held)) = doc.get_entity_mut(line) else { panic!("the polyline") };
+                held.seqend_handle = Some(Handle::new(NO_ONES));
+                doc.remove_entity(line).expect("the polyline");
+                assert!(doc.get_entity(Handle::new(NO_ONES)).is_some(), "the circle");
+            },
+            |_| vec![WATCHERS[0], NO_ONES],
+        );
+    }
+
     #[test]
     fn reactors_that_a_caller_clears_stay_away() {
         check_reactors(
@@ -20519,17 +20539,25 @@ mod untouched {
     /// he asks for nothing any more.
     #[test]
     fn a_reactor_that_a_caller_takes_back_from_a_record_kept_as_bytes_is_not_refused() {
+        fn list(doc: &mut CadDocument) -> &mut Vec<Handle> {
+            let Some(ObjectType::XRecord(record)) = doc.objects.get_mut(&Handle::new(RAW_HANDLE)) else { panic!("the record") };
+            &mut record.reactors
+        }
         for version in [AC1018, AC1032] {
             let [_, _, (kind, source)] = kept_as_bytes(version, 1);
             for (way, read) in ALL_WAYS {
                 let what = format!("{kind} in {version:?}, read {way}");
                 let mut doc = read(&source);
                 let layer = doc.layers.get("0").expect("the layer").handle;
+                let line_type = doc.line_types.get("Continuous").expect("the line type").handle;
                 doc.add_object_reactor(Handle::new(RAW_HANDLE), layer);
                 assert_refuses_reactor(&doc, layer.value(), &what);
-                let Some(ObjectType::XRecord(record)) = doc.objects.get_mut(&Handle::new(RAW_HANDLE)) else { panic!("{what}") };
-                assert_eq!(record.reactors, [Handle::new(WATCHERS[0]), layer], "{what}");
-                record.reactors.clear();
+                doc.add_object_reactor(Handle::new(RAW_HANDLE), line_type);
+                assert_eq!(*list(&mut doc), [Handle::new(WATCHERS[0]), layer, line_type], "{what}");
+                // The other new one stays, and with it the refusal.
+                list(&mut doc).retain(|reactor| *reactor == line_type);
+                assert_refuses_reactor(&doc, line_type.value(), &what);
+                list(&mut doc).clear();
                 let written = DwgWriter::write_to_vec(&doc).unwrap_or_else(|error| panic!("{what}: {error}"));
                 assert!(record_bytes(&written, RAW_HANDLE) == record_bytes(&source, RAW_HANDLE), "{what}");
             }
@@ -20829,12 +20857,12 @@ mod untouched {
             let held = places(&record_bytes(&written, RAW_HANDLE), &later).len();
             assert_eq!(held, 1, "read {way}: the later body stays in its own place alone");
             // The release stands behind the 15 bytes of the format's name.
-            let release = |bytes: &[u8]| bytes[15..19].to_vec();
+            let release = |bytes: &[u8]| u32::from_le_bytes(bytes[15..19].try_into().unwrap()) / 100;
             let mut again = read_ordinary(&written);
             let body = &surface_of(&mut again).acis_data;
             let second = body.extra_acis_data.as_deref().expect("the second body");
-            assert_ne!(release(&body.sab_data), release(&later), "read {way}: the first body");
-            assert_eq!(release(&second.sab_data), release(&later), "read {way}: the second body");
+            assert_eq!(release(&body.sab_data), 215, "read {way}: the first body");
+            assert_eq!(release(&second.sab_data), LATER, "read {way}: the second body");
         }
     }
 
