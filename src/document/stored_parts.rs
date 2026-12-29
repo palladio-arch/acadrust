@@ -464,7 +464,11 @@ impl CadDocument {
         attribute: &AttributeEntity,
     ) -> Option<&RawRecord> {
         let note = self.as_read.records.multiline_attributes.get(&attribute.common.handle)?;
-        (note.owner == owner && note.read == *attribute).then_some(note.record.as_ref())
+        // One that came from another reading has the record of that one.
+        let record = attribute.common.raw_record.as_ref();
+        let is_of_the_read = record.is_none_or(|record| Arc::ptr_eq(record, &note.record));
+        (note.owner == owner && is_of_the_read && note.read == *attribute)
+            .then_some(note.record.as_ref())
     }
 
     /// Whether an entity that says `name` and this number for its line type
@@ -627,13 +631,28 @@ impl CadDocument {
         if self.as_read.drawn_record(owner).is_some() {
             Arc::make_mut(&mut self.as_read).records.replaced.insert(owner);
         }
-        if !self.folded_records.is_empty() {
-            let folded = &mut self.folded_records;
-            for_each_owned_handle(entity, |part, _| {
-                if folded.get(&part).is_some_and(|record| record.owner == owner) {
-                    folded.remove(&part);
-                }
-            });
+        // Also of the parts that the new one does not bring: it can get one
+        // under such a handle later.
+        if self.as_read.records.taken_out.contains(&owner) {
+            Arc::make_mut(&mut self.as_read).records.taken_out.remove(&owner);
+            self.folded_records.retain(|_, record| record.owner != owner);
+        }
+    }
+
+    /// An entity was taken out, for good or for an undo.
+    pub(super) fn note_taken_out(&mut self, entity: &EntityType) {
+        // It can have lost its parts before.
+        let can_have_parts = matches!(
+            entity,
+            EntityType::Polyline2D(_)
+                | EntityType::Polyline3D(_)
+                | EntityType::PolygonMesh(_)
+                | EntityType::PolyfaceMesh(_)
+                | EntityType::Insert(_)
+        );
+        if can_have_parts && !self.folded_records.is_empty() {
+            let owner = entity.common().handle;
+            Arc::make_mut(&mut self.as_read).records.taken_out.insert(owner);
         }
     }
 

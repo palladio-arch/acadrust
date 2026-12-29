@@ -2447,6 +2447,10 @@ struct RecordNotes {
     filled_in_read: SeededMap<Handle, Arc<RawRecord>>,
     /// The handles in `drawn` under which something new was added since.
     replaced: HashSet<Handle, SeededState>,
+    /// The polylines, meshes and block references that were taken out. What
+    /// [`CadDocument::folded_records`] has of their parts stays for an undo,
+    /// until something new gets the handle.
+    taken_out: HashSet<Handle, SeededState>,
     /// The records of the corners and end markers in those entities, by the
     /// handle of the polyline, the mesh or the block reference.
     stored_parts: SeededMap<Handle, Arc<StoredParts>>,
@@ -6440,6 +6444,7 @@ impl CadDocument {
         self.record_entity_before(handle, Some(Arc::clone(&self.entities[idx])));
         self.entity_index.remove(&handle);
         let entity = self.entities.swap_remove(idx);
+        self.note_taken_out(&entity);
         // If the swap moved an element, update its index
         if idx < self.entities.len() {
             let moved_handle = self.entities[idx].common().handle;
