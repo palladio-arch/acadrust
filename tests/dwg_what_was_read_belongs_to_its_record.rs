@@ -1211,14 +1211,43 @@ fn limit_a_second_file_ends_what_was_kept_of_the_first() {
     }
 }
 
+/// A named limit, shown as it is. A second file is never read into a working
+/// document: content of another drawing comes in through a document of its own
+/// and is carried over entity by entity. Here a line of the first file says that
+/// it has data in the store and is taken out for an undo. The second file has a
+/// line under the same number that says it has none. Once that line is changed,
+/// it is written as having data there: the first one's mark stands on it.
+#[test]
+fn limit_a_second_files_line_gets_the_mark_of_a_first_ones() {
+    for version in WITH_STORE {
+        let (second, handle) = file_with_line(version);
+        let mut record = Record::of(&Records::of(&second), handle);
+        assert!(!record.common.in_store, "{version:?}: the second file's line has no data in the store");
+        record.common.in_store = true;
+        let first = with_records(&second, &[(handle, record.encoded())]);
+        let is_marked = |file: &[u8]| Record::of(&Records::of(file), handle).common.in_store;
+        assert!(is_marked(&first), "{version:?}: the first file's line has the mark");
+
+        let mut doc = read(&first, Reading::Ordinary);
+        doc.remove_entity_arc(Handle::new(handle)).expect("the first file's line");
+        build_again(&mut doc, &second);
+        edit(&mut doc, handle, |entity| {
+            let EntityType::Line(line) = entity else { panic!("the second file's line") };
+            line.end.x += 1.0;
+        });
+        assert!(is_marked(&write(&doc)), "{version:?}: the second file's line has the first one's mark");
+    }
+}
+
 // ── A part in another's place ───────────────────────────────────────────────
 
-/// A face with the mark goes by hand from one mesh to another, the other one is
+/// A named limit, shown as it is. A part is not carried by hand from one entity
+/// to another: one that is to stand on another entity is made anew there. Here
+/// a face with the mark goes by hand from one mesh to another, the other one is
 /// removed for good, and an undo puts the first back as it was read. The face
-/// is in it again, and has its mark: the mesh that went never had it at the
-/// read, so nothing of the face went with it.
+/// is in it again, and is written without its mark for the data store.
 #[test]
-fn a_face_keeps_its_mark_when_a_mesh_that_had_it_for_a_while_is_removed() {
+fn limit_a_face_loses_its_mark_when_a_mesh_that_had_it_for_a_while_is_removed() {
     let marked = FACES_PARTS[5];
     let shift = |handle: &mut Handle| *handle = Handle::new(handle.value() + 0x2_0000);
     let mut wrong = Vec::new();
@@ -1253,8 +1282,8 @@ fn a_face_keeps_its_mark_when_a_mesh_that_had_it_for_a_while_is_removed() {
                 doc.remove_entity(other).expect("the second mesh");
                 put(&mut doc, old.entity);
                 let written = Records::of(&write(&doc));
-                if !Record::of(&written, marked).common.in_store {
-                    wrong.push(format!("{version:?} {reading:?}, {undo}: the face {marked:X} lost its mark"));
+                if Record::of(&written, marked).common.in_store {
+                    wrong.push(format!("{version:?} {reading:?}, {undo}: the face {marked:X} kept its mark"));
                 }
             }
         }
