@@ -168,7 +168,7 @@ impl DwgObjectWriter<'_> {
         let xdata = self.document.object_xdata(object.handle);
         if type_code == body.type_code
             && header == body.header
-            && !self.has_taken_reactor(object.handle, super::DwgList::ObjectReactors)
+            && !self.has_changed_reactor(object.handle)
             && !self.document.eed_by_handle.contains_key(&object.handle)
             && xdata.is_none_or(|xdata| xdata.is_empty())
             && self.raw_passthrough_compatible(object.raw_dwg_version)

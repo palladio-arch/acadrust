@@ -2427,6 +2427,9 @@ pub(crate) struct AsRead {
     substituted: HashSet<Handle, SeededState>,
     /// The reactors of every object that a save can copy by its bytes.
     kept_reactors: SeededMap<Handle, Vec<Handle>>,
+    /// Each of those reactors, and whether it named something at the end of
+    /// the read.
+    reactor_standing: SeededMap<Handle, bool>,
     /// The vertex ids of the polylines for which the file has a record of ids,
     /// or which the read numbered.
     vertex_ids: SeededMap<Handle, vertex_ids::ReadVertexIds>,
@@ -7518,6 +7521,8 @@ impl CadDocument {
             })
             .map(|(handle, object)| (*handle, self.reactors_of(*handle, object).to_vec()))
             .collect();
+        let named = kept_reactors.values().flatten().filter(|reactor| !reactor.is_null());
+        let reactor_standing = self.standing_now(&named.map(|reactor| (*reactor, false)).collect());
         let layer_names = self.layers.iter().map(|layer| (layer.handle, layer.name.clone())).collect();
         let as_read = Arc::make_mut(&mut self.as_read);
         as_read.layer_names = layer_names;
@@ -7526,6 +7531,7 @@ impl CadDocument {
         as_read.formed = formed;
         as_read.substituted = HashSet::default();
         as_read.kept_reactors = kept_reactors;
+        as_read.reactor_standing = reactor_standing;
     }
 
     /// The other part: the notes of the entities and of the records beside
@@ -7607,11 +7613,39 @@ impl CadDocument {
         if own.is_empty() { self.object_reactors(handle) } else { own }
     }
 
+    /// The reactors that an object which a save can copy by its bytes was read
+    /// with.
+    pub(crate) fn read_reactors(&self, object: Handle) -> &[Handle] {
+        self.as_read.kept_reactors.get(&object).map_or(&[], Vec::as_slice)
+    }
+
     /// Whether the object has the reactors it was read with. One that this
     /// document was not read with counts as it is.
     pub(crate) fn has_read_reactors(&self, handle: Handle, object: &ObjectType) -> bool {
         let read = self.as_read.kept_reactors.get(&handle);
         read.is_none_or(|read| *read == self.reactors_of(handle, object))
+    }
+
+    /// Whether each of these numbers names something that a save writes.
+    fn standing_now(&self, asked: &SeededMap<Handle, bool>) -> SeededMap<Handle, bool> {
+        let kinds = self.kinds_of(asked);
+        let stands = |reactor: &Handle| {
+            kinds.contains_key(reactor)
+                && !self.objects.get(reactor).is_some_and(|object| self.is_unwritten_object(object))
+        };
+        asked.keys().map(|reactor| (*reactor, stands(reactor))).collect()
+    }
+
+    /// The reactors of the objects that a save can copy by their bytes which
+    /// named something at the read and name nothing now, or the other way
+    /// round.
+    pub(crate) fn changed_reactors(&self) -> HashSet<Handle> {
+        let read = &self.as_read.reactor_standing;
+        if read.is_empty() {
+            return HashSet::new();
+        }
+        let now = self.standing_now(read);
+        read.iter().filter(|(reactor, stood)| now.get(*reactor) != Some(*stood)).map(|(reactor, _)| *reactor).collect()
     }
 
     /// The records for [`AsRead::formed`].
@@ -7815,6 +7849,7 @@ impl CadDocument {
             solid_lists: _,
             formed: _,
             kept_reactors: _,
+            reactor_standing: _,
             substituted: _,
             vertex_ids: _,
             r12_second_points: _,
@@ -10466,7 +10501,9 @@ impl CadDocument {
                             }
                         }
                     }
-                    _ => {}
+                    object => {
+                        own_reactors_mut(object).into_iter().flatten().for_each(&mut remap_object_handle);
+                    }
                 }
             }
 

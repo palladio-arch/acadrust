@@ -540,6 +540,12 @@ impl CadDocument {
     /// What each number of [`Self::named_as_read`] stands for now. One that
     /// stands for nothing is not listed.
     pub(crate) fn kinds_of_named(&self) -> HashMap<Handle, NamedKind> {
+        self.kinds_of(&self.as_read.records.named)
+    }
+
+    /// What each of these numbers stands for now. One that stands for nothing
+    /// is not listed.
+    pub(super) fn kinds_of<V>(&self, named: &SeededMap<Handle, V>) -> HashMap<Handle, NamedKind> {
         fn table<T: TableEntry>(
             note: &mut impl FnMut(Handle, NamedKind),
             table: &Table<T>,
@@ -551,7 +557,6 @@ impl CadDocument {
             }
         }
 
-        let named = &self.as_read.records.named;
         let mut kinds = HashMap::with_capacity(named.len());
         if named.is_empty() {
             return kinds;

@@ -395,11 +395,7 @@ impl DwgObjectWriter<'_> {
             ObjectType::DynamicBlock(value) => Some((value.handle, value.xdictionary_handle)),
             ObjectType::Associative(value) => Some((value.handle, value.xdictionary_handle)),
             // What AutoLISP keeps, and a macro project inside its record.
-            ObjectType::ClassObject(value)
-                if !self.has_taken_reactor(value.handle, super::DwgList::ObjectReactors) =>
-            {
-                Some((value.handle, value.xdictionary_handle))
-            }
+            ObjectType::ClassObject(value) => Some((value.handle, value.xdictionary_handle)),
             _ => None,
         };
         if let Some((handle, source_dictionary)) = preserved_record {
@@ -410,7 +406,7 @@ impl DwgObjectWriter<'_> {
             if self.document.original_objects.get(&handle).is_some_and(|read| is_unchanged(read, obj))
                 && effective_dictionary == source_dictionary
                 && !self.document.object_xdata_changed(handle)
-                && self.document.has_read_reactors(handle, obj)
+                && self.names_read_reactors(handle, obj)
             {
                 if let Some((_, raw)) = self.document.raw_records.get(&handle.value()) {
                     if raw.version == self.dxf_version {
@@ -488,8 +484,7 @@ impl DwgObjectWriter<'_> {
             ObjectType::FieldList(value) => self.write_field_list(value),
             ObjectType::RegisteredClass(value) => {
                 if value.properties.is_empty()
-                    && !self.has_taken_reactor(value.handle, super::DwgList::ObjectReactors)
-                    && self.document.has_read_reactors(value.handle, obj)
+                    && self.names_read_reactors(value.handle, obj)
                     && !self.is_emptied(value.handle)
                     && !self.raw_excluded_handles.contains(&value.handle.value())
                 {

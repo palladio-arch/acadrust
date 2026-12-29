@@ -344,6 +344,8 @@ pub struct DwgObjectWriter<'a> {
     /// Whether the object being written is one a caller added: a body in it is
     /// then new, also where it is a copy of one that was read.
     is_in_new_object: bool,
+    /// See [`CadDocument::changed_reactors`].
+    changed_reactors: std::sync::Arc<HashSet<Handle>>,
     /// See [`Self::find_broken_names`]; `None` where that cannot be asked.
     broken_names: Option<std::sync::Arc<stored_sequence::BrokenNames>>,
     /// What the entity that is being made anew was read from (see
@@ -538,6 +540,7 @@ impl<'a> DwgObjectWriter<'a> {
                     .map(|(ordinal, record)| (record.handle, ordinal))
                     .collect(),
             ),
+            changed_reactors: std::sync::Arc::new(document.changed_reactors()),
             broken_names: None,
             records_read: None,
             new_parts: HashSet::new(),
@@ -692,11 +695,18 @@ impl<'a> DwgObjectWriter<'a> {
     /// as well, as long as nothing has their handle.
     pub(super) fn written_members(&self, record: Handle, list: DwgList, members: &[Handle]) -> Vec<Handle> {
         let missing = self.document.dwg_read_notes.missing.get(&(record, list));
+        // Of an object that was copied by its bytes until now.
+        let read: &[Handle] = if list == DwgList::ObjectReactors && !self.changed_reactors.is_empty() {
+            self.document.read_reactors(record)
+        } else {
+            &[]
+        };
+        let is_new_there = |member: &Handle| self.changed_reactors.contains(member) && read.contains(member);
         let is_written = |member: &Handle| match missing {
             Some(missing) if missing.contains(member) => {
                 self.is_format_read() && !self.taken_handles.contains(member)
             }
-            _ => self.live_handles.contains(&member.value()),
+            _ => self.live_handles.contains(&member.value()) && !is_new_there(member),
         };
         members.iter().copied().filter(is_written).collect()
     }
@@ -707,6 +717,21 @@ impl<'a> DwgObjectWriter<'a> {
         !self.taken_handles.is_empty()
             && self.document.dwg_read_notes.missing.get(&(record, list))
                 .is_some_and(|missing| !missing.is_disjoint(&self.taken_handles))
+    }
+
+    /// Whether a reactor in the stored bytes of this object says something else
+    /// than at the read: it named nothing and names something now, or what it
+    /// named is gone.
+    pub(super) fn has_changed_reactor(&self, object: Handle) -> bool {
+        self.has_taken_reactor(object, DwgList::ObjectReactors)
+            || (!self.changed_reactors.is_empty()
+                && self.document.read_reactors(object).iter().any(|reactor| self.changed_reactors.contains(reactor)))
+    }
+
+    /// Whether the stored bytes of this object name the reactors that it has,
+    /// each for what it was.
+    pub(super) fn names_read_reactors(&self, handle: Handle, object: &ObjectType) -> bool {
+        self.document.has_read_reactors(handle, object) && !self.has_changed_reactor(handle)
     }
 
     /// Whether the record's own list of reactors was read with members and has
@@ -2841,6 +2866,7 @@ impl<'a> DwgObjectWriter<'a> {
             live_handles: std::sync::Arc::clone(&self.live_handles),
             taken_handles: std::sync::Arc::clone(&self.taken_handles),
             is_in_new_object: false,
+            changed_reactors: std::sync::Arc::clone(&self.changed_reactors),
             broken_names: self.broken_names.clone(),
             records_read: None,
             new_parts: HashSet::new(),
