@@ -19972,7 +19972,8 @@ mod untouched {
             let AssociativeData::TrimmingBodyActionParam(value) = &mut object.data else { panic!("the parameter") };
             value.index = 77;
             let written = write(&doc);
-            assert!(record_bytes(&written, PARAMETER) != record_bytes(&source, PARAMETER), "read {way}: the caller's change");
+            let AssociativeData::TrimmingBodyActionParam(value) = group_at(&written, PARAMETER) else { panic!("the parameter") };
+            assert_eq!(value.index, 77, "read {way}: the caller's change");
             assert_eq!(lacks(&written, PARAMETER, &later, "the body"), None, "read {way}");
         }
     }
@@ -20560,6 +20561,179 @@ mod untouched {
                     assert!(says(&error, &[&hex(moved)]) && says(&error, &[&hex(RAW_HANDLE)]), "{what}: {error}");
                     let alone = DwgWriter::encode_records(&doc, [Handle::new(moved)]).unwrap();
                     assert!(alone.is_empty(), "{what}: the record by itself");
+                }
+            }
+        }
+    }
+
+    /// Nobody changed anything. The ordinary save takes out a record that only
+    /// repeats the ids of a polyline, and that is no change of the object which
+    /// names it as a reactor.
+    #[test]
+    fn an_object_keeps_its_bytes_where_the_save_itself_takes_out_its_reactor() {
+        for version in [AC1024, AC1032] {
+            let ids = WithIds::new(version, 3, false, true);
+            for (kind, put_object) in WATCHED.into_iter().filter(|(kind, _)| *kind != MADE_ANEW) {
+                let mut doc = read_as_stored(&ids.file, ReadMode::Ordinary).expect("the drawing");
+                put_object(&mut doc, vec![Handle::new(ids.record)]);
+                let source = write(&doc);
+                assert_eq!(reactors_of(&source), [ids.record], "{kind} in {version:?}: the source");
+                let written = rewrite_ordinary(&source);
+                assert!(!RawDrawing::read(&written).inventory().contains_key(&ids.record), "{kind} in {version:?}: the record goes");
+                assert!(record_bytes(&written, RAW_HANDLE) == record_bytes(&source, RAW_HANDLE), "{kind} in {version:?}: the object");
+            }
+        }
+    }
+
+    /// The note of the reactors an object was read with goes with it.
+    #[test]
+    fn an_object_that_a_repair_moves_does_not_come_to_name_a_new_object() {
+        for version in [AC1018, AC1032] {
+            for (kind, put_object) in WATCHED {
+                let source = watched(version, put_object);
+                for (way, read) in ALL_WAYS {
+                    let mut doc = read(&source);
+                    let moved = moved_away(&mut doc, Handle::new(RAW_HANDLE));
+                    add_circle(&mut doc, NO_ONES);
+                    let written = write(&doc);
+                    let raw = RawDrawing::read(&written);
+                    let (code, mut frame) = raw.record(moved);
+                    let reactors = raw.objects.read_common_non_entity_data(&mut frame, code).reactors;
+                    assert_eq!(reactors, [WATCHERS[0]], "{kind} in {version:?}, read {way}");
+                }
+            }
+        }
+    }
+
+    /// A REPEAT that states a handle in the file, which this library never
+    /// writes: the record takes the place of a point, and with an elevation and
+    /// a thickness of 0, a colour and a line type its own bytes come out as many.
+    #[test]
+    fn an_ac1009_repeat_that_states_a_handle_keeps_it() {
+        use acadrust::entities::{ExtendedEntityData, LegacyEntityData, Point};
+        const STATES: u64 = 0x7A5A;
+        let mut doc = read_ordinary(STATED);
+        doc.add_entity(EntityType::Point(Point { location: Vector3::new(7.125, 8.25, 9.375), ..Default::default() })).unwrap();
+        let mut source = write(&doc);
+        let place: Vec<u8> = [7.125_f64, 8.25, 9.375].iter().flat_map(|number| number.to_le_bytes()).collect();
+        let at = source.windows(place.len()).position(|bytes| bytes == place).expect("the point");
+        let end = at + place.len();
+        // In front of the place stands the point's handle behind its size, and
+        // eight bytes before that the record begins.
+        let size = (1..=8).find(|size| {
+            let start = at - size - 9;
+            usize::from(source[at - size - 1]) == *size && source[start..start + 2] == [2, 32]
+        }).expect("a point with a handle alone");
+        let start = at - size - 9;
+        assert_eq!(source[end..end + 2], sum(&source[start..end]).to_le_bytes(), "the point's sum");
+        let handle = STATES.to_be_bytes();
+        let stated = 5 + size;
+        let body = [
+            &[1, 0, 0][..],
+            &[0; 16],
+            &[stated as u8],
+            &handle[8 - stated..],
+        ].concat();
+        assert_eq!(body.len(), end - (start + 8), "the record's bytes");
+        source[start] = 5;
+        source[start + 1] = 1 | 2 | 4 | 8 | 32;
+        source[start + 8..end].copy_from_slice(&body);
+        let own = sum(&source[start..end]).to_le_bytes();
+        source[end..end + 2].copy_from_slice(&own);
+
+        let handle_of = |file: &[u8]| {
+            let doc = read_ordinary(file);
+            let found = doc.entities().find(|entity| {
+                matches!(entity, EntityType::Extended(extended) if extended.data == ExtendedEntityData::Legacy(LegacyEntityData::Repeat))
+            });
+            found.map(|entity| entity.common().handle.value())
+        };
+        assert_eq!(handle_of(&source), Some(STATES), "the source");
+        assert_eq!(handle_of(&rewrite_ordinary(&source)), Some(STATES));
+    }
+
+    /// A plane surface with a second body, in a drawing before AC1027.
+    fn surface_with_two_bodies(second: &[u8]) -> Vec<u8> {
+        let mut surface = Surface::new(SurfaceKind::Plane);
+        surface.acis_data = AcisData::from_sab(solid_data(215));
+        surface.acis_data.wireframe_data_present = true;
+        surface.acis_data.extra_acis_data = Some(Box::new(AcisData::from_sab(second.to_vec())));
+        with_body_of(EntityType::Surface(Box::new(surface)), AC1024, ["PLANESURFACE", "AcDbPlaneSurface"])
+    }
+
+    fn surface_of(doc: &mut CadDocument) -> &mut Surface {
+        let Some(EntityType::Surface(surface)) = doc.get_entity_mut(Handle::new(RAW_HANDLE)) else { panic!("the surface") };
+        surface
+    }
+
+    /// The later body was read in the second place. In the first it is new.
+    #[test]
+    fn a_later_second_body_that_a_caller_copies_into_the_first_place_is_converted() {
+        let [own, later] = own_and_later();
+        let mut source = surface_with_two_bodies(&own);
+        put(&mut source, RAW_HANDLE, &own, &later);
+        for (way, read) in ALL_WAYS {
+            let mut doc = read(&source);
+            let body = &mut surface_of(&mut doc).acis_data;
+            let second = body.extra_acis_data.clone().expect("the second body");
+            (body.sab_data, body.dwg_read_form) = (second.sab_data, second.dwg_read_form);
+            let held = places(&record_bytes(&write(&doc), RAW_HANDLE), &later).len();
+            assert_eq!(held, 1, "read {way}: the later body stays in its own place alone");
+        }
+    }
+
+    /// The format has a place for it and it needs no conversion, whatever
+    /// becomes of the first.
+    #[test]
+    fn a_new_second_body_of_the_formats_own_release_stays_beside_a_later_first_one() {
+        let [own, _] = own_and_later();
+        let source = surface_with_two_bodies(&own);
+        for (way, read) in ALL_WAYS {
+            let mut doc = read(&source);
+            let body = &mut surface_of(&mut doc).acis_data;
+            body.sab_data = solid_data(LATER);
+            body.extra_acis_data = Some(Box::new(AcisData::from_sab(own.clone())));
+            let written = write(&doc);
+            assert!(lacks(&written, RAW_HANDLE, &solid_data(LATER), "").is_some(), "read {way}: the later body is in the file");
+            assert_eq!(lacks(&written, RAW_HANDLE, &own, "the new second body"), None, "read {way}");
+        }
+    }
+
+    #[test]
+    fn a_surface_of_another_kind_that_a_visitor_gives_is_new() {
+        let plane = || {
+            let mut surface = Surface::new(SurfaceKind::Plane);
+            surface.acis_data = AcisData::from_sab(solid_data(215));
+            EntityType::Surface(Box::new(surface))
+        };
+        let source = with_body_of(plane(), AC1018, ["PLANESURFACE", "AcDbPlaneSurface"]);
+        for stored in [true, false] {
+            let reader = DwgReader::from_stream(Cursor::new(&source[..]));
+            let mut reader = if stored { reader.with_stored_form() } else { reader };
+            let doc = reader.read_visiting(|_, entity| {
+                let mut other = new_nurbs();
+                *other.common_mut() = entity.common().clone();
+                Some(if let EntityType::Surface(_) = entity { other } else { entity })
+            }).unwrap();
+            assert_eq!(kind_in(&write(&doc), RAW_HANDLE), "SURFACE/AcDbSurface", "as stored {stored}");
+        }
+    }
+
+    /// The other old format has the record of ids as well.
+    #[test]
+    fn vertex_ids_that_a_caller_clears_stay_cleared_in_another_old_format() {
+        for (version, target) in [(AC1018, AC1021), (AC1021, AC1018)] {
+            for others in [false, true] {
+                let source = WithIds::new(version, 3, others, false);
+                for (way, read) in ALL_WAYS {
+                    let what = format!("{version:?} as {target:?}, others {others}, read {way}");
+                    let mut doc = read(&source.file);
+                    let Some(EntityType::LwPolyline(light)) = doc.get_entity_mut(Handle::new(source.polyline)) else { panic!("{what}") };
+                    light.vertices.iter_mut().for_each(|corner| corner.vertex_id = 0);
+                    doc.version = target;
+                    let written = write(&doc);
+                    assert_eq!(ids_of(&read_ordinary(&written), source.polyline), [0; 3], "{what}");
+                    if others { assert_eq!(source.stored_in(&written), Some(other_entries().to_vec()), "{what}: the other entries"); }
                 }
             }
         }
