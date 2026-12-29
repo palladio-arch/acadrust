@@ -2425,6 +2425,8 @@ pub(crate) struct AsRead {
     formed: SeededMap<Handle, ReadForm>,
     /// The entities a reading's visitor put in the place of another.
     substituted: HashSet<Handle, SeededState>,
+    /// The reactors of every object that a save can copy by its bytes.
+    kept_reactors: SeededMap<Handle, Vec<Handle>>,
     /// The vertex ids of the polylines for which the file has a record of ids,
     /// or which the read numbered.
     vertex_ids: SeededMap<Handle, vertex_ids::ReadVertexIds>,
@@ -2931,6 +2933,24 @@ pub(crate) fn own_reactors(object: &ObjectType) -> &[Handle] {
                 $(ObjectType::$kind(value) => &value.reactors,)*
                 ObjectType::TableContent(value) | ObjectType::TableTemplate(value) => &value.common.reactors,
                 _ => object.toolset_record().map_or(&[], |(_, value)| &value.reactors),
+            }
+        };
+    }
+    own!(
+        Dictionary, Layout, XRecord, ImageDefinition, UnderlayDefinition, PlotSettings, ObjectContextData,
+        VisualStyle, Material, GeoData, DynamicBlock, Associative, ClassObject, DataObject, RegisteredClass,
+        DgnLineStyle, ProxyObject
+    )
+}
+
+/// [`own_reactors`] for a change; `None` for an object without such a field.
+fn own_reactors_mut(object: &mut ObjectType) -> Option<&mut Vec<Handle>> {
+    macro_rules! own {
+        ($($kind:ident),*) => {
+            match object {
+                $(ObjectType::$kind(value) => Some(&mut value.reactors),)*
+                ObjectType::TableContent(value) | ObjectType::TableTemplate(value) => Some(&mut value.common.reactors),
+                _ => object.toolset_record_mut().map(|(_, value)| &mut value.reactors),
             }
         };
     }
@@ -7484,6 +7504,20 @@ impl CadDocument {
             })
             .collect();
         let formed = self.formed_records();
+        let kept_reactors: SeededMap<Handle, Vec<Handle>> = self
+            .objects
+            .iter()
+            .filter(|(_, object)| {
+                matches!(
+                    object,
+                    ObjectType::DynamicBlock(_)
+                        | ObjectType::Associative(_)
+                        | ObjectType::ClassObject(_)
+                        | ObjectType::RegisteredClass(_)
+                ) || object.toolset_record().is_some()
+            })
+            .map(|(handle, object)| (*handle, self.reactors_of(*handle, object).to_vec()))
+            .collect();
         let layer_names = self.layers.iter().map(|layer| (layer.handle, layer.name.clone())).collect();
         let as_read = Arc::make_mut(&mut self.as_read);
         as_read.layer_names = layer_names;
@@ -7491,6 +7525,7 @@ impl CadDocument {
         as_read.entities = entities;
         as_read.formed = formed;
         as_read.substituted = HashSet::default();
+        as_read.kept_reactors = kept_reactors;
     }
 
     /// The other part: the notes of the entities and of the records beside
@@ -7563,6 +7598,20 @@ impl CadDocument {
         for object in self.objects.values_mut() {
             for_each_object_body(object, &mut note);
         }
+    }
+
+    /// The reactors that a record made anew of this object names: those in the
+    /// object, or where it has none, those the document keeps beside it.
+    fn reactors_of<'a>(&'a self, handle: Handle, object: &'a ObjectType) -> &'a [Handle] {
+        let own = own_reactors(object);
+        if own.is_empty() { self.object_reactors(handle) } else { own }
+    }
+
+    /// Whether the object has the reactors it was read with. One that this
+    /// document was not read with counts as it is.
+    pub(crate) fn has_read_reactors(&self, handle: Handle, object: &ObjectType) -> bool {
+        let read = self.as_read.kept_reactors.get(&handle);
+        read.is_none_or(|read| *read == self.reactors_of(handle, object))
     }
 
     /// The records for [`AsRead::formed`].
@@ -7765,6 +7814,7 @@ impl CadDocument {
             solid_points: _,
             solid_lists: _,
             formed: _,
+            kept_reactors: _,
             substituted: _,
             vertex_ids: _,
             r12_second_points: _,
@@ -8115,6 +8165,16 @@ impl CadDocument {
         let reactors = self.reactors_by_handle.entry(object).or_default();
         if !reactors.contains(&reactor) {
             reactors.push(reactor);
+        }
+        // The writers go by the list in the object where that has a member, or
+        // had one when it was read, and with a toolset's record in any case.
+        let had_own = self.dwg_read_notes.own_reactors.contains(&object);
+        let Some(held) = self.objects.get_mut(&object) else {
+            return;
+        };
+        let goes_by_own = had_own || !own_reactors(held).is_empty() || held.toolset_record().is_some();
+        if let Some(own) = own_reactors_mut(held).filter(|own| goes_by_own && !own.contains(&reactor)) {
+            own.push(reactor);
         }
     }
 
