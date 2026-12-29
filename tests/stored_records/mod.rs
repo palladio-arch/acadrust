@@ -8,6 +8,7 @@
 
 #![expect(dead_code, reason = "each test file uses its own share")]
 
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::ops::Range;
 
@@ -21,7 +22,7 @@ use acadrust::io::dwg::dwg_stream_writers::handle_writer::write_handles;
 use acadrust::io::dwg::file_headers::{
     file_header_ac18::DwgFileHeaderWriterAC18, file_header_ac21::DwgFileHeaderWriterAC21,
 };
-use acadrust::io::dxf::code_page::encoding_from_dwg_code_page;
+use acadrust::io::dxf::code_page::{encode_legacy_string, encoding_from_dwg_code_page};
 use acadrust::types::DxfVersion::{self, AC1012, AC1015, AC1018, AC1021, AC1024, AC1027};
 use acadrust::{CadDocument, DwgReader, DwgWriter, DxfError};
 
@@ -309,10 +310,9 @@ impl Record {
             self.references = self.references + grown - shrunk;
         }
         self.bits.splice(place, by.iter().copied());
-        // As the library fills the last byte: with ones where the references
-        // stand apart from the texts, else with zeros.
+        // As the library fills the last byte.
         while self.bits.len() % 8 != 0 {
-            self.bits.push(self.version >= AC1021);
+            self.bits.push(true);
         }
         if let Some(at) = self.states_references {
             let stated = bits_of(&(self.references as u32).to_le_bytes());
@@ -406,12 +406,16 @@ impl Stored {
             .collect()
     }
 
-    /// The same drawing with another list of classes.
-    pub fn with_classes(&self, classes: &[DxfClass]) -> Vec<u8> {
+    fn part_of_classes(&self, classes: &[DxfClass]) -> Vec<u8> {
         let encoding = encoding_from_dwg_code_page(self.info.code_page);
-        let maintenance = self.info.acad_maintenance_version;
-        let part = write_classes_with_encoding(self.version, classes, maintenance, encoding);
-        with_parts(&self.file, &[(CLASSES, &part)])
+        write_classes_with_encoding(self.version, classes, self.info.acad_maintenance_version, encoding)
+    }
+
+    /// The same drawing with another list of classes. Before AC1018 the records
+    /// lie behind the classes, so there the two are changed together.
+    pub fn with_classes(&self, classes: &[DxfClass]) -> Vec<u8> {
+        assert!(self.version >= AC1018);
+        with_parts(&self.file, &[(CLASSES, &self.part_of_classes(classes))])
     }
 
     /// Every record that the index gives, by its handle.
@@ -466,10 +470,14 @@ impl Stored {
     /// The same drawing with these records in the place of those that have
     /// their handles. They lie behind all others.
     pub fn with_records(&self, changed: &[Record]) -> Vec<u8> {
+        self.with_records_and_parts(changed, &[])
+    }
+
+    fn with_records_and_parts(&self, changed: &[Record], parts: &[(&str, &[u8])]) -> Vec<u8> {
         let is_linear = self.version <= AC1015;
         let base = usize::try_from(self.info.objects_base_offset).unwrap();
         let mut index: Vec<_> = self.index.iter().map(|&(handle, place)| (handle, (base + place) as i64)).collect();
-        let mut lain = if is_linear { self.file.clone() } else { self.objects.clone() };
+        let mut lain = if is_linear { with_parts(&self.file, parts) } else { self.objects.clone() };
         for record in changed {
             let entry = index.iter_mut().find(|entry| entry.0 == record.handle).expect("a record of the file");
             entry.1 = lain.len() as i64;
@@ -480,7 +488,8 @@ impl Stored {
             // The part that holds the records ends where the index begins.
             with_parts(&lain, &[(HANDLES, &index)])
         } else {
-            with_parts(&self.file, &[(OBJECTS, &lain), (HANDLES, &index)])
+            let own: [(&str, &[u8]); 2] = [(OBJECTS, &lain), (HANDLES, &index)];
+            with_parts(&self.file, &[parts, &own].concat())
         };
         let read = Self::open(&made).records();
         for record in changed {
@@ -504,6 +513,211 @@ impl Stored {
         assert!(!changed.is_empty(), "the change alters something");
         self.with_records(&changed)
     }
+}
+
+// ── Texts before AC1021 ─────────────────────────────────────────────────────
+
+/// The kinds of a table's record. Each begins with its name.
+pub const TABLE_RECORDS: [i16; 9] = [
+    BLOCK_RECORD, LAYER, TEXT_STYLE, LINETYPE, VIEW, COORDINATE_SYSTEM, VIEW_PORT, APPLICATION, DIMENSION_STYLE,
+];
+
+/// A text stored in the common way, as a length and that many bytes in the
+/// drawing's code page. A program may count a zero behind the last letter: the
+/// text is closed then.
+pub fn text(letters: &[u8], closed: bool) -> Bits {
+    let bytes = [letters, &[0][..usize::from(closed)]].concat();
+    [short(bytes.len() as i16), bits_of(&bytes)].concat()
+}
+
+/// A text that a file holds.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Text {
+    /// The record it stands in, or 0 for a part without records.
+    pub handle: u64,
+    pub letters: Vec<u8>,
+    pub closed: bool,
+}
+
+/// The texts of a drawing, by which they are found among a record's bits. Only
+/// a text of three letters or more is looked for: its length and its letters are
+/// more bits than another value is alike to.
+pub struct Texts {
+    letters: HashSet<Vec<u8>>,
+    beginnings: HashSet<(usize, u8)>,
+}
+
+impl Texts {
+    /// Every text of the document that the library reads from the file as it is
+    /// stored.
+    pub fn of(file: &[u8]) -> Self {
+        let (_, info, version) = open(file);
+        assert!(version < AC1021);
+        let encoding = encoding_from_dwg_code_page(info.code_page);
+        let shown = format!("{:?}", read(file, Way::Stored));
+        let mut letters = HashSet::new();
+        let mut rest = shown.chars();
+        while rest.by_ref().any(|letter| letter == '"') {
+            let mut text = String::new();
+            loop {
+                match rest.next().expect("the end of a text") {
+                    '"' => break,
+                    '\\' => match rest.next().expect("an escape") {
+                        'n' => text.push('\n'),
+                        'r' => text.push('\r'),
+                        't' => text.push('\t'),
+                        '0' => text.push('\0'),
+                        'u' => {
+                            let digits: String = rest.by_ref().skip(1).take_while(|&letter| letter != '}').collect();
+                            text.push(char::from_u32(u32::from_str_radix(&digits, 16).unwrap()).unwrap());
+                        }
+                        letter => text.push(letter),
+                    },
+                    letter => text.push(letter),
+                }
+            }
+            let bytes = encode_legacy_string(&text, encoding);
+            if (3..=i16::MAX as usize).contains(&bytes.len()) && !bytes.contains(&0) {
+                letters.insert(bytes);
+            }
+        }
+        let beginnings = letters.iter().flat_map(|text| [0, 1].map(|zero| (text.len() + zero, text[0]))).collect();
+        Self { letters, beginnings }
+    }
+
+    /// The places of the texts between two places, one behind the other.
+    fn find(&self, bits: &[bool], within: Range<usize>) -> Vec<(Range<usize>, Vec<u8>, bool)> {
+        let mut found = Vec::new();
+        let mut at = within.start;
+        while at + 34 <= within.end {
+            let mut walk = Walk::new(bits, at);
+            at += 1;
+            if bits[walk.at] {
+                continue; // neither of the two forms of a length
+            }
+            let Ok(length) = usize::try_from(walk.short()) else { continue };
+            if walk.at + 8 * length > within.end || length < 3 {
+                continue;
+            }
+            if !self.beginnings.contains(&(length, walk.clone().byte())) {
+                continue;
+            }
+            let mut letters = bytes_of(walk.take(8 * length));
+            let closed = letters.last() == Some(&0);
+            if closed {
+                letters.pop();
+            }
+            if self.letters.contains(&letters) {
+                found.push((at - 1..walk.at, letters, closed));
+                at = walk.at;
+            }
+        }
+        found
+    }
+
+    /// The places of a record's texts. Extended data and the data of an XRECORD
+    /// have a way of their own of storing a text, and are passed over.
+    fn places_in(&self, record: &Record) -> Vec<(Range<usize>, Vec<u8>, bool)> {
+        if record.code == XRECORD {
+            return Vec::new();
+        }
+        let mut from = record.own.unwrap_or(record.extended.end);
+        let mut found = Vec::new();
+        if TABLE_RECORDS.contains(&record.code) {
+            let mut name = record.own();
+            let mut letters = name.text();
+            let closed = letters.last() == Some(&0);
+            if closed {
+                letters.pop();
+            }
+            if !letters.is_empty() {
+                found.push((from..name.at, letters, closed));
+            }
+            from = name.at;
+        }
+        found.extend(self.find(&record.bits, from..record.references));
+        found
+    }
+
+    /// The texts of every record of a file.
+    pub fn in_records(&self, file: &[u8]) -> Vec<Text> {
+        let records = Stored::open(file).records();
+        records
+            .iter()
+            .flat_map(|record| {
+                let texts = self.places_in(record).into_iter();
+                texts.map(|(_, letters, closed)| Text { handle: record.handle, letters, closed })
+            })
+            .collect()
+    }
+
+    /// The texts in the list of classes, three for each class.
+    pub fn in_classes(&self, file: &[u8]) -> Vec<Text> {
+        let bits = bits_of(&section(file, CLASSES));
+        let found = self.find(&bits, 160..bits.len());
+        found.into_iter().map(|(_, letters, closed)| Text { handle: 0, letters, closed }).collect()
+    }
+
+    /// The drawing's settings with every text closed that is not empty.
+    fn closed_header(&self, part: &[u8]) -> Vec<u8> {
+        let size = u32::from_le_bytes(part[16..20].try_into().unwrap()) as usize;
+        let mut bits = bits_of(&part[20..20 + size]);
+        // Four numbers and four texts without a name begin it.
+        let mut walk = Walk::new(&bits, 0);
+        walk.doubles(4);
+        let mut places = Vec::new();
+        for _ in 0..4 {
+            let start = walk.at;
+            let letters = walk.text();
+            if !letters.is_empty() {
+                places.push((start..walk.at, letters));
+            }
+        }
+        let rest = self.find(&bits, walk.at..bits.len());
+        places.extend(rest.into_iter().map(|(place, letters, closed)| {
+            assert!(!closed);
+            (place, letters)
+        }));
+        let filled = bits.len();
+        for (place, letters) in places.into_iter().rev() {
+            bits.splice(place, text(&letters, true));
+        }
+        assert_eq!((bits.len() - filled) % 8, 0, "a letter more takes whole bytes");
+        let data = bytes_of(&bits);
+        let summed = [&(data.len() as u32).to_le_bytes()[..], &data].concat();
+        let checksum = crc16(CRC16_SEED, &summed).to_le_bytes();
+        [&part[..16], &summed[..], &checksum[..], &part[20 + size + 2..]].concat()
+    }
+}
+
+/// The same drawing, before AC1021, with every text in the common way closed: in
+/// the settings, the list of classes and the records. It is as AutoCAD saves a
+/// drawing in the format of AC1018.
+pub fn closed(file: &[u8]) -> Vec<u8> {
+    let texts = Texts::of(file);
+    assert!(texts.in_records(file).iter().all(|text| !text.closed), "a drawing without a closed text");
+    let header = texts.closed_header(&section(file, HEADER));
+    let stored = Stored::open(file);
+    let mut records = stored.records();
+    for record in &mut records {
+        for (place, letters, _) in texts.places_in(record).into_iter().rev() {
+            record.replace(place, &text(&letters, true));
+        }
+    }
+    let mut classes = stored.classes();
+    for class in &mut classes {
+        for name in [&mut class.dxf_name, &mut class.cpp_class_name, &mut class.application_name] {
+            assert!(!name.is_empty());
+            name.push('\0');
+        }
+    }
+    let classes = stored.part_of_classes(&classes);
+    // Every record is laid anew: before AC1018 none may lie before the classes.
+    let made = stored.with_records_and_parts(&records, &[(HEADER, &header), (CLASSES, &classes)]);
+    for texts in [texts.in_records(&made), texts.in_classes(&made)] {
+        assert!(!texts.is_empty() && texts.iter().all(|text| text.closed), "every text is closed");
+    }
+    made
 }
 
 /// The number of a part in the head of a file before AC1018.

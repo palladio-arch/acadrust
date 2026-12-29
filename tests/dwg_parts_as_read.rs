@@ -1,6 +1,8 @@
 //! What becomes of AcDb:ObjFreeSpace, AcDb:Template, AcDb:FileDepList and
 //! AcDb:SummaryInfo when the library reads a DWG drawing and writes it again.
 
+mod stored_records;
+
 use std::{collections::HashMap, fs, io::Cursor, path::{Path, PathBuf}};
 
 use acadrust::document::{FileDependency, SummaryInfo};
@@ -4516,6 +4518,466 @@ mod supplied {
                 if entity { Records::Add.apply(&mut doc) } else { Edit::Date.apply(&mut doc) }
                 assert_rebuilt_free_space(&write(&doc), version, "a value to write and no place known");
             }
+        }
+    }
+}
+
+/// Before AC1018 AutoCAD lists AcDb:ObjFreeSpace with the place 0 and the
+/// length 0 where it saves a drawing of a later release. The part is then
+/// neither missing from the list nor a part whose bytes the file lacks: it is
+/// listed and empty, and a drawing is written with its list as it was.
+mod listed_and_empty {
+    use super::*;
+    use super::stored_records::{Stored, Way, WAYS};
+
+    use acadrust::document::DwgPartId;
+    use acadrust::io::dwg::crc::{crc16, CRC16_SEED};
+    use acadrust::objects::{ObjectType, XRecord};
+
+    const AUX: &str = "AcDb:AuxHeader";
+    /// The parts by their numbers in the list.
+    const NAMES: [&str; 6] = ["AcDb:Header", "AcDb:Classes", "AcDb:Handles", FREE, TEMPLATE, AUX];
+    const FREE_NUMBER: u8 = 3;
+    const AUX_NUMBER: u8 = 5;
+    const NOT_HELD: &str = "tests/fixtures/legacy_escapes/ac1015_not_held.dwg";
+    /// How a refusal of a read as stored begins.
+    const BEGINNING: &str = "the drawing cannot be read as it is stored";
+    /// What the library's own part takes in these formats.
+    const OWN_LENGTH: i32 = 53;
+
+    fn try_read(file: &[u8], way: Way) -> Result<CadDocument, String> {
+        stored_records::try_read(file, way).map_err(|error| error.to_string())
+    }
+
+    // ── The head of a file ──────────────────────────────────────────────────
+
+    fn number(bytes: &[u8]) -> i32 { i32::from_le_bytes(bytes.try_into().unwrap()) }
+
+    /// The list of parts: number, place and length.
+    fn list(file: &[u8]) -> Vec<(u8, i32, i32)> {
+        linear_locator_table(file).iter().map(|entry| (entry[0], number(&entry[1..5]), number(&entry[5..9]))).collect()
+    }
+
+    fn entry(file: &[u8], part: u8) -> (i32, i32) {
+        let found: Vec<_> = list(file).into_iter().filter(|entry| entry.0 == part).collect();
+        let [(_, place, length)] = found[..] else { panic!("{} entries for the part {part}", found.len()) };
+        (place, length)
+    }
+
+    fn close_head(file: &mut [u8]) {
+        let end = LOCATORS_START + linear_locator_table(file).len() * LOCATOR_BYTES;
+        let checksum = crc16(CRC16_SEED, &file[..end]);
+        file[end..end + 2].copy_from_slice(&checksum.to_le_bytes());
+    }
+
+    fn with_entry(file: &[u8], part: u8, (place, length): (i32, i32)) -> Vec<u8> {
+        let mut file = file.to_vec();
+        let at = list(&file).iter().position(|entry| entry.0 == part).expect("the part is listed");
+        let at = LOCATORS_START + LOCATOR_BYTES * at;
+        file[at + 1..at + 5].copy_from_slice(&place.to_le_bytes());
+        file[at + 5..at + 9].copy_from_slice(&length.to_le_bytes());
+        close_head(&mut file);
+        assert_eq!(entry(&file, part), (place, length));
+        file
+    }
+
+    fn with_empty_free_space(file: &[u8]) -> Vec<u8> { with_entry(file, FREE_NUMBER, (0, 0)) }
+
+    /// What is wrong with the head of a written file: it lists the parts of the
+    /// source, AcDb:ObjFreeSpace with 0 and 0 and each other one where it lies,
+    /// and no byte was added for the empty one.
+    fn head_faults(what: &str, source: &[u8], written: &[u8], length: usize) -> Vec<String> {
+        let mut faults = Vec::new();
+        // The library leaves the second header out of AC1014.
+        let numbers: Vec<_> = list(source).iter().map(|entry| entry.0)
+            .filter(|&part| part != AUX_NUMBER || source.starts_with(b"AC1015")).collect();
+        let found = list(written);
+        if found.iter().map(|entry| entry.0).ne(numbers.iter().copied()) {
+            faults.push(format!("{what}: the list is {found:?}, of {numbers:?}"));
+        }
+        for (part, place, length) in found {
+            let is_empty = (place, length) == (0, 0);
+            if part == FREE_NUMBER && !is_empty {
+                faults.push(format!("{what}: {FREE} is listed with the place {place} and the length {length}"));
+            } else if part != FREE_NUMBER {
+                let head = LOCATORS_START + linear_locator_table(written).len() * LOCATOR_BYTES + 18;
+                let in_file = place as usize >= head && length > 0 && (place + length) as usize <= written.len();
+                assert!(in_file, "{what}: part {part} at {place}, {length} bytes");
+            }
+        }
+        let end = LOCATORS_START + linear_locator_table(written).len() * LOCATOR_BYTES;
+        assert_eq!(written[end..end + 2], crc16(CRC16_SEED, &written[..end]).to_le_bytes(), "{what}: the head's checksum");
+        if faults.is_empty() && written.len() != length {
+            faults.push(format!("{what}: {} bytes, not {length}", written.len()));
+        }
+        faults
+    }
+
+    fn assert_none(faults: &[String]) { assert!(faults.is_empty(), "\n{}", faults.join("\n")); }
+
+    // ── What is read as stored and written back ─────────────────────────────
+
+    /// Drawings that have the part, each of which is given the empty entry.
+    fn drawings() -> Vec<(String, Vec<u8>)> {
+        let made = LINEAR_FORMATS.map(|version| (format!("{version:?}, made"), write(&seed(version, "Listed"))));
+        made.into_iter().chain([R13, R14, NOT_HELD].map(|path| (path.to_owned(), fixture(path)))).collect()
+    }
+
+    /// `edit` is made in the drawing with the part and in the one with the empty
+    /// entry. Both are saved: the second save is the shorter one by the part.
+    fn check(edit: impl Fn(&mut CadDocument), then: impl Fn(&str, &[u8], &[u8])) {
+        let mut faults = Vec::new();
+        for (name, whole) in drawings() {
+            let source = with_empty_free_space(&whole);
+            for way in WAYS {
+                let what = format!("{name} {way:?}");
+                let mut document = match try_read(&source, way) {
+                    Ok(document) => document,
+                    Err(error) => {
+                        faults.push(format!("{what}: {error}"));
+                        continue;
+                    }
+                };
+                let mut with_part = try_read(&whole, way).expect("the drawing with the part");
+                edit(&mut document);
+                edit(&mut with_part);
+                let length = write(&with_part).len() - OWN_LENGTH as usize;
+                let first = write(&document);
+                then(&what, &source, &first);
+                faults.extend(head_faults(&what, &source, &first, length));
+                match try_read(&first, way) {
+                    Ok(again) => faults.extend(head_faults(&format!("{what}, again"), &source, &write(&again), length)),
+                    Err(error) => faults.push(format!("{what}, again: {error}")),
+                }
+            }
+        }
+        assert_none(&faults);
+    }
+
+    fn handles(file: &[u8]) -> Vec<u64> {
+        // Each record is found by the index, whole and with its own handle.
+        Stored::open(file).records().iter().map(|record| record.handle).collect()
+    }
+
+    #[test]
+    fn a_list_with_an_empty_entry_is_read_as_stored_and_written_with_it() {
+        check(|_| {}, |what, source, written| {
+            let [source, written] = [source, written].map(handles);
+            assert!(source.iter().all(|handle| written.contains(handle)), "{what}: a record is gone");
+        });
+    }
+
+    #[test]
+    fn a_list_with_an_empty_entry_is_written_with_it_after_an_object_was_added_and_a_date_changed() {
+        let edit = |document: &mut CadDocument| {
+            Records::Add.apply(document);
+            Edit::Date.apply(document);
+        };
+        check(edit, |what, source, written| {
+            let version = DxfVersion::parse(std::str::from_utf8(&source[..6]).unwrap()).unwrap();
+            assert_eq!(stored_header_date(written, version), (2_460_011, 43_200_000), "{what}: the new date");
+            let [source, written] = [source, written].map(handles);
+            assert!(source.iter().all(|handle| written.contains(handle)), "{what}: a record is gone");
+            assert!(written.len() > source.len(), "{what}: the added record");
+        });
+    }
+
+    /// The form in which AutoCAD 2027 saves AC1015: beside the empty entry a
+    /// record of the drawing's properties, whose place in the file the second
+    /// header states under a later number.
+    #[test]
+    fn ac1015_list_with_an_empty_entry_is_written_with_it_beside_the_place_of_the_properties() {
+        const PROPERTIES: &str = "DWGPROPS";
+        const PLACE: std::ops::Range<usize> = 11..15;
+        let mut document = seed(AC1015, "Properties");
+        let mut record = XRecord::named(PROPERTIES);
+        record.handle = document.allocate_handle();
+        record.owner = document.header.named_objects_dict_handle;
+        record.add_string(2, "A title");
+        let handle = record.handle;
+        document.named_objects_dictionary_mut().unwrap().add_entry(PROPERTIES, handle);
+        document.objects.insert(handle, ObjectType::XRecord(record));
+        let mut whole = write(&document);
+        let (aux, _) = entry(&whole, AUX_NUMBER);
+        whole[aux as usize + 3..aux as usize + 5].copy_from_slice(&33_i16.to_le_bytes());
+        let place = |file: &[u8]| {
+            let index = Container::open(file, AC1015).index();
+            i32::try_from(index[&handle.value()]).unwrap()
+        };
+        let stated = |file: &[u8]| number(&Container::open(file, AC1015).bytes(AUX)[PLACE]);
+        let source = with_empty_free_space(&whole);
+        assert_eq!(stated(&source), place(&source), "the source states where the record lies");
+        let mut faults = Vec::new();
+        for way in WAYS {
+            let what = format!("{way:?}");
+            let length = write(&try_read(&whole, way).unwrap()).len() - OWN_LENGTH as usize;
+            let document = match try_read(&source, way) {
+                Ok(document) => document,
+                Err(error) => {
+                    faults.push(format!("{what}: {error}"));
+                    continue;
+                }
+            };
+            let written = write(&document);
+            faults.extend(head_faults(&what, &source, &written, length));
+            let mut expected = Container::open(&source, AC1015).bytes(AUX);
+            expected[PLACE].copy_from_slice(&place(&written).to_le_bytes());
+            if Container::open(&written, AC1015).bytes(AUX) != expected {
+                faults.push(format!("{what}: another second header, with the place {}", stated(&written)));
+            }
+        }
+        assert_none(&faults);
+    }
+
+    // ── The next free handle ────────────────────────────────────────────────
+
+    /// The highest handle of the small drawing.
+    const HIGHEST: u64 = 39;
+
+    /// An AC1015 drawing with few records, whose next free handle is below the
+    /// one a new document of the library begins with, and whose part
+    /// AcDb:ObjFreeSpace is there and holds a number of its own.
+    fn small_drawing(next: u64) -> Vec<u8> {
+        let mut document = CadDocument::with_version(AC1015);
+        // Take out what a drawing of AC1015 does without.
+        for name in ["ACAD_MATERIAL", "ACAD_COLOR", "ACAD_VISUALSTYLE", "ACAD_MLEADERSTYLE", "ACAD_TABLESTYLE"] {
+            let handle = document.named_objects_dictionary_mut().unwrap().remove(name).unwrap();
+            let Some(ObjectType::Dictionary(dictionary)) = document.objects.remove(&handle) else { panic!("{name}") };
+            for (_, handle) in &dictionary.entries { document.objects.remove(handle).unwrap(); }
+        }
+        // Give the objects above the line's handle the numbers that are free.
+        let mut high: Vec<_> = document.objects.keys().copied().filter(|handle| handle.value() >= 38).collect();
+        high.sort_unstable();
+        let free = [4, 13, 14, 15, 38].map(Handle::new);
+        assert!(high.len() <= free.len(), "{high:?}");
+        let moved: HashMap<_, _> = high.into_iter().zip(free).collect();
+        let to = |handle: &mut Handle| *handle = moved.get(&*handle).copied().unwrap_or(*handle);
+        let objects: Vec<_> = document.objects.drain().map(|(_, object)| object).collect();
+        for mut object in objects {
+            let handle = match &mut object {
+                ObjectType::Dictionary(dictionary) => {
+                    to(&mut dictionary.handle);
+                    dictionary.entries.iter_mut().for_each(|entry| to(&mut entry.1));
+                    dictionary.handle
+                }
+                ObjectType::DictionaryWithDefault(dictionary) => {
+                    dictionary.entries.iter_mut().for_each(|entry| to(&mut entry.1));
+                    to(&mut dictionary.default_handle);
+                    dictionary.handle
+                }
+                ObjectType::MLineStyle(style) => { to(&mut style.handle); style.handle }
+                ObjectType::Layout(layout) => { to(&mut layout.handle); layout.handle }
+                ObjectType::PlaceHolder(placeholder) => { to(&mut placeholder.handle); placeholder.handle }
+                other => panic!("another object in a new drawing: {other:?}"),
+            };
+            assert!(document.objects.insert(handle, object).is_none());
+        }
+        document.block_records.iter_mut().for_each(|block| to(&mut block.layout));
+        to(&mut document.header.current_multiline_style_handle);
+        let mut line = line();
+        line.common_mut().handle = Handle::new(HIGHEST);
+        document.add_entity(line).unwrap();
+        document.header.handle_seed = next;
+        let mut file = write(&document);
+        inject_linear_free_space(&mut file, AC1015, 0x1_0023);
+        assert_eq!(handles(&file).last(), Some(&HIGHEST), "the highest handle");
+        assert_eq!(stored_next_handle(&file, AC1015), next, "the next free handle");
+        assert_eq!(number(&Container::open(&file, AC1015).bytes(AUX)[79..83]) as u64, next, "in the second header");
+        file
+    }
+
+    fn check_next_handle(next: u64) {
+        let source = small_drawing(next);
+        let written = write(&try_read(&source, Way::Stored).expect("read as stored"));
+        assert_eq!(handles(&written), handles(&source), "the records");
+        let mut faults = Vec::new();
+        let now = stored_next_handle(&written, AC1015);
+        if now != next { faults.push(format!("the header: the next free handle {next} became {now}")); }
+        for part in [AUX, FREE] {
+            let [before, after] = [&source, &written].map(|file| Container::open(file, AC1015).bytes(part));
+            if before != after { faults.push(format!("{part}: {before:02X?} became {after:02X?}")); }
+        }
+        assert_none(&faults);
+    }
+
+    #[test]
+    fn ac1015_next_free_handle_right_above_the_highest_is_written_as_read() { check_next_handle(HIGHEST + 1); }
+
+    /// Two numbers are free below it, and are not made use of.
+    #[test]
+    fn ac1015_next_free_handle_above_a_gap_is_written_as_read() { check_next_handle(HIGHEST + 3); }
+
+    // ── What is refused as before ───────────────────────────────────────────
+
+    /// The error of a read as stored names the part.
+    fn not_refused(what: &str, file: &[u8], part: &str) -> Option<String> {
+        match try_read(file, Way::Stored) {
+            Ok(_) => Some(format!("{what}: read")),
+            Err(error) => (!error.contains(BEGINNING) || !error.contains(part.trim_start_matches("AcDb:")))
+                .then(|| format!("{what}: the error does not name {part}: {error}")),
+        }
+    }
+
+    #[test]
+    fn control_the_same_entry_of_another_part_is_refused() {
+        let mut faults = Vec::new();
+        for version in LINEAR_FORMATS {
+            let source = write(&seed(version, "Listed"));
+            for (part, _, _) in list(&source) {
+                if part != FREE_NUMBER {
+                    let name = NAMES[usize::from(part)];
+                    faults.extend(not_refused(&format!("{version:?}"), &with_entry(&source, part, (0, 0)), name));
+                }
+            }
+        }
+        assert_none(&faults);
+    }
+
+    #[test]
+    fn control_another_place_or_length_without_bytes_is_refused() {
+        let mut faults = Vec::new();
+        for version in LINEAR_FORMATS {
+            let source = write(&seed(version, "Listed"));
+            let (place, length) = entry(&source, FREE_NUMBER);
+            for stated in [(place, 0), (1, 0), (-1, 0), (0, -1), (-1, -1), (-1, length), (place, -1)] {
+                let what = format!("{version:?} {stated:?}");
+                faults.extend(not_refused(&what, &with_entry(&source, FREE_NUMBER, stated), FREE));
+            }
+        }
+        assert_none(&faults);
+    }
+
+    /// The head then does not say what the file lists.
+    #[test]
+    fn control_an_empty_entry_in_a_head_whose_checksum_fails_is_refused() {
+        let mut faults = Vec::new();
+        for version in LINEAR_FORMATS {
+            let mut source = with_empty_free_space(&write(&seed(version, "Listed")));
+            let end = LOCATORS_START + linear_locator_table(&source).len() * LOCATOR_BYTES;
+            source[end] ^= 1;
+            let error = try_read(&source, Way::Stored).err().unwrap_or_default();
+            let names_one = NAMES.iter().any(|part| error.contains(part.trim_start_matches("AcDb:")));
+            if !error.contains(BEGINNING) || !names_one {
+                faults.push(format!("{version:?}: no part is named: {error:?}"));
+            }
+        }
+        assert_none(&faults);
+    }
+
+    /// In the ordinary read such an entry says nothing, and a save has the
+    /// library's own part.
+    #[test]
+    fn control_an_empty_entry_behind_a_wrong_checksum_is_not_taken_for_one() {
+        for version in LINEAR_FORMATS {
+            let mut source = with_empty_free_space(&write(&seed(version, "Listed")));
+            let end = LOCATORS_START + linear_locator_table(&source).len() * LOCATOR_BYTES;
+            source[end] ^= 1;
+            let (place, length) = entry(&write(&try_read(&source, Way::Ordinary).unwrap()), FREE_NUMBER);
+            assert!(place > 0 && length == OWN_LENGTH, "{version:?}: {place}, {length}");
+        }
+    }
+
+    /// The place 0 with a length is the beginning of the file. That is no empty
+    /// entry: it is read, and a save has the part, with bytes.
+    #[test]
+    fn control_the_place_zero_with_a_length_is_no_empty_entry() {
+        for version in LINEAR_FORMATS {
+            let source = with_entry(&write(&seed(version, "Listed")), FREE_NUMBER, (0, OWN_LENGTH));
+            for way in WAYS {
+                let (place, length) = entry(&write(&try_read(&source, way).unwrap()), FREE_NUMBER);
+                assert!(place > 0 && length == OWN_LENGTH, "{version:?} {way:?}: {place}, {length}");
+            }
+        }
+    }
+
+    #[test]
+    fn control_a_list_without_the_entry_is_written_without_it() {
+        for version in LINEAR_FORMATS {
+            let source = linear_without_small_parts(version);
+            for way in WAYS {
+                let written = write(&try_read(&source, way).unwrap_or_else(|error| panic!("{version:?} {way:?}: {error}")));
+                assert_linear_locators(&written, version, false, false);
+            }
+        }
+    }
+
+    // ── The second header of AC1014 ─────────────────────────────────────────
+
+    /// A drawing of AC1014 that the library made, given the second header of a
+    /// drawing of AC1015. The head has one entry more then, so the first part
+    /// goes to the end of the file.
+    fn ac1014_with_second_header() -> Vec<u8> {
+        let mut file = write(&seed(AC1014, "Second header"));
+        let aux = Container::open(&write(&seed(AC1015, "Second header")), AC1015).bytes(AUX);
+        let count = linear_locator_table(&file).len();
+        let end = LOCATORS_START + count * LOCATOR_BYTES;
+        let mark = file[end + 2..end + 18].to_vec();
+        let (start, length) = entry(&file, 0);
+        assert_eq!(start as usize, end + 18, "the header is the first part");
+        let header = file[start as usize..(start + length) as usize].to_vec();
+        let places = [file.len(), file.len() + header.len()].map(|place| place as i32);
+        file.extend_from_slice(&header);
+        file.extend_from_slice(&aux);
+        file[LOCATORS_START + 1..LOCATORS_START + 5].copy_from_slice(&places[0].to_le_bytes());
+        file[end] = AUX_NUMBER;
+        file[end + 1..end + 5].copy_from_slice(&places[1].to_le_bytes());
+        file[end + 5..end + 9].copy_from_slice(&(aux.len() as i32).to_le_bytes());
+        set32(&mut file, 0x15, count as u32 + 1);
+        file[end + 11..end + 27].copy_from_slice(&mark);
+        close_head(&mut file);
+        equal(&Container::open(&file, AC1014).bytes("AcDb:Header"), &header, "the header that was moved");
+        equal(&Container::open(&file, AC1014).bytes(AUX), &aux, "the second header");
+        file
+    }
+
+    /// What a read tells of the second header: the parts of its name that are not
+    /// written back, and the diagnostics of them.
+    fn told(file: &[u8], way: Way) -> (Vec<(u64, &'static str)>, Vec<String>) {
+        let reader = DwgReader::from_stream(Cursor::new(file));
+        let mut reader = if way == Way::Stored { reader.with_stored_form() } else { reader };
+        let outcome = reader.read_with_stats().unwrap_or_else(|error| panic!("{way:?}: {error}"));
+        let id = DwgPartId::Name(AUX.into());
+        let parts = outcome.document.dwg_unwritten_parts().iter().filter(|part| part.id == id);
+        let parts = parts.map(|part| (part.length, part.reason)).collect();
+        let diagnostics = outcome.stats.diagnostics.iter()
+            .filter(|diagnostic| diagnostic.code == "part-not-written-back" && diagnostic.section.as_deref() == Some(AUX));
+        (parts, diagnostics.map(|diagnostic| diagnostic.message.clone()).collect())
+    }
+
+    /// The library leaves the part out of AC1014, and says so once.
+    #[test]
+    fn ac1014_second_header_that_is_left_out_is_told() {
+        let mut faults = Vec::new();
+        for (what, source) in [("of the repository", fixture(R14)), ("made", ac1014_with_second_header())] {
+            let (_, length) = entry(&source, AUX_NUMBER);
+            for way in WAYS {
+                let what = format!("{what}, {way:?}");
+                let written = write(&try_read(&source, way).unwrap());
+                assert!(list(&written).iter().all(|entry| entry.0 != AUX_NUMBER), "{what}: the part is left out");
+                let (parts, messages) = told(&source, way);
+                let ([(stated, reason)], [message]) = (&parts[..], &messages[..]) else {
+                    faults.push(format!("{what}: told {parts:?}, {messages:?}"));
+                    continue;
+                };
+                let says_new = ["new one", "a new", "anew", "its own"].iter().any(|words| reason.contains(words));
+                if *stated != length as u64 || reason.is_empty() || says_new {
+                    faults.push(format!("{what}: {stated} bytes, {reason:?}"));
+                }
+                if !message.contains(reason) || !message.contains(&length.to_string()) {
+                    faults.push(format!("{what}: the diagnostic says {message:?}"));
+                }
+            }
+        }
+        assert_none(&faults);
+    }
+
+    #[test]
+    fn control_a_drawing_of_ac1014_without_a_second_header_is_told_of_nothing() {
+        let source = write(&seed(AC1014, "No second header"));
+        assert!(list(&source).iter().all(|entry| entry.0 != AUX_NUMBER));
+        for way in WAYS {
+            assert_eq!(told(&source, way), (Vec::new(), Vec::new()), "{way:?}");
+            assert!(try_read(&source, way).unwrap().dwg_unwritten_parts().is_empty(), "{way:?}");
         }
     }
 }

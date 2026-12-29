@@ -20923,3 +20923,55 @@ mod untouched {
         }
     }
 }
+
+/// The list of parts of an AC1021 drawing that AutoCAD saved ends with an entry
+/// that has no name, no length and no page.
+mod nameless_entry_of_ac1021 {
+    use super::*;
+
+    /// Every drawing of the repository in that format.
+    const DRAWINGS: [(&str, &[u8]); 6] = [
+        ("annotative-columns-2007", COLUMNS_2007),
+        ("annotative-columns-single-2007", COLUMNS_SINGLE),
+        ("annotative-block-2007", BLOCK_2007),
+        ("annotative-mixed-2007", MIXED),
+        ("annotative-single-2007", SINGLE),
+        ("annotative_2007", ANNOTATIVE),
+    ];
+
+    /// The name and the eight numbers of each entry, in the order of the list.
+    fn numbers(file: &[u8]) -> Vec<(String, [u64; 8])> {
+        let map = ac21_map(file);
+        let (mut at, mut found) = (0, Vec::new());
+        while at < map.len() {
+            let (name, _, end) = ac21_entry(&map, at);
+            found.push((name, std::array::from_fn(|place| number_at(&map, at + 8 * place, 8))));
+            at = end;
+        }
+        found
+    }
+
+    #[test]
+    fn a_list_that_ends_with_a_nameless_empty_entry_is_written_with_it() {
+        let mut faults = Vec::new();
+        for (drawing, source) in DRAWINGS {
+            let stated = numbers(source);
+            let (last, before) = stated.split_last().unwrap();
+            assert!(last.0.is_empty() && last.1[0] == 0 && last.1[7] == 0, "{drawing}: {last:?}");
+            assert!(before.iter().all(|entry| !entry.0.is_empty()), "{drawing}: one entry without a name");
+            let read_stored = read_as_stored(source, ReadMode::Ordinary).expect("read as stored");
+            for (way, document) in [("as stored", read_stored), ("ordinary", read_ordinary(source))] {
+                for (save, file) in write_each_way(&document) {
+                    let written = numbers(&file);
+                    let nameless = written.iter().filter(|entry| entry.0.is_empty()).count();
+                    if written.last() != Some(last) || nameless != 1 {
+                        faults.push(format!("{drawing} {way}, {save}: {nameless} without a name, the last is {:?}", written.last()));
+                    }
+                    // The save is read as the source is.
+                    read_as_stored(&file, ReadMode::Ordinary).unwrap_or_else(|error| panic!("{drawing} {way}, {save}: {error}"));
+                }
+            }
+        }
+        assert!(faults.is_empty(), "{}", faults.join("\n"));
+    }
+}
