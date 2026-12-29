@@ -2493,8 +2493,8 @@ struct RecordNotes {
     /// The records of the entities that a reading's visitor changed.
     changed_in_read: SeededMap<Handle, Arc<RawRecord>>,
     /// The records of the entities that the reading itself filled something in
-    /// on and took their record from: a block's beginning, a viewport of a
-    /// paper space.
+    /// on and took their record from: a viewport of a paper space, the
+    /// beginning of a block that it gave another name.
     filled_in_read: SeededMap<Handle, Arc<RawRecord>>,
     /// The last reading that built this document.
     reading: Option<NonZeroU64>,
@@ -2525,6 +2525,9 @@ struct RecordNotes {
     /// The drawing was read in a format before AC1021 and stores a text there
     /// with a zero behind the last letter, which the text's length counts.
     closes_texts: bool,
+    /// By the block's record, the name that a save would have given the block's
+    /// beginning at the read, where that is not the block's own name.
+    begin_names: SeededMap<Handle, String>,
     /// What the tables and the objects held at the end of the read, if there
     /// are stored records that can name them.
     numbers: Option<Arc<gone_names::NumbersRead>>,
@@ -6238,6 +6241,14 @@ impl CadDocument {
         let entity = Arc::make_mut(&mut self.entities[idx]);
         entity.common_mut().raw_record = None; // may be modified: verbatim bytes no longer trustworthy
         Some(entity)
+    }
+
+    /// [`get_entity_mut`](Self::get_entity_mut) for the reader, which gives an
+    /// entity what its record does not hold: that is no change of the record,
+    /// and the entity keeps it.
+    pub(crate) fn get_loaded_entity_mut(&mut self, handle: Handle) -> Option<&mut EntityType> {
+        let idx = *self.entity_index.get(&handle)?;
+        Some(Arc::make_mut(&mut self.entities[idx]))
     }
 
     /// Replace an existing entity with a shared image, preserving its storage
@@ -10270,6 +10281,7 @@ impl CadDocument {
             let marker = Arc::make_mut(&mut self.entities[index]);
             marker.common_mut().handle = new_handle;
             marker.common_mut().owner_handle = owner;
+            marker.common_mut().raw_record = None; // the stored bytes hold the old handle
             self.dwg_stated_forms.forget(old_handle);
             self.entity_index.remove(&old_handle);
             if let Some((other_index, _)) = self

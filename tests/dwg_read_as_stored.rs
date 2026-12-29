@@ -7679,22 +7679,24 @@ mod one_of_two_forms {
     /// Control. The ordinary way of reading gives 29 for a record that is
     /// written anew without its stored bytes. From AC1018 on each entity that
     /// nobody changed is copied from them, with the corners, faces, attributes
-    /// and end marker it owns, and keeps the number it states; the beginning
-    /// and the end of a block are written anew. A record that a caller changed
-    /// keeps the number too, as long as it means the line weight.
+    /// and end marker it owns, and so are the beginning and the end of a block:
+    /// each keeps the number it states. A record that a caller changed keeps
+    /// the number too, as long as it means the line weight. So it is before
+    /// AC1018, and in any format after a read that kept no stored bytes, that
+    /// the two numbers become one.
     #[test]
     fn control_an_ordinary_read_folds_the_two_numbers() {
         for version in FORMATS {
             let source = source_of_numbers(version);
             let anew = all_state(29);
-            let mut untouched = anew.clone();
-            if version >= AC1018 {
-                untouched = stated();
-                for set in SETS {
-                    for marker in [BEGIN_AT, END_AT] {
-                        untouched.insert(set + marker, anew[&(set + marker)]);
-                    }
-                }
+            let untouched = if version >= AC1018 { stated() } else { anew.clone() };
+            let options = DwgReadOptions::default().without_roundtrip_data();
+            let without = DwgReader::from_stream_with_options(Cursor::new(source.as_slice()), options)
+                .read()
+                .expect("read without stored bytes");
+            for (way, file) in write_each_way(&without) {
+                let what = format!("{version:?} {way}, without stored bytes");
+                assert_right("an ordinary read without them", &wrong_numbers(&what, &file, &anew));
             }
             for (way, file) in write_each_way(&read_ordinary(&source)) {
                 assert_right("an ordinary read", &wrong_numbers(&format!("{version:?} {way}"), &file, &untouched));

@@ -91,7 +91,7 @@ impl DwgObjectWriter<'_> {
             if let Some(dictionary) = record.extension_dictionary.filter(|h| is_attribute && !h.is_null()) {
                 self.owner_overrides.insert(dictionary, record.handle);
             }
-            self.queue_named_objects(record);
+            self.queue_named_objects(record.extension_dictionary, record.common);
             // These records have the format's own type codes, but for a block
             // reference that is of a class.
             let is_complete = self.class_counts_complete;
@@ -209,8 +209,12 @@ impl DwgObjectWriter<'_> {
 
     /// Queue what `write_common_entity_data` queues for a record made anew, so
     /// that the objects of the drawing keep their order in the file.
-    fn queue_named_objects(&mut self, record: &SequenceRecord<'_>) {
-        let from_common = record.common.map_or([None; 4], |common| {
+    pub(super) fn queue_named_objects(
+        &mut self,
+        extension_dictionary: Option<Handle>,
+        common: Option<&EntityCommon>,
+    ) {
+        let from_common = common.map_or([None; 4], |common| {
             [
                 common.color_book_handle,
                 common.full_visual_style_handle,
@@ -218,7 +222,7 @@ impl DwgObjectWriter<'_> {
                 common.edge_visual_style_handle,
             ]
         });
-        for named in std::iter::once(record.extension_dictionary).chain(from_common).flatten() {
+        for named in std::iter::once(extension_dictionary).chain(from_common).flatten() {
             if !named.is_null() && self.is_writable_object(&named) {
                 self.object_queue.push_back(named);
             }

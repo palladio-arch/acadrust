@@ -1434,7 +1434,14 @@ impl DwgDocumentBuilder {
     /// a consumer that reads both must not see them disagree. Pre-R2010
     /// anonymous copies of a dynamic block keep the source block's name on
     /// the marker; the record's name is the one inserts resolve to.
-    fn hydrate_block_markers(document: &mut CadDocument) {
+    ///
+    /// The marker's stored record stays with it, whatever name that states: a
+    /// save holds what the block is now against what it is here. It goes where
+    /// the marker belongs to another block than the one that names it, is of
+    /// an earlier reading, or where the read gave the block another name, for
+    /// those in `renamed`.
+    fn hydrate_block_markers(document: &mut CadDocument, renamed: &HashSet<Handle>) {
+        document.note_begin_names();
         let records: Vec<(Handle, Handle, String, crate::types::Vector3)> = document
             .block_records
             .iter()
@@ -1449,7 +1456,16 @@ impl DwgDocumentBuilder {
             })
             .collect();
         for (handle, record, name, base_point) in records {
-            if let Some(EntityType::Block(marker)) = document.get_entity_mut(handle) {
+            let keeps_record = !renamed.contains(&record)
+                && document.get_entity(handle).is_some_and(|entity| {
+                    entity.common().owner_handle == record && document.is_from_reading(entity.common())
+                });
+            let marker = if keeps_record {
+                document.get_loaded_entity_mut(handle)
+            } else {
+                document.get_entity_mut(handle)
+            };
+            if let Some(EntityType::Block(marker)) = marker {
                 marker.name = name;
                 marker.base_point = base_point;
                 marker.common.owner_handle = record;
@@ -2197,6 +2213,7 @@ impl DwgDocumentBuilder {
         // (read from the DWG file header before this function) identify
         // the "active" model/paper space blocks, which keep their
         // canonical names.
+        let mut renamed_blocks: HashSet<Handle> = HashSet::new();
         {
             let active_model = document.header.model_space_block_handle;
             let active_paper = document.header.paper_space_block_handle;
@@ -2250,6 +2267,7 @@ impl DwgDocumentBuilder {
                             data.name = name.clone();
                             data.anonymous = false;
                             maps.blocks.insert(*handle, name);
+                            renamed_blocks.insert(Handle::from(*handle));
                         }
                     }
                 }
@@ -2284,6 +2302,7 @@ impl DwgDocumentBuilder {
                     push_read_diagnostic(&mut diagnostics, diagnostic);
                     data.name = canonical.to_string();
                     maps.blocks.insert(*h, data.name.clone());
+                    renamed_blocks.insert(active);
                 }
             }
 
@@ -2349,6 +2368,10 @@ impl DwgDocumentBuilder {
                 .collect();
             for (pos, new_name) in dedupe_block_names(&names, active_model, active_paper) {
                 let (idx, h, _) = block_info[pos];
+                // The record of a sheet or of an unnamed block has no number.
+                if !new_name.starts_with('*') {
+                    renamed_blocks.insert(Handle::from(h));
+                }
                 if let ParsedEntry::Block(_, ref mut data) = parsed_entries[idx] {
                     data.name = new_name.clone();
                 }
@@ -5045,7 +5068,7 @@ impl DwgDocumentBuilder {
         // base point, which reads as an authoritative origin and contradicts
         // its own BlockRecord. Copy the record's value across now that both
         // are assembled.
-        Self::hydrate_block_markers(document);
+        Self::hydrate_block_markers(document, &renamed_blocks);
         Self::number_paper_space_viewports(document);
         // Before R2018 a multiline attribute is stored as one attribute per
         // line plus an ACAD_MLATT record, as in DXF. Only that representation

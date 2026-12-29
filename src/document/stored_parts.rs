@@ -10,6 +10,7 @@ use super::{
 };
 use crate::entities::{AttributeEntity, EntityCommon, EntityType, RawRecord};
 use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
+use crate::io::dwg::dwg_stream_writers::object_writer::begin_names;
 use crate::io::dwg::parallel::map_slice;
 use crate::objects::ObjectType;
 use crate::tables::{normalize_name, Table, TableEntry};
@@ -532,6 +533,25 @@ impl CadDocument {
     /// entity was read from by it.
     pub(super) fn has_read_record(&self, entity: &EntityType) -> bool {
         entity.common().raw_record.is_some() && self.is_from_reading(entity.common())
+    }
+
+    /// Note what a save would call the beginning of each block now, where that
+    /// is not the block's own name.
+    pub(crate) fn note_begin_names(&mut self) {
+        if self.version < DxfVersion::AC1018 {
+            return;
+        }
+        let names = begin_names(self)
+            .filter(|(block, name)| *name != block.name)
+            .map(|(block, name)| (block.handle, name.into_owned()))
+            .collect();
+        Arc::make_mut(&mut self.as_read).records.begin_names = names;
+    }
+
+    /// What a save would have called the beginning of the block at the read,
+    /// where that was not the block's own name.
+    pub(crate) fn begin_name_read(&self, block: Handle) -> Option<&str> {
+        self.as_read.records.begin_names.get(&block).map(String::as_str)
     }
 
     /// The numbers that the kept records name, with what each stood for.

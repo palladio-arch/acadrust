@@ -108,6 +108,51 @@ fn control_order(document: &CadDocument, active: Handle) -> impl Iterator<Item =
         .filter(move |record| !record.name.eq_ignore_ascii_case("*Model_Space") && record.handle != active)
 }
 
+/// The place in BLOCK_CONTROL of each block record that it lists.
+fn block_ordinals(document: &CadDocument, active: Handle) -> HashMap<Handle, usize> {
+    control_order(document, active)
+        .enumerate()
+        .map(|(ordinal, record)| (record.handle, ordinal))
+        .collect()
+}
+
+/// The name that a save writes at the beginning of a block.
+///
+/// An anonymous header stores the bare name (`*U`); its marker keeps the
+/// number (`*U2`), as AutoCAD writes them, so readers that name a definition
+/// after its marker can tell the definitions apart. The number is the
+/// definition's place in BLOCK_CONTROL, which readers count again: a
+/// definition removed before it moves it down.
+fn begin_name<'a>(
+    document: &'a CadDocument,
+    record: &'a BlockRecord,
+    active: Handle,
+    ordinals: &HashMap<Handle, usize>,
+) -> std::borrow::Cow<'a, str> {
+    let stored = dwg_block_name(document, record, active);
+    match ordinals.get(&record.handle) {
+        Some(ordinal) if stored != record.name && stored.len() == 2 => {
+            std::borrow::Cow::Owned(format!("{stored}{ordinal}"))
+        }
+        _ if record.flags.anonymous && record.name.starts_with('*') => {
+            std::borrow::Cow::Borrowed(record.name.as_str())
+        }
+        _ => std::borrow::Cow::Borrowed(stored),
+    }
+}
+
+/// Every block record with its [`begin_name`].
+pub(crate) fn begin_names(
+    document: &CadDocument,
+) -> impl Iterator<Item = (&BlockRecord, std::borrow::Cow<'_, str>)> {
+    let active = paper_space_block_handle(document);
+    let ordinals = block_ordinals(document, active);
+    document
+        .block_records
+        .iter()
+        .map(move |record| (record, begin_name(document, record, active, &ordinals)))
+}
+
 /// Whether two lists of items are the same to the last bit: a real of minus
 /// zero is not one of zero, and one that is no number is itself.
 pub(crate) fn are_same_items(a: &[crate::xdata::XDataValue], b: &[crate::xdata::XDataValue]) -> bool {
@@ -547,12 +592,10 @@ impl<'a> DwgObjectWriter<'a> {
             taken_handles: std::sync::Arc::new(Self::build_taken_handles(document, &live_handles)),
             body_record: None,
             live_handles: std::sync::Arc::new(live_handles),
-            block_ordinals: std::sync::Arc::new(
-                control_order(document, paper_space_block_handle(document))
-                    .enumerate()
-                    .map(|(ordinal, record)| (record.handle, ordinal))
-                    .collect(),
-            ),
+            block_ordinals: std::sync::Arc::new(block_ordinals(
+                document,
+                paper_space_block_handle(document),
+            )),
             changed_reactors: std::sync::Arc::new(document.changed_reactors()),
             broken_names: None,
             records_read: None,
@@ -3151,8 +3194,56 @@ impl<'a> DwgObjectWriter<'a> {
         self.register_object(record.handle);
     }
 
+    /// Write a block's beginning, to which a save gives the name `name`, or
+    /// its end, without one, by the record it was read from, if that still says
+    /// what the drawing does. It does not where a caller changed the marker or
+    /// put it in another block's place, where the block has another name or
+    /// base point or is another record, and for the number of an unnamed block
+    /// or the name of a sheet where the blocks before it or the sheet that is
+    /// shown are others. Where the answer is no, nothing is written.
+    fn write_stored_marker(&mut self, record: &BlockRecord, marker: Handle, name: Option<&str>) -> bool {
+        let document = self.document;
+        let Some(entity) = document.get_entity(marker) else {
+            return false;
+        };
+        let common = entity.common();
+        let Some(raw) = &common.raw_record else {
+            return false;
+        };
+        let bits = |point: crate::types::Vector3| [point.x, point.y, point.z].map(f64::to_bits);
+        let is_of_the_block = match (entity, name) {
+            (EntityType::Block(begin), Some(name)) => {
+                let read = document.begin_name_read(record.handle).unwrap_or(&begin.name);
+                bits(begin.base_point) == bits(record.base_point) && name == read
+            }
+            (EntityType::BlockEnd(_), None) => true,
+            _ => false,
+        };
+        if !is_of_the_block
+            || common.owner_handle != record.handle
+            || !self.version.r2004_plus()
+            || !self.is_record_in_place(common, raw)
+            || !document.is_as_read(entity)
+            || self.names_gone(raw)
+        {
+            return false;
+        }
+        self.queue_named_objects(common.xdictionary_handle, Some(common));
+        // The two have the format's own type codes and count for no class.
+        let is_complete = self.class_counts_complete;
+        self.register_raw_entity(marker, &raw.data, raw.handle_bits);
+        self.class_counts_complete = is_complete;
+        true
+    }
+
     /// Write BLOCK entity (block begin).
     fn write_block_begin(&mut self, record: &BlockRecord) {
+        let document = self.document;
+        let marker_name =
+            begin_name(document, record, self.paper_space_block_handle, &self.block_ordinals);
+        if self.write_stored_marker(record, record.block_entity_handle, Some(&marker_name)) {
+            return;
+        }
         // New documents reserve marker handles in BlockRecord without storing
         // BLOCK entities. Synthesize those markers; imported ones retain metadata.
         let block = if !record.block_entity_handle.is_null() {
@@ -3219,35 +3310,26 @@ impl<'a> DwgObjectWriter<'a> {
         );
         self.records_read = None;
 
-        // An anonymous header stores the bare name (`*U`); its marker keeps the
-        // number (`*U2`), as AutoCAD writes them, so readers that name a
-        // definition after its marker can tell the definitions apart. The
-        // number is the definition's place in BLOCK_CONTROL, which readers
-        // count again: a definition removed before it moves it down.
-        let stored = dwg_block_name(self.document, record, self.paper_space_block_handle);
-        let marker_name = match self.block_ordinals.get(&record.handle) {
-            Some(ordinal) if stored != record.name && stored.len() == 2 => {
-                std::borrow::Cow::Owned(format!("{stored}{ordinal}"))
-            }
-            _ if record.flags.anonymous && record.name.starts_with('*') => {
-                std::borrow::Cow::Borrowed(record.name.as_str())
-            }
-            _ => std::borrow::Cow::Borrowed(stored),
-        };
         self.writer.write_variable_text(&marker_name);
 
         self.register_object(common.handle);
     }
 
-    /// What a block's begin or end was read from, if a caller changed it. These
-    /// are written with their block and not by [`Self::write_entity`].
+    /// What a block's begin or end was read from, if a caller changed it or the
+    /// block. These are written with their block and not by
+    /// [`Self::write_entity`]. One that still has its record was fit to go back
+    /// by it at the end of the read.
     fn find_marker_read(&self, marker: Handle) -> Option<std::sync::Arc<stored_values::RecordsRead>> {
         let marker = self.document.get_entity(marker)?;
-        self.find_records_read(marker).map(std::sync::Arc::new)
+        let is_changed = marker.common().raw_record.is_some();
+        self.find_records_read(marker, is_changed).map(std::sync::Arc::new)
     }
 
     /// Write ENDBLK entity (block end).
     fn write_block_end(&mut self, record: &BlockRecord) {
+        if self.write_stored_marker(record, record.block_end_handle, None) {
+            return;
+        }
         let block_end = if !record.block_end_handle.is_null() {
             self.document
                 .entity_index

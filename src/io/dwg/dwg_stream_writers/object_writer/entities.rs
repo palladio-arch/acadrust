@@ -225,8 +225,6 @@ impl<'a> DwgObjectWriter<'a> {
             // A frame-only record has two forms, and `write_mtext` decides which.
             let frame_only_mtext = self.version.r2018_plus(self.dxf_version)
                 && matches!(entity, EntityType::MText(text) if text.background_fill_flags & 0x11 == 0x10);
-            let stale_paper_owner = entity.common().entity_mode == Some(1)
-                && entity.common().owner_handle != self.paper_space_block_handle;
             let architecture = matches!(entity, EntityType::Extended(entity)
                 if entity.data.toolset_record().is_some());
             // Kept as bytes in every version, as an entity of a class that is
@@ -241,18 +239,10 @@ impl<'a> DwgObjectWriter<'a> {
                 _ => false,
             };
             let ok = (self.version.r2004_plus() || is_kept_as_bytes)
-                && raw.version == self.dxf_version
-                && !self.raw_excluded_handles.contains(&handle.value())
                 && !frame_only_mtext
-                && !stale_paper_owner
                 && !architecture
                 && !(acis && self.version.r2013_plus(self.dxf_version))
-                && !self.owner_overrides.contains_key(&handle)
-                && !self.has_taken_reactor(handle, super::DwgList::EntityReactors)
-                // EED naming an application this drawing has no APPID for
-                // (carried in from another drawing) is dropped on the normal
-                // path; the verbatim record would keep it.
-                && self.has_applications_of(&entity.common().extended_data);
+                && self.is_record_in_place(entity.common(), raw);
             if ok && compound {
                 if self.write_stored_sequence(entity) {
                     return;
@@ -263,10 +253,27 @@ impl<'a> DwgObjectWriter<'a> {
             }
         }
         self.new_parts = self.document.new_parts(entity);
-        self.records_read = self.find_records_read(entity).map(std::sync::Arc::new);
+        self.records_read = self.find_records_read(entity, false).map(std::sync::Arc::new);
         self.write_entity_anew(entity);
         self.records_read = None;
         self.new_parts.clear();
+    }
+
+    /// Whether a stored record can stand in the file that is written for the
+    /// entity that has it, as far as what is around the entity goes.
+    pub(super) fn is_record_in_place(&self, common: &EntityCommon, raw: &RawRecord) -> bool {
+        let handle = common.handle;
+        let stale_paper_owner = common.entity_mode == Some(1)
+            && common.owner_handle != self.paper_space_block_handle;
+        raw.version == self.dxf_version
+            && !self.raw_excluded_handles.contains(&handle.value())
+            && !stale_paper_owner
+            && !self.owner_overrides.contains_key(&handle)
+            && !self.has_taken_reactor(handle, super::DwgList::EntityReactors)
+            // EED naming an application this drawing has no APPID for
+            // (carried in from another drawing) is dropped on the normal
+            // path; the verbatim record would keep it.
+            && self.has_applications_of(&common.extended_data)
     }
 
     /// Encode an entity, and with it the records of its parts.

@@ -178,15 +178,22 @@ impl DwgObjectWriter<'_> {
     /// What `entity` and its parts were read from, for a record of them that is
     /// made anew: where a caller changed the entity or something that its
     /// records name. An entity that is the very one read, and is made anew for
-    /// another reason, takes nothing.
-    pub(super) fn find_records_read(&self, entity: &EntityType) -> Option<RecordsRead> {
+    /// another reason, takes nothing, unless `is_changed` says that the change
+    /// is in what it belongs to.
+    pub(super) fn find_records_read(
+        &self,
+        entity: &EntityType,
+        is_changed: bool,
+    ) -> Option<RecordsRead> {
         if !self.version.r2004_plus() || !self.is_format_read() {
             return None;
         }
         let common = entity.common();
         let (own, is_as_read) = self.document.record_read(common.handle)?;
         let parts = self.document.stored_parts(common.handle);
-        if own.version != self.dxf_version || is_as_read && !self.is_changed_around(entity, own) {
+        if own.version != self.dxf_version
+            || is_as_read && !is_changed && !self.is_changed_around(entity, own)
+        {
             return None;
         }
         let objects = DwgObjectReader::new(Vec::new(), self.dxf_version, Default::default()).ok()?;
