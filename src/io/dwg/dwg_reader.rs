@@ -1818,44 +1818,28 @@ fn decode_field_xdata(document: &mut crate::document::CadDocument) {
     }
 }
 
+/// The units of each block record from its extended data, before R2007. The
+/// blocks stay beside them: the writer holds the units against the stored ones.
 fn decode_block_units_xdata(document: &mut crate::document::CadDocument) {
     if document.version >= crate::types::DxfVersion::AC1021 {
         return;
     }
-    let Some(acad) = document.app_ids.get("ACAD").map(|app| app.handle.value()) else {
-        return;
-    };
     // A drawing read as it is stored can have it registered twice.
     let acad_apps = super::standing_eed::registrations(document, "ACAD");
     for record in document.block_records.iter_mut() {
-        let Some(blocks) = document.eed_by_handle.get_mut(&record.handle) else {
+        if record.units != 0 {
+            continue;
+        }
+        let Some(blocks) = document.eed_by_handle.get(&record.handle) else {
             continue;
         };
-        // A block among others holds its place in the order.
-        let has_others = blocks.len() > 1;
-        let mut is_found = record.units != 0;
-        blocks.retain(|(app, bytes)| {
-            let units = acad_apps
-                .contains(app)
-                .then(|| crate::io::dwg::eed_codec::decode_values(bytes, false, |_| None))
-                .flatten()
-                .and_then(|values| crate::tables::block_record::design_center_units(&values));
-            match units {
-                Some(units) => {
-                    // The first block that holds them.
-                    if !is_found {
-                        record.units = units;
-                        is_found = true;
-                    }
-                    // The writer names the first registration for one it makes.
-                    has_others || *app != acad
-                }
-                None => true,
-            }
+        // The first block that holds them.
+        let units = blocks.iter().filter(|(app, _)| acad_apps.contains(app)).find_map(|(_, bytes)| {
+            let values = crate::io::dwg::eed_codec::decode_values(bytes, false, |_| None)?;
+            crate::tables::block_record::design_center_units(&values)
         });
-        if blocks.is_empty() {
-            document.eed_by_handle.remove(&record.handle);
-            document.read_dwg_eed.remove(&record.handle);
+        if let Some(units) = units {
+            record.units = units;
         }
     }
 }

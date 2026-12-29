@@ -12,6 +12,7 @@
 
 use crate::document::is_unchanged;
 use crate::io::dwg::dwg_reference_type::{DwgReferenceType, HandleRefForm};
+use crate::io::dwg::dwg_stream_readers::object_reader::objects::{decode_xrecord_entries, read_xrecord};
 use crate::objects::*;
 use crate::types::{Color, DxfVersion, Handle};
 
@@ -264,6 +265,68 @@ fn encode_xrecord_entries(
         }
     }
     output
+}
+
+/// Whether `items`, those a save has for `record`, are still the ones that its
+/// stored bytes were read as, in a save in the format they were read in. The
+/// bytes then go out as they are, and each text keeps the code page it states.
+///
+/// No page is kept for a single item: of a record with one changed item all
+/// are written anew, and all its texts state the page of the drawing's head.
+fn has_items_as_read(record: &XRecord, items: &[XRecordEntry], version: DxfVersion) -> bool {
+    if !record.entries_complete || record.raw_data.is_empty() || record.raw_dwg_version != Some(version) {
+        return false;
+    }
+    let (stored, is_whole) = decode_xrecord_entries(&record.raw_data, version >= DxfVersion::AC1021);
+    if !is_whole || stored.len() != items.len() {
+        return false;
+    }
+    // The reader gives a handle item the value of the reference in its place,
+    // which need not be the one among the items.
+    let mut references = None;
+    let mut place = 0;
+    stored.iter().zip(items).all(|(stored, item)| {
+        let reference = place;
+        let is_reference = (330..=369).contains(&stored.code);
+        place += usize::from(is_reference);
+        stored.code == item.code
+            && (is_same_value(&stored.value, &item.value)
+                || is_reference
+                    && references
+                        .get_or_insert_with(|| stored_references(record, version))
+                        .get(reference)
+                        .is_some_and(|reference| item.value == XRecordValue::Handle(reference.handle)))
+    })
+}
+
+/// Equal, and for a real the same bits: one that is no number is itself, and a
+/// minus zero is no zero.
+fn is_same_value(a: &XRecordValue, b: &XRecordValue) -> bool {
+    match (a, b) {
+        (XRecordValue::Double(a), XRecordValue::Double(b)) => a.to_bits() == b.to_bits(),
+        (XRecordValue::Point3D(ax, ay, az), XRecordValue::Point3D(bx, by, bz)) => {
+            [ax, ay, az].map(|a| a.to_bits()) == [bx, by, bz].map(|b| b.to_bits())
+        }
+        (a, b) => a == b,
+    }
+}
+
+/// The references in the stored bytes of an extension record, whatever a
+/// caller made of [`XRecord::object_references`] since.
+fn stored_references(record: &XRecord, version: DxfVersion) -> Vec<ProxyObjectReference> {
+    use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
+    let Some(stored) = &record.raw_dwg_data else {
+        return Vec::new();
+    };
+    DwgObjectReader::new(Vec::new(), version, Default::default())
+        .and_then(|objects| {
+            let (type_code, mut reader) = objects.read_raw_record(stored, record.raw_dwg_handle_bits)?;
+            objects.read_common_non_entity_data(&mut reader, type_code);
+            let references = read_xrecord(&mut reader).object_references;
+            reader.check_error()?;
+            Ok(references)
+        })
+        .unwrap_or_default()
 }
 
 /// Flatten a [`Matrix4`](crate::types::Matrix4) into the 12 doubles of a
@@ -2833,6 +2896,7 @@ impl DwgObjectWriter<'_> {
     // ── XRecord ─────────────────────────────────────────────────────
 
     fn write_xrecord(&mut self, xrec: &XRecord) {
+        use std::borrow::Cow;
         let type_code = if self.dxf_version <= DxfVersion::AC1014 {
             self.class_type_code("XRECORD", common::OBJ_XRECORD)
         } else {
@@ -2901,43 +2965,30 @@ impl DwgObjectWriter<'_> {
         // blob is captured verbatim from the source version; when saving to a
         // different string-encoding family (code page <-> UTF-16) re-encode the
         // inline strings so the xdata stays valid instead of being dropped.
-        let xdata = if !xrec.entries_complete && !xrec.raw_data.is_empty() {
-            let tgt_unicode = self.dxf_version >= DxfVersion::AC1021;
+        // Without items it stands for a record that a caller gave as bytes; one
+        // that was read with items has none left.
+        let tgt_unicode = self.dxf_version >= DxfVersion::AC1021;
+        let is_blob = !xrec.raw_data.is_empty()
+            && (!xrec.entries_complete || (xrecord_entries.is_empty() && xrec.raw_dwg_version.is_none()));
+        let xdata = if is_blob {
             match self.document.dwg_source_version {
-                Some(src) if (src >= DxfVersion::AC1021) != tgt_unicode => transcode_xrecord_xdata(
+                Some(src) if (src >= DxfVersion::AC1021) != tgt_unicode => Cow::Owned(transcode_xrecord_xdata(
                     &xrec.raw_data,
                     src >= DxfVersion::AC1021,
                     tgt_unicode,
                     encoding,
                     code_page,
-                ),
-                _ => xrec.raw_data.clone(),
+                )),
+                _ => Cow::Borrowed(xrec.raw_data.as_slice()),
             }
-        } else if !xrecord_entries.is_empty() {
-            encode_xrecord_entries(
-                xrecord_entries,
-                self.dxf_version >= DxfVersion::AC1021,
-                encoding,
-                code_page,
-            )
-        } else if xrec.raw_data.is_empty() {
-            Vec::new()
+        } else if has_items_as_read(xrec, xrecord_entries, self.dxf_version) {
+            Cow::Borrowed(xrec.raw_data.as_slice())
         } else {
-            let tgt_unicode = self.dxf_version >= DxfVersion::AC1021;
-            match self.document.dwg_source_version {
-                Some(src) if (src >= DxfVersion::AC1021) != tgt_unicode => transcode_xrecord_xdata(
-                    &xrec.raw_data,
-                    src >= DxfVersion::AC1021,
-                    tgt_unicode,
-                    encoding,
-                    code_page,
-                ),
-                _ => xrec.raw_data.clone(),
-            }
+            Cow::Owned(encode_xrecord_entries(xrecord_entries, tgt_unicode, encoding, code_page))
         };
         if !xdata.is_empty() {
             self.writer.write_bit_long(xdata.len() as i32);
-            for &b in &xdata {
+            for &b in xdata.iter() {
                 self.writer.write_byte(b);
             }
         } else {

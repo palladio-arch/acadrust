@@ -4276,11 +4276,11 @@ impl DwgDocumentBuilder {
         }
 
         // ── Unloaded underlay definitions: NOLOAD in their ACAD EED ──
-        // The flag moves onto the definition (and out of the raw EED) so the
-        // model is its one source; the writer emits it back from there. One
-        // under another registration than that the writer names stays.
+        // The definition says from here on whether it is loaded. The raw block
+        // stays for the page and the letters of its text: the writer takes it
+        // while the definition is unloaded, and leaves it out once it is not.
         let acad_apps = crate::io::dwg::standing_eed::registrations(document, "ACAD");
-        if let Some(acad) = document.app_ids.get("ACAD").map(|a| a.handle.value()) {
+        if !acad_apps.is_empty() {
             let wide = self.obj_reader.version().r2007_plus();
             let is_noload = |bytes: &[u8]| {
                 crate::io::dwg::eed_codec::decode_values(bytes, wide, |_| None)
@@ -4302,12 +4302,6 @@ impl DwgDocumentBuilder {
                 })
                 .collect();
             for handle in unloaded {
-                if let Some(blocks) = document.eed_by_handle.get_mut(&handle) {
-                    // A block among others holds its place in the order.
-                    if blocks.len() == 1 && blocks[0].0 == acad {
-                        blocks.clear();
-                    }
-                }
                 if let Some(crate::objects::ObjectType::UnderlayDefinition(definition)) =
                     document.objects.get_mut(&handle)
                 {
@@ -4534,31 +4528,19 @@ impl DwgDocumentBuilder {
             }
         }
         // ── TrueType typeface from `ACAD` EED (STYLE) ──
-        // The typeface lives in the fields from here on, and the raw block is
-        // dropped so a save writes the fields back instead of the stale blob.
-        // One among other blocks stays: it holds its place in the order, and
+        // The typeface lives in the fields from here on. The raw block stays:
+        // it holds its place in the order and the code page of its texts, and
         // gives way to the fields once they differ from it.
         // The decoded record stays in `object_xdata` above, the way a DXF read
         // leaves it: the model does not depend on the input format.
-        // So does one under another registration than that the writer names.
-        if let Some(acad) = document.app_ids.get("ACAD").map(|a| a.handle.value()) {
+        if !acad_apps.is_empty() {
             let wide = self.obj_reader.version().r2007_plus();
-            let handles: Vec<Handle> = document.text_styles.iter().map(|s| s.handle).collect();
-            for handle in handles {
-                let Some(blocks) = document.eed_by_handle.get_mut(&handle) else {
-                    continue;
-                };
-                let Some((typeface, flags)) = blocks
-                    .iter()
+            for style in document.text_styles.iter_mut() {
+                let blocks = document.eed_by_handle.get(&style.handle).into_iter().flatten();
+                let typeface = blocks
                     .filter(|(app, _)| acad_apps.contains(app))
-                    .find_map(|(_, bytes)| crate::io::dwg::typeface_eed::decode(bytes, wide))
-                else {
-                    continue;
-                };
-                if blocks.len() == 1 && blocks[0].0 == acad {
-                    blocks.clear();
-                }
-                if let Some(style) = document.text_styles.iter_mut().find(|s| s.handle == handle) {
+                    .find_map(|(_, bytes)| crate::io::dwg::typeface_eed::decode(bytes, wide));
+                if let Some((typeface, flags)) = typeface {
                     style.true_type_font = typeface;
                     style.true_type_font_flags = flags;
                 }

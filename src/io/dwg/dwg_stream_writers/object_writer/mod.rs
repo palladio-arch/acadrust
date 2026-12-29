@@ -1760,12 +1760,15 @@ impl<'a> DwgObjectWriter<'a> {
             .into_iter()
             .collect();
         // The TrueType typeface goes in `ACAD` EED; the record has no field.
-        let is_stored = self
-            .existing_xdata_records(style.handle, "ACAD")
-            .iter()
-            .find_map(|values| library_eed::typeface_in(values))
-            == Some((style.true_type_font.as_str(), style.true_type_font_flags));
-        if !is_stored && !style.true_type_font.trim().is_empty() {
+        // While the stored block says what the fields say, it goes out by its
+        // bytes. Once they differ the fields win, also where a caller took the
+        // name away.
+        let records = self.existing_xdata_records(style.handle, "ACAD");
+        let stored = records.iter().find_map(|values| library_eed::typeface_in(values));
+        let is_changed = stored != Some((style.true_type_font.as_str(), style.true_type_font_flags));
+        let is_named = !style.true_type_font.trim().is_empty()
+            || (stored.is_some() && self.has_stored_eed(style.handle, "ACAD"));
+        if is_changed && is_named {
             if let Some(app) = self.document.app_ids.get("ACAD") {
                 let name = crate::xdata::XDataValue::String(style.true_type_font.trim().to_string());
                 if let Some(bytes) = self.text_too_long(&[name]) {
@@ -3015,7 +3018,8 @@ impl<'a> DwgObjectWriter<'a> {
     /// Write a BLOCK_HEADER (block record) object with explicit entity handles.
     fn write_block_header_with_handles(&mut self, record: &BlockRecord, entity_handles: &[Handle]) {
         // Before R2007 the block record has no insertion-units field; the
-        // units travel in the ACAD `DesignCenter Data` EED (version 1).
+        // units travel in the ACAD `DesignCenter Data` EED (version 1). While
+        // the stored block says the record's units, it goes out by its bytes.
         let stored_units = self
             .existing_xdata_records(record.handle, "ACAD")
             .iter()

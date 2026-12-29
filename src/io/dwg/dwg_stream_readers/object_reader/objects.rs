@@ -1472,7 +1472,9 @@ pub fn read_sort_entities_table(reader: &mut DwgMergedReader) -> SortEntitiesTab
     }
 }
 
-fn decode_xrecord_entries(raw: &[u8], unicode: bool) -> (Vec<XRecordEntry>, bool) {
+/// The items of an extension record, and whether they are all of its bytes. An
+/// item for a text does not say which code page the text states.
+pub(crate) fn decode_xrecord_entries(raw: &[u8], unicode: bool) -> (Vec<XRecordEntry>, bool) {
     let read_u16 = |p: usize| u16::from_le_bytes([raw[p], raw[p + 1]]);
     let mut entries = Vec::new();
     let mut position = 0usize;
