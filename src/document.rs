@@ -8140,6 +8140,14 @@ impl CadDocument {
                     kept.insert(new, reactors);
                 }
             }
+            if self.dwg_read_notes.own_reactors.remove(&old) {
+                self.dwg_read_notes.own_reactors.insert(new);
+            }
+            if !self.as_read.asked_reactors.is_empty() {
+                let moved = |handle: Handle| if handle == old { new } else { handle };
+                let asked = &mut Arc::make_mut(&mut self.as_read).asked_reactors;
+                *asked = asked.drain().map(|(object, reactor)| (moved(object), moved(reactor))).collect();
+            }
             if self.as_read.group_nodes.contains_key(&old) {
                 let nodes = &mut Arc::make_mut(&mut self.as_read).group_nodes;
                 if let Some(ids) = nodes.remove(&old) {
