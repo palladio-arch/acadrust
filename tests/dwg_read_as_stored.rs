@@ -17142,8 +17142,7 @@ mod untouched {
         with_record_and_data(doc, class, others, entity, &[], body)
     }
 
-    /// The same with data of the application ACAD on the record. If `doc` states
-    /// a number of records for the class, the file states it.
+    /// The same with data of the application ACAD on the record.
     fn with_record_and_data(
         mut doc: CadDocument, class: [&str; 2], others: &[[&str; 2]], entity: bool, data: &[Vec<u8>],
         body: impl FnOnce(&mut DwgMergedWriter),
@@ -17151,12 +17150,10 @@ mod untouched {
         let acad = doc.app_ids.get("ACAD").expect("the application").handle.value();
         let data: Vec<_> = data.iter().map(|bytes| (acad, bytes.clone())).collect();
         doc.dwg_source_version = Some(doc.version);
-        let stated = doc.classes.get_by_name(class[0]).map_or(0, |class| class.instance_count);
         doc.classes.clear();
         let mut declare = |number, [name, cpp]: [&str; 2], entity| {
             let mut class = if entity { DxfClass::new_entity(name, cpp) } else { DxfClass::new(name, cpp) };
             class.class_number = number;
-            if number == RAW_CLASS { class.instance_count = stated; }
             doc.classes.push_preserving(class);
         };
         let fixed = (0..500).find(|code| fixed_type_name(*code) == Some(class[0]));
@@ -18212,13 +18209,15 @@ mod untouched {
         type Case = ([&'static str; 2], bool, fn(CadDocument) -> Vec<u8>);
         let cases: [Case; 2] = [(MAP, true, map_in), (MATERIAL, false, |doc| material_in(doc, DwgReferenceType::HardPointer))];
         let mut found = Vec::new();
-        for ([name, cpp], is_entity, make) in cases {
+        for ([name, _], is_entity, make) in cases {
             for (version, stated) in [AC1018, AC1021, AC1024, AC1032].into_iter().flat_map(|version| [3, 7].map(|stated| (version, stated))) {
-                let mut doc = CadDocument::with_version(version);
-                let mut class = if is_entity { DxfClass::new_entity(name, cpp) } else { DxfClass::new(name, cpp) };
-                class.instance_count = stated;
-                doc.classes.add_or_update(class);
-                let source = make(doc);
+                // The save that makes the drawing counts the record. One that copies
+                // each record of a file writes the number that the list has.
+                let counted = make(CadDocument::with_version(version));
+                assert_eq!(stated_and_held(&counted, name), (1, 1), "{name} in {version:?}: a new drawing");
+                let mut doc = read_as_stored(&counted, ReadMode::Ordinary).unwrap();
+                doc.classes.get_mut_by_name(name).expect("the class").instance_count = stated;
+                let source = write(&doc);
                 assert_eq!(stated_and_held(&source, name), (stated, 1), "{name} in {version:?}: the source");
                 let record = record_bytes(&source, RAW_HANDLE);
                 for (way, read) in ALL_WAYS {
