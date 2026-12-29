@@ -98,6 +98,35 @@ fn a_last_height_of_zero_is_written_as_read() {
     check(0.0);
 }
 
+/// The library's own text style stands in the table while the ordinary way
+/// reads the records of a file, under a handle that a style of the file can have.
+#[test]
+fn a_last_height_of_zero_under_the_handle_of_the_librarys_own_style_is_written_as_read() {
+    let mut faults = Vec::new();
+    for version in FORMATS {
+        let mut document = CadDocument::with_version(version);
+        let own = document.text_styles.get("Standard").unwrap().handle;
+        document.text_styles.get_mut("Standard").unwrap().handle = document.allocate_handle();
+        let mut style = TextStyle::new("Notes");
+        style.handle = own;
+        document.text_styles.add(style).unwrap();
+        let own = own.value();
+        let source = Stored::open(&write(&document)).with_changed(|record| {
+            if record.handle == own {
+                record.replace(place(version, record), &double(0.0));
+            }
+        });
+        assert_eq!(height_of(&source, own), double(0.0), "{version:?}: the source has it");
+        for way in WAYS {
+            let now = height_of(&write(&read(&source, way)), own);
+            if now != double(0.0) {
+                faults.push(format!("{version:?} {way:?}: 0 became the bits {}", shown(&now)));
+            }
+        }
+    }
+    assert_none(&faults);
+}
+
 /// Nobody can say what it means, and it was read.
 #[test]
 fn a_last_height_below_zero_is_written_as_read() {

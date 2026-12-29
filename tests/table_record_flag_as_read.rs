@@ -186,6 +186,90 @@ fn the_used_records_of_the_repositorys_drawings_say_so_when_written() {
     assert_none(&faults);
 }
 
+/// The library's own linetypes and its own text style stand in the tables while
+/// the ordinary way reads the records of a file, each under a handle that
+/// another record of the file can have.
+#[test]
+fn a_used_record_under_the_handle_of_one_of_the_librarys_own_says_so_when_written() {
+    let mut faults = Vec::new();
+    for version in FORMATS {
+        let mut document = with_all_kinds(version);
+        let [first, last] = ["Continuous", "ByBlock"].map(|name| document.line_types.get(name).unwrap().handle);
+        assert!(first.value() < last.value());
+        document.line_types.get_mut("ByBlock").unwrap().handle = first;
+        document.line_types.get_mut("Continuous").unwrap().handle = last;
+        let own = document.text_styles.get("Standard").unwrap().handle;
+        document.text_styles.get_mut("Standard").unwrap().handle = document.allocate_handle();
+        document.text_styles.get_mut("Walls").unwrap().handle = own;
+        let source = Stored::open(&write(&document)).with_changed(|record| {
+            if [LINETYPE, TEXT_STYLE].contains(&record.code) {
+                set_flag(record);
+            }
+        });
+        let used = |kind, handle: Handle| flags(&source, kind).contains(&(handle.value(), true));
+        assert!(used(LINETYPE, first) && used(LINETYPE, last) && used(TEXT_STYLE, own), "{version:?}: the source");
+        for way in WAYS {
+            let written = write(&read(&source, way));
+            for kind in [LINETYPE, TEXT_STYLE] {
+                assert_eq!(flags(&written, kind).len(), flags(&source, kind).len(), "{version:?} {way:?}: records");
+                faults.extend(changed(&format!("{version:?}"), way, &source, &written, kind, true));
+            }
+        }
+    }
+    assert_none(&faults);
+}
+
+/// The bit of each record is the source's in what `save` makes of the drawing.
+fn check_after(save: impl Fn(CadDocument) -> Vec<u8>) {
+    let mut faults = Vec::new();
+    for version in FORMATS {
+        let source = flagged(version, &KINDS);
+        for way in WAYS {
+            let written = save(read(&source, way));
+            for kind in WITHOUT_A_FIELD {
+                assert_eq!(flags(&written, kind).len(), flags(&source, kind).len(), "{version:?} {way:?}: records");
+                for stated in [true, false] {
+                    faults.extend(changed(&format!("{version:?}"), way, &source, &written, kind, stated));
+                }
+            }
+        }
+    }
+    assert_none(&faults);
+}
+
+/// The two entries of each table that are not the library's own: one of them
+/// has the bit.
+#[test]
+fn a_renamed_record_keeps_whether_it_was_used() {
+    check_after(|mut document| {
+        for (old, new) in [("Walls", "Inner walls"), ("Doors", "Outer doors")] {
+            document.layers.rename(old, new).unwrap();
+            document.line_types.rename(old, new).unwrap();
+            document.text_styles.rename(old, new).unwrap();
+            document.block_records.rename(old, new).unwrap();
+        }
+        write(&document)
+    });
+}
+
+#[test]
+fn a_record_of_which_another_value_is_changed_keeps_whether_it_was_used() {
+    check_after(|mut document| {
+        for name in ["Walls", "Doors"] {
+            document.layers.get_mut(name).unwrap().flags.locked = true;
+            document.line_types.get_mut(name).unwrap().description = "changed".into();
+            document.text_styles.get_mut(name).unwrap().width_factor = 0.75;
+            document.block_records.get_mut(name).unwrap().description = "changed".into();
+        }
+        write(&document)
+    });
+}
+
+#[test]
+fn a_record_of_a_cloned_document_keeps_whether_it_was_used() {
+    check_after(|document| write(&document.clone()));
+}
+
 /// Beside records that have the bit, those without it stay without.
 #[test]
 fn control_a_record_that_was_not_used_does_not_come_to_say_so() {
