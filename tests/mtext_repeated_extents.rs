@@ -4,21 +4,22 @@
 //! From that format on a multiline text that is not annotative holds a block of
 //! fields a second time: the attachment, the direction, the insertion point, the
 //! width and the height of the rectangle, and the width and the height of the
-//! laid-out text, its extents. AutoCAD writes them again as they are. A save
-//! wrote the last two as 0 for a text by itself, whatever the first two were.
+//! laid-out text, its extents. AutoCAD writes them again as they are.
 //!
 //! The order is not the same both times: the height of the extents comes before
 //! the width the first time, and the width before the height the second time.
 //! The text inside an attribute of several lines, inside the definition of one
 //! and inside a geographic position marker is the same kind of object and has the
-//! same two orders. There the library read the first pair with the width first
-//! and wrote it so again: a caller saw the two exchanged, and a save exchanged
-//! the second pair, in a file whose first pair looked right.
+//! same two orders. A pair that is read or written the other way round does not
+//! show where a reading and a save agree on it, so the drawings of these tests
+//! have both pairs laid by hand, and what is read is held against the numbers
+//! they were made with.
 //!
 //! Each test holds the record in the saved file by its fields, read here one by
 //! one: the library's reader lets the second ones go. The width and the height
 //! of every text made here differ, so that a pair written the other way round
-//! shows. The tests whose name begins with `control` pass without the mend.
+//! shows. The tests whose name begins with `control` hold what stands beside the
+//! extents, and the texts that have them once or not at all.
 
 #[path = "support/dwg_records.rs"]
 mod dwg_records;
@@ -34,9 +35,10 @@ use acadrust::io::dwg::dwg_stream_readers::merged_reader::DwgMergedReader;
 use acadrust::io::dwg::dwg_stream_readers::object_reader::entities::{read_mtext, read_text};
 use acadrust::io::dwg::DwgVersion;
 use acadrust::types::Vector3;
-use acadrust::{CadDocument, DxfVersion, EntityType, Handle};
+use acadrust::{CadDocument, DxfVersion, DxfWriter, EntityType, Handle};
 use dwg_records::{assert_none, read, write, Records, READINGS};
 use own_bits::{add_block, as_bits, with_bits, with_changed, written_with_own_bits};
+use std::collections::BTreeMap;
 
 const WIDTH: f64 = 37.5;
 const HEIGHT: f64 = 12.25;
@@ -193,10 +195,11 @@ fn text_mut(doc: &mut CadDocument, text: Handle) -> &mut MText {
 
 // ── A text by itself ────────────────────────────────────────────────────────
 
+/// One of the two can be zero, as in some texts of AutoCAD's.
 #[test]
 fn a_new_multiline_text_has_its_extents_twice() {
     let mut doc = CadDocument::with_version(DxfVersion::AC1032);
-    let texts = [(WIDTH, HEIGHT), (HEIGHT, WIDTH), (WIDTH, 0.0)].map(|size| (add(&mut doc, text(size.0, size)), size));
+    let texts = [(WIDTH, HEIGHT), (HEIGHT, WIDTH), (WIDTH, 0.0), (0.0, HEIGHT)].map(|size| (add(&mut doc, text(size.0, size)), size));
     let records = Records::of(&write(&doc));
     let wrong: Vec<_> =
         texts.iter().filter_map(|(text, size)| wrong_extents("a new text", &of_text(&records, *text), *size)).collect();
@@ -227,7 +230,8 @@ fn a_multiline_text_written_into_a_read_drawing_has_its_extents_twice() {
     assert_none(&wrong);
 }
 
-/// The second case is a caller's who lays the text out anew.
+/// The other cases are a caller's who lays the text out anew, once with a width
+/// of zero.
 #[test]
 fn a_changed_multiline_text_has_its_extents_twice() {
     let mut doc = CadDocument::with_version(DxfVersion::AC1032);
@@ -240,11 +244,13 @@ fn a_changed_multiline_text_has_its_extents_twice() {
         let fields = of_text(&Records::of(&write(&doc)), made);
         wrong.extend(wrong_extents(&format!("{reading:?}: other words"), &fields, (WIDTH, HEIGHT)));
 
-        let mut doc = read(&file, reading);
-        let text = text_mut(&mut doc, made);
-        (text.extents_width, text.extents_height) = (61.0, 5.5);
-        let fields = of_text(&Records::of(&write(&doc)), made);
-        wrong.extend(wrong_extents(&format!("{reading:?}: other extents"), &fields, (61.0, 5.5)));
+        for size in [(61.0, 5.5), (0.0, 5.5)] {
+            let mut doc = read(&file, reading);
+            let text = text_mut(&mut doc, made);
+            (text.extents_width, text.extents_height) = size;
+            let fields = of_text(&Records::of(&write(&doc)), made);
+            wrong.extend(wrong_extents(&format!("{reading:?}: other extents"), &fields, size));
+        }
     }
     assert_none(&wrong);
 }
@@ -314,7 +320,12 @@ fn hosts(is_annotative: bool) -> Hosts {
     let mut insert = Insert::new("Title", Vector3::ZERO);
     insert.attributes.push(held);
     let insert = doc.add_entity(EntityType::Insert(insert)).unwrap();
-    let marker = GeoPositionMarkerData {
+    let marker = add_marker(&mut doc, inside(INSIDE[2]).map(|text| *text));
+    Hosts { doc, definition, insert, attribute, marker }
+}
+
+fn add_marker(doc: &mut CadDocument, inside: Option<MText>) -> Handle {
+    let data = GeoPositionMarkerData {
         class_version: 0,
         position: Vector3::new(1.0, 2.0, 0.0),
         radius: 3.0,
@@ -323,11 +334,29 @@ fn hosts(is_annotative: bool) -> Hosts {
         mtext_visible: true,
         text_alignment: 0,
         enable_frame_text: true,
-        embedded_mtext: inside(INSIDE[2]).map(|text| *text),
+        embedded_mtext: inside,
     };
-    let marker = ExtendedEntity { common: EntityCommon::new(), data: ExtendedEntityData::GeoPositionMarker(marker) };
-    let marker = doc.add_entity(EntityType::Extended(Box::new(marker))).unwrap();
-    Hosts { doc, definition, insert, attribute, marker }
+    let marker = ExtendedEntity { common: EntityCommon::new(), data: ExtendedEntityData::GeoPositionMarker(data) };
+    doc.add_entity(EntityType::Extended(Box::new(marker))).unwrap()
+}
+
+/// The text inside a marker as a caller has it.
+fn text_in_marker(doc: &CadDocument, marker: Handle) -> &MText {
+    let Some(EntityType::Extended(entity)) = doc.get_entity(marker) else {
+        panic!("{marker:X} is no marker");
+    };
+    match &entity.data {
+        ExtendedEntityData::GeoPositionMarker(marker) => marker.embedded_mtext.as_ref().expect("the text inside"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// What is wrong with an annotative text inside another object, which has its
+/// extents once and nothing behind them.
+fn wrong_annotative(what: &str, fields: &Fields, size: (f64, f64)) -> Option<String> {
+    let first = (fields.first.extents_width, fields.first.extents_height);
+    (first != size || fields.again.is_some())
+        .then(|| format!("{what}, annotative: width and height are {first:?}, not {size:?}, and again {:?}", fields.again))
 }
 
 impl Hosts {
@@ -345,14 +374,13 @@ impl Hosts {
 
     /// The text inside `host` as a caller has it.
     fn text_of<'d>(&self, doc: &'d CadDocument, host: Handle) -> &'d MText {
+        if host == self.marker {
+            return text_in_marker(doc, host);
+        }
         let holder = if host == self.attribute { self.insert } else { host };
         let text = match doc.get_entity(holder) {
             Some(EntityType::AttributeDefinition(definition)) => definition.embedded_mtext.as_deref(),
             Some(EntityType::Insert(insert)) => insert.attributes[0].embedded_mtext.as_deref(),
-            Some(EntityType::Extended(entity)) => match &entity.data {
-                ExtendedEntityData::GeoPositionMarker(marker) => marker.embedded_mtext.as_ref(),
-                other => panic!("{other:?}"),
-            },
             other => panic!("{other:?}"),
         };
         text.expect("the text inside")
@@ -419,45 +447,125 @@ fn a_text_inside_another_object_is_read_with_its_own_width_and_height() {
     assert_none(&wrong);
 }
 
-/// Saved again, untouched and with a change of the host beside its text.
+/// The one other place where a caller's numbers go: groups 42 and 43 of the text
+/// inside an attribute and inside a definition. A marker has neither in a DXF.
 #[test]
-fn a_text_inside_another_object_keeps_its_extents_in_their_order() {
+fn a_dxf_of_a_dwg_has_the_width_and_the_height_of_a_text_inside_an_attribute() {
     let hosts = hosts(false);
     let file = hosts.as_autocad_writes_it();
     let mut wrong = Vec::new();
     for reading in READINGS {
-        for is_changed in [false, true] {
-            let mut doc = read(&file, reading);
-            if is_changed {
-                for changed in [hosts.definition, hosts.insert, hosts.marker] {
-                    doc.get_entity_mut(changed).expect("entity").common_mut().invisible = true;
+        let dxf = DxfWriter::new(&read(&file, reading)).write_to_vec().expect("write DXF");
+        let text = String::from_utf8(dxf).expect("text");
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        let (mut entity, mut is_inside, mut given) = ("", false, BTreeMap::new());
+        for pair in lines.chunks_exact(2) {
+            match (pair[0], pair[1]) {
+                ("0", name) => (entity, is_inside) = (name, false),
+                ("101", "Embedded Object") => is_inside = true,
+                (group @ ("42" | "43"), value) if is_inside => {
+                    let before = given.insert((entity, group), value.parse::<f64>().expect("number"));
+                    assert_eq!(before, None, "{entity} has group {group} once");
                 }
+                _ => {}
             }
-            let records = Records::of(&write(&doc));
-            for (what, host, size) in hosts.with_sizes() {
-                let fields = hosts.fields(&records, host);
-                wrong.extend(wrong_extents(&format!("{reading:?}, changed {is_changed}: {what}"), &fields, size));
+        }
+        for (entity, (width, height)) in [("ATTDEF", INSIDE[0]), ("ATTRIB", INSIDE[1])] {
+            let [has_width, has_height] = ["42", "43"].map(|group| given.get(&(entity, group)).copied());
+            if (has_width, has_height) != (Some(width), Some(height)) {
+                wrong.push(format!("{reading:?}: {entity}: 42 is {has_width:?} and 43 {has_height:?}, not {width} and {height}"));
             }
         }
     }
     assert_none(&wrong);
 }
 
-/// Against a mend of the reading alone: the first pair would then stand the
-/// other way round in the file.
+/// Saved again: untouched the records are the source's, and with a change of the
+/// host beside its text both pairs stand as they stood.
 #[test]
-fn a_new_text_inside_another_object_has_its_extents_in_their_order() {
-    let hosts = hosts(false);
-    let records = Records::of(&write(&hosts.doc));
-    let wrong: Vec<_> = hosts
-        .with_sizes()
-        .into_iter()
-        .filter_map(|(what, host, size)| wrong_extents(what, &hosts.fields(&records, host), size))
-        .collect();
+fn a_text_inside_another_object_keeps_its_extents_in_their_order() {
+    let mut wrong = Vec::new();
+    for is_annotative in [false, true] {
+        let hosts = hosts(is_annotative);
+        let file = hosts.as_autocad_writes_it();
+        let before = Records::of(&file);
+        for reading in READINGS {
+            let after = Records::of(&write(&read(&file, reading)));
+            for (what, host, _) in hosts.with_sizes() {
+                if after.bytes(host.value()) != before.bytes(host.value()) {
+                    wrong.push(format!("{reading:?}, annotative {is_annotative}: {what}, which nobody changed, is another record"));
+                }
+            }
+            let mut doc = read(&file, reading);
+            for changed in [hosts.definition, hosts.insert, hosts.marker] {
+                doc.get_entity_mut(changed).expect("entity").common_mut().invisible = true;
+            }
+            // The attribute is made anew by a change of its own.
+            match doc.get_entity_mut(hosts.insert) {
+                Some(EntityType::Insert(insert)) => insert.attributes[0].common.invisible = true,
+                other => panic!("{other:?}"),
+            }
+            let after = Records::of(&write(&doc));
+            for (what, host, size) in hosts.with_sizes() {
+                assert_ne!(after.bytes(host.value()), before.bytes(host.value()), "{what} is changed");
+                let fields = hosts.fields(&after, host);
+                let wrong_here = if is_annotative { wrong_annotative } else { wrong_extents };
+                wrong.extend(wrong_here(&format!("{reading:?}, changed: {what}"), &fields, size));
+            }
+        }
+    }
     assert_none(&wrong);
 }
 
-// ── What a mend must not do ─────────────────────────────────────────────────
+/// What a save gives a text that was never in a file, with nothing laid by hand:
+/// a reading and a save that agree on a wrong order show here.
+#[test]
+fn a_new_text_inside_another_object_has_its_extents_in_their_order() {
+    let mut wrong = Vec::new();
+    for is_annotative in [false, true] {
+        let hosts = hosts(is_annotative);
+        let records = Records::of(&write(&hosts.doc));
+        for (what, host, size) in hosts.with_sizes() {
+            let wrong_here = if is_annotative { wrong_annotative } else { wrong_extents };
+            wrong.extend(wrong_here(what, &hosts.fields(&records, host), size));
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// Alone among the three a marker has a text inside in the formats before AC1032
+/// too, in the same layout: new, changed, and brought down from AC1032.
+///
+/// The order in these formats is not measured on a drawing of AutoCAD's. If one
+/// says otherwise, this test turns and no other.
+#[test]
+fn a_text_inside_a_marker_of_ac1027_has_its_extents_in_the_same_order() {
+    let size = INSIDE[2];
+    let mut wrong = Vec::new();
+    for from in [DxfVersion::AC1027, DxfVersion::AC1032] {
+        let mut doc = CadDocument::with_version(from);
+        let marker = add_marker(&mut doc, Some(text(1.0, size)));
+        let file = write(&doc);
+        wrong.extend(wrong_extents(&format!("{from:?}: new"), &of_text_inside(&Records::of(&file), marker, true), size));
+        for reading in READINGS {
+            let mut doc = read(&file, reading);
+            let inside = text_in_marker(&doc, marker);
+            let given = (inside.extents_width, inside.extents_height);
+            if given != size {
+                wrong.push(format!("{from:?} {reading:?}: the width and the height are {given:?}, not {size:?}"));
+            }
+            doc.version = DxfVersion::AC1027;
+            doc.get_entity_mut(marker).expect("marker").common_mut().invisible = true;
+            let records = Records::of(&write(&doc));
+            assert_eq!(records.version, DxfVersion::AC1027);
+            let fields = of_text_inside(&records, marker, true);
+            wrong.extend(wrong_extents(&format!("{from:?} {reading:?}: changed, in AC1027"), &fields, size));
+        }
+    }
+    assert_none(&wrong);
+}
+
+// ── What stands beside the extents ──────────────────────────────────────────
 
 /// The version, the flag and the application stand before the block, and the
 /// other fields of it are those of the first time.
@@ -486,8 +594,8 @@ fn control_the_other_fields_of_the_block_stay_as_they_are() {
     }
 }
 
-/// A text that was never laid out has no extents. Against a mend that works
-/// them out, or takes the rectangle's.
+/// A text that was never laid out has no extents, and a save neither works them
+/// out nor takes the rectangle's.
 #[test]
 fn control_a_multiline_text_without_extents_has_zeros_twice() {
     let mut doc = CadDocument::with_version(DxfVersion::AC1032);
