@@ -7437,6 +7437,12 @@ impl CadDocument {
     /// step of every way of reading a DWG. A repair does not renew it, since
     /// what a repair changes the stored bytes do not hold either.
     pub(crate) fn keep_as_read(&mut self) {
+        self.keep_forms_read();
+        self.keep_records_read();
+    }
+
+    /// The part of [`Self::keep_as_read`] that a read asks for before it ends.
+    pub(crate) fn keep_forms_read(&mut self) {
         self.note_bodies();
         let object_xdata = self
             .objects
@@ -7479,6 +7485,17 @@ impl CadDocument {
             .collect();
         let formed = self.formed_records();
         let layer_names = self.layers.iter().map(|layer| (layer.handle, layer.name.clone())).collect();
+        let as_read = Arc::make_mut(&mut self.as_read);
+        as_read.layer_names = layer_names;
+        as_read.object_xdata = object_xdata;
+        as_read.entities = entities;
+        as_read.formed = formed;
+        as_read.substituted = HashSet::default();
+    }
+
+    /// The other part: the notes of the entities and of the records beside
+    /// them. They cost time for each entity, so they are taken once, at the end.
+    pub(crate) fn keep_records_read(&mut self) {
         let filled = &self.as_read.records.filled_in_read;
         let mut drawn: Vec<DrawnNote> = self
             .entities
@@ -7506,11 +7523,6 @@ impl CadDocument {
         let noted_parts = self.noted_parts();
         let shown_sheet = paper_space_block_handle(self);
         let as_read = Arc::make_mut(&mut self.as_read);
-        as_read.layer_names = layer_names;
-        as_read.object_xdata = object_xdata;
-        as_read.entities = entities;
-        as_read.formed = formed;
-        as_read.substituted = HashSet::default();
         as_read.records.drawn = Some(drawn.into());
         as_read.records.noted_parts = noted_parts;
         as_read.records.shown_sheet = shown_sheet;

@@ -470,19 +470,23 @@ impl CadDocument {
             return SeededMap::default();
         }
         let owners = self.as_read.records.stored_parts.keys();
-        owners
+        let references: Vec<_> = owners
             .filter_map(|owner| match self.get_entity(*owner)? {
                 EntityType::Insert(insert) => Some(insert),
                 _ => None,
             })
-            .flat_map(|insert| insert.attributes.iter().map(|attribute| (insert.common.handle, attribute)))
-            .filter(|(_, attribute)| attribute.embedded_mtext.is_some())
-            .filter_map(|(owner, attribute)| {
+            .collect();
+        // Copies of whole texts: side by side, as the records were read.
+        let notes = map_slice(&references, |insert| {
+            let attributes = insert.attributes.iter().filter(|attribute| attribute.embedded_mtext.is_some());
+            let note = |attribute: &AttributeEntity| {
                 let record = attribute.common.raw_record.clone()?;
-                let note = AttributeNote { owner, read: attribute.clone(), record };
+                let note = AttributeNote { owner: insert.common.handle, read: attribute.clone(), record };
                 Some((attribute.common.handle, note))
-            })
-            .collect()
+            };
+            attributes.filter_map(note).collect::<Vec<_>>()
+        });
+        notes.into_iter().flatten().collect()
     }
 
     /// The record of a multiline attribute of the block reference `owner`, and

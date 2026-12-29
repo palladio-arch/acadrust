@@ -3054,7 +3054,6 @@ impl<R: Read + Seek> DwgReader<R> {
                         }
                         let (build_outcome, records) =
                             builder.build_with_optional_visitor(&mut document, visit);
-                        document.release_drawn_notes();
                         decoded_source_records = build_outcome.decoded_records;
                         skipped_source_records = build_outcome.skipped_records;
                         consumed_source_records = build_outcome.consumed_records;

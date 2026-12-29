@@ -1567,13 +1567,13 @@ impl DwgDocumentBuilder {
     where
         F: FnMut(&CadDocument, EntityType) -> Option<EntityType>,
     {
-        self.build_with_optional_visitor(document, Some(visit))
-            .0
-            .notifications
+        self.build_with_visitor_stats(document, visit).notifications
     }
 
     pub fn build_with_stats(self, document: &mut CadDocument) -> DwgBuildOutcome {
-        self.build_with_optional_visitor(document, None).0
+        let outcome = self.build_with_optional_visitor(document, None).0;
+        document.keep_records_read();
+        outcome
     }
 
     pub fn build_with_visitor_stats(
@@ -1581,12 +1581,15 @@ impl DwgDocumentBuilder {
         document: &mut CadDocument,
         visit: &mut dyn FnMut(&CadDocument, EntityType) -> Option<EntityType>,
     ) -> DwgBuildOutcome {
-        self.build_with_optional_visitor(document, Some(visit)).0
+        let outcome = self.build_with_optional_visitor(document, Some(visit)).0;
+        document.keep_records_read();
+        outcome
     }
 
     /// The outcome, with the handle and the type code of each record of the
     /// file, or why the document cannot hold the records as they are stored.
-    /// Both are only given for a read that asks for the stored form.
+    /// Both are only given for a read that asks for the stored form. The notes
+    /// of the records that were read are the caller's to take, once it is done.
     pub(crate) fn build_with_optional_visitor(
         mut self,
         document: &mut CadDocument,
@@ -5076,7 +5079,7 @@ impl DwgDocumentBuilder {
             })
             .collect();
         document.settle_stored_parts(|handle| handles.binary_search(&handle.value()).is_ok());
-        document.keep_as_read();
+        document.keep_forms_read();
         if perf {
             diagnostic!(
                 "[perf] dwg-build repair={:.1}ms",
