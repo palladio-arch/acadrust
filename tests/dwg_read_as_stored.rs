@@ -20384,4 +20384,165 @@ mod untouched {
             assert!(!RawDrawing::read(&written).inventory().contains_key(&first), "{version:?}: its application");
         }
     }
+
+    /// The number named nothing, and a caller asks for the new object that has
+    /// it now: the link is his, and not one that came about.
+    #[test]
+    fn a_reactor_that_a_caller_asks_for_under_a_number_that_named_nothing_is_written() {
+        check_reactors(
+            |doc| {
+                add_circle(doc, NO_ONES);
+                doc.add_object_reactor(Handle::new(RAW_HANDLE), Handle::new(NO_ONES));
+            },
+            |_| vec![WATCHERS[0], NO_ONES],
+        );
+    }
+
+    #[test]
+    fn a_reactor_whose_number_another_kind_of_object_has_now_goes() {
+        check_reactors(
+            |doc| {
+                doc.remove_entity(Handle::new(WATCHERS[0])).expect("the circle");
+                let mut line = acadrust::Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+                line.common.handle = Handle::new(WATCHERS[0]);
+                doc.add_entity(EntityType::Line(line)).unwrap();
+            },
+            |is_stored| if is_stored { vec![NO_ONES] } else { Vec::new() },
+        );
+    }
+
+    #[test]
+    fn reactors_that_a_caller_clears_stay_away() {
+        check_reactors(
+            |doc| match doc.objects.get_mut(&Handle::new(RAW_HANDLE)).expect("the object") {
+                ObjectType::ClassObject(object) => object.reactors.clear(),
+                ObjectType::DynamicBlock(object) => object.reactors.clear(),
+                ObjectType::Associative(object) => object.reactors.clear(),
+                ObjectType::RegisteredClass(object) => object.reactors.clear(),
+                other => panic!("{other:?}"),
+            },
+            |_| Vec::new(),
+        );
+    }
+
+    /// Records of which their bytes are the one whole form, with so many
+    /// reactors, all of them the first circle.
+    fn kept_as_bytes(version: DxfVersion, reactors: i32) -> [(&'static str, Vec<u8>); 3] {
+        type Kind = (&'static str, [&'static str; 2], fn(&mut DwgMergedWriter));
+        let kinds: [Kind; 3] = [
+            ("the civil toolset's options", ["CSACDOCUMENTOPTIONS", "CsAcDocumentOptions"], |w| w.write_bit_short(3)),
+            ("an object that does not decode", ["UNKNOWN_THING", "AcDbUnknownThing"], |w| w.write_bit_long(77)),
+            ("an extension record that does not decode", ["XRECORD", "AcDbXrecord"], |w| {
+                let entries = [0xFF, 0x7F, 1, 2, 3];
+                w.write_bit_long(entries.len() as i32);
+                for byte in entries { w.write_byte(byte); }
+                w.write_bit_short(1);
+            }),
+        ];
+        kinds.map(|(kind, class, write_own)| {
+            let fixed = (0..500).find(|code| fixed_type_name(*code) == Some(class[0]));
+            let mut doc = match fixed {
+                Some(_) => CadDocument::with_version(version),
+                None => drawing_with_class(version, &(class[0], class[1]), false),
+            };
+            doc.dwg_source_version = Some(version);
+            add_circle(&mut doc, WATCHERS[0]);
+            let record = raw_record(&doc, fixed.unwrap_or(RAW_CLASS), false, reactors, |w| {
+                for _ in 0..reactors { w.write_handle(DwgReferenceType::SoftPointer, WATCHERS[0]); }
+                write_own(w);
+            });
+            let file = record.write_into(doc, class[0], false);
+            assert!(record.is_kept_in(&file), "{kind} in {version:?}: the source");
+            (kind, file)
+        })
+    }
+
+    /// The library cannot make such a record anew, so it cannot write a link
+    /// that a caller adds.
+    #[test]
+    fn a_reactor_that_a_caller_adds_to_a_record_kept_as_bytes_is_refused_by_name() {
+        for (version, reactors) in [(AC1018, 0), (AC1018, 1), (AC1032, 0), (AC1032, 1)] {
+            for (kind, source) in kept_as_bytes(version, reactors) {
+                for (way, read) in ALL_WAYS {
+                    let what = format!("{kind} in {version:?} with {reactors} reactors, read {way}");
+                    let mut doc = read(&source);
+                    let handle = Handle::new(RAW_HANDLE);
+                    // One that it has already is asked for in vain, and nothing is lost.
+                    if reactors == 1 { doc.add_object_reactor(handle, Handle::new(WATCHERS[0])); }
+                    assert!(record_bytes(&write(&doc), RAW_HANDLE) == record_bytes(&source, RAW_HANDLE), "{what}: unchanged");
+                    let layer = doc.layers.get("0").expect("the layer").handle;
+                    doc.add_object_reactor(handle, layer);
+                    match DwgWriter::write_to_vec(&doc) {
+                        Ok(file) => panic!("{what}: written with the reactors {:X?}", reactors_of(&file)),
+                        Err(error) => {
+                            let error = error.to_string();
+                            assert!(says(&error, &[&hex(RAW_HANDLE)]) && says(&error, &[&hex(layer.value())]), "{what}: {error}");
+                        }
+                    }
+                    assert!(DwgWriter::encode_records(&doc, [handle]).unwrap().is_empty(), "{what}: the record by itself");
+                }
+            }
+        }
+    }
+
+    /// The same limit as for an extension record, for every kind of which the
+    /// bytes are the one whole form.
+    #[test]
+    fn limit_a_record_kept_as_bytes_keeps_a_reactor_whose_object_is_gone() {
+        for version in [AC1018, AC1032] {
+            for (kind, source) in kept_as_bytes(version, 1) {
+                for (way, read) in ALL_WAYS {
+                    let mut doc = read(&source);
+                    doc.remove_entity(Handle::new(WATCHERS[0])).expect("the circle");
+                    assert_eq!(reactors_of(&write(&doc)), [WATCHERS[0]], "{kind} in {version:?}, read {way}");
+                }
+            }
+        }
+    }
+
+    /// The bytes of the object state its handle, which a layer has now.
+    #[test]
+    fn an_object_of_a_class_with_a_name_alone_states_the_handle_that_a_repair_gives_it() {
+        let (kind, put_object) = WATCHED.into_iter().find(|(kind, _)| *kind == NAME_ALONE).expect("the kind");
+        for version in [AC1018, AC1032] {
+            let source = watched(version, put_object);
+            for (way, read) in ALL_WAYS {
+                let mut doc = read(&source);
+                let moved = moved_away(&mut doc, Handle::new(RAW_HANDLE));
+                let written = write(&doc);
+                let raw = RawDrawing::read(&written);
+                let (code, mut frame) = raw.record(moved);
+                let stated = raw.objects.read_common_non_entity_data(&mut frame, code).common.handle;
+                assert_eq!(stated, moved, "{kind} in {version:?}, read {way}");
+                assert!(read_ordinary(&written).objects.contains_key(&Handle::new(moved)), "{kind} in {version:?}, read {way}: read again");
+            }
+        }
+    }
+
+    /// What a visitor of the first reading put in the place of another says
+    /// nothing of the second file.
+    #[test]
+    fn an_entity_of_a_second_file_is_read_where_a_visitor_replaced_one_of_the_first() {
+        let handle = Handle::new(RAW_HANDLE);
+        let mut line = acadrust::Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        line.common.handle = handle;
+        let mut first = CadDocument::with_version(AC1024);
+        first.add_entity(EntityType::Line(line)).unwrap();
+        let first = write(&first);
+        let mut doc = DwgReader::from_stream(Cursor::new(&first[..])).read_visiting(|_, entity| {
+            let EntityType::Line(line) = &entity else { return Some(entity) };
+            let mut circle = Circle::new();
+            circle.common = line.common.clone();
+            Some(EntityType::Circle(circle))
+        }).unwrap();
+        doc.remove_entity_arc(handle).expect("the circle");
+
+        let second = later_solid();
+        let raw = RawDrawing::read(&second);
+        let places = raw.pairs.iter().copied().collect();
+        let records = DwgObjectReader::new(section_bytes(&second, OBJECTS).unwrap(), AC1024, places).unwrap();
+        acadrust::io::dwg::dwg_document_builder::DwgDocumentBuilder::new(records).build(&mut doc);
+        assert!(matches!(doc.get_entity(handle), Some(EntityType::Solid3D(_))), "the solid of the second file");
+        assert_eq!(lacks(&write(&doc), RAW_HANDLE, &solid_data(LATER), "the later body"), None);
+    }
 }
