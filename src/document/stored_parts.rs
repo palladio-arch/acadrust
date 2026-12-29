@@ -5,8 +5,8 @@
 //! what no field holds.
 
 use super::{
-    for_each_owned_handle, part_commons, subentity_records, AsRead, CadDocument, DrawnRecord,
-    OwnedRecord, SeededMap,
+    drawn_range, for_each_owned_handle, part_commons, subentity_records, AsRead, CadDocument,
+    DrawnRecord, OwnedRecord, SeededMap,
 };
 use crate::entities::{AttributeEntity, EntityType, RawRecord};
 use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
@@ -640,6 +640,31 @@ impl CadDocument {
         if self.as_read.records.taken_out.contains(&owner) {
             Arc::make_mut(&mut self.as_read).records.taken_out.remove(&owner);
             self.folded_records.retain(|_, record| record.owner != owner);
+        }
+    }
+
+    /// An image takes the place of an entity, or comes back for one. One that
+    /// has a stored record of its own says by it whether it is the one that was
+    /// read: with another it comes from another reading and is something new.
+    pub(super) fn note_image(&mut self, image: &EntityType) {
+        let handle = image.common().handle;
+        let Some(record) = &image.common().raw_record else {
+            return;
+        };
+        let drawn = self.as_read.records.drawn.as_deref().unwrap_or_default();
+        let is_of_the_read = drawn[drawn_range(drawn, handle)].iter().any(|(_, note)| {
+            let read = match note {
+                DrawnRecord::Entity(read) => read.common().raw_record.as_ref(),
+                DrawnRecord::Filled(read) => Some(&read.1),
+                DrawnRecord::Bytes(read) => Some(read),
+            };
+            read.is_some_and(|read| Arc::ptr_eq(read, record))
+        });
+        if !is_of_the_read {
+            self.note_taken_out(image);
+            self.forget_stored_record(image);
+        } else if self.as_read.records.replaced.contains(&handle) {
+            Arc::make_mut(&mut self.as_read).records.replaced.remove(&handle);
         }
     }
 

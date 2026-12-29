@@ -43,9 +43,6 @@ use crate::tables::normalize_name;
 use crate::types::{Color, Handle, LineWeight, Transparency};
 use std::collections::HashMap;
 
-/// The first number of a record's kind that is one of the file's classes.
-const FIRST_CLASS: i16 = 500;
-
 /// The common data of a record as the file has it.
 pub(super) struct StoredRecord {
     data: EntityCommonData,
@@ -95,6 +92,8 @@ impl StoredRecord {
 /// has now of what a part can follow.
 pub(super) struct RecordsRead {
     owner: StoredRecord,
+    /// Whether the class of the owner's record is one of a block reference.
+    is_reference_class: bool,
     /// Whether the records of the parts were kept, and what all of them name.
     pub(super) is_row: bool,
     parts: HashMap<u64, StoredRecord>,
@@ -123,22 +122,17 @@ impl RecordsRead {
         } else {
             self.parts.get(&handle.value()).filter(|_| owner == own)?
         };
-        is_same_kind(stored.data.common.type_code, type_code).then_some(stored)
+        // A block reference can have become one in rows and columns, and one
+        // of a class is written as a plain one.
+        let read = stored.data.common.type_code;
+        let is_reference = |kind| matches!(kind, OBJ_INSERT | OBJ_MINSERT);
+        let was_reference = is_reference(read) || handle == own && self.is_reference_class;
+        (read == type_code || was_reference && is_reference(type_code)).then_some(stored)
     }
 
     pub(super) fn text_values(&self, attribute: Handle) -> Option<&EmbeddedTextValues> {
         self.texts.get(&attribute.value())
     }
-}
-
-/// Whether a record of the kind `now` stands for one that was read as `read`.
-/// A block reference can have become one in rows and columns, and one of a
-/// class is written as a plain one.
-fn is_same_kind(read: i16, now: i16) -> bool {
-    let is_reference = |kind| matches!(kind, OBJ_INSERT | OBJ_MINSERT);
-    read == now
-        || is_reference(read) && is_reference(now)
-        || read >= FIRST_CLASS && (now >= FIRST_CLASS || is_reference(now))
 }
 
 /// The line type of a part that has no field for it.
@@ -189,6 +183,12 @@ impl DwgObjectWriter<'_> {
             (!reader.has_error()).then_some(StoredRecord { data, numbers })
         };
         let owner = read(&own.data, own.handle_bits)?;
+        let is_reference_class = self.document.classes.iter().any(|class| {
+            class.class_number == owner.data.common.type_code
+                && ["ACDBVIEWREPBLOCKREFERENCE", "ACIDBLOCKREFERENCE"]
+                    .iter()
+                    .any(|name| class.dxf_name.eq_ignore_ascii_case(name))
+        });
         let is_row = parts.is_some();
         let parts = parts
             .into_iter()
@@ -234,7 +234,17 @@ impl DwgObjectWriter<'_> {
             _ => HashMap::new(),
         };
         let color = common.color;
-        Some(RecordsRead { owner, is_row, parts, color, book, has_color_read, line_type, texts })
+        Some(RecordsRead {
+            owner,
+            is_reference_class,
+            is_row,
+            parts,
+            color,
+            book,
+            has_color_read,
+            line_type,
+            texts,
+        })
     }
 
     /// Whether an entity's line type is one that its record names and that is

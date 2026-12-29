@@ -6151,6 +6151,7 @@ impl CadDocument {
             return None;
         }
         self.count_brought(&entity)?;
+        self.note_image(&entity);
         self.replace_loaded_entity(handle, entity)
     }
 
@@ -6192,6 +6193,7 @@ impl CadDocument {
             return None;
         }
         self.count_brought(&entity)?;
+        self.note_image(&entity);
         self.record_entity_before(handle, None);
         let idx = self.entities.len();
         self.entities.push(entity);
