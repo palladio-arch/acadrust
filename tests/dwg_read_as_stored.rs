@@ -17710,6 +17710,38 @@ mod untouched {
         assert_kept(found);
     }
 
+    /// Both go back by their bytes before AC1018 as well. Their layer made
+    /// again under another number: each names the new one, in its own class.
+    #[test]
+    fn a_map_and_an_underlay_name_the_layer_that_was_made_again() {
+        let layer_in = |file: &[u8]| {
+            let raw = RawDrawing::read(file);
+            let (code, mut frame) = raw.record(RAW_HANDLE);
+            Handle::new(raw.objects.read_common_entity_data(&mut frame, code).layer_handle)
+        };
+        let mut found = Vec::new();
+        for (what, make) in DECODED {
+            for version in [AC1015, AC1018, AC1032] {
+                let source = make(version);
+                let (old, kind) = (layer_in(&source), kind_in(&source, RAW_HANDLE));
+                for (way, read) in ALL_WAYS {
+                    let mut doc = read(&source);
+                    let name = doc.layers.iter().find(|layer| layer.handle == old).expect("its layer").name.clone();
+                    let mut layer = doc.layers.remove(&name).unwrap();
+                    layer.handle = doc.allocate_handle();
+                    let new = layer.handle;
+                    doc.layers.add(layer).unwrap();
+                    let file = write(&doc);
+                    let (named, now) = (layer_in(&file), kind_in(&file, RAW_HANDLE));
+                    if named != new || now != kind {
+                        found.push(format!("{what} in {version:?}, read {way}: {now} on the layer {named:X}, not {new:X}"));
+                    }
+                }
+            }
+        }
+        assert_kept(found);
+    }
+
     /// With another colour each keeps its class and its body, or the save is
     /// refused by name.
     #[test]

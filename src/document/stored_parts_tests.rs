@@ -16,8 +16,17 @@ fn line(handle: u64) -> EntityType {
 
 /// Build the records of a drawing with these entities into `document`.
 fn build_into(document: &mut CadDocument, entities: Vec<EntityType>) {
+    build_block_into(document, "Block", 0, entities);
+}
+
+/// The same with this name for the block, whose records are `behind` numbers
+/// further on.
+fn build_block_into(document: &mut CadDocument, name: &str, behind: usize, entities: Vec<EntityType>) {
     let mut source = CadDocument::with_version(VERSION);
-    let mut block = BlockRecord::new("Block");
+    for _ in 0..behind {
+        source.allocate_handle();
+    }
+    let mut block = BlockRecord::new(name);
     block.handle = source.allocate_handle();
     block.block_entity_handle = source.allocate_handle();
     block.block_end_handle = source.allocate_handle();
@@ -55,6 +64,24 @@ fn a_second_build_vouches_for_no_record_that_it_did_not_decode() {
     assert!(is_as_read(&document, added), "one that the second build decoded");
     assert!(!is_as_read(&document, untouched), "one of the first build that nobody changed");
     assert!(!is_as_read(&document, changed), "a changed entity after the second build");
+}
+
+/// A block of an earlier build got another name. Its beginning and its end are
+/// not vouched for by the later one, so none of them goes back by its bytes,
+/// which state the old name.
+#[test]
+fn a_second_build_vouches_for_no_beginning_of_an_earlier_block() {
+    let mut document = CadDocument::with_version(VERSION);
+    build_into(&mut document, Vec::new());
+    let block = document.block_records.get("Block").unwrap();
+    let marks = [block.block_entity_handle, block.block_end_handle];
+    let are_as_read = |document: &CadDocument| {
+        marks.map(|mark| document.get_entity(mark).is_some_and(|mark| document.is_as_read(mark)))
+    };
+    assert_eq!(are_as_read(&document), [true; 2], "after the first build");
+    document.block_records.rename("Block", "Later").unwrap();
+    build_block_into(&mut document, "Second", 0x100, Vec::new());
+    assert_eq!(are_as_read(&document), [false; 2], "after the second build");
 }
 
 /// A repair gives one object another handle. A block reference that names no
