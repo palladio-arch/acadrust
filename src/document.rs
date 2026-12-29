@@ -6605,13 +6605,17 @@ impl CadDocument {
         let mut roots = doomed.clone();
         roots.sort_unstable();
         let is_root = |owner: Handle| roots.binary_search(&owner).is_ok();
+        let has_requests = !self.as_read.asked_reactors.is_empty();
+        let mut gone = HashSet::new();
         for owned in objects_owned_by(self, is_root) {
             self.objects.remove(&owned);
             self.reactors_by_handle.remove(&owned);
             if self.as_read.image_reactors.contains_key(&owned) {
                 Arc::make_mut(&mut self.as_read).image_reactors.remove(&owned);
             }
-            self.forget_request(owned);
+            if has_requests {
+                gone.insert(owned);
+            }
             self.dwg_read_notes.forget_object(owned);
         }
         let mut listed = Vec::with_capacity(doomed.len());
@@ -6625,8 +6629,12 @@ impl CadDocument {
             self.forget_stored_loft(handle);
             AsRead::release_drawn(&mut self.as_read, &entity);
             let entity = Arc::try_unwrap(entity).unwrap_or_else(|arc| (*arc).clone());
-            self.forget_request(handle);
-            for_each_owned_handle(&entity, |part, _| self.forget_request(part));
+            if has_requests {
+                gone.insert(handle);
+                for_each_owned_handle(&entity, |part, _| {
+                    gone.insert(part);
+                });
+            }
             // One read from AC1009 does not say where it is from.
             self.forget_second_points(&entity);
             // Of a new one nothing is kept: what is there under its handles is
@@ -6643,6 +6651,7 @@ impl CadDocument {
                 removed.insert(handle, entity);
             }
         }
+        self.forget_requests(&gone);
         self.unlist_entities(&listed);
         self.unlist_viewports(&viewports);
         named
@@ -7748,14 +7757,19 @@ impl CadDocument {
         self.as_read.asked_reactors.contains(&(object, reactor))
     }
 
-    /// What this handle named is gone for good. A caller who asked for it as a
-    /// reactor of an object that was read with one of this number did not ask
-    /// for something new that takes the number.
-    fn forget_request(&mut self, gone: Handle) {
-        if self.as_read.asked_reactors.iter().any(|(_, reactor)| *reactor == gone) {
+    /// What had these handles is gone for good. A caller who asked for one of
+    /// them as a reactor of an object that was read with one of this number did
+    /// not ask for something new that takes the number. A request stays where
+    /// something else stands under its number.
+    fn forget_requests(&mut self, gone: &HashSet<Handle>) {
+        let requested = self.as_read.asked_reactors.iter().map(|(_, reactor)| (*reactor, ()));
+        let mut void: SeededMap<Handle, ()> = requested.filter(|(reactor, ())| gone.contains(reactor)).collect();
+        let standing = self.kinds_of(&void);
+        void.retain(|reactor, ()| !standing.contains_key(reactor));
+        if !void.is_empty() {
             let AsRead { asked_reactors, kept_reactors, .. } = Arc::make_mut(&mut self.as_read);
             asked_reactors.retain(|(object, reactor)| {
-                *reactor != gone || !kept_reactors.get(object).is_some_and(|read| read.contains(&gone))
+                !void.contains_key(reactor) || !kept_reactors.get(object).is_some_and(|read| read.contains(reactor))
             });
         }
     }
