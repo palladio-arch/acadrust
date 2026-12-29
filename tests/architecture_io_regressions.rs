@@ -14,6 +14,10 @@ use std::io::Cursor;
 // A small opaque class body exercises the actual DWG streams without a local
 // ACAD installation or an ignored sample drawing.
 fn drawing() -> (CadDocument, Handle) {
+    drawing_in(Color::ByLayer)
+}
+
+fn drawing_in(color: Color) -> (CadDocument, Handle) {
     let mut doc = CadDocument::new();
     doc.version = DxfVersion::AC1032;
     let class = DxfClass::new_entity("AEC_WALL", "AecDbWall");
@@ -33,7 +37,7 @@ fn drawing() -> (CadDocument, Handle) {
     writer.write_bit_long(0); // Reactors.
     writer.write_bit(true); // No extension dictionary.
     writer.write_bit(false); // No AcDs payload.
-    writer.write_en_color(&Color::ByLayer, &Transparency::default());
+    writer.write_en_color(&color, &Transparency::default());
     writer.write_bit_double(1.0);
     writer.write_handle(
         DwgReferenceType::HardPointer,
@@ -62,6 +66,7 @@ fn drawing() -> (CadDocument, Handle) {
     data.dwg_source_version = Some(doc.version);
     let mut common = EntityCommon::default();
     common.handle = original;
+    common.color = color;
     let handle = doc
         .add_entity(EntityType::Extended(Box::new(ExtendedEntity {
             common,
@@ -208,6 +213,35 @@ fn aec_common_edits_and_opaque_class_streams_survive_dwg_save() {
     assert_eq!(common.layer, "AEC edited layer");
     assert_eq!(common.color, Color::Index(3));
     assert_class_body(&saved, handle);
+}
+
+/// The record states 0 beside a true colour, and a caller changes something
+/// else: the 0 is what the file states, and it stays. This fails where a stored
+/// 0 is taken for no index at all, and the nearest is written in its place.
+#[test]
+fn a_changed_aec_entity_keeps_the_0_beside_its_true_colour() {
+    let index = |doc: &CadDocument, handle: Handle| {
+        let EntityType::Extended(entity) = doc.get_entity(handle).unwrap() else {
+            panic!()
+        };
+        let ExtendedEntityData::Arch(data) = &entity.data else {
+            panic!()
+        };
+        let framed = framed_record(data.raw_dwg_data.as_ref().unwrap(), data.dwg_handle_bits);
+        let objects = DwgObjectReader::new(framed, doc.version, Default::default()).unwrap();
+        let (type_code, mut reader) = objects.read_record_at(0).unwrap();
+        objects.read_common_entity_data(&mut reader, type_code).color_word & 0x1fff
+    };
+    let color = Color::Rgb { r: 200, g: 100, b: 50 };
+    let (doc, handle) = drawing_in(color);
+    let mut doc = roundtrip(&doc);
+    assert_eq!(index(&doc, handle), 0, "the source");
+    doc.get_entity_mut(handle).unwrap().common_mut().invisible = true;
+    let saved = roundtrip(&doc);
+    let common = saved.get_entity(handle).unwrap().common();
+    assert!(common.invisible);
+    assert_eq!(common.color, color);
+    assert_eq!(index(&saved, handle), 0);
 }
 
 #[test]

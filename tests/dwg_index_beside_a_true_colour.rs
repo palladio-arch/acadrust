@@ -12,20 +12,24 @@ mod dwg_records;
 #[path = "support/old_sequences.rs"]
 mod old_sequences;
 
+use acadrust::entities::hatch::{BoundaryEdge, BoundaryPath, LineEdge};
 use acadrust::entities::{
-    AttributeDefinition, AttributeEntity, Circle, Insert, Line, MText, MTextFlag, Polyline2D, Vertex2D,
+    AttributeDefinition, AttributeEntity, Circle, Hatch, Insert, Line, MText, MTextFlag, Polyline2D, Vertex2D,
 };
 use acadrust::io::dwg::dwg_stream_readers::object_reader::common::{OBJ_ATTDEF, OBJ_ATTRIB, OBJ_INSERT};
 use acadrust::objects::{ObjectType, Scale, XRecord, XRecordEntry};
 use acadrust::tables::{AppId, BlockRecord, Layer};
-use acadrust::types::{Color, Vector3};
+use acadrust::types::{Color, Vector2, Vector3};
 use acadrust::xdata::{ExtendedDataRecord, XDataValue};
 use acadrust::{CadDocument, DxfVersion, EntityType, Handle};
 use dwg_records::{
     assert_none, read, read_without_bytes, with_records, write, Reading, Records, FORMATS, READINGS,
 };
 use old_sequences::record_bits::{Record, StoredColor};
-use old_sequences::{edit, sequence, source, source_without_rows, ATTRIBUTES, POLYLINE, REFERENCE};
+use old_sequences::{
+    edit, put_object, sequence, source, source_listing, source_without_rows, ATTRIBUTES, MESH, MESH_CORNERS, NOBODY,
+    POLYLINE, REFERENCE,
+};
 
 /// A colour, and the index that is the nearest to it.
 struct Case {
@@ -598,6 +602,102 @@ fn an_attribute_added_beside_joined_lines_states_the_nearest_index() {
             let records: Vec<u64> = all_of(&written, OBJ_ATTRIB).into_iter().filter(is_added).collect();
             assert_eq!(records.len(), 1, "{what}: the added attribute is in the file");
             wrong.extend(added.wrong(&what, &written, &records));
+        }
+    }
+    assert_none(&wrong);
+}
+
+// ── What the save alone makes another ───────────────────────────────────────
+
+/// The file with this colour, and 17 beside it, on each attribute of the block
+/// reference and on each corner of the mesh.
+fn with_coloured_parts(file: &[u8], case: &Case) -> Vec<u8> {
+    let records = Records::of(file);
+    let parts = ATTRIBUTES.iter().chain(&MESH_CORNERS);
+    let stated: Vec<(u64, Vec<u8>)> = parts
+        .map(|part| {
+            let mut stated = Record::of(&records, *part);
+            stated.common.color = case.with_index(17);
+            (*part, stated.encoded())
+        })
+        .collect();
+    with_records(file, &stated)
+}
+
+/// The colours that the parts of this owner state, in the order of its list.
+fn colours_of_parts(written: &Records, owner: u64) -> Vec<(u64, StoredColor)> {
+    let parts = sequence(owner).parts.len();
+    // Behind them stands the end marker.
+    let listed = with_its_parts(written, owner, parts + 1);
+    listed[1..=parts].iter().map(|part| (*part, Record::of(written, *part).common.color)).collect()
+}
+
+/// An object takes the number of an attribute and one that of a mesh's corner.
+/// The save gives each of the two parts another number, on its own copy, and
+/// nobody changed the reference or the mesh: such a part has no record any more
+/// and states 0 as before, and those beside it keep what the file states. This
+/// fails where a part under a new number counts as new.
+#[test]
+fn control_a_part_that_the_save_gives_another_number_states_0() {
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        for case in &CASES[..2] {
+            let mut doc = read(&with_coloured_parts(&source(version), case), Reading::Ordinary);
+            put_object(&mut doc, "FIRST", ATTRIBUTES[1]);
+            put_object(&mut doc, "SECOND", MESH_CORNERS[1]);
+            let written = Records::of(&write(&doc));
+            for owner in [REFERENCE, MESH] {
+                let what = format!("{version:?}, {}, {}", case.what, sequence(owner).what);
+                for (place, (part, states)) in colours_of_parts(&written, owner).into_iter().enumerate() {
+                    let has_its_number = part == sequence(owner).parts[place];
+                    assert_eq!(has_its_number, place != 1, "{what}: {part:X} in place {place}");
+                    let wanted = case.with_index(if has_its_number { 17 } else { 0 });
+                    if states != wanted {
+                        wrong.push(format!("{what}: {part:X} in place {place} states {states:X?} and not {wanted:X?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// A caller adds a hatch along a block reference and a mesh, and the save gives
+/// both the link back to it, on its own copy. Their records did not fit together
+/// at the read, so nothing is kept of the parts. Nobody changed the two, and
+/// each part states 0 as before. This fails where a part of what the save
+/// changes counts as new or as a caller's.
+#[test]
+fn control_the_parts_of_a_hatchs_boundary_that_nobody_changed_state_0() {
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        // The owner names nobody in the place of its second part.
+        let file = source_listing(version, false, false, |sequence| {
+            let mut parts = sequence.parts.to_vec();
+            parts[1] = NOBODY;
+            parts
+        });
+        for case in &CASES[..2] {
+            let mut doc = read(&with_coloured_parts(&file, case), Reading::Ordinary);
+            let mut path = BoundaryPath::new();
+            path.edges.push(BoundaryEdge::Line(LineEdge { start: Vector2::new(0.0, 0.0), end: Vector2::new(9.0, 0.0) }));
+            path.boundary_handles = [REFERENCE, MESH].map(Handle::new).into();
+            let mut hatch = Hatch::solid();
+            hatch.is_associative = true;
+            hatch.paths.push(path);
+            let hatch = doc.add_entity(EntityType::Hatch(Box::new(hatch))).expect("the hatch").value();
+            let written = Records::of(&write(&doc));
+            for owner in [REFERENCE, MESH] {
+                let what = format!("{version:?}, {}, {}", case.what, sequence(owner).what);
+                let reactors = Record::of(&written, owner).common.reactors;
+                assert!(reactors.contains(&hatch), "{what}: the save links it to the hatch");
+                for (part, states) in colours_of_parts(&written, owner) {
+                    let wanted = case.with_index(0);
+                    if states != wanted {
+                        wrong.push(format!("{what}: {part:X} states {states:X?} and not {wanted:X?}"));
+                    }
+                }
+            }
         }
     }
     assert_none(&wrong);
