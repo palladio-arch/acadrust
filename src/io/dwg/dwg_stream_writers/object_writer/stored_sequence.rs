@@ -11,9 +11,9 @@ use std::collections::{HashMap, HashSet};
 
 /// What no longer stands in this save for what it did at the read.
 pub(super) struct BrokenNames {
-    /// The numbers in the stored records, and whether they stood for something
-    /// that the document has at the end of the read, or for nothing: one that
-    /// did not is broken in a drawing nobody changed too.
+    /// The numbers in the stored records, and whether what the document has
+    /// under them is another since the end of the read. One that names what a
+    /// save does not write is broken in a drawing nobody changed too.
     numbers: HashMap<Handle, bool>,
     /// The names that entities carry.
     names: HashSet<(NameTable, String)>,
@@ -51,7 +51,10 @@ impl DwgObjectWriter<'_> {
                 });
                 !named.holds(now)
             })
-            .map(|(name, named)| (*name, *named != Named::Record(None)))
+            .map(|(name, named)| {
+                let was_known = *named != Named::Record(None);
+                (*name, was_known && !named.holds(kinds.get(name).copied()))
+            })
             .collect();
         Some(BrokenNames { numbers, names: self.document.moved_names() })
     }
