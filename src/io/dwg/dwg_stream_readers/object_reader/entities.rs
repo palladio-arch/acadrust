@@ -1197,6 +1197,15 @@ pub fn read_face3d(reader: &mut DwgMergedReader, version: DwgVersion) -> Face3DD
 // ════════════════════════════════════════════════════════════════════════
 
 pub fn read_insert(reader: &mut DwgMergedReader, version: DwgVersion) -> InsertData {
+    read_insert_counted(reader, version).0
+}
+
+/// [`read_insert`], and how many attributes the record says it lists, from
+/// R2004 on.
+pub(crate) fn read_insert_counted(
+    reader: &mut DwgMergedReader,
+    version: DwgVersion,
+) -> (InsertData, i32) {
     let insert_point = reader.read_3bit_double();
     let (x_scale, y_scale, z_scale);
 
@@ -1234,14 +1243,12 @@ pub fn read_insert(reader: &mut DwgMergedReader, version: DwgVersion) -> InsertD
     let rotation = reader.read_bit_double();
     let normal = reader.read_3bit_double();
     let has_attribs = reader.read_bit();
-    if version.r2004_plus() && has_attribs {
-        // R2004+: owned object count (BL). The ATTRIBs themselves are
-        // attached through their owner handles by the document builder.
-        let _owned_count = reader.read_bit_long();
-    }
+    // R2004+: owned object count (BL). The ATTRIBs themselves are
+    // attached through their owner handles by the document builder.
+    let owned_count = if version.r2004_plus() && has_attribs { reader.read_bit_long() } else { 0 };
     let block_handle = reader.read_handle();
 
-    InsertData {
+    let insert = InsertData {
         insert_point,
         x_scale,
         y_scale,
@@ -1250,22 +1257,32 @@ pub fn read_insert(reader: &mut DwgMergedReader, version: DwgVersion) -> InsertD
         normal,
         has_attribs,
         block_handle,
-    }
+    };
+    (insert, owned_count)
 }
 
 pub fn read_minsert(reader: &mut DwgMergedReader, version: DwgVersion) -> MInsertData {
-    let insert = read_insert(reader, version);
+    read_minsert_counted(reader, version).0
+}
+
+/// [`read_minsert`], and the count of [`read_insert_counted`].
+pub(crate) fn read_minsert_counted(
+    reader: &mut DwgMergedReader,
+    version: DwgVersion,
+) -> (MInsertData, i32) {
+    let (insert, owned_count) = read_insert_counted(reader, version);
     let column_count = reader.read_bit_short();
     let row_count = reader.read_bit_short();
     let column_spacing = reader.read_bit_double();
     let row_spacing = reader.read_bit_double();
-    MInsertData {
+    let insert = MInsertData {
         insert,
         column_count,
         row_count,
         column_spacing,
         row_spacing,
-    }
+    };
+    (insert, owned_count)
 }
 
 pub fn read_lwpolyline(reader: &mut DwgMergedReader, version: DwgVersion) -> LwPolylineData {

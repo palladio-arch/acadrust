@@ -562,9 +562,9 @@ fn read_owned_vertex_handles(reader: &mut DwgMergedReader, owned_count: i32) -> 
 /// The attributes that the record of a block reference lists from R2004 on,
 /// where that is not the order of their handles, in which they are read. The
 /// reader stands behind the references of the reference itself; what is left
-/// is the list and the end marker. A row that cannot be read to its end gives
-/// no list.
-fn listed_attributes(reader: &DwgMergedReader) -> Option<Vec<u64>> {
+/// is the list and the end marker. A row that cannot be read to its end, or that
+/// has another number of attributes than it says, gives no list.
+fn listed_attributes(reader: &DwgMergedReader, owned_count: i32) -> Option<Vec<u64>> {
     /// A reference has a code and a length at the least.
     const LEAST_BITS: i64 = 8;
 
@@ -575,6 +575,9 @@ fn listed_attributes(reader: &DwgMergedReader) -> Option<Vec<u64>> {
         listed.push(reader.read_handle());
     }
     listed.pop();
+    if usize::try_from(owned_count) != Ok(listed.len()) {
+        return None;
+    }
     let is_other_order = listed.windows(2).any(|pair| pair[0] > pair[1]);
     (is_other_order && !reader.has_error()).then_some(listed)
 }
@@ -5571,7 +5574,8 @@ impl DwgDocumentBuilder {
 
                 // ── Moderate entities ──────────────────────────────
                 OBJ_INSERT => {
-                    let data = entities::read_insert(reader, self.obj_reader.version());
+                    let (data, owned_count) =
+                        entities::read_insert_counted(reader, self.obj_reader.version());
                     // Both subclasses follow the block handle with the viewport
                     // they are drawn in. Inventor's model-space view blocks overlap,
                     // so the link is what keeps each view inside its own viewport;
@@ -5593,7 +5597,7 @@ impl DwgDocumentBuilder {
                     e.normal = data.normal;
                     e.view_rep_handle = view_rep_handle;
                     if data.has_attribs && self.obj_reader.version().r2004_plus() {
-                        if let Some(listed) = listed_attributes(reader) {
+                        if let Some(listed) = listed_attributes(reader, owned_count) {
                             pending.attribute_order.insert(handle, listed);
                         }
                     }
@@ -5603,7 +5607,8 @@ impl DwgDocumentBuilder {
                     document.push_entity(EntityType::Insert(e));
                 }
                 OBJ_MINSERT => {
-                    let data = entities::read_minsert(reader, self.obj_reader.version());
+                    let (data, owned_count) =
+                        entities::read_minsert_counted(reader, self.obj_reader.version());
                     let block_name = maps.block_name(data.insert.block_handle);
                     let mut e = Insert::new(block_name, data.insert.insert_point);
                     e.common = entity_common;
@@ -5620,7 +5625,7 @@ impl DwgDocumentBuilder {
                     e.row_spacing = data.row_spacing;
                     e.mark_as_minsert();
                     if data.insert.has_attribs && self.obj_reader.version().r2004_plus() {
-                        if let Some(listed) = listed_attributes(reader) {
+                        if let Some(listed) = listed_attributes(reader, owned_count) {
                             pending.attribute_order.insert(handle, listed);
                         }
                     }
