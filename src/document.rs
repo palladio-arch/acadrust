@@ -10201,6 +10201,10 @@ impl CadDocument {
             AsRead::forget_name(&mut self.as_read, *old_h);
             if let Some(mut obj) = self.objects.remove(old_h) {
                 obj.set_handle(*new_h);
+                // Its bytes state the old handle, and it can be made anew.
+                if matches!(obj, ObjectType::RegisteredClass(_)) {
+                    obj.clear_storage_data();
+                }
                 self.objects.insert(*new_h, obj);
             }
         }
