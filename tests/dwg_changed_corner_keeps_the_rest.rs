@@ -669,48 +669,82 @@ fn an_object_that_the_library_numbers_never_gets_a_missing_ones_number() {
     }
 }
 
-/// The named limit in a faulty drawing, shown as it is: a corner names a missing
-/// object by a number at or above the drawing's next one. A reading lifts the
-/// next number above every record and not above what is only named. In the
-/// ordinary way of reading the library itself then comes to give that number to
-/// a new object, and the link to it is left out at the save as a caller's own
-/// is. A drawing read as it is stored holds the numbers of missing reactors
-/// back: the new object gets the one behind, and the link is written.
+/// A faulty drawing: two corners name a missing object by a number above the
+/// drawing's next one.
+const MISSING: u64 = 0x9_0000;
+
+fn source_with_a_low_next_number(version: DxfVersion) -> Vec<u8> {
+    source_with(version, |record, _, common| {
+        if record == CORNERS[1] || record == CORNERS_3D[1] {
+            common.reactors.push(MISSING);
+        }
+    })
+}
+
+/// The library holds such a number back, in both ways of reading: it gives a new
+/// object the one behind, and the link to it is written. The drawing's next
+/// number itself is left as it was read.
 #[test]
-fn limit_in_a_drawing_whose_next_number_is_too_low_a_new_object_gets_a_missing_ones_number() {
-    // Above all that the source has given out.
-    const MISSING: u64 = 0x9_0000;
+fn a_new_object_gets_no_missing_ones_number_in_a_drawing_whose_next_number_is_too_low() {
+    let mut wrong = Vec::new();
     for version in FORMATS {
-        let file = source_with(version, |record, _, common| {
-            if record == CORNERS[1] || record == CORNERS_3D[1] {
-                common.reactors.push(MISSING);
-            }
-        });
+        let file = source_with_a_low_next_number(version);
         for reading in READINGS {
             for (owner, corners) in [(POLYLINE, CORNERS), (POLYLINE_3D, CORNERS_3D)] {
                 let what = format!("{version:?} {reading:?} {}", sequence(owner).what);
                 let mut doc = read_either(&file, reading, false);
                 let next = doc.header.handle_seed;
+                assert_eq!(next, read_either(&source(version), reading, false).header.handle_seed, "{what}: as read");
                 assert!(next <= MISSING, "{what}: the next number is {next:X}");
                 let given = std::iter::repeat_with(|| doc.allocate_handle()).find(|given| given.value() >= MISSING);
-                let is_held = reading == Reading::Stored;
-                let new = if is_held { MISSING + 1 } else { MISSING };
-                assert_eq!(given, Some(Handle::new(new)), "{what}: the number that the library comes to give");
+                let new = given.expect("a number").value();
+                if new != MISSING + 1 {
+                    wrong.push(format!("{what}: the library comes to give {new:X}"));
+                    continue;
+                }
                 put_object(&mut doc, "NEW", new);
                 edit(&mut doc, owner, |entity| {
-                    for corner in [corners[0], corners[1]] {
-                        attached(corner_data(entity, corner)).reactors = vec![Handle::new(new)];
-                    }
+                    attached(corner_data(entity, corners[1])).reactors = vec![Handle::new(new)];
                 });
                 let written = Records::of(&write(&doc));
                 assert!(written.holds(new), "{what}: the new object is in the file");
-                let reactors = |corner: u64| Record::of(&written, corner).common.reactors;
-                assert_eq!(reactors(corners[0]), [new], "{what}: the corner that did not name it");
-                let wanted = if is_held { vec![new] } else { Vec::new() };
-                assert_eq!(reactors(corners[1]), wanted, "{what}: the corner that named it");
+                let reactors = Record::of(&written, corners[1]).common.reactors;
+                if reactors != [new] {
+                    wrong.push(format!("{what}: the corner names {reactors:X?}"));
+                }
             }
         }
     }
+    assert_none(&wrong);
+}
+
+/// The same where a save itself has to give a number: two parts have one, so
+/// one of them gets the drawing's next. That is the missing object's, and the
+/// part gets the one behind.
+#[test]
+fn a_save_gives_no_part_a_missing_ones_number() {
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let file = source_with_a_low_next_number(version);
+        for reading in READINGS {
+            let mut doc = read_either(&file, reading, false);
+            let EntityType::Polyline2D(mut other) = new_row(version, POLYLINE) else { panic!("a 2D polyline") };
+            other.common.handle = doc.allocate_handle();
+            other.seqend_handle = Some(doc.allocate_handle());
+            while doc.header.handle_seed < MISSING {
+                doc.allocate_handle();
+            }
+            // Its corners have the numbers of the old one's.
+            doc.add_entity(EntityType::Polyline2D(other)).expect("add");
+            assert!(doc.header.handle_seed <= MISSING + 1, "{version:?} {reading:?}: {:X}", doc.header.handle_seed);
+            let written = Records::of(&write(&doc));
+            assert!(written.holds(MISSING + 1), "{version:?} {reading:?}: the save gave numbers");
+            if written.holds(MISSING) {
+                wrong.push(format!("{version:?} {reading:?}: a part has the missing object's number"));
+            }
+        }
+    }
+    assert_none(&wrong);
 }
 
 /// Another line type of the old one's name has taken its place: an end marker

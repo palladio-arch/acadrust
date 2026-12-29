@@ -16,8 +16,8 @@ mod old_sequences;
 
 use acadrust::classes::DxfClass;
 use acadrust::entities::{
-    AttributeEntity, EntityCommon, Insert, Light, Line, PolyfaceFace, PolygonMeshVertex, Polyline2D, Vertex2D, Viewport,
-    Wipeout,
+    AttributeEntity, EntityCommon, Insert, Light, Line, PolyfaceFace, PolygonMeshVertex, Polyline2D, UnknownEntity,
+    Vertex2D, Viewport, Wipeout,
 };
 use acadrust::io::dwg::dwg_document_builder::DwgDocumentBuilder;
 use acadrust::io::dwg::dwg_stream_readers::object_reader::common::{OBJ_VERTEX_2D, OBJ_VERTEX_MESH};
@@ -91,8 +91,8 @@ fn numbers_of(records: &Records, handle: u64) -> Numbers {
 }
 
 /// `file` with the numbers above in a drawn record of any kind, also of one
-/// that has the number of a class, and with another class if one is given.
-fn stating(file: &[u8], handle: u64, class: Option<i16>) -> Vec<u8> {
+/// that has the number of a class.
+fn stating(file: &[u8], handle: u64) -> Vec<u8> {
     let records = Records::of(file);
     let version = records.version;
     let (all, count) = record_bits(&records, handle);
@@ -116,7 +116,6 @@ fn stating(file: &[u8], handle: u64, class: Option<i16>) -> Vec<u8> {
     let (color, invisibility, line_weight) = STATED;
     let common = Common { color, invisibility, line_weight, ..common };
 
-    let kind = class.unwrap_or(kind as i16) as u16;
     let mut main = Written::default();
     let mut size_at = None;
     if version >= DxfVersion::AC1024 {
@@ -353,7 +352,7 @@ fn a_new_line_that_a_redo_puts_back_has_no_number_of_the_old_one() {
         let mut line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
         line.common.color = COLOR;
         let (file, handle) = with_entity(version, EntityType::Line(line.clone()));
-        let file = stating(&file, handle, None);
+        let file = stating(&file, handle);
         line.common.handle = Handle::new(handle);
         for reading in READINGS {
             for (way, replace) in REPLACEMENTS {
@@ -454,7 +453,13 @@ fn an_old_row_that_comes_back_has_its_own_values_without_stored_bytes() {
                 out_and_back(&mut doc, row.owner, new_row(version, row.owner));
                 let written = Records::of(&write(&doc));
                 for record in row.records() {
-                    let [has, wanted] = [&written, &untouched].map(|records| Record::of(records, record).common);
+                    // The link to an object that is missing is let go when
+                    // something new comes under the number, as it always was.
+                    let [has, wanted] = [&written, &untouched].map(|records| {
+                        let mut common = Record::of(records, record).common;
+                        common.reactors.retain(|reactor| *reactor != NOBODY);
+                        common
+                    });
                     let other = has.other_than(&wanted);
                     wrong.extend(other.iter().map(|other| {
                         format!("{version:?} {reading:?} {}: {record:X} states {other}", row.what)
@@ -606,7 +611,8 @@ fn an_attribute_of_another_reading_has_none_of_the_old_ones_numbers() {
 /// A second build of no records at all into the document, by the public
 /// builder. It lets go of the document's objects, and the caller puts them
 /// back. Nobody touched the meshes, and the material that a corner and a face
-/// name is in the drawing: they still name it.
+/// name in a field is in the drawing: they still name it, also where their
+/// records are made anew from the fields.
 #[test]
 fn a_mesh_keeps_the_material_of_a_corner_after_a_second_build() {
     let mut wrong = Vec::new();
@@ -728,7 +734,7 @@ fn a_line_that_a_caller_made_takes_nothing_by_any_way() {
         let mut line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
         line.common.color = COLOR;
         let (file, handle) = with_entity(version, EntityType::Line(line));
-        let file = stating(&file, handle, None);
+        let file = stating(&file, handle);
         let made = || {
             let mut line = Line::from_coords(0.0, 0.0, 0.0, 12.0, 0.0, 0.0);
             line.common = made_by_a_caller(handle, COLOR);
@@ -833,97 +839,246 @@ fn a_part_that_a_caller_made_takes_nothing_in_an_old_entity() {
 /// The entity built again with every value it has.
 type Rebuild = fn(&EntityType) -> EntityType;
 
-const REBUILDINGS: &[(&str, Rebuild)] = &[
-    ("field by field", |entity| {
-        let mut new = entity.clone();
-        let of = entity.common().clone();
-        // Whatever is not named here has the default.
-        *new.common_mut() = EntityCommon {
-            handle: of.handle,
-            layer: of.layer,
-            layer_handle: of.layer_handle,
-            color: of.color,
-            line_weight: of.line_weight,
-            linetype: of.linetype,
-            linetype_handle: of.linetype_handle,
-            linetype_scale: of.linetype_scale,
-            transparency: of.transparency,
-            invisible: of.invisible,
-            extended_data: of.extended_data,
-            owner_handle: of.owner_handle,
-            material_flags: of.material_flags,
-            shadow_flags: of.shadow_flags,
-            plotstyle_flags: of.plotstyle_flags,
-            entity_mode: of.entity_mode,
-            extras: of.extras,
-            ..EntityCommon::default()
-        };
-        new
-    }),
-    #[cfg(feature = "serde")]
-    ("by its serialized form", |entity| {
-        let form = serde_json::to_string(entity).expect("the serialized form");
-        serde_json::from_str(&form).expect("the entity again")
-    }),
-];
+/// The common part field by field. Whatever is not named has the default.
+fn built_again(of: &EntityCommon) -> EntityCommon {
+    let of = of.clone();
+    EntityCommon {
+        handle: of.handle,
+        layer: of.layer,
+        layer_handle: of.layer_handle,
+        color: of.color,
+        line_weight: of.line_weight,
+        linetype: of.linetype,
+        linetype_handle: of.linetype_handle,
+        linetype_scale: of.linetype_scale,
+        transparency: of.transparency,
+        invisible: of.invisible,
+        extended_data: of.extended_data,
+        owner_handle: of.owner_handle,
+        material_flags: of.material_flags,
+        shadow_flags: of.shadow_flags,
+        plotstyle_flags: of.plotstyle_flags,
+        entity_mode: of.entity_mode,
+        extras: of.extras,
+        ..EntityCommon::default()
+    }
+}
+
+/// The entity and each of its parts that has a common part, field by field.
+fn field_by_field(entity: &EntityType) -> EntityType {
+    let mut new = entity.clone();
+    *new.common_mut() = built_again(entity.common());
+    let again = |common: &mut EntityCommon| *common = built_again(common);
+    match &mut new {
+        EntityType::PolygonMesh(mesh) => mesh.vertices.iter_mut().for_each(|corner| again(&mut corner.common)),
+        EntityType::PolyfaceMesh(mesh) => {
+            mesh.vertices.iter_mut().for_each(|corner| again(&mut corner.common));
+            mesh.faces.iter_mut().for_each(|face| again(&mut face.common));
+        }
+        EntityType::Insert(reference) => reference.attributes.iter_mut().for_each(|part| again(&mut part.common)),
+        _ => {}
+    }
+    new
+}
+
+/// Built again field by field, and given the old one's storage data.
+fn field_by_field_and_told(entity: &EntityType) -> EntityType {
+    let mut new = field_by_field(entity);
+    new.preserve_storage_data_from(entity);
+    new
+}
 
 /// The drawing read, and the entity with this number built again and assigned in
-/// place, after it was given the old one's storage data if `is_told` says so.
-fn rebuilt(file: &[u8], reading: Reading, handle: u64, rebuild: Rebuild, is_told: bool) -> Records {
+/// place.
+fn rebuilt(file: &[u8], reading: Reading, handle: u64, rebuild: Rebuild) -> Records {
     let mut doc = read(file, reading);
-    edit(&mut doc, handle, |entity| {
-        let mut new = rebuild(entity);
-        if is_told {
-            new.preserve_storage_data_from(entity);
-        }
-        *entity = new;
-    });
+    edit(&mut doc, handle, |entity| *entity = rebuild(entity));
     Records::of(&write(&doc))
 }
 
 /// What a line states beside its values, what the corners of polylines of
-/// AC1015 have of their own, and which parts of a polyline say that they have
-/// data in the store: kept if `is_told` says so, and otherwise as of something
-/// new.
-fn check_rebuilt(is_told: bool) {
+/// AC1015 have of their own, and which parts of a row say that they have data
+/// in the store: kept if `is_kept` says so, and otherwise as of something new.
+fn check_rebuilt(rebuild: Rebuild, is_kept: bool) {
     let mut wrong = Vec::new();
     let mut hold = |what: String, has: String, wanted: String| {
         if has != wanted {
             wrong.push(format!("{what} states {has} and not {wanted}"));
         }
     };
-    for (way, rebuild) in REBUILDINGS {
-        for reading in READINGS {
-            for version in FORMATS {
-                let mut line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
-                line.common.color = COLOR;
-                let (file, handle) = with_entity(version, EntityType::Line(line));
-                let file = stating(&file, handle, None);
-                let states = numbers_of(&rebuilt(&file, reading, handle, *rebuild, is_told), handle);
-                let wanted = if is_told { STATED } else { OF_A_NEW_ONE };
-                hold(format!("{version:?} {reading:?}, {way}: the line"), format!("{states:X?}"), format!("{wanted:X?}"));
+    for reading in READINGS {
+        for version in FORMATS {
+            let (file, handle) = file_with_line(version);
+            let states = numbers_of(&rebuilt(&file, reading, handle, rebuild), handle);
+            let wanted = if is_kept { STATED } else { OF_A_NEW_ONE };
+            hold(format!("{version:?} {reading:?}: the line"), format!("{states:X?}"), format!("{wanted:X?}"));
+        }
+        let file = polylines_of_ac1015();
+        for (owner, corners) in [(POLYLINE, CORNERS), (POLYLINE_3D, CORNERS_3D)] {
+            let written = rebuilt(&file, reading, owner, rebuild);
+            for corner in corners {
+                let wanted = Color::Index(if is_kept { 3 } else { 5 });
+                let has = written.common(corner).color;
+                hold(format!("AC1015 {reading:?}: {corner:X}"), format!("{has:?}"), format!("{wanted:?}"));
             }
-            let file = polylines_of_ac1015();
-            for (owner, corners) in [(POLYLINE, CORNERS), (POLYLINE_3D, CORNERS_3D)] {
-                let written = rebuilt(&file, reading, owner, *rebuild, is_told);
-                for corner in corners {
-                    let wanted = Color::Index(if is_told { 3 } else { 5 });
-                    let has = written.common(corner).color;
-                    hold(format!("AC1015 {reading:?}, {way}: {corner:X}"), format!("{has:?}"), format!("{wanted:?}"));
+        }
+        for version in WITH_STORE {
+            let file = source(version);
+            let before = Records::of(&file);
+            for row in &SEQUENCES {
+                let written = rebuilt(&file, reading, row.owner, rebuild);
+                let marked: Vec<u64> =
+                    row.records().filter(|record| Record::of(&before, *record).common.in_store).collect();
+                assert!(!marked.is_empty(), "{version:?} {}: the source", row.what);
+                for record in marked {
+                    let has = Record::of(&written, record).common.in_store;
+                    let what = format!("{version:?} {reading:?} {}: for data in the store {record:X}", row.what);
+                    hold(what, has.to_string(), is_kept.to_string());
                 }
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// A drawing with a line that states the numbers above, and its number.
+fn file_with_line(version: DxfVersion) -> (Vec<u8>, u64) {
+    let mut line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+    line.common.color = COLOR;
+    let (file, handle) = with_entity(version, EntityType::Line(line));
+    (stating(&file, handle), handle)
+}
+
+/// A named limit, shown as it is. A caller builds an entity again field by field
+/// and assigns it in the place of the old one. Nothing says that it is the one
+/// that was read, so it is new: a line loses the numbers beside its values, 28
+/// for its weight among them, a corner of AC1015 its own colour, and from AC1027
+/// on a part its mark for the data store. The next test has what a caller does
+/// against it.
+#[test]
+fn limit_an_entity_that_a_caller_built_again_is_new() {
+    check_rebuilt(field_by_field, false);
+}
+
+/// The same entity after `preserve_storage_data_from` with the old one is the
+/// one that was read, with its parts, and keeps all of that.
+#[test]
+fn an_entity_built_again_with_the_old_ones_storage_data_keeps_what_was_read() {
+    check_rebuilt(field_by_field_and_told, true);
+}
+
+// ── The serialized form ─────────────────────────────────────────────────────
+
+/// The entity as it comes back from its serialized form, which `act` changes
+/// on the way.
+#[cfg(feature = "serde")]
+fn through_the_form(entity: &EntityType, act: impl FnOnce(&mut serde_json::Value)) -> EntityType {
+    let mut form = serde_json::to_value(entity).expect("the serialized form");
+    act(&mut form);
+    serde_json::from_value(form).expect("the entity from its form")
+}
+
+/// `act` on every object in the form that says of which record it is.
+#[cfg(feature = "serde")]
+fn each_mark(form: &mut serde_json::Value, act: &mut dyn FnMut(&mut serde_json::Map<String, serde_json::Value>)) {
+    match form {
+        serde_json::Value::Object(fields) => {
+            if fields.contains_key("read_as") {
+                act(fields);
+            }
+            fields.values_mut().for_each(|field| each_mark(field, act));
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|item| each_mark(item, act)),
+        _ => {}
+    }
+}
+
+/// An entity goes out by the library's own form and comes back in the place of
+/// the old one, in the same open document: it is the one that was read, without
+/// any call that says so.
+#[cfg(feature = "serde")]
+#[test]
+fn an_entity_that_comes_back_by_its_serialized_form_keeps_what_was_read() {
+    check_rebuilt(|entity| through_the_form(entity, |_| {}), true);
+}
+
+/// The marks of the parts go with their owner: a mesh or a reference that came
+/// back by the form and was changed then keeps what the records of its corners,
+/// faces and attributes state.
+#[cfg(feature = "serde")]
+#[test]
+fn the_parts_of_an_entity_from_its_serialized_form_keep_what_was_read() {
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let file = source(version);
+        let before = Records::of(&file);
+        for reading in READINGS {
+            for row in &SEQUENCES {
+                let saved = Saved::after(&file, &before, reading, |doc| {
+                    edit(doc, row.owner, |entity| *entity = through_the_form(entity, |_| {}));
+                    edit(doc, row.owner, move_a_part);
+                });
+                wrong.extend(saved.wrong_row(&format!("{version:?} {reading:?} {}", row.what), row.owner, None));
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// A form from another reading of the same file, as from another session, and a
+/// form that was written before it said of which record it is: both still read,
+/// and what they give is new.
+#[cfg(feature = "serde")]
+#[test]
+fn a_form_of_another_reading_or_without_the_mark_gives_a_new_entity() {
+    let forms: [(&str, bool, fn(&mut serde_json::Value)); 3] = [
+        ("of another reading", true, |_| {}),
+        ("without the mark", false, |form| {
+            each_mark(form, &mut |fields| {
+                fields.remove("read_as");
+            });
+        }),
+        ("with an empty mark", false, |form| {
+            each_mark(form, &mut |fields| {
+                fields.insert("read_as".into(), serde_json::Value::Null);
+            });
+        }),
+    ];
+    let mut wrong = Vec::new();
+    let mut hold = |what: String, is_right: bool| {
+        if !is_right {
+            wrong.push(what);
+        }
+    };
+    for (which, is_of_another, act) in forms {
+        for reading in READINGS {
+            let put = |file: &[u8], handle: u64| {
+                let mut doc = read(file, reading);
+                let other = read(file, reading);
+                let handle = Handle::new(handle);
+                let from = if is_of_another { &other } else { &doc };
+                let mut marks = 0;
+                let new = through_the_form(from.get_entity(handle).expect("the entity"), |form| {
+                    each_mark(form, &mut |fields| marks += usize::from(fields["read_as"].is_string()));
+                    act(form);
+                });
+                assert!(marks > 0, "{which}: the form says of which record the entity is");
+                edit(&mut doc, handle.value(), |entity| *entity = new);
+                Records::of(&write(&doc))
+            };
+            for version in FORMATS {
+                let (file, handle) = file_with_line(version);
+                let states = numbers_of(&put(&file, handle), handle);
+                hold(format!("{version:?} {reading:?}, {which}: the line states {states:X?}"), states == OF_A_NEW_ONE);
             }
             for version in WITH_STORE {
                 let file = source(version);
-                let before = Records::of(&file);
-                for (owner, corners) in [(POLYLINE, CORNERS), (POLYLINE_3D, CORNERS_3D)] {
-                    let marked = |records: &Records, corner: u64| Record::of(records, corner).common.in_store;
-                    assert!(marked(&before, corners[2]), "{version:?}: the source");
-                    let written = rebuilt(&file, reading, owner, *rebuild, is_told);
-                    for corner in corners {
-                        let wanted = is_told && marked(&before, corner);
-                        let has = marked(&written, corner);
-                        let what = format!("{version:?} {reading:?}, {way}: for data in the store {corner:X}");
-                        hold(what, has.to_string(), wanted.to_string());
+                for row in &SEQUENCES {
+                    let written = put(&file, row.owner);
+                    for record in row.records() {
+                        let is_marked = Record::of(&written, record).common.in_store;
+                        let what = format!("{version:?} {reading:?}, {which}: {record:X} says it has data in the store");
+                        hold(what, !is_marked);
                     }
                 }
             }
@@ -932,23 +1087,179 @@ fn check_rebuilt(is_told: bool) {
     assert_none(&wrong);
 }
 
-/// A named limit, shown as it is. A caller builds an entity again, by its
-/// serialized form or field by field, and assigns it in the place of the old
-/// one. Nothing says that it is the one that was read, so it is new: a line
-/// loses the numbers beside its values, 28 for its weight among them, a corner
-/// of AC1015 its own colour, and from AC1027 on a corner its mark for the data
-/// store. The next test has what a caller does against it. A stage in which an
-/// editor changes entities by their serialized form takes it up.
+/// Each reading has a number of its own, by which a mark is told from one of
+/// another drawing that is open beside it.
+#[cfg(feature = "serde")]
 #[test]
-fn limit_an_entity_that_a_caller_built_again_is_new() {
-    check_rebuilt(false);
+fn no_two_readings_of_one_process_have_the_same_number() {
+    let (file, handle) = file_with_line(DxfVersion::AC1032);
+    let mut numbers = std::collections::BTreeSet::new();
+    for n in 0..200 {
+        let doc = read(&file, READINGS[n % 2]);
+        let entity = doc.get_entity(Handle::new(handle)).expect("the line");
+        through_the_form(entity, |form| {
+            each_mark(form, &mut |fields| {
+                let mark = fields["read_as"].as_str().expect("the line was read").to_owned();
+                assert!(numbers.insert(mark), "reading {n} has the number of an earlier one");
+            });
+        });
+    }
+    assert_eq!(numbers.len(), 200);
 }
 
-/// The same entity after `preserve_storage_data_from` with the old one is the
-/// one that was read, and keeps all of that.
+// ── A second file ───────────────────────────────────────────────────────────
+
+/// The first file is read, one of its entities taken out, and a second file is
+/// built into the document that has another entity under the same number, with
+/// stored values of its own. The first file's image comes back in its place:
+/// nothing of the second one's is written for it.
 #[test]
-fn an_entity_built_again_with_the_old_ones_storage_data_keeps_what_was_read() {
-    check_rebuilt(true);
+fn an_entity_of_a_first_file_takes_nothing_of_a_second_ones() {
+    let back = |first: &[u8], second: &[u8], handle: u64| {
+        let mut doc = read(first, Reading::Ordinary);
+        let image = doc.remove_entity_arc(Handle::new(handle)).expect("the first file has it");
+        build_again(&mut doc, second);
+        assert!(doc.replace_entity_arc(Handle::new(handle), image).is_some(), "the second file has one");
+        Records::of(&write(&doc))
+    };
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let (second, handle) = file_with_line(version);
+        let mut line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+        line.common.color = COLOR;
+        let (first, same) = with_entity(version, EntityType::Line(line));
+        assert_eq!(same, handle, "the two lines have one number");
+        assert_eq!(numbers_of(&Records::of(&first), handle), OF_A_NEW_ONE, "{version:?}: the first file");
+        let states = numbers_of(&back(&first, &second, handle), handle);
+        if states != OF_A_NEW_ONE {
+            wrong.push(format!("{version:?}: the first file's line states {states:X?}"));
+        }
+
+        let second = source(version);
+        for row in &SEQUENCES {
+            let mut doc = read(&source_without_rows(version), Reading::Ordinary);
+            doc.add_entity(new_row(version, row.owner)).expect("add");
+            let first = write(&doc);
+            let what = format!("{version:?} {}", row.what);
+            wrong.extend(wrong_as_new(&what, &back(&first, &second, row.owner), &Records::of(&first), row));
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// A named limit, shown as it is. Two files in one document share their
+/// numbers: a number that an entity of the first one names is read against what
+/// the second one has under it. So it is also with a number that named nothing
+/// in the first file: rows that nobody touched name the second file's object.
+/// Content of another drawing is brought in by reading that drawing into a
+/// document of its own and carrying the entities over.
+#[test]
+fn limit_a_name_for_nothing_in_a_first_file_names_a_second_ones_object() {
+    for version in FORMATS {
+        let first = source(version);
+        let mut other = read(&source_without_rows(version), Reading::Ordinary);
+        put_object(&mut other, "OTHER", NOBODY);
+        let second = write(&other);
+        let before = Records::of(&first);
+        assert!(!before.holds(NOBODY) && Records::of(&second).holds(NOBODY), "{version:?}: the files");
+        let mut doc = read(&first, Reading::Ordinary);
+        build_again(&mut doc, &second);
+        let written = Records::of(&write(&doc));
+        assert!(written.holds(NOBODY), "{version:?}: the second file's object is in the drawing");
+        let [has, had] = [&written, &before].map(|records| {
+            let rows = SEQUENCES.iter().flat_map(|row| row.records());
+            rows.filter(|record| Record::of(records, *record).common.names("reactor", NOBODY)).collect::<Vec<u64>>()
+        });
+        assert!(!had.is_empty(), "{version:?}: the first file names it");
+        assert_eq!(has, had, "{version:?}: the records that name the second file's object");
+    }
+}
+
+/// A named limit, shown as it is. Once a second file is built into a document,
+/// nothing counts any more of what was kept of the first. Its entities are
+/// written as new, also those that nobody touched: a line without the numbers
+/// beside its values, a corner in its polyline's colour and layer and without
+/// a material and a mark for the data store. A stage that joins drawings by the
+/// builder takes it up.
+#[test]
+fn limit_a_second_file_ends_what_was_kept_of_the_first() {
+    for version in FORMATS {
+        let (first, handle) = file_with_line(version);
+        let mut doc = read(&first, Reading::Ordinary);
+        build_again(&mut doc, &source_without_rows(version));
+        assert_eq!(numbers_of(&Records::of(&write(&doc)), handle), OF_A_NEW_ONE, "{version:?}: the line");
+
+        let first = source(version);
+        let before = Records::of(&first);
+        let mut doc = read(&first, Reading::Ordinary);
+        build_again(&mut doc, &source_without_rows(version));
+        let written = Records::of(&write(&doc));
+        for (owner, corners) in [(POLYLINE, CORNERS), (POLYLINE_3D, CORNERS_3D)] {
+            let of_owner = Record::of(&written, owner).common;
+            assert_eq!(of_owner.color, StoredColor::long(0xc211_2233, 0), "{version:?}: the colour of {owner:X}");
+            for corner in corners {
+                let [has, had] = [&written, &before].map(|records| Record::of(records, corner).common);
+                let what = format!("{version:?}: {corner:X}, which stated {had:X?}");
+                assert_eq!((has.color, has.material, has.in_store), (of_owner.color, (0, 0), false), "{what}");
+                assert_eq!((has.transparency, has.invisibility), (None, 0), "{what}");
+                if owner == POLYLINE {
+                    // A 3D corner has its layer in a field.
+                    assert_eq!(has.layer, of_owner.layer, "{what}");
+                }
+            }
+        }
+    }
+}
+
+// ── A part in another's place ───────────────────────────────────────────────
+
+/// A face with the mark goes by hand from one mesh to another, the other one is
+/// removed for good, and an undo puts the first back as it was read. The face
+/// is in it again, and has its mark: the mesh that went never had it at the
+/// read, so nothing of the face went with it.
+#[test]
+fn a_face_keeps_its_mark_when_a_mesh_that_had_it_for_a_while_is_removed() {
+    let marked = FACES_PARTS[5];
+    let shift = |handle: &mut Handle| *handle = Handle::new(handle.value() + 0x2_0000);
+    let mut wrong = Vec::new();
+    for version in WITH_STORE {
+        // The drawing with a second mesh, which is in the file as well.
+        let mut second = new_row(version, FACES);
+        shift(&mut second.common_mut().handle);
+        let EntityType::PolyfaceMesh(mesh) = &mut second else { panic!("a polyface mesh") };
+        mesh.vertices.iter_mut().for_each(|corner| shift(&mut corner.common.handle));
+        mesh.faces.iter_mut().for_each(|face| shift(&mut face.common.handle));
+        mesh.seqend_handle.iter_mut().for_each(shift);
+        let other = second.common().handle;
+        let mut doc = read(&source(version), Reading::Stored);
+        doc.add_entity(second).expect("add");
+        let file = write(&doc);
+        let before = Records::of(&file);
+        assert!(Record::of(&before, marked).common.in_store && before.holds(other.value()), "{version:?}: the source");
+        for reading in READINGS {
+            for (undo, put) in UNDOS {
+                let mut doc = read(&file, reading);
+                let old = Rest::of(&doc, FACES);
+                let mut moved = None;
+                edit(&mut doc, FACES, |entity| {
+                    let EntityType::PolyfaceMesh(mesh) = entity else { panic!("a polyface mesh") };
+                    let at = mesh.faces.iter().position(|face| face.common.handle == Handle::new(marked));
+                    moved = Some(mesh.faces.remove(at.expect("the face is in the mesh")));
+                });
+                edit(&mut doc, other.value(), |entity| {
+                    let EntityType::PolyfaceMesh(mesh) = entity else { panic!("a polyface mesh") };
+                    mesh.faces.push(moved.expect("the face"));
+                });
+                doc.remove_entity(other).expect("the second mesh");
+                put(&mut doc, old.entity);
+                let written = Records::of(&write(&doc));
+                if !Record::of(&written, marked).common.in_store {
+                    wrong.push(format!("{version:?} {reading:?}, {undo}: the face {marked:X} lost its mark"));
+                }
+            }
+        }
+    }
+    assert_none(&wrong);
 }
 
 /// The method alone makes the difference: a line that a caller made from
@@ -961,7 +1272,7 @@ fn preserve_storage_data_from_says_that_an_entity_is_the_one_read() {
         let mut line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
         line.common.color = COLOR;
         let (file, handle) = with_entity(version, EntityType::Line(line));
-        let file = stating(&file, handle, None);
+        let file = stating(&file, handle);
         for reading in READINGS {
             for (is_told, wanted) in [(false, OF_A_NEW_ONE), (true, STATED)] {
                 let mut doc = read(&file, reading);
@@ -987,30 +1298,57 @@ fn preserve_storage_data_from_says_that_an_entity_is_the_one_read() {
 
 // ── Classes ─────────────────────────────────────────────────────────────────
 
+/// A drawing with a block reference that names a view and states the numbers
+/// above, of the class that the library writes for it.
+fn with_view_reference(version: DxfVersion) -> (Vec<u8>, u64) {
+    let mut reference = Insert::new("Tagged", Vector3::new(3.0, 4.0, 0.0));
+    reference.common.color = COLOR;
+    reference.view_rep_handle = Some(Handle::new(REACTOR));
+    let (file, handle) = with_entity(version, EntityType::Insert(reference));
+    (stating(&file, handle), handle)
+}
+
+/// The same drawing with the reference under the name of the other class. The
+/// library does not write that one, so its record is put in as it stands.
+fn of_the_second_class(file: &[u8], handle: u64) -> Vec<u8> {
+    let (_, frame) = Records::of(file).drawn(handle);
+    let mut doc = read(file, Reading::Ordinary);
+    let classes: Vec<DxfClass> = doc.classes.iter().cloned().collect();
+    doc.classes.clear();
+    for mut class in classes {
+        if class.dxf_name == "ACDBVIEWREPBLOCKREFERENCE" {
+            class.dxf_name = "ACIDBLOCKREFERENCE".into();
+            class.cpp_class_name = "AcIdBlockReference".into();
+        }
+        doc.classes.push_preserving(class);
+    }
+    let mut unknown = UnknownEntity::new("ACIDBLOCKREFERENCE");
+    unknown.common.handle = Handle::new(handle);
+    unknown.dwg_type_code = Records::of(file).kind(handle);
+    unknown.raw_dwg_data = Some(frame.raw_merged_data());
+    unknown.dwg_handle_bits = frame.get_handle_bits();
+    unknown.dwg_source_version = Some(doc.version);
+    doc.remove_entity(Handle::new(handle)).expect("the reference");
+    doc.add_entity(EntityType::Unknown(unknown)).expect("add");
+    write(&doc)
+}
+
 /// A block reference that names a view is of one of two classes, and the
 /// library writes the first for both. One that was read as of the second and is
 /// moved is the same reference: it keeps its numbers.
 #[test]
 fn a_moved_block_reference_of_the_second_class_keeps_its_numbers() {
     let mut wrong = Vec::new();
-    // The older formats have no room for a class that no record is of.
-    for version in WITH_STORE {
-        let mut doc = read(&source_without_rows(version), Reading::Ordinary);
-        doc.classes.add_or_update(DxfClass::new_entity("ACIDBLOCKREFERENCE", "AcIdBlockReference"));
-        let mut reference = Insert::new("Tagged", Vector3::new(3.0, 4.0, 0.0));
-        reference.common.color = COLOR;
-        reference.view_rep_handle = Some(Handle::new(REACTOR));
-        let handle = doc.add_entity(EntityType::Insert(reference)).expect("add").value();
-        let file = write(&doc);
-        let class = |name: &str| {
-            read(&file, Reading::Ordinary).classes.get_by_name(name).expect("the drawing has the class").class_number
-        };
-        let [first, second] = ["ACDBVIEWREPBLOCKREFERENCE", "ACIDBLOCKREFERENCE"].map(class);
-        assert_eq!(Records::of(&file).kind(handle), first, "{version:?}: the class that the library writes");
-        for read_as in [first, second] {
-            let file = stating(&file, handle, Some(read_as));
+    for version in FORMATS {
+        let (first, handle) = with_view_reference(version);
+        let second = of_the_second_class(&first, handle);
+        for (class, file) in [("ACDBVIEWREPBLOCKREFERENCE", first), ("ACIDBLOCKREFERENCE", second)] {
+            let records = Records::of(&file);
+            assert_eq!(numbers_of(&records, handle), STATED, "{version:?} {class}: the source");
             for reading in READINGS {
                 let mut doc = read(&file, reading);
+                let named = doc.classes.iter().find(|known| known.class_number == records.kind(handle));
+                assert_eq!(named.expect("a class").dxf_name, class, "{version:?}: the class in the source");
                 edit(&mut doc, handle, |entity| {
                     let EntityType::Insert(reference) = entity else { panic!("a block reference") };
                     assert_eq!(reference.view_rep_handle, Some(Handle::new(REACTOR)), "it names the view");
@@ -1018,7 +1356,7 @@ fn a_moved_block_reference_of_the_second_class_keeps_its_numbers() {
                 });
                 let states = numbers_of(&Records::of(&write(&doc)), handle);
                 if states != STATED {
-                    wrong.push(format!("{version:?} {reading:?}, read as of the class {read_as}: it states {states:X?}"));
+                    wrong.push(format!("{version:?} {reading:?}, read as {class}: it states {states:X?}"));
                 }
             }
         }
@@ -1037,7 +1375,7 @@ fn a_record_of_another_class_takes_no_numbers() {
         let mut light = Light::new();
         light.common.color = COLOR;
         let (file, handle) = with_entity(version, EntityType::Light(Box::new(light)));
-        let file = stating(&file, handle, None);
+        let file = stating(&file, handle);
         let before = Records::of(&file).kind(handle);
         for reading in READINGS {
             let mut doc = read(&file, reading);
@@ -1067,7 +1405,7 @@ fn a_viewport_of_another_reading_takes_no_numbers() {
         let mut viewport = Viewport::new();
         viewport.common.color = COLOR;
         let (file, handle) = with_entity(version, EntityType::Viewport(Box::new(viewport)));
-        let file = stating(&file, handle, None);
+        let file = stating(&file, handle);
         for reading in READINGS {
             let mut doc = read(&file, reading);
             let image = read(&file, reading).get_entity_arc(Handle::new(handle)).expect("the other drawing has it");
