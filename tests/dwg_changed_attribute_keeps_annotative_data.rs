@@ -971,3 +971,110 @@ fn a_reference_that_a_readings_visitor_moved_keeps_the_texts_of_its_attributes()
     }
     assert_none(&wrong);
 }
+
+// ── Many attributes ─────────────────────────────────────────────────────────
+
+/// So many block references, each with two attributes of several lines and one
+/// of a single line between them.
+const MANY: u64 = 300;
+
+/// The records of one of them: its own, its attributes and its end marker.
+fn one_of_many(n: u64) -> [u64; 5] {
+    [0, 1, 2, 3, 4].map(|part| 0x64000 + n * 8 + part)
+}
+
+/// What the text inside an attribute of the `n`th reference states, and the
+/// data behind it. The colour, the scale and the data are of no other one, and
+/// the line type and the material change from one to the next.
+fn of_its_own(n: u64, attribute: u64, common: &Common) -> (Common, [u8; 6]) {
+    let common = Common {
+        color: StoredColor::long(0xc200_0000 | attribute as u32, 17),
+        scale: attribute as f64,
+        line_type: (3, [LINE_TYPE, OTHER_LINE_TYPE][(n % 2) as usize]),
+        material: (3, [MATERIAL, OTHER_MATERIAL][(n % 3 / 2) as usize]),
+        ..odd(common)
+    };
+    let [low, high] = (attribute as u16).to_le_bytes();
+    (common, [70, low, high, 70, 1, 0])
+}
+
+fn source_of_many() -> Vec<u8> {
+    let mut doc = read(&source(), Reading::Ordinary);
+    for n in 0..MANY {
+        let [owner, first, plain, last, end] = one_of_many(n);
+        let mut reference = Insert::new("Tagged", Vector3::new(n as f64, 4.0, 0.0));
+        reference.common.handle = Handle::new(owner);
+        for handle in [first, plain, last] {
+            let mut attribute = AttributeEntity::simple(format!("TAG{handle:X}"), "as read");
+            attribute.common.handle = Handle::new(handle);
+            if handle != plain {
+                attribute.value = "as read\\Psecond".into();
+                attribute.is_multiline = true;
+                attribute.mtext_flag = MTextFlag::MultiLine;
+                attribute.embedded_mtext = text_inside(true);
+            }
+            reference.attributes.push(attribute);
+        }
+        reference.seqend_handle = Some(Handle::new(end));
+        doc.add_entity(EntityType::Insert(reference)).expect("add");
+    }
+    let made = write(&doc);
+    let records = Records::of(&made);
+    let mut stated = Vec::new();
+    for n in 0..MANY {
+        let [_, first, plain, last, _] = one_of_many(n);
+        let mut record = Record::of(&records, plain);
+        record.common.color = StoredColor::long(0xc200_0000 | plain as u32, 17);
+        stated.push((plain, record.encoded()));
+        for handle in [first, last] {
+            let record = Record::of(&records, handle);
+            let (common, data) = of_its_own(n, handle, &inside(&record).0.common);
+            stated.push((handle, with_inside(record, &common, Some((&data[..], APPLICATION, NUMBER))).encoded()));
+        }
+    }
+    with_records(&made, &stated)
+}
+
+/// In every reference of a drawing with many, one attribute of several lines
+/// gets other words: the first in one reference, the last in the next. The text
+/// inside the other one keeps all that the file states for it, and that inside
+/// the changed one its line type and material: each its own, and not one of
+/// another. So does the attribute of a single line between them. The library can
+/// keep what it read of them by several threads, by a feature of its own, and by
+/// one. The test asks for the file's values, so it says the same in both builds.
+#[test]
+fn many_attributes_of_several_lines_each_keep_their_own_text() {
+    let file = source_of_many();
+    let before = Records::of(&file);
+    let mut wrong = Vec::new();
+    for reading in READINGS {
+        let mut doc = read(&file, reading);
+        for n in 0..MANY {
+            let [owner, first, _, last, _] = one_of_many(n);
+            let changed = if n % 2 == 0 { first } else { last };
+            edit(&mut doc, owner, |entity| attribute(entity, changed).set_value("first\\Pas changed"));
+        }
+        let written = Records::of(&write(&doc));
+        for n in 0..MANY {
+            let [_, first, plain, last, _] = one_of_many(n);
+            let (changed, untouched) = if n % 2 == 0 { (first, last) } else { (last, first) };
+            let source = inside(&Record::of(&before, untouched)).0;
+            let (wanted, data) = of_its_own(n, untouched, &source.common);
+            assert_eq!(source.common, wanted, "{untouched:X}: the source");
+            assert_eq!(source.behind, Some((data.to_vec(), APPLICATION, NUMBER)), "{untouched:X}: the source");
+            wrong.extend(wrong_untouched(&format!("{reading:?}"), &written, &before, untouched));
+
+            let [has, had] = [&written, &before].map(|records| inside(&Record::of(records, changed)).0);
+            let kept = (has.common.line_type, has.common.material);
+            if kept != (had.common.line_type, had.common.material) || has.behind.is_some() {
+                let behind = has.behind;
+                wrong.push(format!("{reading:?}: the changed text in {changed:X} has {kept:X?}, behind it {behind:X?}"));
+            }
+            let [has, had] = [&written, &before].map(|records| Record::of(records, plain).common.color);
+            if has != had {
+                wrong.push(format!("{reading:?}: the single line {plain:X} has {has:X?} and not {had:X?}"));
+            }
+        }
+    }
+    assert_none(&wrong);
+}
