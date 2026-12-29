@@ -2978,7 +2978,7 @@ impl DwgReadNotes {
 }
 
 /// The reactors that an object holds in a field of its own.
-pub(crate) fn own_reactors(object: &ObjectType) -> &[Handle] {
+fn own_reactors(object: &ObjectType) -> &[Handle] {
     macro_rules! own {
         ($($kind:ident),*) => {
             match object {
@@ -7732,6 +7732,13 @@ impl CadDocument {
         read.is_none_or(|read| *read == self.reactors_of(handle, object))
     }
 
+    /// Whether the object's own list of reactors was read with members and has
+    /// none now: then the list kept beside it does not stand for it.
+    pub(crate) fn is_emptied(&self, record: Handle) -> bool {
+        self.dwg_read_notes.own_reactors.contains(&record)
+            && self.objects.get(&record).is_some_and(|object| own_reactors(object).is_empty())
+    }
+
     /// Whether a caller asked for this reactor of an object, also where the
     /// object had its number before.
     pub(crate) fn is_asked_reactor(&self, object: Handle, reactor: Handle) -> bool {
@@ -7754,7 +7761,9 @@ impl CadDocument {
         let kinds = self.kinds_of(&named.filter(|(reactor, ())| !reactor.is_null()).collect());
         self.as_read.asked_reactors.iter().copied().filter(move |(object, reactor)| {
             self.objects.get(object).is_some_and(|held| {
-                !self.is_unwritten_object(held) && self.reactors_of(*object, held).contains(reactor)
+                !self.is_unwritten_object(held)
+                    && !self.is_emptied(*object)
+                    && self.reactors_of(*object, held).contains(reactor)
             }) && kinds.contains_key(reactor)
         })
     }

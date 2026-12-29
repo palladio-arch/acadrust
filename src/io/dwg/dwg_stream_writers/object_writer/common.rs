@@ -1555,7 +1555,7 @@ impl DwgObjectWriter<'_> {
 
         // Use side-channel reactors if struct reactors are empty (roundtrip preservation)
         let effective_reactors: Vec<Handle>;
-        let reactors_to_write: &[Handle] = if reactors.is_empty() && !complete_common && !self.is_emptied(handle) {
+        let reactors_to_write: &[Handle] = if reactors.is_empty() && !complete_common && !self.document.is_emptied(handle) {
             if let Some(saved) = self.document.reactors_by_handle.get(&handle) {
                 effective_reactors = saved.clone();
                 &effective_reactors

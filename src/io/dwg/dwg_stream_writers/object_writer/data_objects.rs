@@ -35,7 +35,7 @@ impl DwgObjectWriter<'_> {
                 .get(&object.handle)
                 .copied()
                 .unwrap_or(object.owner);
-            let reactors = if object.reactors.is_empty() && !self.is_emptied(object.handle) {
+            let reactors = if object.reactors.is_empty() && !self.document.is_emptied(object.handle) {
                 self.document
                     .reactors_by_handle
                     .get(&object.handle)

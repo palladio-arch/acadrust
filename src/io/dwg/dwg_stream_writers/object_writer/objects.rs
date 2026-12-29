@@ -485,7 +485,7 @@ impl DwgObjectWriter<'_> {
             ObjectType::RegisteredClass(value) => {
                 if value.properties.is_empty()
                     && self.names_read_reactors(value.handle, obj)
-                    && !self.is_emptied(value.handle)
+                    && !self.document.is_emptied(value.handle)
                     && !self.raw_excluded_handles.contains(&value.handle.value())
                 {
                     if let Some(raw) = &value.raw_dwg_data {

@@ -32,7 +32,7 @@ mod stored_values;
 use crate::io::dwg::dwg_reference_type::HandleRefForm;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
-use crate::document::{own_reactors, CadDocument, DwgList};
+use crate::document::{CadDocument, DwgList};
 use crate::entities::{EntityCommon, EntityType};
 use crate::error::DxfError;
 use crate::io::dwg::dwg_reference_type::DwgReferenceType;
@@ -737,13 +737,6 @@ impl<'a> DwgObjectWriter<'a> {
     /// each for what it was.
     pub(super) fn names_read_reactors(&self, handle: Handle, object: &ObjectType) -> bool {
         self.document.has_read_reactors(handle, object) && !self.has_changed_reactor(handle)
-    }
-
-    /// Whether the record's own list of reactors was read with members and has
-    /// none now: then the list kept from the read does not stand for it.
-    pub(super) fn is_emptied(&self, record: Handle) -> bool {
-        self.document.dwg_read_notes.own_reactors.contains(&record)
-            && self.document.objects.get(&record).is_some_and(|object| own_reactors(object).is_empty())
     }
 
     /// owner → child dictionary (see `xdic_owner_index`). Mirrors the fallback in
