@@ -5965,14 +5965,21 @@ impl<'a> DwgObjectWriter<'a> {
 
     fn write_extra_acis_data(&mut self, acis: &AcisData) {
         if let Some(extra) = &acis.extra_acis_data {
-            self.write_modeler_block(extra);
+            let older = if self.is_body_at(extra, 1) { None } else { self.converted_body(extra) };
+            self.write_modeler_data(older.as_ref().unwrap_or(extra));
         }
     }
 
     /// Whether the file is written in the format of the one that held this
     /// body, in the record that held it.
     fn is_body_read(&self, acis: &AcisData) -> bool {
-        self.is_format_read() && self.body_record.is_some_and(|record| acis.is_body_of(record))
+        self.is_body_at(acis, 0)
+    }
+
+    /// The same for the second body, whose `place` is 1. One that came from the
+    /// other place of the record is new.
+    fn is_body_at(&self, acis: &AcisData, place: u64) -> bool {
+        self.is_format_read() && self.body_record.is_some_and(|record| acis.is_body_of(record + place))
     }
 
     /// The body in the format of an older version, where it is converted.
@@ -5981,9 +5988,17 @@ impl<'a> DwgObjectWriter<'a> {
         if self.is_body_read(acis) {
             return None;
         }
+        self.converted_body(acis)
+    }
+
+    fn converted_body(&self, acis: &AcisData) -> Option<AcisData> {
         let mut older = acis.for_version(self.dxf_version).ok().flatten()?;
-        // A second body answers for itself, and what goes with it.
-        if acis.extra_acis_data.as_deref().is_some_and(|second| self.is_body_read(second)) {
+        // A second body answers for itself, and what goes with it: it stays
+        // where it was read there or needs no conversion.
+        if acis.extra_acis_data.as_deref().is_some_and(|second| {
+            self.is_body_at(second, 1)
+                || (self.is_format_read() && matches!(second.for_version(self.dxf_version), Ok(None)))
+        }) {
             older.extra_acis_data.clone_from(&acis.extra_acis_data);
             older.wireframe_isoline_present = acis.wireframe_isoline_present;
             older.acis_empty_bit = acis.acis_empty_bit;
@@ -6001,7 +6016,10 @@ impl<'a> DwgObjectWriter<'a> {
 
     fn write_modeler_block(&mut self, extra: &AcisData) {
         let older = self.older_body(extra);
-        let extra = older.as_ref().unwrap_or(extra);
+        self.write_modeler_data(older.as_ref().unwrap_or(extra));
+    }
+
+    fn write_modeler_data(&mut self, extra: &AcisData) {
         self.writer.write_bit(false);
         if extra.is_binary && !extra.sab_data.is_empty() {
             self.writer.write_bit_short(2);

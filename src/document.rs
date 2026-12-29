@@ -7663,10 +7663,11 @@ impl CadDocument {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let version = self.version;
         let mut bodies: SeededMap<Handle, u64> = SeededMap::default();
-        let mut note = |handle: Handle, body: &mut AcisData| {
+        // The second body of a record has the number after that of the record.
+        let mut note = |handle: Handle, body: &mut AcisData, place: u64| {
             if !body.is_replaced() {
-                let record = bodies.entry(handle).or_insert_with(|| LAST.fetch_add(1, Ordering::Relaxed) + 1);
-                body.note_read_form(*record);
+                let record = bodies.entry(handle).or_insert_with(|| LAST.fetch_add(2, Ordering::Relaxed) + 1);
+                body.note_read_form(*record + place);
             }
         };
         let substituted = &self.as_read.substituted;
@@ -7678,13 +7679,13 @@ impl CadDocument {
             let entity = Arc::make_mut(entity);
             for_each_body(entity, &mut |body| {
                 if body.is_rewritten_for(version) {
-                    note(handle, body);
+                    note(handle, body, 0);
                 }
             });
             // A conversion of the first body would take the second away.
-            if version < DxfVersion::AC1027 {
-                if let Some(second) = main_body(entity).and_then(|body| body.extra_acis_data.as_deref_mut()) {
-                    note(handle, second);
+            if let Some(second) = main_body(entity).and_then(|body| body.extra_acis_data.as_deref_mut()) {
+                if version < DxfVersion::AC1027 || second.is_rewritten_for(version) {
+                    note(handle, second, 1);
                 }
             }
         }
@@ -7692,7 +7693,7 @@ impl CadDocument {
         for (handle, object) in &mut self.objects {
             for_each_object_body(object, &mut |body| {
                 if body.is_rewritten_for(version) {
-                    note(*handle, body);
+                    note(*handle, body, 0);
                 }
             });
         }
