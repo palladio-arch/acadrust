@@ -2939,6 +2939,8 @@ pub(crate) struct DwgReadNotes {
     /// The end markers and polyline vertices that say a plot style's handle
     /// follows, which is null.
     pub empty_plot_styles: HashSet<Handle>,
+    /// See [`CadDocument::note_remade`]. It is noted on the copy of a save alone.
+    pub remade: HashSet<Handle>,
 }
 
 impl DwgReadNotes {

@@ -642,6 +642,11 @@ impl ReadAs {
     pub(crate) fn reading_of(self, record: Handle) -> Option<NonZeroU64> {
         self.0.filter(|(_, read)| *read == record).map(|(reading, _)| reading)
     }
+
+    /// The record itself, whatever number the entity has now.
+    pub(crate) fn record(self) -> Option<Handle> {
+        self.0.map(|(_, record)| record)
+    }
 }
 
 /// The fields of [`EntityCommon`] that are empty on nearly every entity.

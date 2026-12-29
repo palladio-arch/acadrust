@@ -17,6 +17,7 @@ use crate::objects::ObjectType;
 use crate::tables::{normalize_name, BlockRecord, Table, TableEntry};
 use crate::types::{DxfVersion, Handle, Vector3};
 use crate::xdata::{ExtendedData, XDataValue};
+use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
@@ -704,6 +705,37 @@ impl CadDocument {
     /// Whether the reading kept the records of the entities.
     pub(crate) fn has_records_read(&self) -> bool {
         self.as_read.records.drawn.as_deref().is_some_and(|drawn| !drawn.is_empty())
+    }
+
+    /// Note on the copy that a save `prepared` which entities it made others
+    /// though nobody changed them since the read: nobody chose what they state
+    /// anew. The later lines that a definition is taken apart into, which a save
+    /// adds behind all others, go with it.
+    pub(crate) fn note_remade(&self, prepared: &mut Cow<'_, Self>) {
+        let Cow::Owned(prepared) = prepared else {
+            return;
+        };
+        if !self.has_records_read() {
+            return;
+        }
+        let mut remade = HashSet::new();
+        for (place, entity) in self.entities.iter().enumerate() {
+            let handle = entity.common().handle;
+            let is_same = prepared.entities.get(place).is_some_and(|now| Arc::ptr_eq(now, entity));
+            if !is_same
+                && self.is_read_owner(handle)
+                && self.record_read(handle).is_none_or(|(_, is_held)| is_held)
+            {
+                remade.insert(handle);
+            }
+        }
+        let added = prepared.entities.iter().rev().map(|entity| entity.common());
+        for line in added.take_while(|common| !self.entity_index.contains_key(&common.handle)) {
+            if line.read_as.record().is_some_and(|read| remade.contains(&read)) {
+                remade.insert(line.handle);
+            }
+        }
+        prepared.dwg_read_notes.remade = remade;
     }
 
     /// Whether the document holds this very entity under the handle.

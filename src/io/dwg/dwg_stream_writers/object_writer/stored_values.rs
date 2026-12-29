@@ -291,11 +291,15 @@ impl DwgObjectWriter<'_> {
     /// the table, the lowest of several, as AutoCAD writes it. It is 0 for what
     /// was read and takes nothing from its record, since nobody chose its colour;
     /// but not where the reading kept no records, which would tell what is new.
+    /// It is 0 too for what the save alone made another, and for its parts.
     pub(super) fn new_color_index(&self, color: &Color, record: Handle, owner: Handle) -> u16 {
         let is_read = |entity| self.document.is_read_owner(entity);
-        let takes_nothing = self.records_read.is_none()
-            && self.document.has_records_read()
-            && (is_read(record) || is_read(owner));
+        let is_remade = |entity| self.document.dwg_read_notes.remade.contains(&entity);
+        let takes_nothing = is_remade(record)
+            || is_remade(owner)
+            || self.records_read.is_none()
+                && self.document.has_records_read()
+                && (is_read(record) || is_read(owner));
         match color {
             Color::Rgb { .. } if !takes_nothing => color.approximate_index().unsigned_abs(),
             _ => 0,

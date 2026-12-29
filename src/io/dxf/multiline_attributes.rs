@@ -511,6 +511,10 @@ pub(crate) fn split_holding(doc: &mut CadDocument, held: &HeldRecords) {
             let Ok(handle) = doc.add_entity(EntityType::AttributeDefinition(line)) else {
                 continue;
             };
+            // It is new, and says which definition it is a line of.
+            if let Some(line) = doc.get_entity_mut(handle) {
+                line.common_mut().read_as = a.common.read_as;
+            }
             // Keep the lines together in the block, in order.
             if let Some(record) = doc.block_records.iter_mut().find(|r| r.handle == owner) {
                 record.entity_handles.retain(|h| *h != handle);

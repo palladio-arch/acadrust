@@ -853,8 +853,8 @@ impl DwgBitWriter {
     }
 
     /// [`Self::write_en_color_with_book`], with the colour index a record
-    /// stored beside its true colour (the word's low bits; most records
-    /// store 0 there, some keep the nearest index).
+    /// states beside its true colour (the word's low bits: the nearest of the
+    /// table on a drawn record, 0 on a layer).
     pub fn write_en_color_with_index(
         &mut self,
         color: &Color,

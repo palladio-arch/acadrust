@@ -97,7 +97,8 @@ impl DwgWriter {
         }
         let perf = std::env::var_os("PERF").is_some();
         let started = web_time::Instant::now();
-        let prepared = prepared_for_save(document)?;
+        let mut prepared = prepared_for_save(document)?;
+        document.note_remade(&mut prepared);
         if depends_on_marks {
             records::validate_stored_entities_with(document, &prepared)?;
         }
@@ -184,6 +185,7 @@ impl DwgWriter {
         held.prepare_table_style_templates(&mut prepared, in_dictionary);
         prepare_book_colors(&mut prepared)?;
         keep_standing(&mut prepared, document);
+        document.note_remade(&mut prepared);
         if depends_on_marks {
             records::validate_stored_entities_with(document, &prepared)?;
         }
@@ -359,7 +361,8 @@ pub(crate) fn records_changed_by_a_save(
     use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
 
     validate_unknown_records(document)?;
-    let prepared = prepared_for_save(document)?;
+    let mut prepared = prepared_for_save(document)?;
+    document.note_remade(&mut prepared);
     validate_data_store(&prepared)?;
     validate_associative_objects(&prepared)?;
     let (output, places, ..) = DwgObjectWriter::new(&prepared)?.write_with_class_metadata()?;
