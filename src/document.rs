@@ -2438,6 +2438,8 @@ pub(crate) struct AsRead {
     /// The reactors that a caller asked for in a document that was read, each
     /// behind its object.
     asked_reactors: HashSet<(Handle, Handle), SeededState>,
+    /// The handles that a repair gave to objects.
+    given_handles: HashSet<Handle, SeededState>,
     /// The ids of the nodes of the constraint groups, in their order.
     group_nodes: SeededMap<Handle, Box<[i32]>>,
     /// The vertex ids of the polylines for which the file has a record of ids,
@@ -7723,6 +7725,14 @@ impl CadDocument {
         self.as_read.asked_reactors.contains(&(object, reactor))
     }
 
+    /// The objects that a save writes under a handle which a repair gave.
+    pub(crate) fn renumbered_objects(&self) -> impl Iterator<Item = (Handle, &ObjectType)> {
+        let given = self.as_read.given_handles.iter();
+        given
+            .filter_map(move |handle| Some((*handle, self.objects.get(handle)?)))
+            .filter(move |(_, object)| !self.is_unwritten_object(object))
+    }
+
     /// The reactors that a caller asked for, each behind its object, of the
     /// objects that still have them and that a save writes. The reactor still
     /// names something.
@@ -8000,6 +8010,7 @@ impl CadDocument {
             kept_reactors: _,
             reactor_standing: _,
             asked_reactors: _,
+            given_handles: _,
             group_nodes: _,
             substituted: _,
             vertex_ids: _,
@@ -10204,6 +10215,7 @@ impl CadDocument {
         }
         for (old_h, new_h) in &remap {
             AsRead::forget_name(&mut self.as_read, *old_h);
+            Arc::make_mut(&mut self.as_read).given_handles.insert(*new_h);
             if let Some(mut obj) = self.objects.remove(old_h) {
                 obj.set_handle(*new_h);
                 // Its bytes state the old handle, and it can be made anew.

@@ -106,6 +106,7 @@ fn left_out_records(document: &CadDocument, handles: &[Handle]) -> Result<HashSe
         object.is_some_and(|object| super::lost_associative_data(document, object).is_some())
     }));
     left_out.extend(lost_reactors(document).into_iter().map(|(handle, _)| handle));
+    left_out.extend(misnumbered_records(document).into_iter().map(|(handle, _)| handle));
     let without_handle = |handle: &Handle| {
         let mut names = xdata_applications(document, *handle);
         names.any(|name| document.app_ids.get(name).is_none_or(|app| app.handle.is_null()))
@@ -283,14 +284,33 @@ fn first_refusal(refusals: BTreeMap<Handle, String>) -> Result<()> {
     }
 }
 
-/// Refuse a save that would lose a reactor which a caller added.
-pub(super) fn validate_asked_reactors(document: &CadDocument) -> Result<()> {
+/// Refuse a save that would lose a reactor which a caller added, or write a
+/// record that states another handle than its object has, where the library
+/// keeps the object only as bytes.
+pub(super) fn validate_kept_bytes(document: &CadDocument) -> Result<()> {
+    if let Some((handle, stated)) = misnumbered_records(document).first() {
+        return Err(DxfError::NotImplemented(format!(
+            "Cannot write object {handle}: a repair gave it this handle, and the bytes it was read from, which are all that the library keeps of it, state the handle {stated}"
+        )));
+    }
     match lost_reactors(document).first() {
         Some((handle, reactor)) => Err(DxfError::NotImplemented(format!(
             "Cannot write object {handle}: the reactor {reactor} was added to it and cannot be written, because the library keeps the object only as the bytes it was read from"
         ))),
         None => Ok(()),
     }
+}
+
+/// The objects that a repair gave another handle than their stored bytes state,
+/// each with the handle in the bytes, where these are the one whole form.
+fn misnumbered_records(document: &CadDocument) -> BTreeSet<(Handle, Handle)> {
+    document
+        .renumbered_objects()
+        .filter_map(|(handle, object)| {
+            let (stated, _) = stored_head(stored_record(object, document.version)?, document.version)?;
+            (stated != handle).then_some((handle, stated))
+        })
+        .collect()
 }
 
 /// The reactors that a caller added to an object of which the stored bytes are
@@ -303,7 +323,10 @@ fn lost_reactors(document: &CadDocument) -> BTreeSet<(Handle, Handle)> {
             let object = document.objects.get(handle).filter(|object| !matches!(object, ObjectType::RegisteredClass(_)));
             object
                 .and_then(|object| stored_record(object, document.version))
-                .is_some_and(|stored| !stored_reactors(stored, document.version).contains(&reactor.value()))
+                .is_some_and(|stored| {
+                    let head = stored_head(stored, document.version);
+                    head.is_none_or(|(_, reactors)| !reactors.contains(&reactor.value()))
+                })
         })
         .collect()
 }
@@ -703,16 +726,12 @@ fn stored_blocks((stored, handle_bits): (&[u8], i64), version: DxfVersion) -> Ve
         .unwrap_or_default()
 }
 
-/// The reactors in the stored record of an object.
-fn stored_reactors((stored, handle_bits): (&[u8], i64), version: DxfVersion) -> Vec<u64> {
-    DwgObjectReader::new(Vec::new(), version, Default::default())
-        .and_then(|objects| {
-            let (type_code, mut reader) = objects.read_raw_record(stored, handle_bits)?;
-            let common = objects.read_common_non_entity_data(&mut reader, type_code);
-            reader.check_error()?;
-            Ok(common.reactors)
-        })
-        .unwrap_or_default()
+/// The handle and the reactors in the stored record of an object.
+fn stored_head((stored, handle_bits): (&[u8], i64), version: DxfVersion) -> Option<(Handle, Vec<u64>)> {
+    let objects = DwgObjectReader::new(Vec::new(), version, Default::default()).ok()?;
+    let (type_code, mut reader) = objects.read_raw_record(stored, handle_bits).ok()?;
+    let head = objects.read_common_non_entity_data(&mut reader, type_code);
+    (!reader.has_error()).then(|| (Handle::new(head.common.handle), head.reactors))
 }
 
 /// The record of an application without a handle, on an object whose stored
