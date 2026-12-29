@@ -1434,12 +1434,16 @@ fn a_changed_short_that_takes_more_bits_moves_the_rest_unchanged() {
     assert_the_rest_moves("USERI1", |document| document.header.user_int1 = 1234, |_| short(1234));
 }
 
-/// The texts stand between the data and the handles from AC1021 on.
+/// The texts stand between the data and the handles from AC1021 on. Of the
+/// drawings before that the one of AC1018 closes its texts with a zero, and so
+/// the changed one.
 #[test]
 fn a_changed_text_that_takes_more_bits_moves_the_rest_unchanged() {
     const MENU: &str = "a menu with a name";
     let change = |document: &mut CadDocument| document.header.menu_name = MENU.to_owned();
-    assert_the_rest_moves("MENU", change, |version| text(version, MENU));
+    assert_the_rest_moves("MENU", change, |version| {
+        if version == AC1018 { text(version, &format!("{MENU}\0")) } else { text(version, MENU) }
+    });
 }
 
 /// The flags are one number that holds variables of the library beside bits
@@ -1918,14 +1922,19 @@ fn with_a_wrong_checksum(mut file: Vec<u8>) -> Vec<u8> {
 }
 
 /// Nothing says which byte of such a page is wrong, so they are no ground for a
-/// value whose meaning is not known.
+/// value whose meaning is not known. The drawing closes its texts with a zero,
+/// and so is the one constant that is a text with letters: AutoCAD stores the
+/// same letter so in this drawing.
 #[test]
 fn control_a_header_in_a_page_with_a_wrong_checksum_gives_the_constants() {
     let file = with_a_wrong_checksum(altered(AC1018).0);
     let document = read(&file, Way::Ordinary);
     let sound = read(&altered(AC1018).0, Way::Ordinary);
     assert_eq!(document.header, sound.header, "the variables are read");
-    let faults = assert_constants(&write(&document), "a page with a wrong checksum");
+    let written = Header::of(&write(&document));
+    let mut constants = written.with_constants();
+    constants.set("text_1", text(AC1018, "m\0"));
+    let faults = differences(&written.unnamed(), &constants.unnamed(), "a page with a wrong checksum");
     assert_none(&faults, 1);
 
     let refusal = try_read(&file, Way::Stored).expect_err("read as stored").to_string();
