@@ -122,6 +122,9 @@ pub(crate) struct RecordNote {
     pub(crate) is_used: bool,
     /// Of a text style, a last height that the writer has another for.
     pub(crate) last_height: Option<f64>,
+    /// Of a layer, from AC1027 on, the visual style that its last reference
+    /// leads to.
+    pub(crate) visual_style: Handle,
 }
 
 /// The notes of a table's entries, by their handles. A note stays with an entry

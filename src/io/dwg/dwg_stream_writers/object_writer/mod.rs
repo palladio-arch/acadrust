@@ -1679,7 +1679,12 @@ impl<'a> DwgObjectWriter<'a> {
             .write_handle(DwgReferenceType::HardPointer, lt_handle.value());
 
         if self.version.r2013_plus(self.dxf_version) {
-            self.writer.write_handle(DwgReferenceType::HardPointer, 0);
+            // Visual style, as it was read while it is one still
+            let read = self.document.layers.note(layer.handle).visual_style;
+            let is_kept = self.is_format_read()
+                && matches!(self.document.objects.get(&read), Some(ObjectType::VisualStyle(_)));
+            let visual_style = if is_kept { read } else { Handle::NULL };
+            self.writer.write_handle(DwgReferenceType::HardPointer, visual_style.value());
         }
 
         self.register_object(layer.handle);

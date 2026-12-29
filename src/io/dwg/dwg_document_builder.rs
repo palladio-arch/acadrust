@@ -2517,7 +2517,11 @@ impl DwgDocumentBuilder {
                     // Real drawings can contain several distinct records with an
                     // empty name. Preserve each handle, including its properties.
                     document.layers.add_allow_duplicate(layer);
-                    document.layers.keep_note(Handle::from(*h), read_note(*h));
+                    let note = crate::tables::RecordNote {
+                        visual_style: Handle::from(data.unknown_handle.unwrap_or(0)),
+                        ..read_note(*h)
+                    };
+                    document.layers.keep_note(Handle::from(*h), note);
                 }
                 ParsedEntry::Block(h, data) => {
                     let mut br = crate::tables::BlockRecord::new(&data.name);
