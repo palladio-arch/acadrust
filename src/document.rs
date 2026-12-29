@@ -6611,6 +6611,7 @@ impl CadDocument {
             if self.as_read.image_reactors.contains_key(&owned) {
                 Arc::make_mut(&mut self.as_read).image_reactors.remove(&owned);
             }
+            self.forget_request(owned);
             self.dwg_read_notes.forget_object(owned);
         }
         let mut listed = Vec::with_capacity(doomed.len());
@@ -6624,6 +6625,8 @@ impl CadDocument {
             self.forget_stored_loft(handle);
             AsRead::release_drawn(&mut self.as_read, &entity);
             let entity = Arc::try_unwrap(entity).unwrap_or_else(|arc| (*arc).clone());
+            self.forget_request(handle);
+            for_each_owned_handle(&entity, |part, _| self.forget_request(part));
             // One read from AC1009 does not say where it is from.
             self.forget_second_points(&entity);
             // Of a new one nothing is kept: what is there under its handles is
@@ -7743,6 +7746,18 @@ impl CadDocument {
     /// object had its number before.
     pub(crate) fn is_asked_reactor(&self, object: Handle, reactor: Handle) -> bool {
         self.as_read.asked_reactors.contains(&(object, reactor))
+    }
+
+    /// What this handle named is gone for good. A caller who asked for it as a
+    /// reactor of an object that was read with one of this number did not ask
+    /// for something new that takes the number.
+    fn forget_request(&mut self, gone: Handle) {
+        if self.as_read.asked_reactors.iter().any(|(_, reactor)| *reactor == gone) {
+            let AsRead { asked_reactors, kept_reactors, .. } = Arc::make_mut(&mut self.as_read);
+            asked_reactors.retain(|(object, reactor)| {
+                *reactor != gone || !kept_reactors.get(object).is_some_and(|read| read.contains(&gone))
+            });
+        }
     }
 
     /// The objects that a save writes under a handle which a repair gave.
