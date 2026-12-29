@@ -285,6 +285,32 @@ fn a_block_whose_hidden_name_is_taken_off_is_not_counted_by_it() {
     }
 }
 
+/// A drawing can have the application twice, and a block other data under the
+/// second, before the name. Nobody changed that drawing, so the block is counted
+/// by its name.
+#[test]
+fn a_block_with_data_of_two_applications_of_one_name_is_counted_by_its_hidden_name() {
+    const OTHER: &str = "AcDbDynamicBlockTrueNamX";
+    for version in FORMATS {
+        let mut doc = read(&with_hidden_names(version), Reading::Stored);
+        let second = application(&mut doc, OTHER).value();
+        let block = doc.block_records.get("*U2").expect("block").handle;
+        assert!(doc.remove_object_xdata_record(block, TRUE_NAME), "{version:?}");
+        doc.set_object_xdata_record(block, data(OTHER, "Another"));
+        doc.set_object_xdata_record(block, data(TRUE_NAME, "Window"));
+        let file = write(&doc);
+        let renamed =
+            with_bits(Records::of(&file).bytes(second), &letters(version, OTHER), &letters(version, TRUE_NAME));
+
+        let doc = read(&with_changed(&file, &[(second, renamed)]), Reading::Stored);
+        let held: Vec<_> = doc.object_xdata(block).expect("data").records().to_vec();
+        assert_eq!(held, [data(TRUE_NAME, "Another"), data(TRUE_NAME, "Window")], "{version:?}: both, in this order");
+        let counted: Vec<String> =
+            block_counts(&block_instances(&doc, None)).into_iter().map(|block| block.name).collect();
+        assert_eq!(counted, ["Door", "Plain", "Window"], "{version:?}");
+    }
+}
+
 /// Whatever is made from a drawing that was read as it is stored has the block
 /// under the name and the mark that stand in it: a DXF, and a DWG of another
 /// format.
