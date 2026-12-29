@@ -20199,9 +20199,22 @@ mod untouched {
     ];
 
     fn reactors_of(file: &[u8]) -> Vec<u64> {
-        let raw = RawDrawing::read(file);
-        let (code, mut frame) = raw.record(RAW_HANDLE);
+        reactors_at(&RawDrawing::read(file), RAW_HANDLE)
+    }
+
+    fn reactors_at(raw: &RawDrawing, handle: u64) -> Vec<u64> {
+        let (code, mut frame) = raw.record(handle);
         raw.objects.read_common_non_entity_data(&mut frame, code).reactors
+    }
+
+    fn clear_reactors(doc: &mut CadDocument, handle: u64) {
+        match doc.objects.get_mut(&Handle::new(handle)).expect("the object") {
+            ObjectType::ClassObject(object) => object.reactors.clear(),
+            ObjectType::DynamicBlock(object) => object.reactors.clear(),
+            ObjectType::Associative(object) => object.reactors.clear(),
+            ObjectType::RegisteredClass(object) => object.reactors.clear(),
+            other => panic!("{other:?}"),
+        }
     }
 
     fn add_circle(doc: &mut CadDocument, handle: u64) {
@@ -20415,13 +20428,7 @@ mod untouched {
     #[test]
     fn reactors_that_a_caller_clears_stay_away() {
         check_reactors(
-            |doc| match doc.objects.get_mut(&Handle::new(RAW_HANDLE)).expect("the object") {
-                ObjectType::ClassObject(object) => object.reactors.clear(),
-                ObjectType::DynamicBlock(object) => object.reactors.clear(),
-                ObjectType::Associative(object) => object.reactors.clear(),
-                ObjectType::RegisteredClass(object) => object.reactors.clear(),
-                other => panic!("{other:?}"),
-            },
+            |doc| clear_reactors(doc, RAW_HANDLE),
             |_| Vec::new(),
         );
     }
@@ -20581,8 +20588,27 @@ mod untouched {
                 let written = rewrite_ordinary(&source);
                 assert!(!RawDrawing::read(&written).inventory().contains_key(&ids.record), "{kind} in {version:?}: the record goes");
                 assert!(record_bytes(&written, RAW_HANDLE) == record_bytes(&source, RAW_HANDLE), "{kind} in {version:?}: the object");
+                let unpacked = saved_without_compression(&read_ordinary(&source));
+                assert!(!unpacked.pairs.iter().any(|(handle, _)| *handle == ids.record), "{kind} in {version:?}: the record goes without compression");
+                assert_eq!(reactors_at(&unpacked, RAW_HANDLE), [ids.record], "{kind} in {version:?}: without compression");
             }
         }
+    }
+
+    /// The save without compression puts the records of any later format into
+    /// the container of AC1021, by which its parts are found here.
+    fn saved_without_compression(doc: &CadDocument) -> RawDrawing {
+        let mut file = Cursor::new(Vec::new());
+        DwgWriter::write_to_writer_no_lz77(&mut file, doc).expect("write without compression");
+        let mut file = file.into_inner();
+        file[..6].copy_from_slice(b"AC1021");
+        let mut reader = DwgReader::from_stream(Cursor::new(&file[..]));
+        let info = reader.read_file_header().expect("the container's header");
+        let mut section = |name| reader.get_section_buffer(name, &info).unwrap();
+        let pairs = index_pairs(&section(HANDLES)).expect("the index of handles");
+        let encoding = encoding_from_dwg_code_page(info.code_page);
+        let objects = DwgObjectReader::with_encoding(section(OBJECTS), doc.version, Default::default(), encoding).unwrap();
+        RawDrawing { version: doc.version, base: info.objects_base_offset, pairs, classes: BTreeMap::new(), objects }
     }
 
     /// The note of the reactors an object was read with goes with it.
@@ -20595,11 +20621,88 @@ mod untouched {
                     let mut doc = read(&source);
                     let moved = moved_away(&mut doc, Handle::new(RAW_HANDLE));
                     add_circle(&mut doc, NO_ONES);
-                    let written = write(&doc);
-                    let raw = RawDrawing::read(&written);
-                    let (code, mut frame) = raw.record(moved);
-                    let reactors = raw.objects.read_common_non_entity_data(&mut frame, code).reactors;
+                    let reactors = reactors_at(&RawDrawing::read(&write(&doc)), moved);
                     assert_eq!(reactors, [WATCHERS[0]], "{kind} in {version:?}, read {way}");
+                }
+            }
+        }
+    }
+
+    /// After a repair the notes speak of the same object and the same reactor.
+    #[test]
+    fn a_reactor_that_a_caller_asks_for_stays_where_a_repair_moves_the_object() {
+        for version in [AC1018, AC1032] {
+            for (kind, put_object) in WATCHED {
+                let source = watched(version, put_object);
+                for (way, read) in ALL_WAYS {
+                    let mut doc = read(&source);
+                    add_circle(&mut doc, NO_ONES);
+                    doc.add_object_reactor(Handle::new(RAW_HANDLE), Handle::new(NO_ONES));
+                    let moved = moved_away(&mut doc, Handle::new(RAW_HANDLE));
+                    let reactors = reactors_at(&RawDrawing::read(&write(&doc)), moved);
+                    assert_eq!(reactors, [WATCHERS[0], NO_ONES], "{kind} in {version:?}, read {way}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reactors_that_a_caller_clears_stay_away_where_a_repair_moved_the_object() {
+        for version in [AC1018, AC1032] {
+            for (kind, put_object) in WATCHED {
+                let source = watched(version, put_object);
+                for (way, read) in ALL_WAYS {
+                    let mut doc = read(&source);
+                    let moved = moved_away(&mut doc, Handle::new(RAW_HANDLE));
+                    clear_reactors(&mut doc, moved);
+                    let reactors = reactors_at(&RawDrawing::read(&write(&doc)), moved);
+                    assert!(reactors.is_empty(), "{kind} in {version:?}, read {way}");
+                }
+            }
+        }
+    }
+
+    /// The save is refused with an error that names the record and the reactor.
+    fn assert_refuses_reactor(doc: &CadDocument, reactor: u64, what: &str) {
+        let error = DwgWriter::write_to_vec(doc).map(drop).expect_err(what).to_string();
+        assert!(says(&error, &[&hex(RAW_HANDLE)]) && says(&error, &[&hex(reactor)]), "{what}: {error}");
+        assert!(DwgWriter::encode_records(doc, [Handle::new(RAW_HANDLE)]).unwrap().is_empty(), "{what}: the record by itself");
+    }
+
+    #[test]
+    fn a_reactor_of_a_record_kept_as_bytes_is_refused_where_a_repair_moves_what_it_names() {
+        const TARGET: u64 = 0x65110;
+        for version in [AC1018, AC1032] {
+            for (kind, source) in kept_as_bytes(version, 0) {
+                for (way, read) in ALL_WAYS {
+                    let mut doc = read(&source);
+                    put_dictionary(&mut doc, Handle::new(TARGET));
+                    doc.add_object_reactor(Handle::new(RAW_HANDLE), Handle::new(TARGET));
+                    let moved = moved_away(&mut doc, Handle::new(TARGET));
+                    assert_refuses_reactor(&doc, moved, &format!("{kind} in {version:?}, read {way}"));
+                }
+            }
+        }
+    }
+
+    /// Without the entity the reactor names nothing, and nothing is lost.
+    #[test]
+    fn a_reactor_that_names_a_part_is_refused_on_a_record_kept_as_bytes() {
+        let parts: [(&str, Hold); 2] = [("an attribute", on_an_attribute), ("an end marker", on_an_end_marker)];
+        for version in [AC1018, AC1032] {
+            for (kind, source) in kept_as_bytes(version, 0) {
+                for (part, put_part) in parts {
+                    for (way, read) in ALL_WAYS {
+                        let what = format!("{part}, {kind} in {version:?}, read {way}");
+                        let mut doc = read(&source);
+                        let handle = put_part(&mut doc, Default::default());
+                        doc.add_object_reactor(Handle::new(RAW_HANDLE), handle);
+                        assert_refuses_reactor(&doc, handle.value(), &what);
+                        let whole = doc.entities().find(|entity| matches!(entity, EntityType::Insert(_) | EntityType::Polyline2D(_)));
+                        let whole = whole.expect("the entity").common().handle;
+                        doc.remove_entity(whole).expect("the entity");
+                        assert!(record_bytes(&write(&doc), RAW_HANDLE) == record_bytes(&source, RAW_HANDLE), "{what}: gone");
+                    }
                 }
             }
         }
