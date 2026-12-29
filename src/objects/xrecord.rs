@@ -579,7 +579,9 @@ impl XRecord {
 
     /// Take out the entries for which `goes` holds, and say whether there were
     /// any. With the last one the bytes go that they were read from, but where
-    /// these hold more than was decoded: then they are what is written.
+    /// these hold more than was decoded: then they are what is written, behind
+    /// the owner, the reactors and the flags that the record has by then. The
+    /// stored record as a whole no longer stands for it.
     fn take_out(&mut self, goes: impl Fn(&XRecordEntry) -> bool) -> bool {
         if !self.entries.iter().any(&goes) {
             return false;
@@ -593,7 +595,7 @@ impl XRecord {
         } else if self.entries.is_empty() && !holds_more {
             self.raw_data.clear();
         }
-        self.entries_complete = !holds_more;
+        self.entries_complete = true;
         true
     }
 
