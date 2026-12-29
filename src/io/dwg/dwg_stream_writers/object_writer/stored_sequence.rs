@@ -5,6 +5,7 @@ use super::DwgObjectWriter;
 use crate::document::{part_commons, subentity_records, NameTable, Named, NamedKind, StoredParts};
 use crate::entities::{EntityCommon, EntityType, RawRecord};
 use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
+use crate::objects::ObjectType;
 use crate::types::Handle;
 use crate::xdata::ExtendedData;
 use std::collections::{HashMap, HashSet};
@@ -116,21 +117,31 @@ impl DwgObjectWriter<'_> {
     /// counts as one that does.
     ///
     /// What this does not catch:
-    /// - a thing of the same kind under the old number, which is what the
-    ///   record then names;
+    /// - a thing of the same kind under the old number. The record names that
+    ///   one, which is right where it is the old thing put back, and a wrong
+    ///   link where the name on the entity leads elsewhere. For a row that is
+    ///   told by the name, for any other entity it is not;
     /// - an erased entity, a reactor for one: that is no reason to give up all
     ///   that a new record cannot hold;
     /// - a coordinate system that a viewport names;
     /// - what extended data names: its bytes are written again in a new record;
     /// - a number inside a body, a material's for one;
     /// - an entity of a class that is kept as its bytes alone, for which no
-    ///   record can be made.
+    ///   record can be made;
+    /// - before AC1015, a picture of an online map and an underlay that are
+    ///   stored as an entity of a class, the two kinds that go back by their
+    ///   bytes in those formats too.
     ///
-    /// A record made anew goes by the names on the entity. Where an entity has
-    /// the number itself, of a plot style, a tolerance's dimension style or a
-    /// viewport's frozen layers, it states the old one again.
+    /// A record made anew goes by the names on the entity. Where the entity has
+    /// the number itself, the new record states the old one again, and whoever
+    /// takes such a thing out has to give the entity the new one: a plot style;
+    /// a line type that is gone for good; a tolerance's dimension style; a
+    /// viewport's frozen layers, coordinate systems, background, visual style,
+    /// shade plot and sun; a multileader's style, line type, arrowhead, text
+    /// style and block; a shape's text style; the style of a multiline; the
+    /// definition of a picture, a wipeout or an underlay.
     pub(super) fn names_gone(&self, record: &RawRecord) -> bool {
-        if self.gone_names.is_empty() || !self.version.r2004_plus() {
+        if self.gone_names.is_empty() || !self.version.r2000_plus() {
             return false;
         }
         let objects = DwgObjectReader::new(Vec::new(), record.version, Default::default()).ok();
@@ -139,6 +150,13 @@ impl DwgObjectWriter<'_> {
         named.is_none_or(|(names, _)| {
             names.iter().any(|name| self.gone_names.contains(&Handle::new(*name)))
         })
+    }
+
+    /// Whether an object that an entity names by its number is of the kind that
+    /// it has to be, asked only where the number stood for something else at the
+    /// read: any other is written as the entity has it.
+    pub(super) fn is_still_of_kind(&self, number: &Handle, is_kind: fn(&ObjectType) -> bool) -> bool {
+        !self.gone_names.contains(number) || self.document.objects.get(number).is_some_and(is_kind)
     }
 
     /// Write the caller's own document and no copy of it: what is gone from it

@@ -85,9 +85,11 @@ impl CadDocument {
 
     /// The numbers that stood for a record of a table or an object at the read
     /// and no longer do, where this is a caller's document. None in another
-    /// format than the one read, in which no stored record goes out.
+    /// format than the one read, in which no stored record goes out, nor before
+    /// AC1015, where the references of a record cannot be read without knowing
+    /// its kind.
     pub(crate) fn names_gone_since_read(&self) -> HashSet<Handle> {
-        if self.version < DxfVersion::AC1018 || !self.is_format_read(self.version) {
+        if self.version < DxfVersion::AC1015 || !self.is_format_read(self.version) {
             return HashSet::new();
         }
         self.as_read.records.numbers.as_ref().map_or_else(HashSet::new, |read| read.gone_from(self))

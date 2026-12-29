@@ -924,7 +924,8 @@ impl DwgObjectWriter<'_> {
         // handle references still follow ODA §20.4.2.
         if self.version.r2007_plus() {
             let material_handle = material_handle
-                .filter(|handle| is_left(handle) && self.is_writable_object(handle));
+                .filter(|handle| is_left(handle) && self.is_writable_object(handle))
+                .filter(|handle| self.is_still_of_kind(handle, |object| matches!(object, crate::objects::ObjectType::Material(_))));
             let material_flags = if material_flags == 0b11 && material_handle.is_none() {
                 0b00
             } else {
@@ -958,7 +959,10 @@ impl DwgObjectWriter<'_> {
             let styles = [full_visual_style_handle, face_visual_style_handle, edge_visual_style_handle];
             for style in styles {
                 let style = style.filter(|handle| {
-                    !handle.is_null() && is_left(handle) && self.is_writable_object(handle)
+                    !handle.is_null()
+                        && is_left(handle)
+                        && self.is_writable_object(handle)
+                        && self.is_still_of_kind(handle, |object| matches!(object, crate::objects::ObjectType::VisualStyle(_)))
                 });
                 self.writer.write_bit(style.is_some());
                 if let Some(style) = style {
