@@ -431,6 +431,7 @@ mod handle_reservation;
 pub(crate) mod handle_usage;
 pub use handle_reservation::{HandleReservation, HandleReservationError, HandleReservationIter};
 mod app_id_usage;
+mod gone_names;
 mod legacy_header;
 mod semantic_inventory;
 mod stored_parts;
@@ -2524,6 +2525,11 @@ struct RecordNotes {
     /// The drawing was read in a format before AC1021 and stores a text there
     /// with a zero behind the last letter, which the text's length counts.
     closes_texts: bool,
+    /// What the tables and the objects held at the end of the read, if there
+    /// are stored records that can name them.
+    numbers: Option<Arc<gone_names::NumbersRead>>,
+    /// See [`CadDocument::gone_names`].
+    gone: Arc<HashSet<Handle>>,
 }
 
 impl PartialEq for RecordNotes {
@@ -7669,6 +7675,7 @@ impl CadDocument {
         let multiline_attributes = self.multiline_attributes();
         let noted_parts = self.noted_parts();
         let shown_sheet = paper_space_block_handle(self);
+        let numbers = (!drawn.is_empty()).then(|| Arc::new(gone_names::NumbersRead::of(self)));
         let as_read = Arc::make_mut(&mut self.as_read);
         as_read.records.drawn = Some(drawn.into());
         as_read.records.noted_parts = noted_parts;
@@ -7677,6 +7684,7 @@ impl CadDocument {
         as_read.records.names = names;
         as_read.records.hidden_line_types = hidden_line_types;
         as_read.records.multiline_attributes = multiline_attributes;
+        as_read.records.numbers = numbers;
     }
 
     /// Keep how many records of each class the file has, from the type codes of

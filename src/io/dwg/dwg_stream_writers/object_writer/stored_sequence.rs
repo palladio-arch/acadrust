@@ -3,7 +3,7 @@
 
 use super::DwgObjectWriter;
 use crate::document::{part_commons, subentity_records, NameTable, Named, NamedKind, StoredParts};
-use crate::entities::{EntityCommon, EntityType};
+use crate::entities::{EntityCommon, EntityType, RawRecord};
 use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
 use crate::types::Handle;
 use crate::xdata::ExtendedData;
@@ -109,23 +109,56 @@ impl DwgObjectWriter<'_> {
         true
     }
 
-    /// Whether `entity`, which nobody changed, is a row that carries a name or
-    /// a number that stands for something else since the read, or that has data
-    /// in the data store no longer; or lies, as any entity can, on the sheet
-    /// that was shown at the read, and another is shown now.
-    pub(super) fn is_changed_around(&self, entity: &EntityType) -> bool {
-        if self.document.is_on_sheet_shown_before(entity.common(), self.paper_space_block_handle) {
-            return true;
+    /// Whether the record of a drawn entity, which goes back as it is stored,
+    /// names something that is gone from the drawing since the read: a layer, a
+    /// line type, a style, a block or an object. The same name can lead to
+    /// another one now, so the record is made anew. One that cannot be read
+    /// counts as one that does.
+    ///
+    /// What this does not catch:
+    /// - a thing of the same kind under the old number, which is what the
+    ///   record then names;
+    /// - an erased entity, a reactor for one: that is no reason to give up all
+    ///   that a new record cannot hold;
+    /// - a coordinate system that a viewport names;
+    /// - what extended data names: its bytes are written again in a new record;
+    /// - a number inside a body, a material's for one;
+    /// - an entity of a class that is kept as its bytes alone, for which no
+    ///   record can be made.
+    ///
+    /// A record made anew goes by the names on the entity. Where an entity has
+    /// the number itself, of a plot style, a tolerance's dimension style or a
+    /// viewport's frozen layers, it states the old one again.
+    pub(super) fn names_gone(&self, record: &RawRecord) -> bool {
+        let gone = self.document.gone_names();
+        if gone.is_empty() || !self.version.r2004_plus() {
+            return false;
         }
-        self.document
-            .stored_sequence(entity)
-            .and_then(|(read, parts)| Some((read, sequence_records(read, parts)?)))
-            .is_some_and(|(read, records)| {
-                records
-                    .iter()
-                    .any(|record| record.has_store_data && !self.has_kept_store_data(record.handle))
-                    || self.names_broken(read, &records, true)
-            })
+        let objects = DwgObjectReader::new(Vec::new(), record.version, Default::default()).ok();
+        let named = objects
+            .and_then(|objects| objects.record_references(&record.data, record.handle_bits));
+        named.is_none_or(|(names, _)| names.iter().any(|name| gone.contains(&Handle::new(*name))))
+    }
+
+    /// Whether something around `entity`, which nobody changed and which was
+    /// read from the record `own`, changed since the read: that record names
+    /// what is gone, or the entity is a row that carries a name or a number
+    /// that stands for something else, or that has data in the data store no
+    /// longer; or the entity lies, as any can, on the sheet that was shown at
+    /// the read, and another is shown now.
+    pub(super) fn is_changed_around(&self, entity: &EntityType, own: &RawRecord) -> bool {
+        self.document.is_on_sheet_shown_before(entity.common(), self.paper_space_block_handle)
+            || self.names_gone(own)
+            || self
+                .document
+                .stored_sequence(entity)
+                .and_then(|(read, parts)| Some((read, sequence_records(read, parts)?)))
+                .is_some_and(|(read, records)| {
+                    records
+                        .iter()
+                        .any(|record| record.has_store_data && !self.has_kept_store_data(record.handle))
+                        || self.names_broken(read, &records, true)
+                })
     }
 
     /// Whether this number in a stored record no longer stands for what it did.

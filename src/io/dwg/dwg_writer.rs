@@ -162,6 +162,7 @@ impl DwgWriter {
         validate_version(document.version)?;
         let held = HeldRecords::of(document);
         let mut prepared = crate::io::loft_parameters::prepared_for_dwg(document);
+        document.note_gone_names(&mut prepared);
         prepare_multiline_attributes(&mut prepared, &held);
         prepare_surface_classes(&mut prepared);
         prepare_map_image_class(&mut prepared);
@@ -277,6 +278,7 @@ fn keep_standing(prepared: &mut std::borrow::Cow<'_, CadDocument>, document: &Ca
 fn with_steps_of_save(document: &CadDocument) -> Result<std::borrow::Cow<'_, CadDocument>> {
     let held = HeldRecords::of(document);
     let mut prepared = crate::io::loft_parameters::prepared_for_dwg(document);
+    document.note_gone_names(&mut prepared);
     prepare_multiline_attributes(&mut prepared, &held);
     prepare_surface_classes(&mut prepared);
     prepare_map_image_class(&mut prepared);

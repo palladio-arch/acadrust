@@ -257,7 +257,7 @@ impl<'a> DwgObjectWriter<'a> {
                 if self.write_stored_sequence(entity) {
                     return;
                 }
-            } else if ok && self.document.is_as_read(entity) {
+            } else if ok && self.document.is_as_read(entity) && !self.names_gone(raw) {
                 self.register_raw_entity(handle, &raw.data, raw.handle_bits);
                 return;
             }
