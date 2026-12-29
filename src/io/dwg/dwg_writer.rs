@@ -1992,9 +1992,9 @@ fn validate_version(version: DxfVersion) -> Result<()> {
 ///
 /// A class states how many records of it the file holds, encoded or copied. If
 /// none was encoded and there are as many as the drawing was read with, the
-/// number that its file states stays, whatever it is. That goes for layouts and
-/// placeholders too, which are always encoded, under type codes of the
-/// format's own.
+/// number that its file states stays in that file's format, whatever it is.
+/// That goes for layouts and placeholders too, which are always encoded, under
+/// type codes of the format's own.
 fn reconciled_classes(
     document: &CadDocument,
     instance_counts: &std::collections::HashMap<i16, ClassRecords>,
@@ -2020,15 +2020,16 @@ fn reconciled_classes(
             let fixed = read_records.and_then(|_| fixed_code_of_class(&class.dxf_name));
             let under_fixed = fixed.and_then(|code| instance_counts.get(&code)).map_or(0, |fixed| fixed.anew + fixed.copied);
             let held = own.anew + own.copied + under_fixed;
-            let read = read_records.map(|records| {
+            let is_as_read = read_records.map_or(held == 0, |records| {
                 let codes = std::iter::once(class.class_number).chain(fixed);
-                codes.filter_map(|code| records.get(&code)).sum::<i32>()
+                document.is_format_read(document.version)
+                    && codes.filter_map(|code| records.get(&code)).sum::<i32>() == held
             });
             if own.anew > 0 {
                 class.instance_count = held;
                 class.was_zombie = false;
             } else if held > 0 || !counts_complete {
-                if read.map_or(held > 0, |read| read != held) {
+                if !is_as_read {
                     class.instance_count = held;
                 }
             } else {
