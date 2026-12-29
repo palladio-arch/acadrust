@@ -1150,6 +1150,18 @@ impl EntityType {
             }
         });
         match (self, source) {
+            (Self::Insert(value), Self::Insert(source)) => {
+                for attribute in &mut value.attributes {
+                    let read = source
+                        .attributes
+                        .iter()
+                        .find(|read| read.common.handle == attribute.common.handle)
+                        .and_then(|read| read.embedded_mtext.as_deref());
+                    if let (Some(text), Some(read)) = (attribute.embedded_mtext.as_deref_mut(), read) {
+                        text.common.read_as = read.common.read_as;
+                    }
+                }
+            }
             (Self::Extended(value), Self::Extended(source)) => {
                 value.data.preserve_storage_data_from(&source.data);
             }

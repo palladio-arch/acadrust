@@ -9,8 +9,9 @@
 //! only as a whole, so a change of one attribute loses it for its neighbours.
 //!
 //! It is the file's word on the text that was read. An attribute that a caller
-//! changed is not that any more, and keeps none of it. Nor does one that is
-//! new, and what was taken out of the drawing is not named.
+//! changed is not that any more, and keeps the line type and the material
+//! alone, which do not hang on the text or its place. One that is new keeps
+//! nothing, and what was taken out of the drawing is not named.
 //!
 //! The values are read from the bits of the records, in both ways of reading.
 
@@ -198,6 +199,20 @@ fn with_inside(mut record: Record, common: &Common, behind: Option<(&[u8], u64, 
     record
 }
 
+/// A changed attribute's record as a save makes it that knows no stored bytes,
+/// with the source's line type and material for the text inside where that save
+/// has none.
+fn with_kept_styles(anew: Record) -> Record {
+    let common = inside(&anew).0.common;
+    let kept = |named, stored| if named == (0, 0) { (3, stored) } else { named };
+    let common = Common {
+        line_type: kept(common.line_type, LINE_TYPE),
+        material: kept(common.material, MATERIAL),
+        ..common
+    };
+    with_inside(anew, &common, None)
+}
+
 // ── The drawing ─────────────────────────────────────────────────────────────
 
 /// The values that the text inside states in the source.
@@ -354,7 +369,8 @@ fn a_multiline_attribute_beside_a_changed_one_keeps_what_stands_behind_its_text(
 
 /// A caller who changes an attribute has changed what the data describe. Its
 /// record is as a save makes it that knows no stored bytes, with the change in
-/// it and nothing behind the text. This passes today, and fails where the
+/// it and nothing behind the text, but for the line type and the material of the
+/// text inside, which stay. This passes today, and fails where the
 /// data go back over a caller's change.
 #[test]
 fn a_changed_multiline_attribute_does_not_keep_what_stood_behind_its_text() {
@@ -384,7 +400,7 @@ fn a_changed_multiline_attribute_does_not_keep_what_stood_behind_its_text() {
                 if inside(&has).0.behind.is_some() {
                     wrong.push(format!("{what}: data stand behind the text"));
                 }
-                if !has.has_own_data_of(&anew) {
+                if !has.has_own_data_of(&with_kept_styles(anew)) {
                     wrong.push(format!("{what}: it is not as made anew"));
                 }
             }
@@ -400,40 +416,46 @@ fn a_changed_multiline_attribute_does_not_keep_what_stood_behind_its_text() {
     assert_none(&wrong);
 }
 
-/// A named limit, shown as it is: a changed drawn record keeps what the file
-/// stored, but for this one place. A caller changes the attribute itself, its
-/// text or its place, and the line type and the material that the file states
-/// for the text inside it are gone, though nobody changed those. The change is
-/// written. A stage which lets a user edit the text of such an attribute takes
-/// it up first.
+/// A caller changes an attribute, or moves or turns its block reference, which
+/// changes each attribute. The change is written, and the line type and the
+/// material that the file states for the text inside stay, since nobody changed
+/// those. A named limit, shown as it is: the data that make the text annotative
+/// are lost by each of the three.
 #[test]
-fn limit_a_changed_multiline_attribute_loses_its_inner_texts_line_type_and_material() {
-    let changes: [(&str, fn(&mut AttributeEntity)); 2] = [
-        ("another text", |attribute| attribute.set_value("first\\Pas changed")),
-        ("another place", |attribute| attribute.insertion_point = Vector3::new(9.0, 9.0, 0.0)),
+fn a_changed_moved_or_turned_multiline_attribute_keeps_its_line_type_and_material_and_is_not_annotative() {
+    let acts: [(&str, fn(&mut EntityType, u64)); 3] = [
+        ("another text", |entity, handle| attribute(entity, handle).set_value("first\\Pas changed")),
+        ("the reference moved", |entity, _| entity.as_entity_mut().translate(Vector3::new(9.0, 9.0, 0.0))),
+        ("the reference turned", |entity, _| entity.rotate(Vector3::new(3.0, 1.0, 0.0), 0.5)),
     ];
     let file = source();
     let before = Records::of(&file);
     for reading in READINGS {
-        for (what, act) in changes {
+        for (what, act) in acts {
             for handle in [WITH_DATA, WITHOUT_DATA] {
-                let what = format!("{reading:?}, {what} for {handle:X}");
+                let what = format!("{reading:?}, {what}, {handle:X}");
                 let stated = |records: &Records| {
-                    let common = inside(&Record::of(records, handle)).0.common;
-                    (common.line_type, common.material)
+                    let inside = inside(&Record::of(records, handle)).0;
+                    (inside.common.line_type, inside.common.material, inside.behind.is_some())
                 };
-                assert_eq!(stated(&before), ((3, LINE_TYPE), (3, MATERIAL)), "{what}: the source");
+                let source = ((3, LINE_TYPE), (3, MATERIAL), handle == WITH_DATA);
+                assert_eq!(stated(&before), source, "{what}: the source");
                 let mut doc = read(&file, reading);
-                edit(&mut doc, REFERENCE, |entity| act(attribute(entity, handle)));
-                let written = write(&doc);
-                assert_eq!(stated(&Records::of(&written)), ((0, 0), (0, 0)), "{what}: what is lost");
-                let mut saved = read(&written, Reading::Ordinary);
                 let values = |doc: &mut CadDocument| {
                     let entity = doc.get_entity_mut(Handle::new(REFERENCE)).expect("the reference");
                     let attribute = attribute(entity, handle);
-                    (attribute.value.clone(), attribute.insertion_point)
+                    (attribute.value.clone(), attribute.insertion_point, attribute.rotation)
                 };
-                assert_eq!(values(&mut saved), values(&mut doc), "{what}: the change is in the file");
+                let unchanged = values(&mut doc);
+                edit(&mut doc, REFERENCE, |entity| act(entity, handle));
+                let changed = values(&mut doc);
+                assert_ne!(changed, unchanged, "{what}: it changes the attribute");
+                let written = write(&doc);
+                assert_eq!(stated(&Records::of(&written)), (source.0, source.1, false), "{what}");
+                let saved = values(&mut read(&written, Reading::Ordinary));
+                assert_eq!(saved.0, changed.0, "{what}: the text in the file");
+                let is_near = (saved.1 - changed.1).length() < 1e-9 && (saved.2 - changed.2).abs() < 1e-9;
+                assert!(is_near, "{what}: the file has {saved:?} and not {changed:?}");
             }
         }
     }
@@ -455,7 +477,8 @@ fn what_a_caller_set_in_the_inner_text_wins() {
                 edit(doc, REFERENCE, |entity| act(text_of(attribute(entity, WITH_DATA))));
             });
             let record = Record::of(&saved.written, WITH_DATA);
-            assert!(record.has_own_data_of(&Record::of(&saved.anew, WITH_DATA)), "{reading:?}: as made anew");
+            let anew = with_kept_styles(Record::of(&saved.anew, WITH_DATA));
+            assert!(record.has_own_data_of(&anew), "{reading:?}: as made anew");
             inside(&record).0
         };
         let on_a_layer = given(|text| text.common.layer = "Other".into());

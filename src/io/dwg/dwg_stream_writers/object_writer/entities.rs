@@ -10,7 +10,6 @@
 use crate::entities::multileader::LeaderLineBreakInfo;
 use crate::entities::*;
 use crate::io::dwg::dwg_reference_type::DwgReferenceType;
-use crate::io::dwg::dwg_stream_readers::object_reader::entities::EmbeddedTextValues;
 use crate::io::dwg::dwg_stream_writers::merged_writer::DwgMergedWriter;
 use crate::io::dwg::file_headers::file_header_ac18::own_maintenance_word;
 use crate::types::{Color, Handle, LineWeight, Vector2, Vector3};
@@ -19,6 +18,7 @@ use crate::document::{second_body_sum, SolidLists};
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use super::common;
+use super::stored_values::TextRead;
 use super::DwgObjectWriter;
 
 /// Largest block AutoCAD writes in a version 1 (SAT) ACIS body.
@@ -4990,7 +4990,7 @@ impl<'a> DwgObjectWriter<'a> {
         rotation: f64,
         height: f64,
         style: &str,
-        stored: Option<&EmbeddedTextValues>,
+        stored: Option<&TextRead>,
     ) {
         let mut fallback = MText::with_value(value, insertion_point);
         fallback.normal = normal;
@@ -5000,14 +5000,25 @@ impl<'a> DwgObjectWriter<'a> {
         let mtext = embedded.unwrap_or(&fallback);
 
         match stored {
-            Some(stored) => self.write_embedded_common(&stored.common, &mtext.common.layer),
-            None => self.write_new_embedded_common(&mtext.common),
+            Some(TextRead::Whole(stored)) => {
+                self.write_embedded_common(&stored.common, &mtext.common.layer);
+            }
+            Some(TextRead::Styles { line_type, material }) => {
+                self.write_new_embedded_common(&mtext.common, *line_type, *material);
+            }
+            None => self.write_new_embedded_common(&mtext.common, None, None),
         }
         self.write_embedded_text(mtext);
     }
 
-    /// The common values of a text inside an attribute by its fields.
-    fn write_new_embedded_common(&mut self, common: &EntityCommon) {
+    /// The common values of a text inside an attribute by its fields, but for
+    /// the line type and the material that its record states, if given.
+    fn write_new_embedded_common(
+        &mut self,
+        common: &EntityCommon,
+        stated_line_type: Option<(u8, u64)>,
+        stated_material: Option<(u8, u64)>,
+    ) {
         let has_line_type = common.linetype_handle.is_some_and(|line_type| !line_type.is_null());
         let line_type_flags = match common.linetype.to_ascii_lowercase().as_str() {
             _ if has_line_type => 0b11,
@@ -5023,11 +5034,23 @@ impl<'a> DwgObjectWriter<'a> {
             .filter(|line_type| self.document.line_types.iter().any(|known| known.handle == *line_type));
         let line_type_flags =
             if line_type_flags == 0b11 && line_type.is_none() { 0b00 } else { line_type_flags };
-        let material = common
-            .material_handle
-            .filter(|material| common.material_flags == 0b11 && self.is_writable_object(material));
+        let (line_type_flags, line_type) = match stated_line_type {
+            Some(stated) => {
+                let (flags, line_type) = self.embedded_line_type(stated);
+                (flags, Some(line_type).filter(|_| flags == 0b11))
+            }
+            None => (line_type_flags, line_type),
+        };
+        let (material_flags, material) = match stated_material {
+            Some((flags, number)) => {
+                (flags, Some(Handle::new(number)).filter(|material| !self.is_broken(*material)))
+            }
+            None => (common.material_flags, common.material_handle),
+        };
+        let material = material
+            .filter(|material| material_flags == 0b11 && self.is_writable_object(material));
         let material_flags =
-            if common.material_flags == 0b11 && material.is_none() { 0b00 } else { common.material_flags };
+            if material_flags == 0b11 && material.is_none() { 0b00 } else { material_flags };
 
         // AcDbMTextObjectEmbedded starts at the common entity's Entmode.
         // Embedded MTEXT is a payload, not a model/paper-space entity.  Mode

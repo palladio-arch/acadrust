@@ -102,9 +102,20 @@ pub(super) struct RecordsRead {
     /// Whether these two still are what the owner's record says.
     has_color_read: bool,
     pub(super) line_type: (String, Option<Handle>),
-    /// What the records of the unchanged multiline attributes state of the
-    /// text inside, by the attribute.
-    texts: HashMap<u64, EmbeddedTextValues>,
+    /// What the records of the multiline attributes state of the text inside,
+    /// by the attribute.
+    texts: HashMap<u64, TextRead>,
+}
+
+/// What is left of what the record of a multiline attribute states of the text
+/// inside it.
+pub(super) enum TextRead {
+    /// All of it: nobody changed the attribute.
+    Whole(EmbeddedTextValues),
+    /// Of a changed one, the line type and the material, each while the text's
+    /// field for it is as it was read. They do not hang on the place, the size
+    /// or the words of the text.
+    Styles { line_type: Option<(u8, u64)>, material: Option<(u8, u64)> },
 }
 
 impl RecordsRead {
@@ -132,7 +143,7 @@ impl RecordsRead {
         (read == type_code || is_reference(read) && is_reference(type_code)).then_some(stored)
     }
 
-    pub(super) fn text_values(&self, attribute: Handle) -> Option<&EmbeddedTextValues> {
+    pub(super) fn text_values(&self, attribute: Handle) -> Option<&TextRead> {
         self.texts.get(&attribute.value())
     }
 }
@@ -226,7 +237,7 @@ impl DwgObjectWriter<'_> {
                 .attributes
                 .iter()
                 .filter_map(|attribute| {
-                    let record = self.document.unchanged_attribute_record(common.handle, attribute)?;
+                    let (record, read) = self.document.attribute_read(common.handle, attribute)?;
                     let (type_code, mut reader) =
                         objects.read_raw_record(&record.data, record.handle_bits).ok()?;
                     objects.read_common_entity_data(&mut reader, type_code);
@@ -236,7 +247,21 @@ impl DwgObjectWriter<'_> {
                         self.dxf_version,
                     );
                     let values = values.filter(|_| !reader.has_error())?;
-                    Some((attribute.common.handle.value(), values))
+                    let text = if read == attribute {
+                        TextRead::Whole(values)
+                    } else {
+                        let now = &attribute.embedded_mtext.as_deref()?.common;
+                        let read = &read.embedded_mtext.as_deref()?.common;
+                        let has_line_type = now.linetype == read.linetype
+                            && now.linetype_handle == read.linetype_handle;
+                        let has_material = now.material_flags == read.material_flags
+                            && now.material_handle == read.material_handle;
+                        TextRead::Styles {
+                            line_type: has_line_type.then_some(values.common.line_type),
+                            material: has_material.then_some(values.common.material),
+                        }
+                    };
+                    Some((attribute.common.handle.value(), text))
                 })
                 .collect(),
             _ => HashMap::new(),
@@ -348,6 +373,18 @@ impl DwgObjectWriter<'_> {
 }
 
 impl DwgObjectWriter<'_> {
+    /// The line type that a record states of the text inside an attribute, or
+    /// the one that has its name now; "by layer" where that is gone.
+    pub(super) fn embedded_line_type(&self, (flags, number): (u8, u64)) -> (u8, Handle) {
+        let line_type = Handle::new(number);
+        if flags != 0b11 || self.is_there(line_type) {
+            return (flags, line_type);
+        }
+        let name = self.document.name_read(NameTable::LineTypes, line_type);
+        name.and_then(|name| self.document.line_types.get(name))
+            .map_or((0, Handle::NULL), |made_again| (0b11, made_again.handle))
+    }
+
     /// The common values of the text inside a multiline attribute, by the
     /// attribute's own record, for a text on the layer `layer`.
     pub(super) fn write_embedded_common(&mut self, stored: &EmbeddedCommon, layer: &str) {
@@ -379,14 +416,7 @@ impl DwgObjectWriter<'_> {
         };
         let on_layer = stated.filter(|layer| !layer.is_null()).or(by_field).unwrap_or(Handle::NULL);
 
-        let line_type = Handle::new(stored.line_type.1);
-        let line_type = if stored.line_type.0 != 0b11 || self.is_there(line_type) {
-            (stored.line_type.0, line_type)
-        } else {
-            let name = self.document.name_read(NameTable::LineTypes, line_type);
-            name.and_then(|name| self.document.line_types.get(name))
-                .map_or((0, Handle::NULL), |made_again| (0b11, made_again.handle))
-        };
+        let line_type = self.embedded_line_type(stored.line_type);
 
         // Mode 0 with an owner that is null, no reactor, no dictionary and
         // nothing in the data store.
@@ -436,9 +466,12 @@ impl DwgObjectWriter<'_> {
     /// What stands behind the text inside a multiline attribute: a size of 0,
     /// or the data that make the text annotative, with the application they
     /// belong to and a number. Without the application they are nobody's.
-    pub(super) fn write_annotative_data(&mut self, stored: Option<&EmbeddedTextValues>) {
+    pub(super) fn write_annotative_data(&mut self, stored: Option<&TextRead>) {
         let stored = stored
-            .and_then(|stored| stored.annotative.as_ref())
+            .and_then(|stored| match stored {
+                TextRead::Whole(values) => values.annotative.as_ref(),
+                TextRead::Styles { .. } => None,
+            })
             .filter(|stored| self.is_there(Handle::new(stored.application)));
         let Some(stored) = stored else {
             self.writer.write_bit_short(0);

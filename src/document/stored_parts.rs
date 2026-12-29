@@ -482,16 +482,21 @@ impl CadDocument {
             .collect()
     }
 
-    /// The record of a multiline attribute of the block reference `owner`, while
-    /// the attribute and the text inside it are what was read.
-    pub(crate) fn unchanged_attribute_record(
+    /// The record of a multiline attribute of the block reference `owner`, and
+    /// the attribute as it was read. `None` for one that is new, or that has a
+    /// new text inside.
+    pub(crate) fn attribute_read(
         &self,
         owner: Handle,
         attribute: &AttributeEntity,
-    ) -> Option<&RawRecord> {
+    ) -> Option<(&RawRecord, &AttributeEntity)> {
         let note = self.as_read.records.multiline_attributes.get(&attribute.common.handle)?;
-        let is_as_read = self.is_from_reading(&attribute.common) && note.read == *attribute;
-        (note.owner == owner && is_as_read).then_some(note.record.as_ref())
+        let is_text_read = attribute.embedded_mtext.as_deref().is_none_or(|text| {
+            text.common.read_as.reading_of(attribute.common.handle).is_some()
+        });
+        let is_the_same =
+            note.owner == owner && is_text_read && self.is_from_reading(&attribute.common);
+        is_the_same.then_some((note.record.as_ref(), &note.read))
     }
 
     /// Whether an entity that says `name` and this number for its line type

@@ -6582,7 +6582,8 @@ impl DwgDocumentBuilder {
                     e.line_count = e.value.matches("\\P").count() as i16 + 1;
                     e.single_line_value = data.single_line_value;
                     e.embedded_mtext = data.embedded_mtext.map(|mtext| {
-                        Box::new(mtext_from_data(mtext, EntityCommon::default(), maps))
+                        let common = EntityCommon { read_as: e.common.read_as, ..EntityCommon::default() };
+                        Box::new(mtext_from_data(mtext, common, maps))
                     });
                     // Collect pending — will be attached to parent INSERT
                     // after Pass 2 (owner_handle = INSERT handle).
