@@ -2221,14 +2221,15 @@ impl DwgDocumentBuilder {
 
             // Down-saved dynamic definitions use an anonymous table name and
             // preserve their public name in AcDbDynamicBlockTrueName XData.
-            // Restore it before deduplication and INSERT name resolution.
+            // Restore it before deduplication and INSERT name resolution. A
+            // drawing read as it is stored keeps the name and the mark it has.
             let true_name_app = parsed_entries.iter().find_map(|entry| match entry {
                 ParsedEntry::AppId(handle, data) if data.name == "AcDbDynamicBlockTrueName" => {
                     Some(*handle)
                 }
                 _ => None,
             });
-            if let Some(app) = true_name_app {
+            if let Some(app) = true_name_app.filter(|_| !self.stored_form) {
                 for entry in &mut parsed_entries {
                     if let ParsedEntry::Block(handle, data) = entry {
                         if !data.name.starts_with("*U") {
