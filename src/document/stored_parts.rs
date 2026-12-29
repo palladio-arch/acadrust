@@ -482,7 +482,9 @@ impl CadDocument {
 
     /// Note what stored records the entities have before a build adds to them:
     /// the build did not decode those, so it does not vouch for them. An entity
-    /// that is still what an earlier read left counts as such.
+    /// that is still what an earlier read left counts as such. The records of
+    /// changed entities that an earlier build kept are forgotten: something new
+    /// can have their numbers by now.
     pub(crate) fn note_records_before_build(&mut self) {
         let mut before: Vec<(Arc<RawRecord>, bool)> = self
             .entities
@@ -493,9 +495,11 @@ impl CadDocument {
             })
             .collect();
         before.sort_unstable_by_key(|(record, _)| Arc::as_ptr(record));
-        if !before.is_empty() || !self.as_read.records.before_build.is_empty() {
-            Arc::make_mut(&mut self.as_read).records.before_build = before;
-        }
+        let records = &mut Arc::make_mut(&mut self.as_read).records;
+        records.before_build = before;
+        records.drawn = None;
+        records.changed_in_read = SeededMap::default();
+        records.filled_in_read = SeededMap::default();
     }
 
     /// Whether the record that this entity has at the end of a read is what the
