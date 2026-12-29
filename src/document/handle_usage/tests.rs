@@ -667,6 +667,63 @@ fn private_raw_stores_are_all_refused_without_discard() {
         assert_eq!(format!("{:?}", d), before);
     }
 }
+
+/// The only block of a record is no locked data where the library holds what it
+/// says in a field: a style's font, a block's units, an underlay's mark. Any
+/// other block is, and so is one of these beside another.
+#[test]
+fn a_block_that_a_field_stands_for_is_passed_over() {
+    use crate::entities::UnderlayDefinition;
+    use crate::io::dwg::eed_codec::encode_values_with_encoding;
+    use crate::objects::ObjectType;
+    use crate::tables::block_record::design_center_units_values;
+    use crate::types::DxfVersion::{AC1015, AC1032};
+    use crate::xdata::XDataValue;
+
+    let block = |wide: bool, values: &[XDataValue]| {
+        encode_values_with_encoding(wide, values, encoding_rs::WINDOWS_1252.into(), 30, |_| 0)
+    };
+    let text = |text: &str| XDataValue::String(text.into());
+    for (version, other) in [(AC1015, AC1032), (AC1032, AC1015)] {
+        let wide = version == AC1032;
+        let mut d = CadDocument::with_version(version);
+        d.dwg_source_version = Some(version);
+        let acad = d.app_ids.get("ACAD").unwrap().handle.value();
+        let style = d.text_styles.iter().next().unwrap().handle;
+        let record = d.block_records.iter().next().unwrap().handle;
+        let layer = d.layers.get("0").unwrap().handle;
+        let font = block(wide, &[text("Arial"), XDataValue::Integer32(34)]);
+        let units = block(wide, &design_center_units_values(4));
+        let mark = block(wide, &[text("NOLOAD")]);
+        let asks = |d: &CadDocument| (d.clone().try_reserve_handles(1).is_ok(), d.has_version_locked_data(other));
+        assert_eq!(asks(&d), (true, false), "{version:?}: nothing");
+
+        d.eed_by_handle.insert(style, vec![(acad, font.clone())]);
+        assert_eq!(asks(&d), (true, false), "{version:?}: the font");
+        // From AC1021 on the units have a field in the record itself.
+        d.eed_by_handle.insert(record, vec![(acad, units.clone())]);
+        assert_eq!(asks(&d), (!wide, wide), "{version:?}: the units");
+        d.eed_by_handle.insert(record, Vec::new());
+        assert_eq!(asks(&d), (true, false), "{version:?}: no block left");
+        for blocks in [vec![(acad, font.clone()), (acad, mark.clone())], vec![(acad + 1, font.clone())], vec![(acad, vec![99])]] {
+            d.eed_by_handle.insert(style, blocks);
+            assert_eq!(asks(&d), (false, true), "{version:?}: another block");
+        }
+        d.eed_by_handle.remove(&style);
+        d.eed_by_handle.insert(layer, vec![(acad, font)]);
+        assert_eq!(asks(&d), (false, true), "{version:?}: another record");
+        d.eed_by_handle.remove(&layer);
+
+        // The reservation takes no drawing with such a definition at all.
+        let definition = d.allocate_handle();
+        d.objects.insert(definition, ObjectType::UnderlayDefinition(UnderlayDefinition::pdf("own.pdf", "1")));
+        d.eed_by_handle.insert(definition, vec![(acad, mark)]);
+        assert!(!d.has_version_locked_data(other), "{version:?}: the mark");
+        d.eed_by_handle.insert(definition, vec![(acad, units)]);
+        assert!(d.has_version_locked_data(other), "{version:?}: other data of a definition");
+    }
+}
+
 #[test]
 fn missing_index_and_cross_domain_duplicate_are_errors() {
     use crate::entities::{EntityType, Line};
