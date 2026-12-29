@@ -20412,16 +20412,38 @@ mod untouched {
         );
     }
 
+    fn put_line_for_circle(doc: &mut CadDocument) {
+        doc.remove_entity(Handle::new(WATCHERS[0])).expect("the circle");
+        let mut line = acadrust::Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        line.common.handle = Handle::new(WATCHERS[0]);
+        doc.add_entity(EntityType::Line(line)).unwrap();
+    }
+
     #[test]
     fn a_reactor_whose_number_another_kind_of_object_has_now_goes() {
         check_reactors(
+            put_line_for_circle,
+            |is_stored| if is_stored { vec![NO_ONES] } else { Vec::new() },
+        );
+    }
+
+    /// The caller asked for the circle, which is gone for good.
+    #[test]
+    fn a_reactor_that_a_caller_asked_for_before_its_object_went_does_not_name_a_new_one() {
+        check_reactors(
             |doc| {
-                doc.remove_entity(Handle::new(WATCHERS[0])).expect("the circle");
-                let mut line = acadrust::Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-                line.common.handle = Handle::new(WATCHERS[0]);
-                doc.add_entity(EntityType::Line(line)).unwrap();
+                doc.add_object_reactor(Handle::new(RAW_HANDLE), Handle::new(WATCHERS[0]));
+                put_line_for_circle(doc);
             },
             |is_stored| if is_stored { vec![NO_ONES] } else { Vec::new() },
+        );
+        // Asked for the line, the object names it.
+        check_reactors(
+            |doc| {
+                put_line_for_circle(doc);
+                doc.add_object_reactor(Handle::new(RAW_HANDLE), Handle::new(WATCHERS[0]));
+            },
+            |is_stored| if is_stored { vec![WATCHERS[0], NO_ONES] } else { vec![WATCHERS[0]] },
         );
     }
 
@@ -20493,6 +20515,27 @@ mod untouched {
         }
     }
 
+    /// An extension record has a list of its own, which a caller can empty: then
+    /// he asks for nothing any more.
+    #[test]
+    fn a_reactor_that_a_caller_takes_back_from_a_record_kept_as_bytes_is_not_refused() {
+        for version in [AC1018, AC1032] {
+            let [_, _, (kind, source)] = kept_as_bytes(version, 1);
+            for (way, read) in ALL_WAYS {
+                let what = format!("{kind} in {version:?}, read {way}");
+                let mut doc = read(&source);
+                let layer = doc.layers.get("0").expect("the layer").handle;
+                doc.add_object_reactor(Handle::new(RAW_HANDLE), layer);
+                assert_refuses_reactor(&doc, layer.value(), &what);
+                let Some(ObjectType::XRecord(record)) = doc.objects.get_mut(&Handle::new(RAW_HANDLE)) else { panic!("{what}") };
+                assert_eq!(record.reactors, [Handle::new(WATCHERS[0]), layer], "{what}");
+                record.reactors.clear();
+                let written = DwgWriter::write_to_vec(&doc).unwrap_or_else(|error| panic!("{what}: {error}"));
+                assert!(record_bytes(&written, RAW_HANDLE) == record_bytes(&source, RAW_HANDLE), "{what}");
+            }
+        }
+    }
+
     /// The same limit as for an extension record, for every kind of which the
     /// bytes are the one whole form.
     #[test]
@@ -20550,7 +20593,9 @@ mod untouched {
         let places = raw.pairs.iter().copied().collect();
         let records = DwgObjectReader::new(section_bytes(&second, OBJECTS).unwrap(), AC1024, places).unwrap();
         acadrust::io::dwg::dwg_document_builder::DwgDocumentBuilder::new(records).build(&mut doc);
-        assert!(matches!(doc.get_entity(handle), Some(EntityType::Solid3D(_))), "the solid of the second file");
+        // With a change its record is made anew, which asks for the body's note.
+        let Some(EntityType::Solid3D(solid)) = doc.get_entity_mut(handle) else { panic!("the solid of the second file") };
+        solid.common.color = Color::from_index(3);
         assert_eq!(lacks(&write(&doc), RAW_HANDLE, &solid_data(LATER), "the later body"), None);
     }
 
@@ -20708,8 +20753,8 @@ mod untouched {
         }
     }
 
-    /// A REPEAT that states a handle in the file, which this library never
-    /// writes: the record takes the place of a point, and with an elevation and
+    /// A REPEAT that states a handle in the file, made without the writer, which
+    /// states one only where the file did: the record takes the place of a point, and with an elevation and
     /// a thickness of 0, a colour and a line type its own bytes come out as many.
     #[test]
     fn an_ac1009_repeat_that_states_a_handle_keeps_it() {
@@ -20780,8 +20825,16 @@ mod untouched {
             let body = &mut surface_of(&mut doc).acis_data;
             let second = body.extra_acis_data.clone().expect("the second body");
             (body.sab_data, body.dwg_read_form) = (second.sab_data, second.dwg_read_form);
-            let held = places(&record_bytes(&write(&doc), RAW_HANDLE), &later).len();
+            let written = write(&doc);
+            let held = places(&record_bytes(&written, RAW_HANDLE), &later).len();
             assert_eq!(held, 1, "read {way}: the later body stays in its own place alone");
+            // The release stands behind the 15 bytes of the format's name.
+            let release = |bytes: &[u8]| bytes[15..19].to_vec();
+            let mut again = read_ordinary(&written);
+            let body = &surface_of(&mut again).acis_data;
+            let second = body.extra_acis_data.as_deref().expect("the second body");
+            assert_ne!(release(&body.sab_data), release(&later), "read {way}: the first body");
+            assert_eq!(release(&second.sab_data), release(&later), "read {way}: the second body");
         }
     }
 
