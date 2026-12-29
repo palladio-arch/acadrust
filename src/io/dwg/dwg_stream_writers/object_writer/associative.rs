@@ -868,11 +868,7 @@ impl DwgObjectWriter<'_> {
 
     pub(super) fn write_associative_object(&mut self, object: &AssociativeObject) {
         let r2013 = self.version.r2013_plus(self.dxf_version);
-        let mut written = if object.keeps_form(self.document, self.dxf_version) {
-            std::borrow::Cow::Borrowed(object)
-        } else {
-            object.for_version(self.document, r2013)
-        };
+        let mut written = object.for_save(self.document, self.dxf_version);
         if r2013 && self.keeps_read_form(object.handle) {
             self.keep_node_order(object, &mut written);
         }

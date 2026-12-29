@@ -917,6 +917,17 @@ fn parameter_body_of(
     }
 }
 
+fn parameter_body_in(data: &mut AssociativeData) -> Option<&mut AssocParamBasedActionBody> {
+    match data {
+        AssociativeData::ArrayActionBody(value) => Some(&mut value.parameter_body),
+        AssociativeData::ArrayModifyActionBody(value) => Some(&mut value.body.parameter_body),
+        AssociativeData::SurfaceActionBody(value) => Some(&mut value.parameter_body),
+        AssociativeData::SmartCenterActionBody(value) => Some(&mut value.parameter_body),
+        AssociativeData::AnnotationActionBody(value) => Some(&mut value.annotation.parameter_body),
+        _ => None,
+    }
+}
+
 /// Whether the body has a section for parameters and values in its record
 /// before R2013.
 fn writes_parameters(object: &AssociativeObject) -> bool {
@@ -972,13 +983,14 @@ impl AssociativeObject {
         }
     }
 
-    /// Whether a DWG file of `version` holds the object in the form it has:
-    /// its action was read from that format. The one exception is a parameter
-    /// or a value that a caller gave a body from R2013 on, where only the
-    /// action has a place for it.
+    /// Whether a DWG file of `version` holds the object in the form it has: it
+    /// and its action were read from that format. The one exception is a
+    /// parameter or a value that a caller gave a body from R2013 on, where only
+    /// the action has a place for it.
     pub(crate) fn keeps_form(&self, document: &crate::CadDocument, version: DxfVersion) -> bool {
         let decides = self.deciding_action(document).unwrap_or(self);
-        if !document.is_format_read(version) || !document.has_read_form(decides.handle) {
+        let is_read = |object: &Self| document.has_read_form(object.handle);
+        if !document.is_format_read(version) || !is_read(decides) || !is_read(self) {
             return false;
         }
         version < DxfVersion::AC1027
@@ -987,10 +999,39 @@ impl AssociativeObject {
                 .is_none_or(|body| body.dependencies.is_empty() && body.values.is_empty())
     }
 
+    /// The action above this object, where a DWG file of `version` holds it in
+    /// the form it was read in: it hands nothing over to an object below it.
+    fn kept_action_above(&self, document: &crate::CadDocument, version: DxfVersion) -> Option<Handle> {
+        let action = self.deciding_action(document).filter(|action| action.handle != self.handle)?;
+        action.keeps_form(document, version).then_some(action.handle)
+    }
+
+    /// The object as a DWG file of `version` gets it: in the form it has where
+    /// it keeps that, see [`Self::keeps_form`], else as [`Self::for_version`]
+    /// makes it. An object that a caller put under an action which keeps its
+    /// form takes the older form of its own, and its owner and its lists stay.
+    pub(crate) fn for_save(&self, document: &crate::CadDocument, version: DxfVersion) -> std::borrow::Cow<'_, Self> {
+        if self.keeps_form(document, version) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut written = self.for_version(document, version >= DxfVersion::AC1027);
+        if self.kept_action_above(document, version).is_some() {
+            if let std::borrow::Cow::Owned(made) = &mut written {
+                made.owner = self.owner;
+                if let (Some(made), Some(own)) = (parameter_body_in(&mut made.data), parameter_body_of(document, self.handle)) {
+                    made.dependencies.clone_from(&own.dependencies);
+                    made.values.clone_from(&own.values);
+                }
+            }
+        }
+        written
+    }
+
     /// How many parameters and how many values the object holds that its record
     /// in a DWG file, and those of its action and its body, have no place for.
     pub(crate) fn lost_lists(&self, document: &crate::CadDocument, r2013: bool) -> Option<(usize, usize)> {
-        let is_as_it_is = self.keeps_form(document, document.version);
+        let is_as_it_is = self.keeps_form(document, document.version)
+            || self.kept_action_above(document, document.version).is_some();
         let (parameters, values, places) = if let Some(action) = action_in(self) {
             let written = if is_as_it_is {
                 std::borrow::Cow::Borrowed(action)
@@ -1179,7 +1220,8 @@ impl AssociativeObject {
             _ => return self.owner,
         };
         match action_of(document, above) {
-            Some(action) if action.class_version < 2 => above,
+            // The action has the list, or gets it.
+            Some(action) if action.class_version < 2 || action.owned_parameters.contains(&self.handle) => above,
             _ => self.owner,
         }
     }
