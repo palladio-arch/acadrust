@@ -521,8 +521,9 @@ impl CadDocument {
     /// Its entities are new from here on.
     pub(crate) fn begin_reading(&mut self) -> NonZeroU64 {
         let reading = new_reading();
-        Arc::make_mut(&mut self.as_read).records =
-            RecordNotes { reading: Some(reading), ..RecordNotes::default() };
+        let as_read = Arc::make_mut(&mut self.as_read);
+        as_read.records = RecordNotes { reading: Some(reading), ..RecordNotes::default() };
+        as_read.substituted.clear();
         reading
     }
 
