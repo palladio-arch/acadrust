@@ -661,8 +661,9 @@ impl<'a> XDataEncoding<'a> {
 }
 
 /// Whether what the writer wrote for `app` are the bytes that were read, and
-/// not `values`. It takes them where it cannot decode them, and where they are
-/// equal as numbers. A layer's transparency data is an exception: there it
+/// not `values`. It takes them where it cannot decode them. Numbers that are
+/// equal and not the same, as minus zero, it writes anew; should it not, that
+/// is told here too. A layer's transparency data is an exception: there it
 /// writes the values, unless the layer has no number to write among them.
 fn stands_before(
     document: &CadDocument,

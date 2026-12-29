@@ -4114,7 +4114,7 @@ impl CadDocument {
                 || subentity_records(e)
                     .any(|(_, data)| data.is_some_and(|d| !d.extended_data.raw_dwg_eed.is_empty()))
         });
-        raw_entities || self.object_eed_without_fields().any(|blocks| !blocks.is_empty())
+        raw_entities || self.object_eed_without_fields(false).any(|blocks| !blocks.is_empty())
     }
 
     /// The blocks of extended data of each object or table's record that has
@@ -4122,8 +4122,12 @@ impl CadDocument {
     /// text style's font, before AC1021 a block's units, and the mark of an
     /// underlay that is not loaded. The writer makes that one from the field
     /// where it cannot copy it. A list that such a record has left empty is
-    /// passed over as well.
-    pub(crate) fn object_eed_without_fields(&self) -> impl Iterator<Item = &[(u64, Vec<u8>)]> {
+    /// passed over as well. With `asks_handles` a block that names a handle, by
+    /// itself or as a layer's, is among them whatever else it holds.
+    pub(crate) fn object_eed_without_fields(
+        &self,
+        asks_handles: bool,
+    ) -> impl Iterator<Item = &[(u64, Vec<u8>)]> {
         use crate::io::dwg::{eed_codec::decode_values, library_eed::typeface_in};
         use crate::tables::block_record::design_center_units;
         use crate::xdata::is_unloaded_mark;
@@ -4143,9 +4147,12 @@ impl CadDocument {
                 [] => true,
                 [(app, bytes)] if Some(*app) == acad => {
                     decode_values(bytes, wide, |_| None).is_some_and(|values| {
-                        (is_style && typeface_in(&values).is_some())
+                        let names_handle =
+                            |value: &XDataValue| matches!(value, XDataValue::Handle(_) | XDataValue::LayerName(_));
+                        let is_field = (is_style && typeface_in(&values).is_some())
                             || (is_record && !wide && design_center_units(&values).is_some())
-                            || (is_definition && is_unloaded_mark(&values))
+                            || (is_definition && is_unloaded_mark(&values));
+                        is_field && !(asks_handles && values.iter().any(names_handle))
                     })
                 }
                 _ => false,
@@ -7478,8 +7485,9 @@ impl CadDocument {
             data.get_record(&record.application_name).filter(|_| several)
         });
         let keeps_others = first.is_some();
-        // A number that is equal and not the same, as minus zero, would leave
-        // that block as it is.
+        // A number that is equal and not the same, as minus zero, goes into
+        // that block at once. The writer would see it as well: it holds a block
+        // against its record by the bits.
         if first.is_some_and(|first| {
             first.values == record.values && !are_same_items(&first.values, &record.values)
         }) {

@@ -350,13 +350,14 @@ fn stored_record(record: &XRecord, version: DxfVersion) -> Option<XRecordData> {
     read.ok()
 }
 
-/// Whether the bytes of a record without items are the ones it was read with:
-/// a caller took its items out, and they stand for nothing. Others are his.
+/// Whether the bytes of a record without items are the ones it was read with,
+/// and all of them were items: a caller took these out, and the bytes stand for
+/// nothing. Others are his, or hold what did not decode.
 fn is_emptied(record: &XRecord) -> bool {
     record
         .raw_dwg_version
         .and_then(|version| stored_record(record, version))
-        .is_some_and(|stored| stored.raw_data == record.raw_data)
+        .is_some_and(|stored| stored.entries_complete && stored.raw_data == record.raw_data)
 }
 
 /// The items of the record that holds a material's advanced values, with those

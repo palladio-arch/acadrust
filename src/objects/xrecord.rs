@@ -577,17 +577,30 @@ impl XRecord {
         self.get_first_by_code(code)?.value.as_i32()
     }
 
-    /// Remove all entries with a specific code
-    pub fn remove_by_code(&mut self, code: i32) {
-        let had_entries = !self.entries.is_empty();
-        self.entries.retain(|e| e.code != code);
-        if had_entries && self.entries.is_empty() {
+    /// Take out the entries for which `goes` holds, and say whether there were
+    /// any. With the last one the bytes go that they were read from, but where
+    /// these hold more than was decoded: then they are still what is written.
+    fn take_out(&mut self, goes: impl Fn(&XRecordEntry) -> bool) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| !goes(entry));
+        if self.entries.len() == before {
+            return false;
+        }
+        if !self.entries.is_empty() {
+            self.entries_complete = true;
+        } else if self.entries_complete {
             self.raw_data.clear();
         }
-        if (330..=369).contains(&code) {
+        true
+    }
+
+    /// Remove all entries with a specific code. Of a record that did not decode
+    /// whole ([`entries_complete`](Self::entries_complete)) the bytes are kept
+    /// and written where no other entry is left, with what was removed.
+    pub fn remove_by_code(&mut self, code: i32) {
+        if self.take_out(|entry| entry.code == code) && (330..=369).contains(&code) {
             self.synchronize_object_references();
         }
-        self.entries_complete = true;
     }
 
     /// Clear all entries, and the bytes they were read from: a record without
@@ -741,7 +754,10 @@ impl XRecord {
 
     /// Replace Autodesk mesh UVW triples without disturbing unrelated entries.
     pub fn set_mesh_texture_coordinates(&mut self, coordinates: &[Vector3]) {
-        self.entries.retain(|entry| !matches!(entry.code, 43..=45));
+        self.take_out(|entry| matches!(entry.code, 43..=45));
+        if coordinates.is_empty() {
+            return;
+        }
         for coordinate in coordinates {
             self.entries.push(XRecordEntry::double(43, coordinate.x));
             self.entries.push(XRecordEntry::double(44, coordinate.y));
