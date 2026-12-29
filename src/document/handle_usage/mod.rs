@@ -167,7 +167,8 @@ pub(super) fn census(d: &CadDocument) -> Result<u64> {
     }
 
     let mut u = HandleUsage::new();
-    if !d.eed_by_handle.is_empty() {
+    // Of a block that a field stands for the values are looked at below.
+    if d.object_eed_without_fields().next().is_some() {
         return Err(u.unsupported("eed_by_handle"));
     }
     if !d.raw_records.is_empty() {

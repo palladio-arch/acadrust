@@ -12,7 +12,9 @@
 
 use crate::document::is_unchanged;
 use crate::io::dwg::dwg_reference_type::{DwgReferenceType, HandleRefForm};
-use crate::io::dwg::dwg_stream_readers::object_reader::objects::{decode_xrecord_entries, read_xrecord};
+use crate::io::dwg::dwg_stream_readers::object_reader::objects::{
+    decode_xrecord_entries, read_xrecord, XRecordData,
+};
 use crate::objects::*;
 use crate::types::{Color, DxfVersion, Handle};
 
@@ -282,7 +284,8 @@ fn has_items_as_read(record: &XRecord, items: &[XRecordEntry], version: DxfVersi
         return false;
     }
     // The reader gives a handle item the value of the reference in its place,
-    // which need not be the one among the items.
+    // which need not be the one among the items. Where it is not, the item says
+    // what it said only while that reference is written beside it.
     let mut references = None;
     let mut place = 0;
     stored.iter().zip(items).all(|(stored, item)| {
@@ -293,10 +296,29 @@ fn has_items_as_read(record: &XRecord, items: &[XRecordEntry], version: DxfVersi
             && (is_same_value(&stored.value, &item.value)
                 || is_reference
                     && references
-                        .get_or_insert_with(|| stored_references(record, version))
+                        .get_or_insert_with(|| kept_references(record, items, version))
                         .get(reference)
-                        .is_some_and(|reference| item.value == XRecordValue::Handle(reference.handle)))
+                        .is_some_and(|kept| kept.is_some() && *kept == item.value.as_handle()))
     })
+}
+
+/// For each item that names an object the handle that the record was read with
+/// among its references, where the save writes the same one there: those of the
+/// public list, or else those of the items. The reader takes none behind a
+/// null one.
+fn kept_references(record: &XRecord, items: &[XRecordEntry], version: DxfVersion) -> Vec<Option<Handle>> {
+    let Some(stored) = stored_record(record, version) else {
+        return Vec::new();
+    };
+    let written: Vec<Handle> = if record.preserve_object_reference_stream {
+        record.object_references.iter().map(|reference| reference.handle).collect()
+    } else {
+        let named = items.iter().filter(|item| (330..=369).contains(&item.code));
+        named.map(|item| item.value.as_handle().unwrap_or(Handle::NULL)).collect()
+    };
+    let written = written.into_iter().take_while(|handle| !handle.is_null());
+    let kept = stored.object_references.iter().zip(written);
+    kept.map(|(stored, written)| (stored.handle == written).then_some(written)).collect()
 }
 
 /// Equal, and for a real the same bits: one that is no number is itself, and a
@@ -311,22 +333,71 @@ fn is_same_value(a: &XRecordValue, b: &XRecordValue) -> bool {
     }
 }
 
-/// The references in the stored bytes of an extension record, whatever a
-/// caller made of [`XRecord::object_references`] since.
-fn stored_references(record: &XRecord, version: DxfVersion) -> Vec<ProxyObjectReference> {
+/// An extension record as its stored bytes have it, whatever a caller made of
+/// the public fields since.
+fn stored_record(record: &XRecord, version: DxfVersion) -> Option<XRecordData> {
     use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
-    let Some(stored) = &record.raw_dwg_data else {
-        return Vec::new();
+
+    let bytes = record.raw_dwg_data.as_deref()?;
+    let objects = DwgObjectReader::new(Vec::new(), version, Default::default());
+    let read = objects.and_then(|objects| {
+        let (type_code, mut reader) = objects.read_raw_record(bytes, record.raw_dwg_handle_bits)?;
+        objects.read_common_non_entity_data(&mut reader, type_code);
+        let stored = read_xrecord(&mut reader);
+        reader.check_error()?;
+        Ok(stored)
+    });
+    read.ok()
+}
+
+/// Whether the bytes of a record without items are the ones it was read with:
+/// a caller took its items out, and they stand for nothing. Others are his.
+fn is_emptied(record: &XRecord) -> bool {
+    record
+        .raw_dwg_version
+        .and_then(|version| stored_record(record, version))
+        .is_some_and(|stored| stored.raw_data == record.raw_data)
+}
+
+/// The items of the record that holds a material's advanced values, with those
+/// the material has now. The record holds four of them as percentages and the
+/// material as factors, and such a number divided by 100 and taken times 100
+/// can come back another: one that still gives the factor stays as it is.
+///
+/// With `is_read` a value that the record does not have is added only where it
+/// is not the one a read takes for it.
+fn advanced_material_items(material: &Material, record: &XRecord, is_read: bool) -> Vec<XRecordEntry> {
+    let percentage = |code: i32, factor: f64| {
+        let stored = record.entries.iter().rfind(|entry| entry.code == code);
+        let same = stored
+            .and_then(|entry| entry.value.as_double())
+            .filter(|percentage| (percentage / 100.0).to_bits() == factor.to_bits());
+        XRecordEntry::double(code, same.unwrap_or(factor * 100.0))
     };
-    DwgObjectReader::new(Vec::new(), version, Default::default())
-        .and_then(|objects| {
-            let (type_code, mut reader) = objects.read_raw_record(stored, record.raw_dwg_handle_bits)?;
-            objects.read_common_non_entity_data(&mut reader, type_code);
-            let references = read_xrecord(&mut reader).object_references;
-            reader.check_error()?;
-            Ok(references)
-        })
-        .unwrap_or_default()
+    let values = |material: &Material| {
+        [
+            percentage(460, material.color_bleed_scale),
+            percentage(461, material.indirect_bump_scale),
+            percentage(462, material.reflectance_scale),
+            percentage(463, material.transmittance_scale),
+            XRecordEntry::bool(290, material.two_sided_material),
+            XRecordEntry::int16(270, material.luminance_mode),
+            XRecordEntry::double(464, material.luminance),
+            XRecordEntry::bool(293, material.is_anonymous),
+            XRecordEntry::int16(272, material.global_illumination),
+            XRecordEntry::int16(273, material.final_gather),
+        ]
+    };
+    let mut items = record.entries.clone();
+    for (value, unset) in values(material).into_iter().zip(values(&Material::new())) {
+        // Of several under one code the last is the one that is read.
+        if let Some(existing) = items.iter_mut().rfind(|entry| entry.code == value.code) {
+            existing.value = value.value;
+        } else if !is_read || !is_same_value(&value.value, &unset.value) {
+            items.push(value);
+        }
+    }
+    items
 }
 
 /// Flatten a [`Matrix4`](crate::types::Matrix4) into the 12 doubles of a
@@ -2924,29 +2995,8 @@ impl DwgObjectWriter<'_> {
                             if material.xdictionary_handle == Some(xrec.owner)
                                 && material.has_advanced_data() =>
                         {
-                            let values = vec![
-                                XRecordEntry::double(460, material.color_bleed_scale * 100.0),
-                                XRecordEntry::double(461, material.indirect_bump_scale * 100.0),
-                                XRecordEntry::double(462, material.reflectance_scale * 100.0),
-                                XRecordEntry::double(463, material.transmittance_scale * 100.0),
-                                XRecordEntry::bool(290, material.two_sided_material),
-                                XRecordEntry::int16(270, material.luminance_mode),
-                                XRecordEntry::double(464, material.luminance),
-                                XRecordEntry::bool(293, material.is_anonymous),
-                                XRecordEntry::int16(272, material.global_illumination),
-                                XRecordEntry::int16(273, material.final_gather),
-                            ];
-                            let mut merged = xrec.entries.clone();
-                            for value in values {
-                                if let Some(existing) =
-                                    merged.iter_mut().find(|entry| entry.code == value.code)
-                                {
-                                    existing.value = value.value;
-                                } else {
-                                    merged.push(value);
-                                }
-                            }
-                            Some(merged)
+                            let is_read = xrec.raw_dwg_version == Some(self.dxf_version);
+                            Some(advanced_material_items(material, xrec, is_read))
                         }
                         _ => None,
                     })
@@ -2965,11 +3015,11 @@ impl DwgObjectWriter<'_> {
         // blob is captured verbatim from the source version; when saving to a
         // different string-encoding family (code page <-> UTF-16) re-encode the
         // inline strings so the xdata stays valid instead of being dropped.
-        // Without items it stands for a record that a caller gave as bytes; one
-        // that was read with items has none left.
+        // Without items it is what a caller gave the record, unless it is what
+        // the record was read with.
         let tgt_unicode = self.dxf_version >= DxfVersion::AC1021;
         let is_blob = !xrec.raw_data.is_empty()
-            && (!xrec.entries_complete || (xrecord_entries.is_empty() && xrec.raw_dwg_version.is_none()));
+            && (!xrec.entries_complete || (xrecord_entries.is_empty() && !is_emptied(xrec)));
         let xdata = if is_blob {
             match self.document.dwg_source_version {
                 Some(src) if (src >= DxfVersion::AC1021) != tgt_unicode => Cow::Owned(transcode_xrecord_xdata(

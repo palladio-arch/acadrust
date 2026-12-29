@@ -66,7 +66,8 @@ pub(crate) fn decode(document: &CadDocument, wide: bool, bytes: &[u8]) -> Option
     })
 }
 
-/// Whether the values of a block, decoded by [`decode`], are those of a record.
+/// Whether the values of a block, decoded by [`decode`], are those of a record,
+/// a real by its bits: a caller's minus zero is no zero.
 /// The record can name a layer as it was named when the drawing was read.
 fn is_record(
     document: &CadDocument,
@@ -75,14 +76,14 @@ fn is_record(
     values: &[XDataValue],
     record: &[XDataValue],
 ) -> bool {
-    if are_same_values(values, record) {
+    if are_same_items(values, record) {
         return true;
     }
     values.iter().any(|value| matches!(value, XDataValue::LayerName(_)))
         && super::eed_codec::decode_values(bytes, wide, |handle| {
             document.layer_name_read(Handle::new(handle)).map(str::to_string)
         })
-        .is_some_and(|values| are_same_values(&values, record))
+        .is_some_and(|values| are_same_items(&values, record))
 }
 
 /// Whether two lists of values are equal as numbers, or the same bits: a real

@@ -1144,6 +1144,26 @@ impl DwgObjectWriter<'_> {
             .collect()
     }
 
+    /// As [`Self::existing_xdata_records`], and where a caller took the record
+    /// of an only block out of the decoded data, the values of that block: it
+    /// is still written ([`standing_eed::stand`]), so a field that it stands
+    /// for has to be held against it.
+    pub(super) fn standing_xdata_records(
+        &self,
+        handle: Handle,
+        application: &str,
+    ) -> Vec<Cow<'_, [crate::xdata::XDataValue]>> {
+        let records = self.existing_xdata_records(handle, application);
+        if !records.is_empty() {
+            return records;
+        }
+        let apps = standing_eed::registrations(self.document, application);
+        let blocks = self.document.eed_by_handle.get(&handle).into_iter().flatten();
+        let own = blocks.filter(|(app, _)| apps.contains(app));
+        let read: Vec<_> = own.filter_map(|(_, bytes)| self.decoded_eed(bytes)).map(Cow::Owned).collect();
+        if read.len() == 1 { read } else { records }
+    }
+
     pub(super) fn existing_xdata_values(
         &self,
         handle: Handle,

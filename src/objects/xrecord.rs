@@ -579,16 +579,22 @@ impl XRecord {
 
     /// Remove all entries with a specific code
     pub fn remove_by_code(&mut self, code: i32) {
+        let had_entries = !self.entries.is_empty();
         self.entries.retain(|e| e.code != code);
+        if had_entries && self.entries.is_empty() {
+            self.raw_data.clear();
+        }
         if (330..=369).contains(&code) {
             self.synchronize_object_references();
         }
         self.entries_complete = true;
     }
 
-    /// Clear all entries
+    /// Clear all entries, and the bytes they were read from: a record without
+    /// entries is written by its [`raw_data`](Self::raw_data)
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.raw_data.clear();
         self.object_references.clear();
         self.preserve_object_reference_stream = false;
         self.entries_complete = true;

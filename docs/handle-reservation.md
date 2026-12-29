@@ -81,7 +81,9 @@ is claimed. Recognized field expressions (`%<`) in text/attribute/dimension text
 and MultiLeaderStyle.default_text are conservatively refused, including literal
 uses of that marker. Embedded/multiline attributes are outside this version.
 
-Raw entity/graphics/R12 backings, DS flags, raw EED (even with a decoded duplicate),
+Raw entity/graphics/R12 backings, DS flags, raw EED (even with a decoded duplicate;
+the only block of a record is let pass where it holds a text style's font or, before
+AC1021, a block's units, which are fields of the record),
 verbatim/original record stores, raw ACDS/R12 header, dynamic fields/DGN/visibility
 side stores and section-view styles are refused without being discarded. Typed
 XRecords require complete entries, empty raw_data and absent raw_dwg_data.

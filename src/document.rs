@@ -4077,6 +4077,8 @@ impl CadDocument {
     /// them, so a caller that wants a lossless round-trip should save in
     /// [`dwg_source_version`](Self::dwg_source_version) instead. Returns false
     /// when there is nothing version-locked (or the document is not from DWG).
+    /// A text style's font, a block's units and the mark of an underlay that is
+    /// not loaded are written in every format and lock none.
     pub fn has_version_locked_data(&self, target: DxfVersion) -> bool {
         let src = match self.dwg_source_version {
             Some(v) => v,
@@ -4112,7 +4114,47 @@ impl CadDocument {
                 || subentity_records(e)
                     .any(|(_, data)| data.is_some_and(|d| !d.extended_data.raw_dwg_eed.is_empty()))
         });
-        raw_entities || self.eed_by_handle.values().any(|v| !v.is_empty())
+        raw_entities || self.object_eed_without_fields().any(|blocks| !blocks.is_empty())
+    }
+
+    /// The blocks of extended data of each object or table's record that has
+    /// any, but for the only block of a record that a field of it stands for: a
+    /// text style's font, before AC1021 a block's units, and the mark of an
+    /// underlay that is not loaded. The writer makes that one from the field
+    /// where it cannot copy it. A list that such a record has left empty is
+    /// passed over as well.
+    pub(crate) fn object_eed_without_fields(&self) -> impl Iterator<Item = &[(u64, Vec<u8>)]> {
+        use crate::io::dwg::{eed_codec::decode_values, library_eed::typeface_in};
+        use crate::tables::block_record::design_center_units;
+        use crate::xdata::is_unloaded_mark;
+
+        let wide = self.dwg_source_version.unwrap_or(self.version) >= DxfVersion::AC1021;
+        let acad = self.app_ids.get("ACAD").map(|app| app.handle.value());
+        let styles: HashSet<Handle> = self.text_styles.iter().map(|style| style.handle).collect();
+        let records: HashSet<Handle> = self.block_records.iter().map(|record| record.handle).collect();
+        let has_field = move |handle: &Handle, blocks: &[(u64, Vec<u8>)]| {
+            let is_style = styles.contains(handle);
+            let is_record = records.contains(handle);
+            let is_definition = matches!(self.objects.get(handle), Some(ObjectType::UnderlayDefinition(_)));
+            if !is_style && !is_record && !is_definition {
+                return false;
+            }
+            match blocks {
+                [] => true,
+                [(app, bytes)] if Some(*app) == acad => {
+                    decode_values(bytes, wide, |_| None).is_some_and(|values| {
+                        (is_style && typeface_in(&values).is_some())
+                            || (is_record && !wide && design_center_units(&values).is_some())
+                            || (is_definition && is_unloaded_mark(&values))
+                    })
+                }
+                _ => false,
+            }
+        };
+        self.eed_by_handle
+            .iter()
+            .filter(move |(handle, blocks)| !has_field(handle, blocks))
+            .map(|(_, blocks)| blocks.as_slice())
     }
 
     /// Initialize default tables with standard entries

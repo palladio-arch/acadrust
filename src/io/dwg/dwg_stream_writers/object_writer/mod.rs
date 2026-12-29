@@ -1763,7 +1763,7 @@ impl<'a> DwgObjectWriter<'a> {
         // While the stored block says what the fields say, it goes out by its
         // bytes. Once they differ the fields win, also where a caller took the
         // name away.
-        let records = self.existing_xdata_records(style.handle, "ACAD");
+        let records = self.standing_xdata_records(style.handle, "ACAD");
         let stored = records.iter().find_map(|values| library_eed::typeface_in(values));
         let is_changed = stored != Some((style.true_type_font.as_str(), style.true_type_font_flags));
         let is_named = !style.true_type_font.trim().is_empty()
@@ -3021,7 +3021,7 @@ impl<'a> DwgObjectWriter<'a> {
         // units travel in the ACAD `DesignCenter Data` EED (version 1). While
         // the stored block says the record's units, it goes out by its bytes.
         let stored_units = self
-            .existing_xdata_records(record.handle, "ACAD")
+            .standing_xdata_records(record.handle, "ACAD")
             .iter()
             .find_map(|values| crate::tables::block_record::design_center_units(values));
         let extra = if self.version.r2007_plus() || stored_units.unwrap_or(0) == record.units {
