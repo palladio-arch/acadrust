@@ -8,6 +8,7 @@
 mod dwg_records;
 
 use acadrust::entities::Line;
+use acadrust::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
 use acadrust::objects::{
     Dictionary, DictionaryCloningFlags, Material, ObjectType, ProxyObjectReference, ProxyReferenceKind, XRecord,
     XRecordEntry, XRecordValue,
@@ -18,7 +19,7 @@ use acadrust::types::Vector3;
 use acadrust::xdata::{ExtendedDataRecord, XDataValue};
 use acadrust::DxfVersion::{self, AC1012, AC1014, AC1015, AC1018, AC1032};
 use acadrust::{CadDocument, DxfReader, DxfWriter, EntityType, Handle};
-use dwg_records::{read, read_without_bytes, write, Reading, READINGS};
+use dwg_records::{read, read_without_bytes, section, write, Reading, Records, READINGS};
 use std::collections::HashMap;
 use std::io::Cursor;
 
@@ -288,6 +289,55 @@ fn a_record_that_is_not_read_whole_keeps_its_bytes_however_its_last_item_goes() 
     }
 }
 
+/// Its bytes go out behind the head that the record has now.
+#[test]
+fn a_record_that_is_not_read_whole_has_a_callers_head_once_its_item_is_taken_out() {
+    let given = [&[70, 0, 5, 0][..], &UNKNOWN].concat();
+    for version in FORMATS {
+        let (source, handle) = with_bytes(version, &given);
+        for reading in READINGS {
+            let mut doc = read(&source, reading);
+            record_of(&mut doc, handle).remove_by_code(70);
+            let expected = with_another_head(&mut doc, handle);
+            let back = read(&write(&doc), reading);
+            assert_head(back, handle, &given, expected, &format!("{version:?}, {reading:?}"));
+        }
+    }
+}
+
+/// Give a record another owner, two reactors and another flag, and say the
+/// owner and the reactors.
+fn with_another_head(doc: &mut CadDocument, handle: Handle) -> (Handle, [Handle; 2]) {
+    let root = doc.header.named_objects_dict_handle;
+    let layer = doc.layers.get("0").expect("the layer").handle;
+    let mut owner = Dictionary::new();
+    owner.handle = doc.allocate_handle();
+    owner.owner = root;
+    owner.add_entry("HOLDER", handle);
+    let owner_handle = owner.handle;
+    doc.objects.insert(owner_handle, ObjectType::Dictionary(owner));
+    let Some(ObjectType::Dictionary(entries)) = doc.objects.get_mut(&root) else { panic!("the root dictionary") };
+    entries.remove("HOLDER");
+    entries.add_entry("OWNER", owner_handle);
+    let record = record_of(doc, handle);
+    record.owner = owner_handle;
+    record.reactors = vec![owner_handle, layer];
+    record.cloning_flags = DictionaryCloningFlags::UseClone;
+    (owner_handle, [owner_handle, layer])
+}
+
+fn assert_head(mut back: CadDocument, handle: Handle, items: &[u8], head: (Handle, [Handle; 2]), what: &str) {
+    let version = back.version;
+    let record = record_of(&mut back, handle);
+    assert_eq!(record.raw_data, items, "{what}");
+    assert_eq!(record.owner, head.0, "{what}");
+    assert_eq!(record.reactors, head.1, "{what}");
+    // The records before AC1015 have no such flags.
+    if version >= AC1015 {
+        assert_eq!(record.cloning_flags, DictionaryCloningFlags::UseClone, "{what}");
+    }
+}
+
 /// A call that takes nothing out leaves the record as it is.
 #[test]
 fn a_call_that_takes_nothing_out_changes_nothing() {
@@ -475,8 +525,18 @@ fn a_changed_font_and_changed_units_are_in_the_file_without_their_values_beside(
     }
 }
 
-/// The same with nothing changed, saved in a format that cannot hold the
-/// stored bytes: the font and the units are written all the same.
+/// The blocks of extended data of a record that is no entity.
+fn blocks(file: &[u8], handle: Handle) -> Vec<(u64, Vec<u8>)> {
+    let records = Records::of(file);
+    let decoder = DwgObjectReader::new(section(file, "AcDb:AcDbObjects"), records.version, Default::default());
+    let decoder = decoder.expect("records");
+    let (kind, mut reader) = decoder.read_record_at(records.index[&handle.value()]).expect("the record");
+    decoder.read_common_non_entity_data(&mut reader, kind).common.eed_raw
+}
+
+/// The same with nothing changed, saved in another format: the font and the
+/// units are written, also where it cannot hold the stored bytes. Where it can
+/// they stay, with the page they state under a head of another.
 #[test]
 fn a_font_and_units_without_their_values_beside_go_into_another_format() {
     for (from, to) in [(AC1015, AC1032), (AC1018, AC1032), (AC1015, AC1018), (AC1032, AC1015), (AC1032, AC1018)] {
@@ -493,8 +553,15 @@ fn a_font_and_units_without_their_values_beside_go_into_another_format() {
                     }
                 }
                 doc.version = to;
-                let back = read(&write(&doc), Reading::Ordinary);
+                doc.header.code_page = "ANSI_1251".into();
+                let file = write(&doc);
+                let back = read(&file, Reading::Ordinary);
                 let what = format!("{from:?} to {to:?}, {reading:?}, {takes_all}");
+                if (from, to) == (AC1015, AC1018) {
+                    for handle in [style, block] {
+                        assert_eq!(blocks(&file, handle), blocks(&source, handle), "{what}");
+                    }
+                }
                 assert_eq!(back.text_styles.get("Holder").expect("the style").true_type_font, "Arial", "{what}");
                 assert_eq!(back.block_records.get("Holder").expect("the block").units, 4, "{what}");
             }
@@ -559,30 +626,9 @@ fn control_a_record_whose_items_stay_has_a_callers_owner_reactors_and_flags() {
         let (source, handle) = with_bytes(version, &FOREIGN_ITEM);
         for reading in READINGS {
             let mut doc = read(&source, reading);
-            let root = doc.header.named_objects_dict_handle;
-            let layer = doc.layers.get("0").expect("the layer").handle;
-            let mut owner = Dictionary::new();
-            owner.handle = doc.allocate_handle();
-            owner.owner = root;
-            owner.add_entry("HOLDER", handle);
-            let owner_handle = owner.handle;
-            doc.objects.insert(owner_handle, ObjectType::Dictionary(owner));
-            let Some(ObjectType::Dictionary(entries)) = doc.objects.get_mut(&root) else { panic!("the root dictionary") };
-            entries.remove("HOLDER");
-            entries.add_entry("OWNER", owner_handle);
-            let record = record_of(&mut doc, handle);
-            record.owner = owner_handle;
-            record.reactors = vec![owner_handle, layer];
-            record.cloning_flags = DictionaryCloningFlags::UseClone;
-            let mut back = read(&write(&doc), reading);
-            let record = record_of(&mut back, handle);
-            assert_eq!(record.raw_data, FOREIGN_ITEM, "{version:?}, {reading:?}");
-            assert_eq!(record.owner, owner_handle, "{version:?}, {reading:?}");
-            assert_eq!(record.reactors, [owner_handle, layer], "{version:?}, {reading:?}");
-            // The records before AC1015 have no such flags.
-            if version >= AC1015 {
-                assert_eq!(record.cloning_flags, DictionaryCloningFlags::UseClone, "{version:?}, {reading:?}");
-            }
+            let expected = with_another_head(&mut doc, handle);
+            let back = read(&write(&doc), reading);
+            assert_head(back, handle, &FOREIGN_ITEM, expected, &format!("{version:?}, {reading:?}"));
         }
     }
 }

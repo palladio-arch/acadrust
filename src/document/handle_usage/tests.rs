@@ -703,6 +703,9 @@ fn a_block_that_a_field_stands_for_is_passed_over() {
         // From AC1021 on the units have a field in the record itself.
         d.eed_by_handle.insert(record, vec![(acad, units.clone())]);
         assert_eq!(asks(&d), (!wide, wide), "{version:?}: the units");
+        let beside_handle = [design_center_units_values(4), vec![XDataValue::Handle(Handle::new(HIGH))]].concat();
+        d.eed_by_handle.insert(record, vec![(acad, block(wide, &beside_handle))]);
+        assert_eq!(asks(&d), (false, wide), "{version:?}: the units beside a handle");
         d.eed_by_handle.insert(record, Vec::new());
         assert_eq!(asks(&d), (true, false), "{version:?}: no block left");
         // The reservation has to know of every handle that a block names.
