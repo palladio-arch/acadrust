@@ -12,9 +12,12 @@
 //! - **Unchanged:** each record of the row has the bytes it had. These fail
 //!   where a save makes the records anew.
 //! - **Changed:** what is changed is in the file, and each record of the row
-//!   has the bytes that a save gives it which knows no stored record: the same
-//!   drawing read without them, changed the same way. These fail where a save
-//!   copies one record too many. In the source every record of a row differs
+//!   has the data of its own that a save gives it which knows no stored
+//!   record: the same drawing read without them, changed the same way. The
+//!   values that every drawn record has are the source's, but for what is
+//!   changed, what follows the owner and what is gone (`Saved::wrong_row`).
+//!   These fail where a save copies one record too many, and where one that is
+//!   made anew loses a value. In the source every record of a row differs
 //!   from the one the library makes, so each copied one shows
 //!   (`control_every_record_of_the_source_is_another_when_it_is_made_anew`).
 //!
@@ -71,6 +74,14 @@ fn rows(records: &Records) -> BTreeMap<u64, Vec<u64>> {
     // A block reference without attributes is one record and no row.
     rows.retain(|_, row| row.len() > 1);
     rows
+}
+
+/// What of the row at `owner` is otherwise in a drawing `written` after a
+/// change than it is to be, with the source and the save that knows no stored
+/// record.
+fn wrong_row(what: &str, owner: u64, files: [&[u8]; 3], is_gone: impl Fn(u64) -> bool) -> Vec<String> {
+    let [before, without, written] = files.map(Records::of);
+    Saved { before: &before, anew: without, written }.wrong_row(what, owner, is_gone)
 }
 
 /// What of the row at `owner` is other in one file than in another.
@@ -331,7 +342,7 @@ fn at(place: Vector3) -> [f64; 3] {
 
 /// Each case in each format that has its place and in both ways of reading:
 /// the saved file says what the document says, and each record of the row is
-/// the one that a save makes which knows no stored record.
+/// what a changed one is to be.
 fn check_cases(source: impl Fn(DxfVersion) -> Vec<u8>, cases: &[Case]) {
     let mut wrong = Vec::new();
     for version in FORMATS {
@@ -353,8 +364,7 @@ fn check_cases(source: impl Fn(DxfVersion) -> Vec<u8>, cases: &[Case]) {
                 }
                 let mut without = read_without_bytes(&file, reading);
                 (case.act)(&mut without);
-                let without = Records::of(&write(&without));
-                wrong.extend(other_records(&what, case.owner, &without, &Records::of(&written)));
+                wrong.extend(wrong_row(&what, case.owner, [&file, &write(&without), &written], |_| false));
             }
         }
     }
@@ -498,8 +508,7 @@ fn an_erased_polyline_leaves_no_record() {
 
 /// `act` takes something out of the drawing, or puts something else under its
 /// number, that parts of the rows name at that `place` and nobody else. Each
-/// record of a row is then the one of a save that knows no stored record, and
-/// none names it.
+/// record of a row is then what one made anew is to be, and none names it.
 fn check_named(what: &str, from: DxfVersion, place: &str, number: u64, act: impl Fn(&mut CadDocument)) {
     check_around(what, from, place, number, true, act);
 }
@@ -520,18 +529,18 @@ fn check_around(what: &str, from: DxfVersion, place: &str, number: u64, is_left:
             act(&mut doc);
             let mut without = read_without_bytes(&file, reading);
             act(&mut without);
-            let (written, without) = (Records::of(&write(&doc)), Records::of(&write(&without)));
+            let saved = Saved { before: &before, anew: Records::of(&write(&without)), written: Records::of(&write(&doc)) };
             for sequence in &SEQUENCES {
                 let what = format!("{version:?} {reading:?} {}, {what}", sequence.what);
                 let names = |records: &Records, record: u64| {
                     records.holds(record) && named_in(&records.common(record)).contains(&(leak(place), number))
                 };
                 assert!(sequence.records().any(|record| names(&before, record)), "{what}: a record named it");
-                let naming: Vec<_> = sequence.records().filter(|record| names(&written, *record)).collect();
+                let naming: Vec<_> = sequence.records().filter(|record| names(&saved.written, *record)).collect();
                 if is_left && !naming.is_empty() {
                     wrong.push(format!("{what}: {naming:X?} still name {number:X} as {place}"));
                 }
-                wrong.extend(other_records(&what, sequence.owner, &without, &written));
+                wrong.extend(saved.wrong_row(&what, sequence.owner, |gone| gone == number));
             }
         }
     }
@@ -595,13 +604,13 @@ fn a_dictionary_that_is_taken_out_is_named_by_no_part() {
                 take_object(&mut doc, dictionary);
                 let mut without = read_without_bytes(&file, reading);
                 take_object(&mut without, dictionary);
-                let (written, without) = (Records::of(&write(&doc)), Records::of(&write(&without)));
+                let (written, without) = (write(&doc), write(&without));
                 let what = format!("{version:?} {reading:?}, the dictionary of {part:X}");
-                if written.common(part).xdictionary_handle == Some(dictionary) {
+                if Records::of(&written).common(part).xdictionary_handle == Some(dictionary) {
                     wrong.push(format!("{what} is still named"));
                 }
                 let owner = Records::of(&file).common(part).owner_handle;
-                wrong.extend(other_records(&what, owner, &without, &written));
+                wrong.extend(wrong_row(&what, owner, [&file, &without, &written], |gone| gone == dictionary));
             }
         }
     }
@@ -637,10 +646,11 @@ fn a_row_that_names_a_missing_number_is_made_anew_when_something_gets_it() {
             give(&mut doc);
             let mut without = read_without_bytes(&file, reading);
             give(&mut without);
-            let (written, without) = (Records::of(&write(&doc)), Records::of(&write(&without)));
+            let (written, without) = (write(&doc), write(&without));
             for sequence in &SEQUENCES {
                 let what = format!("{version:?} {reading:?} {}, the missing dictionary's number", sequence.what);
-                wrong.extend(other_records(&what, sequence.owner, &without, &written));
+                let files = [&file[..], &without, &written];
+                wrong.extend(wrong_row(&what, sequence.owner, files, |gone| gone == NO_DICTIONARY));
             }
         }
     }
@@ -700,7 +710,7 @@ fn check_taken_number(what: &str, kind: Option<i16>, take: impl Fn(&mut CadDocum
                 {
                     wrong.push(format!("{what}: a corner is elsewhere"));
                 }
-                wrong.extend(other_records(&what, owner, &Records::of(&write(&without)), &records));
+                wrong.extend(wrong_row(&what, owner, [&file, &write(&without), &written], |_| false));
             }
         }
     }
@@ -744,6 +754,7 @@ fn another_polylines_corner_that_takes_a_corners_number_is_written_as_the_new_on
     let mut wrong = Vec::new();
     for version in FORMATS {
         let file = source(version);
+        let before = Records::of(&file);
         for reading in READINGS {
             let act = |doc: &mut CadDocument| {
                 polyline_mut(doc).vertices.remove(0);
@@ -763,8 +774,9 @@ fn another_polylines_corner_that_takes_a_corners_number_is_written_as_the_new_on
             if (written.kind(CORNERS[0]), holder) != (OBJ_VERTEX_2D, new) {
                 wrong.push(format!("{what}: {:X} belongs to {holder:X} and not to {new:X}", CORNERS[0]));
             }
+            let saved = Saved { before: &before, anew: without, written };
             for owner in [POLYLINE, new] {
-                wrong.extend(other_records(&what, owner, &without, &written));
+                wrong.extend(saved.wrong_row(&what, owner, |_| false));
             }
         }
     }
@@ -773,7 +785,7 @@ fn another_polylines_corner_that_takes_a_corners_number_is_written_as_the_new_on
 
 /// A copy that keeps the numbers of the parts stands before its original, so
 /// it claims them. No number is in the file twice, both have all their parts,
-/// and no old record stands under the copy.
+/// and no old record or value stands under the copy.
 #[test]
 fn a_copy_before_its_original_gets_no_stored_record() {
     let mut wrong = Vec::new();
@@ -795,15 +807,15 @@ fn a_copy_before_its_original_gets_no_stored_record() {
                 let (mut doc, mut without) = (read(&file, reading), read_without_bytes(&file, reading));
                 let copy = act(&mut doc);
                 assert_eq!(act(&mut without), copy);
-                let (written, without) = (Records::of(&write(&doc)), Records::of(&write(&without)));
+                let (written, without) = (write(&doc), write(&without));
                 let what = format!("{version:?} {reading:?} {}", sequence.what);
-                let rows = rows(&written);
+                let rows = rows(&Records::of(&written));
                 for owner in [copy, sequence.owner] {
                     let count = rows.get(&owner).map_or(0, Vec::len);
                     if count != sequence.records().count() {
                         wrong.push(format!("{what}: {owner:X} has {count} records"));
                     }
-                    wrong.extend(other_records(&what, owner, &without, &written));
+                    wrong.extend(wrong_row(&what, owner, [&file, &without, &written], |_| false));
                 }
             }
         }
@@ -1105,12 +1117,13 @@ fn attributes_in_another_order_are_listed_in_it() {
             for doc in [&mut doc, &mut without] {
                 reference_mut(doc).attributes.swap(0, 2);
             }
-            let (written, without) = (Records::of(&write(&doc)), Records::of(&write(&without)));
+            let (written, without) = (write(&doc), write(&without));
             let what = format!("{version:?} {reading:?}");
-            if listed(&written) != [third, second, first, end] {
-                wrong.push(format!("{what}: the reference lists {:X?}", listed(&written)));
+            let now = listed(&Records::of(&written));
+            if now != [third, second, first, end] {
+                wrong.push(format!("{what}: the reference lists {now:X?}"));
             }
-            wrong.extend(other_records(&what, REFERENCE, &without, &written));
+            wrong.extend(wrong_row(&what, REFERENCE, [&file, &without, &written], |_| false));
         }
     }
     assert_none(&wrong);
@@ -1166,8 +1179,8 @@ fn check_moved_outside(way: impl Fn(&[u8], Reading, Handle, bool) -> CadDocument
                 if saved != now {
                     wrong.push(format!("{what}: the file says {saved}, the drawing {now}"));
                 }
-                let without = Records::of(&write(&way(&file, reading, owner, true)));
-                wrong.extend(other_records(&what, sequence.owner, &without, &Records::of(&written)));
+                let without = write(&way(&file, reading, owner, true));
+                wrong.extend(wrong_row(&what, sequence.owner, [&file, &without, &written], |_| false));
             }
         }
     }
@@ -1228,10 +1241,10 @@ fn a_row_that_was_handed_out_is_made_anew_as_a_whole() {
                     assert!(doc.get_entity_mut(Handle::new(sequence.owner)).is_some());
                 }
             }
-            let (written, without) = (Records::of(&write(&doc)), Records::of(&write(&without)));
+            let (written, without) = (write(&doc), write(&without));
             for sequence in &SEQUENCES {
                 let what = format!("{version:?} {reading:?}, {}", sequence.what);
-                wrong.extend(other_records(&what, sequence.owner, &without, &written));
+                wrong.extend(wrong_row(&what, sequence.owner, [&file, &without, &written], |_| false));
             }
         }
     }
@@ -1276,8 +1289,8 @@ fn a_changed_row_of_an_undos_image_beside_its_bytes_is_written_as_changed() {
 // ── The entity as it was read, and its records fit no longer ────────────────
 
 /// Nobody changes an entity. `act` changes something else that its records
-/// state: each row is then the one of a save that knows no stored record, and
-/// `holds` says what of it is wrong.
+/// state: each row is then made anew, and `holds` says what of it is wrong
+/// beside that.
 fn check_unfit(
     from: DxfVersion,
     source: impl Fn(DxfVersion) -> Vec<u8>,
@@ -1298,11 +1311,12 @@ fn check_unfit(
                     wrong.push(format!("{version:?} {reading:?}, {name}: {error}"));
                 }
             }
+            let saved = Saved { before: &before, anew: without, written };
             for sequence in &SEQUENCES {
                 let what = format!("{version:?} {reading:?} {}", sequence.what);
                 // Otherwise a stored row could pass for one made anew.
-                assert!(!other_records(&what, sequence.owner, &before, &without).is_empty(), "{what}: it shows");
-                wrong.extend(other_records(&what, sequence.owner, &without, &written));
+                assert!(!other_records(&what, sequence.owner, &before, &saved.anew).is_empty(), "{what}: it shows");
+                wrong.extend(saved.wrong_row(&what, sequence.owner, |_| false));
             }
         }
     }

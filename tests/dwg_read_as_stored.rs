@@ -7680,10 +7680,11 @@ mod one_of_two_forms {
     }
 
     /// Control. The ordinary way of reading gives 29 for a record that is
-    /// written anew. From AC1018 on each entity that nobody changed is copied
-    /// from its stored bytes, with the corners, faces, attributes and end
-    /// marker it owns, and keeps the number it states; the beginning and the
-    /// end of a block are written anew.
+    /// written anew without its stored bytes. From AC1018 on each entity that
+    /// nobody changed is copied from them, with the corners, faces, attributes
+    /// and end marker it owns, and keeps the number it states; the beginning
+    /// and the end of a block are written anew. A record that a caller changed
+    /// keeps the number too, as long as it means the line weight.
     #[test]
     fn control_an_ordinary_read_folds_the_two_numbers() {
         for version in FORMATS {
@@ -7703,9 +7704,10 @@ mod one_of_two_forms {
             }
             let mut changed = read_ordinary(&source);
             give_a_colour(&mut changed);
+            let kept = if version >= AC1018 { stated() } else { anew };
             for (way, file) in write_each_way(&changed) {
                 let what = format!("{version:?} {way}, changed");
-                assert_right("an ordinary read, changed", &wrong_numbers(&what, &file, &anew));
+                assert_right("an ordinary read, changed", &wrong_numbers(&what, &file, &kept));
             }
         }
     }
@@ -12186,8 +12188,8 @@ mod names_nothing {
     }
 
     /// An end marker without a slot gets none. In the ordinary way of reading
-    /// one keeps its slot from AC1018 on, as long as it is copied from its
-    /// stored bytes, and has none when it is written anew.
+    /// one keeps its slot from AC1018 on, also where its owner was changed and
+    /// it is written anew. Before that it has none.
     #[test]
     fn control_an_end_marker_gets_no_slot_that_its_file_does_not_hold() {
         for version in STRUCTURED {
@@ -12197,16 +12199,17 @@ mod names_nothing {
             for (what, written) in [
                 ("without a slot", rewrite_stored(&plain)),
                 ("without a slot, in the ordinary way", rewrite_ordinary(&plain)),
-                ("in the ordinary way, changed", write(&changed)),
             ] {
                 let styles = plot_styles(&written);
                 assert!(styles.values().all(|style| *style == NO_SLOT), "{version:?} {what}: {styles:X?}");
             }
-            let untouched = plot_styles(&rewrite_ordinary(&source));
-            if version < AC1018 {
-                assert!(untouched.values().all(|style| *style == NO_SLOT), "{version:?} untouched: {untouched:X?}");
-            } else {
-                assert_eq!(untouched, plot_styles(&source), "{version:?}: in the ordinary way, untouched");
+            for (what, written) in [("untouched", rewrite_ordinary(&source)), ("changed", write(&changed))] {
+                let styles = plot_styles(&written);
+                if version < AC1018 {
+                    assert!(styles.values().all(|style| *style == NO_SLOT), "{version:?} {what}: {styles:X?}");
+                } else {
+                    assert_eq!(styles, plot_styles(&source), "{version:?}: in the ordinary way, {what}");
+                }
             }
         }
         // One drawing that has both kinds of end marker keeps them apart.
