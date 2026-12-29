@@ -183,9 +183,9 @@ fn control_a_line_that_the_reading_moves_to_another_sheet_takes_nothing() {
 
 /// The same drawing, and the caller shows the third sheet. The line was never
 /// on the sheet that was shown, whatever its record says, so the caller's act is
-/// not why it is made anew. Neither is it for the beginning of a block, which
-/// every save makes anew: it is as in a save without the act. This passes today,
-/// and fails where another sheet alone lets an entity take values.
+/// not why it is made anew. The beginning of a block of its own has nothing to do
+/// with the sheets: it keeps the numbers that it states, with the act and
+/// without. This fails where another sheet alone lets an entity take values.
 #[test]
 fn control_a_third_sheet_gives_nothing_to_what_was_not_on_the_shown_one() {
     for version in FORMATS {
@@ -199,9 +199,8 @@ fn control_a_third_sheet_gives_nothing_to_what_was_not_on_the_shown_one() {
             let common = Record::of(&written, LINE).common;
             assert_eq!((common.mode, common.owner), (0, second.value()), "{what}: the line is on the second sheet");
             assert_eq!(numbers_of(&written, LINE), taking_nothing(reading), "{what}: the line");
-            let mark = numbers_of(&written, beginning);
-            assert_eq!((mark.0, mark.1), (MADE_ANEW.0, MADE_ANEW.1), "{what}: the block's beginning");
-            assert_eq!(mark, numbers_of(&untouched, beginning), "{what}: the beginning without the act");
+            assert_eq!(numbers_of(&written, beginning), STATED, "{what}: the block's beginning");
+            assert_eq!(numbers_of(&untouched, beginning), STATED, "{what}: the beginning without the act");
         }
     }
 }
