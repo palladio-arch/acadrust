@@ -843,21 +843,22 @@ impl DwgObjectWriter<'_> {
             } else {
                 None
             };
-            let true_color_index = stored
-                .true_color_index
-                .as_ref()
-                .filter(|(stored, _)| stored == color)
-                .map_or_else(|| self.new_color_index(color, handle, owner_handle), |(_, index)| *index);
             match read.and_then(|read| read.color(color, color_book_handle)) {
                 Some((long, beside)) => {
                     self.writer.write_en_color_stored(long, beside, transparency);
                 }
-                None => self.writer.write_en_color_with_index(
-                    color,
-                    transparency,
-                    color_book_handle.is_some(),
-                    true_color_index,
-                ),
+                None => {
+                    let is_book_color = color_book_handle.is_some();
+                    let index = match &stored.true_color_index {
+                        Some((stored, index)) if stored == color => *index,
+                        // Searched only where the record has a place for it.
+                        _ if self.version.r2004_plus() && !is_book_color => {
+                            self.new_color_index(color, handle, owner_handle)
+                        }
+                        _ => 0,
+                    };
+                    self.writer.write_en_color_with_index(color, transparency, is_book_color, index);
+                }
             }
             if let Some(book) = color_book_handle {
                 self.write_header_handle(DwgReferenceType::HardPointer, handle, book.value(), &mut stored);
