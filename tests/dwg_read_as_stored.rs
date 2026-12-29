@@ -20545,4 +20545,23 @@ mod untouched {
         assert!(matches!(doc.get_entity(handle), Some(EntityType::Solid3D(_))), "the solid of the second file");
         assert_eq!(lacks(&write(&doc), RAW_HANDLE, &solid_data(LATER), "the later body"), None);
     }
+
+    /// A repair gives such a record another handle, and its bytes state the old
+    /// one, which a layer has now.
+    #[test]
+    fn a_record_kept_as_bytes_that_a_repair_gives_another_handle_is_refused_by_name() {
+        for version in [AC1018, AC1032] {
+            for (kind, source) in kept_as_bytes(version, 0) {
+                for (way, read) in ALL_WAYS {
+                    let what = format!("{kind} in {version:?}, read {way}");
+                    let mut doc = read(&source);
+                    let moved = moved_away(&mut doc, Handle::new(RAW_HANDLE));
+                    let error = DwgWriter::write_to_vec(&doc).map(drop).expect_err(&what).to_string();
+                    assert!(says(&error, &[&hex(moved)]) && says(&error, &[&hex(RAW_HANDLE)]), "{what}: {error}");
+                    let alone = DwgWriter::encode_records(&doc, [Handle::new(moved)]).unwrap();
+                    assert!(alone.is_empty(), "{what}: the record by itself");
+                }
+            }
+        }
+    }
 }
