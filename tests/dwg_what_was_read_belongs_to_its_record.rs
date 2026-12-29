@@ -1327,39 +1327,63 @@ fn preserve_storage_data_from_says_that_an_entity_is_the_one_read() {
 
 // ── Classes ─────────────────────────────────────────────────────────────────
 
-/// A drawing with a block reference that names a view and states the numbers
-/// above, of the class that the library writes for it.
+/// The two classes of a block reference that names a view. The library writes
+/// the first.
+const VIEW_CLASSES: [(&str, &str); 2] =
+    [("ACDBVIEWREPBLOCKREFERENCE", "AcDbViewRepBlockReference"), ("ACIDBLOCKREFERENCE", "AcIdBlockReference")];
+
+/// The name of the class that a record in the file is of.
+fn class_of(file: &[u8], handle: u64) -> String {
+    let kind = Records::of(file).kind(handle);
+    let doc = read(file, Reading::Ordinary);
+    let class = doc.classes.iter().find(|class| class.class_number == kind);
+    class.unwrap_or_else(|| panic!("the kind {kind} is no class of the drawing")).dxf_name.clone()
+}
+
+/// A drawing that declares both classes, with a block reference that names a
+/// view and states the numbers above. The library has no declaration of its own
+/// for them, and without one it writes such a reference as a plain one.
 fn with_view_reference(version: DxfVersion) -> (Vec<u8>, u64) {
+    let mut doc = read(&source_without_rows(version), Reading::Ordinary);
+    for (name, class) in VIEW_CLASSES {
+        doc.classes.add_or_update(DxfClass::new_entity(name, class));
+    }
     let mut reference = Insert::new("Tagged", Vector3::new(3.0, 4.0, 0.0));
     reference.common.color = COLOR;
     reference.view_rep_handle = Some(Handle::new(REACTOR));
-    let (file, handle) = with_entity(version, EntityType::Insert(reference));
-    (stating(&file, handle), handle)
+    let handle = doc.add_entity(EntityType::Insert(reference)).expect("add").value();
+    let file = stating(&write(&doc), handle);
+    assert_eq!(class_of(&file, handle), VIEW_CLASSES[0].0, "{version:?}: the class that the library writes");
+    (file, handle)
 }
 
-/// The same drawing with the reference under the name of the other class. The
-/// library does not write that one, so its record is put in as it stands.
+/// The same drawing where the two declarations have changed their names, so that
+/// the reference is of the second class. The library would write it as of the
+/// first again, so its record is put in by its bytes.
 fn of_the_second_class(file: &[u8], handle: u64) -> Vec<u8> {
-    let (_, frame) = Records::of(file).drawn(handle);
+    let records = Records::of(file);
+    let (_, frame) = records.drawn(handle);
     let mut doc = read(file, Reading::Ordinary);
     let classes: Vec<DxfClass> = doc.classes.iter().cloned().collect();
     doc.classes.clear();
     for mut class in classes {
-        if class.dxf_name == "ACDBVIEWREPBLOCKREFERENCE" {
-            class.dxf_name = "ACIDBLOCKREFERENCE".into();
-            class.cpp_class_name = "AcIdBlockReference".into();
+        if let Some(at) = VIEW_CLASSES.iter().position(|(name, _)| *name == class.dxf_name) {
+            let (name, cpp_name) = VIEW_CLASSES[1 - at];
+            (class.dxf_name, class.cpp_class_name) = (name.into(), cpp_name.into());
         }
         doc.classes.push_preserving(class);
     }
-    let mut unknown = UnknownEntity::new("ACIDBLOCKREFERENCE");
+    let mut unknown = UnknownEntity::new(VIEW_CLASSES[1].0);
     unknown.common.handle = Handle::new(handle);
-    unknown.dwg_type_code = Records::of(file).kind(handle);
+    unknown.dwg_type_code = records.kind(handle);
     unknown.raw_dwg_data = Some(frame.raw_merged_data());
     unknown.dwg_handle_bits = frame.get_handle_bits();
     unknown.dwg_source_version = Some(doc.version);
     doc.remove_entity(Handle::new(handle)).expect("the reference");
     doc.add_entity(EntityType::Unknown(unknown)).expect("add");
-    write(&doc)
+    let file = write(&doc);
+    assert_eq!(class_of(&file, handle), VIEW_CLASSES[1].0, "{:?}: the class in the source", doc.version);
+    file
 }
 
 /// A block reference that names a view is of one of two classes, and the
@@ -1371,19 +1395,19 @@ fn a_moved_block_reference_of_the_second_class_keeps_its_numbers() {
     for version in FORMATS {
         let (first, handle) = with_view_reference(version);
         let second = of_the_second_class(&first, handle);
-        for (class, file) in [("ACDBVIEWREPBLOCKREFERENCE", first), ("ACIDBLOCKREFERENCE", second)] {
-            let records = Records::of(&file);
-            assert_eq!(numbers_of(&records, handle), STATED, "{version:?} {class}: the source");
+        for file in [first, second] {
+            let class = class_of(&file, handle);
+            assert_eq!(numbers_of(&Records::of(&file), handle), STATED, "{version:?} {class}: the source");
             for reading in READINGS {
                 let mut doc = read(&file, reading);
-                let named = doc.classes.iter().find(|known| known.class_number == records.kind(handle));
-                assert_eq!(named.expect("a class").dxf_name, class, "{version:?}: the class in the source");
                 edit(&mut doc, handle, |entity| {
                     let EntityType::Insert(reference) = entity else { panic!("a block reference") };
                     assert_eq!(reference.view_rep_handle, Some(Handle::new(REACTOR)), "it names the view");
                     reference.insert_point.x += 1.0;
                 });
-                let states = numbers_of(&Records::of(&write(&doc)), handle);
+                let written = write(&doc);
+                assert_eq!(class_of(&written, handle), VIEW_CLASSES[0].0, "{version:?} {reading:?}: as it is written");
+                let states = numbers_of(&Records::of(&written), handle);
                 if states != STATED {
                     wrong.push(format!("{version:?} {reading:?}, read as {class}: it states {states:X?}"));
                 }
