@@ -672,7 +672,7 @@ impl DwgFileHeaderWriterAC21 {
         metadata.pages_map_crc_uncompressed = page_map_result.crc_uncompressed;
 
         // Sections map fields
-        metadata.sections_amount = (self.sections.len() + 1) as u64; // +1 per spec
+        metadata.sections_amount = (self.sections.len() + 1) as u64; // and the entry without a name
         metadata.sections_map_crc_uncompressed = section_map_result.crc_uncompressed;
         metadata.sections_map_size_compressed = section_map_result.compressed_size;
         metadata.sections_map2_id = section_map2_result.page_id as u64;
@@ -1047,6 +1047,10 @@ impl DwgFileHeaderWriterAC21 {
     /// (`SECTION_MAP_ORDER`), which differs from the physical stream order.
     /// For each section: 0x40-byte header + UTF-16LE name + per-page records.
     fn build_section_map(&self) -> Result<Vec<u8>, DxfError> {
+        // AutoCAD ends the map with an entry that has no name, no length and
+        // no page. The count of entries in the metadata takes it in.
+        const NAMELESS: [u64; 8] = [0, 0xF800, 0, 0, 0, 0, 4, 0];
+
         let mut stream = Vec::new();
 
         // Build index mapping section name → position in spec section-map order.
@@ -1108,6 +1112,10 @@ impl DwgFileHeaderWriterAC21 {
                 stream.write_u64::<LittleEndian>(page.checksum)?;
                 stream.write_u64::<LittleEndian>(page.crc)?;
             }
+        }
+
+        for field in NAMELESS {
+            stream.write_u64::<LittleEndian>(field)?;
         }
 
         Ok(stream)
@@ -1616,8 +1624,8 @@ mod tests {
         // Should have: 0x40 header + UTF-16LE name + null term + page records
         // "AcDb:Header" = 11 chars → (11 + 1) × 2 = 24 bytes for name data
         // 1 page → 7 × 8 = 56 bytes
-        // Total: 0x40 + 24 + 56 = 144 bytes
-        assert_eq!(map_data.len(), 0x40 + 24 + 56);
+        // The entry without a name behind it: 0x40 bytes
+        assert_eq!(map_data.len(), 0x40 + 24 + 56 + 0x40);
 
         // Verify hash code at offset 0x18
         let hash = u64::from_le_bytes(map_data[0x18..0x20].try_into().unwrap());

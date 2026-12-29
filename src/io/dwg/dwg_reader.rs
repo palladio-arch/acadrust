@@ -2853,6 +2853,9 @@ impl<R: Read + Seek> DwgReader<R> {
                 format!("Failed to extract header section: {}", e),
             ),
         }
+        if self.stored_form {
+            document.count_handles_from_header();
+        }
         document.header.code_page =
             crate::io::dxf::code_page::dwg_code_page_name(info.code_page).to_string();
         if !crate::io::dxf::code_page::dwg_code_page_is_known(info.code_page) {
@@ -3304,11 +3307,14 @@ impl<R: Read + Seek> DwgReader<R> {
             }
             Err(reason) => Some(reason),
         };
+        let aux_header_loss = if dxf_version < crate::types::DxfVersion::AC1015 {
+            Some("a second header, which this library leaves out of the formats before AC1015")
+        } else {
+            aux_header_loss
+        };
         // Told here and not refused: a read as stored has already asked whether
         // the file supplies the section.
-        if let Some(reason) =
-            aux_header_loss.filter(|_| dxf_version >= crate::types::DxfVersion::AC1015)
-        {
+        if let Some(reason) = aux_header_loss {
             if let Some(part) = Self::unwritten_aux_header(&info, reason) {
                 // Among the diagnostics too it stands before the parts that
                 // the file lists behind it.
@@ -3805,7 +3811,8 @@ impl<R: Read + Seek> DwgReader<R> {
             if name == names::PREVIEW && !self.holds_preview(info.preview_address, named)? {
                 return Err(self.unsupplied(name));
             }
-            if !named || unread {
+            let is_listed_empty = name == names::OBJ_FREE_SPACE && self.lists_empty_free_space(info);
+            if !named || unread || is_listed_empty {
                 continue;
             }
             let taken_once = matches!(
@@ -3833,6 +3840,14 @@ impl<R: Read + Seek> DwgReader<R> {
             }
         }
         Ok(())
+    }
+
+    /// Whether the head of a file before AC1018 lists ObjFreeSpace with the
+    /// place 0 and the length 0: AutoCAD does so where it saves a drawing of a
+    /// later release. The part is then neither missing nor cut short. A head
+    /// whose checksum fails does not tell.
+    fn lists_empty_free_space(&self, info: &DwgFileHeaderInfo) -> bool {
+        !self.map_checksum_failed && info.section_locators.get(names::OBJ_FREE_SPACE) == Some(&(0, 0))
     }
 
     /// Whether the pages that the AC18 container lists for a section follow
@@ -4879,6 +4894,13 @@ impl<R: Read + Seek> DwgReader<R> {
             let restated = (header.updated, header.handle_seed);
             Some(DwgSourcePart { section: Some(section), restated })
         });
+        let free_space = if self.lists_empty_free_space(info) {
+            let section =
+                DwgStoredSection { bytes: Vec::new(), mark: 0, decrypted: false, page_size: 0, paged_to: 0 };
+            Some(DwgSourcePart { section: Some(section), restated: ((0, 0), 0) })
+        } else {
+            free_space
+        };
 
         let parts = DwgSourceParts {
             version,

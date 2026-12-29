@@ -209,11 +209,13 @@ impl DwgFileHeaderWriterAC15 {
         Ok(())
     }
 
-    /// Calculate absolute file offsets for each section.
+    /// Calculate absolute file offsets for each section. An ObjFreeSpace that
+    /// was added without bytes lies nowhere, and is listed so.
     fn set_record_seekers(&mut self) {
         let mut curr_offset = self.file_header_size() as i64;
-        for (_, (record, data)) in self.records.iter_mut() {
-            record.seeker = curr_offset;
+        for (name, (record, data)) in self.records.iter_mut() {
+            let is_empty = data.as_ref().is_some_and(Vec::is_empty);
+            record.seeker = if is_empty && name == names::OBJ_FREE_SPACE { 0 } else { curr_offset };
             curr_offset += data.as_ref().map_or(0, |d| d.len()) as i64;
         }
     }

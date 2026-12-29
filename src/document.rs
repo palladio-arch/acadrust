@@ -1897,6 +1897,8 @@ pub(crate) struct DwgSourceParts {
     /// Restates the date of the last save, as Julian day and milliseconds.
     /// Its number moves with the header's next free handle. Both are what the
     /// file's header stated.
+    /// Before AC1018 a section without bytes is one that the file lists with
+    /// the place 0 and the length 0.
     pub free_space: Option<DwgSourcePart<((i32, i32), u64)>>,
 }
 
@@ -3549,10 +3551,10 @@ impl CadDocument {
     /// The parts that the DWG file this document was read from lists and that
     /// a file written from the document does not hold, in the order of the
     /// file's list. `AcDb:AuxHeader` is among them where a new one is written
-    /// in its place, and `AcDb:VBAProject` where its project is written with
-    /// other bytes than the file's. The list is whole however many there are,
-    /// unlike the read's diagnostics. Empty for a document that was not read
-    /// from DWG or was taken through `serde`.
+    /// in its place or, before AC1015, none is, and `AcDb:VBAProject` where its
+    /// project is written with other bytes than the file's. The list is whole
+    /// however many there are, unlike the read's diagnostics. Empty for a
+    /// document that was not read from DWG or was taken through `serde`.
     pub fn dwg_unwritten_parts(&self) -> &[DwgUnwrittenPart] {
         self.dwg_read.as_ref().map_or(&[], |read| &read.unwritten_parts)
     }
@@ -4658,6 +4660,12 @@ impl CadDocument {
     /// with nothing changed, where the count could not go above it.
     pub(crate) fn allocate_handle_if_left(&mut self) -> Option<Handle> {
         take_handle_if_left(&mut self.next_handle, &mut self.header.handle_seed, &self.dwg_read_notes)
+    }
+
+    /// Let the document's own count of handles start from what the header
+    /// states: the reader fills a new document, which has given out some.
+    pub(crate) fn count_handles_from_header(&mut self) {
+        self.next_handle = self.header.handle_seed.max(1);
     }
 
     /// Advance the allocator above every stored record identity.

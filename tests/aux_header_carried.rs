@@ -685,7 +685,7 @@ fn edit_ac21_section_map(file: &mut [u8], edit: impl FnOnce(&mut Vec<Ac21Section
     let page = &mut file[start..start + factor * 255];
     reed_solomon_encode(&packed, page, factor, 239, RS_SYSTEM_PRIM_POLY);
 
-    metadata.sections_amount = sections.len() as u64 + 1;
+    metadata.sections_amount = sections.len() as u64;
     metadata.sections_map_correction_factor = 1;
     metadata.sections_map_size_compressed = packed.len() as u64;
     metadata.sections_map_size_uncompressed = map.len() as u64;

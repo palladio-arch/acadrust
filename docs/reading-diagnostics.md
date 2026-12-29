@@ -192,7 +192,9 @@ the reader does not take, or a list of referenced files that is named more than
 once or stored in a way that the library does not write. It is also given for
 `AcDb:AuxHeader`, the drawing's second header, from R2000 on, where the reader
 cannot keep it whole: a save then writes a new one, with the save counts of the
-file or, where those cannot be read, with those of a new drawing. `section` is
+file or, where those cannot be read, with those of a new drawing. Before R2000 it
+is given for that part wherever the file lists one, since a save leaves it out
+there. `section` is
 the part's name, or its number, or its place in the file's list where it has
 neither; the message gives its length as well. The read goes on.
 
@@ -241,7 +243,8 @@ supply whole, a record that the document has no place for, a record that a save
 would write as another kind or leave out, one that it would add, or a part for
 which the ordinary read gives `part-not-written-back`. The one exception is
 `AcDb:AuxHeader`: where the file supplies it and the reader cannot keep it, for
-what it holds or for its length, this read gives the diagnostic too and goes on.
+what it holds or for its length, or where a save leaves it out before R2000, this
+read gives the diagnostic too and goes on.
 A macro project, `AcDb:VBAProject`, ends this read also where the ordinary read
 tells nothing of it, since a save then writes the same bytes.
 The failsafe mode, `recover()` and the formats before AC1012 do not offer it.

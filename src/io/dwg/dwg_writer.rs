@@ -3286,6 +3286,9 @@ fn document_free_space<'a>(
         let Some(read) = &part.section else {
             return SmallSection::Absent;
         };
+        if version < DxfVersion::AC1018 && read.bytes.is_empty() {
+            return SmallSection::Carried(std::borrow::Cow::Borrowed(&[]), read);
+        }
         let written = aux_header_writer::repeated_header_values(header);
         let written = (written.updated, written.handle_seed);
         if let Some(bytes) =
