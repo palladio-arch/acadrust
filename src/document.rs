@@ -2460,6 +2460,10 @@ struct RecordNotes {
     /// The records that entities had before the last build added to them, and
     /// whether each was still what its entity said.
     before_build: Vec<(Arc<RawRecord>, bool)>,
+    /// The multiline attributes in those block references, from R2018 on: what
+    /// their records state of the text inside is in no field, and belongs to
+    /// an attribute that nobody changed alone.
+    multiline_attributes: SeededMap<Handle, stored_parts::AttributeNote>,
 }
 
 impl PartialEq for RecordNotes {
@@ -7485,6 +7489,7 @@ impl CadDocument {
         let named = self.named_now();
         let names = self.names_now();
         let hidden_line_types = self.hidden_line_types();
+        let multiline_attributes = self.multiline_attributes();
         let as_read = Arc::make_mut(&mut self.as_read);
         as_read.layer_names = layer_names;
         as_read.object_xdata = object_xdata;
@@ -7496,6 +7501,7 @@ impl CadDocument {
         as_read.records.named = named;
         as_read.records.names = names;
         as_read.records.hidden_line_types = hidden_line_types;
+        as_read.records.multiline_attributes = multiline_attributes;
     }
 
     /// Let go of the notes that [`Self::keep_as_read`] took of the drawn

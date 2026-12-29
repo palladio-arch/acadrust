@@ -11,6 +11,13 @@
 //! number for the visibility, and the one of two that says the line weight.
 //! Each is taken only while the value it belongs to is what the record says.
 //!
+//! The text inside a multiline attribute has fields for its common values that
+//! the reader does not fill, and none for the data behind it that make it
+//! annotative. All of it is taken while the attribute is what was read; a
+//! caller who changes it has changed what these data describe. Its reactors and
+//! its dictionary stay lost, and so does all of it for an attribute definition
+//! and for an attribute without a block reference.
+//!
 //! What the records of a polyline, a mesh or a block reference name and is gone
 //! is not written, whether the number comes from a record or from a field.
 //!
@@ -26,10 +33,13 @@ use super::common::{
 use super::DwgObjectWriter;
 use crate::document::{NameTable, Named};
 use crate::entities::EntityType;
+use crate::io::dwg::dwg_reference_type::DwgReferenceType;
 use crate::io::dwg::dwg_stream_readers::object_reader::{
+    entities::{read_attribute_entity_with_text_values, EmbeddedCommon, EmbeddedTextValues},
     DwgObjectReader, EntityCommonData, EntityNumbers,
 };
 use crate::objects::ObjectType;
+use crate::tables::normalize_name;
 use crate::types::{Color, Handle, LineWeight, Transparency};
 use std::collections::HashMap;
 
@@ -93,6 +103,9 @@ pub(super) struct RecordsRead {
     /// Whether these two still are what the owner's record says.
     has_color_read: bool,
     pub(super) line_type: (String, Option<Handle>),
+    /// What the records of the unchanged multiline attributes state of the
+    /// text inside, by the attribute.
+    texts: HashMap<u64, EmbeddedTextValues>,
 }
 
 impl RecordsRead {
@@ -111,6 +124,10 @@ impl RecordsRead {
             self.parts.get(&handle.value()).filter(|_| owner == own)?
         };
         is_same_kind(stored.data.common.type_code, type_code).then_some(stored)
+    }
+
+    pub(super) fn text_values(&self, attribute: Handle) -> Option<&EmbeddedTextValues> {
+        self.texts.get(&attribute.value())
     }
 }
 
@@ -196,8 +213,28 @@ impl DwgObjectWriter<'_> {
         } else {
             (common.linetype.clone(), common.linetype_handle)
         };
+        let texts = match entity {
+            EntityType::Insert(insert) if self.version.r2018_plus(self.dxf_version) => insert
+                .attributes
+                .iter()
+                .filter_map(|attribute| {
+                    let record = self.document.unchanged_attribute_record(common.handle, attribute)?;
+                    let (type_code, mut reader) =
+                        objects.read_raw_record(&record.data, record.handle_bits).ok()?;
+                    objects.read_common_entity_data(&mut reader, type_code);
+                    let (_, values) = read_attribute_entity_with_text_values(
+                        &mut reader,
+                        self.version,
+                        self.dxf_version,
+                    );
+                    let values = values.filter(|_| !reader.has_error())?;
+                    Some((attribute.common.handle.value(), values))
+                })
+                .collect(),
+            _ => HashMap::new(),
+        };
         let color = common.color;
-        Some(RecordsRead { owner, is_row, parts, color, book, has_color_read, line_type })
+        Some(RecordsRead { owner, is_row, parts, color, book, has_color_read, line_type, texts })
     }
 
     /// Whether an entity's line type is one that its record names and that is
@@ -215,7 +252,7 @@ impl DwgObjectWriter<'_> {
 
     /// Whether a number in a stored record names a record of a table that is
     /// still there.
-    fn is_there(&self, number: Handle) -> bool {
+    pub(super) fn is_there(&self, number: Handle) -> bool {
         matches!(self.document.named_as_read().get(&number), Some(Named::Record(Some(_))))
             && !self.is_broken(number)
     }
@@ -283,6 +320,109 @@ impl DwgObjectWriter<'_> {
             ]
             .map(|style| style.map(Handle::new)),
         }
+    }
+}
+
+impl DwgObjectWriter<'_> {
+    /// The common values of the text inside a multiline attribute, by the
+    /// attribute's own record, for a text on the layer `layer`.
+    pub(super) fn write_embedded_common(&mut self, stored: &EmbeddedCommon, layer: &str) {
+        let left = |number: Option<u64>| {
+            named(number).filter(|object| !self.is_broken(*object) && self.is_writable_object(object))
+        };
+        let book = left(stored.color_book);
+        let material = left(Some(stored.material.1));
+        let visual_styles = stored.visual_styles.map(left);
+
+        // An empty slot for a plot style stays one.
+        let plot_style = Handle::new(stored.plot_style.1);
+        let plot_style = (stored.plot_style.0, Some(plot_style).filter(|style| !self.is_broken(*style)));
+
+        // The text says the name of the layer "0" whatever its record names, so
+        // the name counts only where the record named that layer.
+        let on_layer = Handle::new(stored.layer);
+        let name = self.document.layer_name_read(on_layer);
+        let stated = if name.is_some_and(|name| normalize_name(name) == normalize_name(layer)) {
+            None
+        } else if self.is_there(on_layer) {
+            Some(on_layer)
+        } else {
+            name.and_then(|name| self.document.layers.get(name)).map(|made_again| made_again.handle)
+        };
+        let on_layer = stated.filter(|layer| !layer.is_null());
+        let on_layer = on_layer.unwrap_or_else(|| {
+            self.document.layers.get(layer).map_or(Handle::NULL, |layer| layer.handle)
+        });
+
+        let line_type = Handle::new(stored.line_type.1);
+        let line_type = if stored.line_type.0 != 0b11 || self.is_there(line_type) {
+            (stored.line_type.0, line_type)
+        } else {
+            let name = self.document.name_read(NameTable::LineTypes, line_type);
+            name.and_then(|name| self.document.line_types.get(name))
+                .map_or((0, Handle::NULL), |made_again| (0b11, made_again.handle))
+        };
+
+        // Mode 0 with an owner that is null, no reactor, no dictionary and
+        // nothing in the data store.
+        let writer = &mut self.writer;
+        writer.write_2bits(0);
+        writer.write_handle(DwgReferenceType::SoftPointer, 0);
+        writer.write_bit_long(0);
+        writer.write_bit(true);
+        writer.write_bit(false);
+        match stored.color.long {
+            Some(long) => {
+                writer.write_en_color_stored(long, stored.color.word & 0x1FFF, &stored.transparency);
+            }
+            None => writer.write_en_color_with_book(
+                &stored.color.color,
+                &stored.transparency,
+                book.is_some(),
+            ),
+        }
+        let mut name = |handle: Handle| writer.write_handle(DwgReferenceType::HardPointer, handle.value());
+        book.into_iter().for_each(&mut name);
+        name(on_layer);
+        if line_type.0 == 0b11 {
+            name(line_type.1);
+        }
+        material.into_iter().for_each(&mut name);
+        if plot_style.0 == 0b11 {
+            plot_style.1.into_iter().for_each(&mut name);
+        }
+        visual_styles.into_iter().flatten().for_each(&mut name);
+
+        writer.write_bit_double(stored.linetype_scale);
+        writer.write_2bits(line_type.0);
+        let has_material = stored.material.0 != 0b11 || material.is_some();
+        writer.write_2bits(if has_material { stored.material.0 } else { 0 });
+        writer.write_byte(stored.shadow);
+        let has_plot_style = plot_style.0 != 0b11 || plot_style.1.is_some();
+        writer.write_2bits(if has_plot_style { plot_style.0 } else { 0 });
+        for style in visual_styles {
+            writer.write_bit(style.is_some());
+        }
+        writer.write_bit_short(stored.invisibility);
+        writer.write_byte(stored.line_weight);
+        self.object_queue.extend(book.into_iter().chain(visual_styles.into_iter().flatten()));
+    }
+
+    /// What stands behind the text inside a multiline attribute: a size of 0,
+    /// or the data that make the text annotative, with the application they
+    /// belong to and a number. Without the application they are nobody's.
+    pub(super) fn write_annotative_data(&mut self, stored: Option<&EmbeddedTextValues>) {
+        let stored = stored
+            .and_then(|stored| stored.annotative.as_ref())
+            .filter(|stored| self.is_there(Handle::new(stored.application)));
+        let Some(stored) = stored else {
+            self.writer.write_bit_short(0);
+            return;
+        };
+        self.writer.write_bit_short(stored.data.len() as i16);
+        self.writer.write_bytes(&stored.data);
+        self.writer.write_handle(DwgReferenceType::HardPointer, stored.application);
+        self.writer.write_bit_short(stored.number);
     }
 }
 

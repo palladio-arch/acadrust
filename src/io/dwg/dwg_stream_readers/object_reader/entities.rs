@@ -20,6 +20,7 @@ use crate::entities::{
     PointCloudExCrop, PointCloudExData, ProxyEntityData, RegisteredClassEntityData, RemoteTextData,
     SectionObjectData, SurfaceData, SurfaceKind, SurfaceSweepOptions,
 };
+use crate::io::dwg::dwg_stream_readers::bit_reader::EnColor;
 use crate::io::dwg::dwg_stream_readers::merged_reader::DwgMergedReader;
 use crate::io::dwg::dwg_version::DwgVersion;
 use crate::io::dwg::mesh_budget::MeshFaceBudget;
@@ -4463,21 +4464,50 @@ pub fn read_ole2frame(reader: &mut DwgMergedReader, version: DwgVersion) -> Ole2
     }
 }
 
-/// R2018+ multiline attribute payload. When an ATTRIB/ATTDEF reports
-/// `mtext_type > 1` the stream carries an embedded MTEXT object
-/// (`AcDbMTextObjectEmbedded`) between the type byte and the tag. It must be
-/// consumed in full or the tag / field-length / flags that follow shift.
-/// Its text holds the real multiline value (`A\PB`) that the plain single-line
-/// `text_value` truncates to `A`; its style has an independent handle.
-/// The R2018 redundant MTEXT and column tail is part of the embedded object;
-/// the attribute-level annotative payload starts only after this returns.
-pub(crate) fn read_embedded_mtext(
-    reader: &mut DwgMergedReader,
-    _version: DwgVersion,
-    _dxf_version: DxfVersion,
-) -> MTextData {
-    // R2018 common entity data starts at Entmode (ODA section 20.4.4).
-    // Consume every conditional handle so the MTEXT style stays aligned.
+/// The common values of the text inside a multiline attribute. Its document
+/// has the defaults for them.
+#[derive(Debug, Clone)]
+pub(crate) struct EmbeddedCommon {
+    pub(crate) color: EnColor,
+    pub(crate) transparency: crate::types::Transparency,
+    pub(crate) color_book: Option<u64>,
+    pub(crate) linetype_scale: f64,
+    pub(crate) layer: u64,
+    /// The flags, and the reference where they are 3.
+    pub(crate) line_type: (u8, u64),
+    pub(crate) material: (u8, u64),
+    pub(crate) shadow: u8,
+    pub(crate) plot_style: (u8, u64),
+    pub(crate) visual_styles: [Option<u64>; 3],
+    pub(crate) invisibility: i16,
+    pub(crate) line_weight: u8,
+}
+
+/// What can stand behind the text inside a multiline attribute: the data that
+/// make it annotative, the application they belong to and a number.
+#[derive(Debug, Clone)]
+pub(crate) struct AnnotativeData {
+    pub(crate) data: Vec<u8>,
+    pub(crate) application: u64,
+    pub(crate) number: i16,
+}
+
+/// What a multiline attribute states of its text that the document does not
+/// hold.
+#[derive(Debug, Clone)]
+pub(crate) struct EmbeddedTextValues {
+    pub(crate) common: EmbeddedCommon,
+    pub(crate) annotative: Option<AnnotativeData>,
+}
+
+/// R2018 common entity data from Entmode on (ODA section 20.4.4). Every
+/// conditional handle is consumed, so that the MTEXT style stays aligned.
+fn read_embedded_common(reader: &mut DwgMergedReader) -> EmbeddedCommon {
+    fn flagged(reader: &mut DwgMergedReader) -> (u8, u64) {
+        let flags = reader.main_mut().read_2bits();
+        (flags, if flags == 3 { reader.read_handle() } else { 0 })
+    }
+
     let entmode = reader.main_mut().read_2bits();
     if entmode == 0 {
         let _owner = reader.read_handle();
@@ -4490,29 +4520,56 @@ pub(crate) fn read_embedded_mtext(
         let _xdictionary = reader.read_handle();
     }
     let _has_ds_data = reader.read_bit();
-    let (_, _, has_color_handle) = reader.read_en_color();
-    if has_color_handle {
-        let _color = reader.read_handle();
+    let (color, transparency) = reader.read_en_color_stored();
+    let color_book = color.has_book.then(|| reader.read_handle());
+    let linetype_scale = reader.read_bit_double();
+    let layer = reader.read_handle();
+    let line_type = flagged(reader);
+    let material = flagged(reader);
+    let shadow = reader.read_byte();
+    let plot_style = flagged(reader);
+    let visual_styles = [(); 3].map(|()| reader.read_bit().then(|| reader.read_handle()));
+    let invisibility = reader.read_bit_short();
+    let line_weight = reader.read_byte();
+    EmbeddedCommon {
+        color,
+        transparency,
+        color_book,
+        linetype_scale,
+        layer,
+        line_type,
+        material,
+        shadow,
+        plot_style,
+        visual_styles,
+        invisibility,
+        line_weight,
     }
-    let _ltype_scale = reader.read_bit_double();
-    let _layer = reader.read_handle();
-    if reader.main_mut().read_2bits() == 3 {
-        let _linetype = reader.read_handle();
-    }
-    if reader.main_mut().read_2bits() == 3 {
-        let _material = reader.read_handle();
-    }
-    let _shadow_flags = reader.read_byte();
-    if reader.main_mut().read_2bits() == 3 {
-        let _plotstyle = reader.read_handle();
-    }
-    for _ in 0..3 {
-        if reader.read_bit() {
-            let _visualstyle = reader.read_handle();
-        }
-    }
-    let _invisible = reader.read_bit_short();
-    let _linewt = reader.read_byte();
+}
+
+/// R2018+ multiline attribute payload. When an ATTRIB/ATTDEF reports
+/// `mtext_type > 1` the stream carries an embedded MTEXT object
+/// (`AcDbMTextObjectEmbedded`) between the type byte and the tag. It must be
+/// consumed in full or the tag / field-length / flags that follow shift.
+/// Its text holds the real multiline value (`A\PB`) that the plain single-line
+/// `text_value` truncates to `A`; its style has an independent handle.
+/// The R2018 redundant MTEXT and column tail is part of the embedded object;
+/// the attribute-level annotative payload starts only after this returns.
+pub(crate) fn read_embedded_mtext(
+    reader: &mut DwgMergedReader,
+    version: DwgVersion,
+    dxf_version: DxfVersion,
+) -> MTextData {
+    read_embedded_mtext_with_common(reader, version, dxf_version).0
+}
+
+/// [`read_embedded_mtext`], with the common values that stand before the text.
+fn read_embedded_mtext_with_common(
+    reader: &mut DwgMergedReader,
+    _version: DwgVersion,
+    _dxf_version: DxfVersion,
+) -> (MTextData, EmbeddedCommon) {
+    let common = read_embedded_common(reader);
 
     // MTEXT geometry.
     let insertion_point = reader.read_3bit_double();
@@ -4576,7 +4633,7 @@ pub(crate) fn read_embedded_mtext(
             }
         }
     }
-    MTextData {
+    let text = MTextData {
         // Its text is in Unicode: it comes with R2018.
         value_bytes: None,
         insertion_point,
@@ -4607,7 +4664,8 @@ pub(crate) fn read_embedded_mtext(
         column_width,
         column_gutter,
         column_heights,
-    }
+    };
+    (text, common)
 }
 
 pub fn read_attribute_definition(
@@ -4680,6 +4738,16 @@ pub fn read_attribute_entity(
     version: DwgVersion,
     dxf_version: DxfVersion,
 ) -> AttributeCommonData {
+    read_attribute_entity_with_text_values(reader, version, dxf_version).0
+}
+
+/// [`read_attribute_entity`], with what its record states of the text inside a
+/// multiline attribute beside the values that the attribute has.
+pub(crate) fn read_attribute_entity_with_text_values(
+    reader: &mut DwgMergedReader,
+    version: DwgVersion,
+    dxf_version: DxfVersion,
+) -> (AttributeCommonData, Option<EmbeddedTextValues>) {
     let mut text_data = read_text_entity_data(reader, version);
     // ODA section 20.4.4 starts with Common TEXT Entity Data, including STYLE.
     text_data.style_handle = reader.read_handle();
@@ -4699,14 +4767,17 @@ pub fn read_attribute_entity(
     // is the real multiline value, which the single-line field above truncates
     // to the first line ("A" instead of "A\PB").
     let mut single_line_value = None;
+    let mut text_values = None;
     let embedded_mtext = (att_type > 1).then(|| {
-        let mtext = read_embedded_mtext(reader, version, dxf_version);
+        let (mtext, common) = read_embedded_mtext_with_common(reader, version, dxf_version);
         let annotative_data_size = reader.read_bit_short();
-        if annotative_data_size > 0 {
-            reader.read_bytes(annotative_data_size as usize);
-            let _application = reader.read_handle();
-            let _unknown = reader.read_bit_short();
-        }
+        let annotative = (annotative_data_size > 0).then(|| {
+            let data = reader.read_bytes(annotative_data_size as usize);
+            let application = reader.read_handle();
+            let number = reader.read_bit_short();
+            AnnotativeData { data, application, number }
+        });
+        text_values = Some(EmbeddedTextValues { common, annotative });
         single_line_value = Some(std::mem::replace(&mut text_data.value, mtext.value.clone()));
         mtext
     });
@@ -4722,7 +4793,7 @@ pub fn read_attribute_entity(
 
     // An ATTRIB instance carries no prompt in the stream — that lives on the
     // ATTDEF. Keep it empty so the shared struct stays consistent.
-    AttributeCommonData {
+    let data = AttributeCommonData {
         text_data,
         att_version,
         att_type,
@@ -4733,7 +4804,8 @@ pub fn read_attribute_entity(
         field_length,
         flags,
         lock_position,
-    }
+    };
+    (data, text_values)
 }
 
 // ════════════════════════════════════════════════════════════════════════

@@ -10,6 +10,7 @@
 use crate::entities::multileader::LeaderLineBreakInfo;
 use crate::entities::*;
 use crate::io::dwg::dwg_reference_type::DwgReferenceType;
+use crate::io::dwg::dwg_stream_readers::object_reader::entities::EmbeddedTextValues;
 use crate::io::dwg::dwg_stream_writers::merged_writer::DwgMergedWriter;
 use crate::io::dwg::file_headers::file_header_ac18::own_maintenance_word;
 use crate::types::{Color, Handle, LineWeight, Vector2, Vector3};
@@ -559,6 +560,7 @@ impl<'a> DwgObjectWriter<'a> {
                         0.0,
                         data.radius,
                         "STANDARD",
+                        None,
                     );
                 }
             }
@@ -1613,6 +1615,8 @@ impl<'a> DwgObjectWriter<'a> {
             };
             self.writer.write_byte(att_type);
             if att_type > 1 {
+                let records = self.records_read.clone();
+                let stored = records.as_deref().and_then(|records| records.text_values(handle));
                 self.write_embedded_attribute_mtext(
                     att.embedded_mtext.as_deref(),
                     &att.value,
@@ -1621,8 +1625,9 @@ impl<'a> DwgObjectWriter<'a> {
                     att.rotation,
                     att.height,
                     &att.text_style,
+                    stored,
                 );
-                self.writer.write_bit_short(0);
+                self.write_annotative_data(stored);
             }
         }
 
@@ -4982,6 +4987,7 @@ impl<'a> DwgObjectWriter<'a> {
         rotation: f64,
         height: f64,
         style: &str,
+        stored: Option<&EmbeddedTextValues>,
     ) {
         let mut fallback = MText::with_value(value, insertion_point);
         fallback.normal = normal;
@@ -4990,6 +4996,15 @@ impl<'a> DwgObjectWriter<'a> {
         fallback.style = style.to_string();
         let mtext = embedded.unwrap_or(&fallback);
 
+        match stored {
+            Some(stored) => self.write_embedded_common(&stored.common, &mtext.common.layer),
+            None => self.write_new_embedded_common(&mtext.common),
+        }
+        self.write_embedded_text(mtext);
+    }
+
+    /// The common values of a text inside an attribute by its fields.
+    fn write_new_embedded_common(&mut self, common: &EntityCommon) {
         // AcDbMTextObjectEmbedded starts at the common entity's Entmode.
         // Embedded MTEXT is a payload, not a model/paper-space entity.  Mode
         // zero still requires its (nullable) owner slot in the handle stream.
@@ -4999,30 +5014,30 @@ impl<'a> DwgObjectWriter<'a> {
         self.writer.write_bit_long(0);
         self.writer.write_bit(true);
         self.writer.write_bit(false);
-        self.writer
-            .write_en_color(&mtext.common.color, &mtext.common.transparency);
-        self.writer.write_bit_double(mtext.common.linetype_scale);
+        self.writer.write_en_color(&common.color, &common.transparency);
+        self.writer.write_bit_double(common.linetype_scale);
         self.writer.write_2bits(0);
         self.writer.write_2bits(0);
-        self.writer.write_byte(mtext.common.shadow_flags);
+        self.writer.write_byte(common.shadow_flags);
         self.writer.write_2bits(0);
         self.writer.write_bit(false);
         self.writer.write_bit(false);
         self.writer.write_bit(false);
-        self.writer
-            .write_bit_short(if mtext.common.invisible { 1 } else { 0 });
-        self.writer
-            .write_byte(mtext.common.line_weight.to_dwg_index());
+        self.writer.write_bit_short(if common.invisible { 1 } else { 0 });
+        self.writer.write_byte(common.line_weight.to_dwg_index());
 
         let layer_handle = self
             .document
             .layers
-            .get(&mtext.common.layer)
+            .get(&common.layer)
             .map(|layer| layer.handle)
             .unwrap_or(Handle::NULL);
         self.writer
             .write_handle(DwgReferenceType::HardPointer, layer_handle.value());
+    }
 
+    /// The text inside an attribute behind its common values.
+    fn write_embedded_text(&mut self, mtext: &MText) {
         self.writer.write_3bit_double(mtext.insertion_point);
         self.writer.write_3bit_double(mtext.normal);
         let x_direction = self.mtext_direction(mtext);
@@ -5151,6 +5166,7 @@ impl<'a> DwgObjectWriter<'a> {
                     e.rotation,
                     e.height,
                     &e.text_style,
+                    None,
                 );
                 // Attribute-level annotative payload follows the complete
                 // embedded MTEXT object.
@@ -5239,6 +5255,7 @@ impl<'a> DwgObjectWriter<'a> {
                     e.rotation,
                     e.height,
                     &e.text_style,
+                    None,
                 );
                 self.writer.write_bit_short(0);
             }

@@ -8,12 +8,12 @@ use super::{
     for_each_owned_handle, part_commons, subentity_records, AsRead, CadDocument, DrawnRecord,
     OwnedRecord, SeededMap,
 };
-use crate::entities::{EntityType, RawRecord};
+use crate::entities::{AttributeEntity, EntityType, RawRecord};
 use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
 use crate::io::dwg::parallel::map_slice;
 use crate::objects::ObjectType;
 use crate::tables::{normalize_name, Table, TableEntry};
-use crate::types::Handle;
+use crate::types::{DxfVersion, Handle};
 use crate::xdata::{ExtendedData, XDataValue};
 use std::collections::{HashMap, HashSet};
 use std::mem::Discriminant;
@@ -84,6 +84,14 @@ impl StoredParts {
             self.with_common.iter().map(|record| (record.data.as_slice(), record.handle_bits));
         with_common.chain(self.records().map(|(data, handle_bits, _)| (data, handle_bits)))
     }
+}
+
+/// A multiline attribute as it was read, with its record.
+#[derive(Debug, Clone)]
+pub(super) struct AttributeNote {
+    owner: Handle,
+    read: AttributeEntity,
+    record: Arc<RawRecord>,
 }
 
 /// The kind of what a number stands for.
@@ -425,6 +433,38 @@ impl CadDocument {
             })
             .map(|entry| (entry.handle(), normalize_name(entry.name())))
             .collect()
+    }
+
+    /// The multiline attributes of the block references whose records are kept.
+    pub(super) fn multiline_attributes(&self) -> SeededMap<Handle, AttributeNote> {
+        if self.version < DxfVersion::AC1032 {
+            return SeededMap::default();
+        }
+        let owners = self.as_read.records.stored_parts.keys();
+        owners
+            .filter_map(|owner| match self.get_entity(*owner)? {
+                EntityType::Insert(insert) => Some(insert),
+                _ => None,
+            })
+            .flat_map(|insert| insert.attributes.iter().map(|attribute| (insert.common.handle, attribute)))
+            .filter(|(_, attribute)| attribute.embedded_mtext.is_some())
+            .filter_map(|(owner, attribute)| {
+                let record = attribute.common.raw_record.clone()?;
+                let note = AttributeNote { owner, read: attribute.clone(), record };
+                Some((attribute.common.handle, note))
+            })
+            .collect()
+    }
+
+    /// The record of a multiline attribute of the block reference `owner`, while
+    /// the attribute and the text inside it are what was read.
+    pub(crate) fn unchanged_attribute_record(
+        &self,
+        owner: Handle,
+        attribute: &AttributeEntity,
+    ) -> Option<&RawRecord> {
+        let note = self.as_read.records.multiline_attributes.get(&attribute.common.handle)?;
+        (note.owner == owner && note.read == *attribute).then_some(note.record.as_ref())
     }
 
     /// Whether an entity that says `name` and this number for its line type
