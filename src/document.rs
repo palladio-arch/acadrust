@@ -8415,7 +8415,9 @@ impl CadDocument {
     ///
     /// An object that was read from a DWG and that the library keeps only as the
     /// bytes of its record cannot take one: a save in the format of the file
-    /// then returns an error that names both.
+    /// then returns an error that names both. The reactor cannot be taken back:
+    /// the save goes through once the object or what the reactor names is taken
+    /// out of the document.
     pub fn add_object_reactor(&mut self, object: Handle, reactor: Handle) {
         let reactors = self.reactors_by_handle.entry(object).or_default();
         if !reactors.contains(&reactor) {

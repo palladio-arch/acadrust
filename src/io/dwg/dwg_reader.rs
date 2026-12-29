@@ -2290,6 +2290,11 @@ impl<R: Read + Seek> DwgReader<R> {
 
     /// Recover as much usable drawing data as possible and apply conservative
     /// document repairs. Recovery always enables failsafe parsing.
+    ///
+    /// Where two records of a damaged file share a handle, a repair gives an
+    /// object another. If the library keeps that object only as the bytes of its
+    /// record, which state the old handle, a save in the format of the file
+    /// returns an error that names it until it is taken out of the document.
     pub fn recover(&mut self) -> Result<crate::io::recover::RecoverOutcome, DxfError> {
         self.options.failsafe = true;
         crate::io::recover::RecoverOutcome::from_read_outcome(self.read_with_stats()?)
