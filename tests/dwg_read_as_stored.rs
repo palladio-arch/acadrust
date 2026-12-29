@@ -5618,6 +5618,37 @@ mod added {
         });
     }
 
+    /// A block reference of a class that nobody changed has its class's number
+    /// in its record, and goes back by its bytes with its attribute and its
+    /// end marker.
+    fn check_classed_row(read: impl Fn(&[u8]) -> CadDocument) {
+        for version in STRUCTURED.into_iter().filter(|version| *version >= AC1018) {
+            for (class, viewport) in [(REFERENCE, false), (REFERENCE, true), (VIEW, true)] {
+                let source = classed_reference(version, &class, viewport, true);
+                let written = write(&read(&source));
+                let label = format!("{version:?}, {}, viewport {viewport}", class.0);
+                for handle in [RAW_HANDLE, ATTRIBUTE, INSERT_END] {
+                    assert!(record_bytes(&written, handle) == record_bytes(&source, handle), "{label}: {handle:X} has other bytes");
+                }
+                assert_eq!(RawDrawing::read(&written).inventory()[&RAW_HANDLE], format!("{}/{}", class.0, class.1), "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_untouched_block_reference_of_a_class_goes_back_with_its_attribute() {
+        check_classed_row(read_ordinary);
+    }
+
+    /// The reading refuses it, since a save used to write it as a plain INSERT:
+    /// `a_block_reference_of_a_class_keeps_it_or_is_refused` holds that until
+    /// the reading asks what a save now does.
+    #[test]
+    #[ignore = "waits for the reading as stored to take a block reference of a class that has attributes"]
+    fn an_untouched_block_reference_of_a_class_read_as_stored_goes_back_with_its_attribute() {
+        check_classed_row(|source| read_as_stored(source, ReadMode::Ordinary).expect("the drawing is read as it is stored"));
+    }
+
     /// The reader takes some classes under a second name, which the writer does
     /// not know. Each record comes back as it is or is refused.
     #[test]

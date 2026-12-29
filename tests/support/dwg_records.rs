@@ -35,6 +35,11 @@ pub fn read(source: &[u8], reading: Reading) -> CadDocument {
     reader(source, reading).read().unwrap_or_else(|error| panic!("{reading:?}: {error}"))
 }
 
+/// The words of the error where the drawing is refused.
+pub fn try_read(source: &[u8], reading: Reading) -> Result<CadDocument, String> {
+    reader(source, reading).read().map_err(|error| error.to_string())
+}
+
 pub fn read_visiting(
     source: &[u8],
     reading: Reading,

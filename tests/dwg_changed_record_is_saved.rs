@@ -210,14 +210,10 @@ fn check_way(name: &str, way: Way) {
                     let after = Records::of(&file);
                     let saved = read(&file, Reading::Ordinary);
                     let saved = saved.get_entity(handle).map_or_else(|| "nothing".to_owned(), values);
-                    if saved != wanted {
-                        let bytes = if after.holds(handle.value())
-                            && after.bytes(handle.value()) == before.bytes(handle.value())
-                        {
-                            "by its old bytes"
-                        } else {
-                            "not by its old bytes"
-                        };
+                    let is_old = after.holds(handle.value())
+                        && after.bytes(handle.value()) == before.bytes(handle.value());
+                    if is_old || saved != wanted {
+                        let bytes = if is_old { "by its old bytes" } else { "not by its old bytes" };
                         wrong.push(format!(
                             "{version:?} {reading:?} {kind} {what:?}: saved {bytes} as [{saved}], changed to [{wanted}]"
                         ));
@@ -378,6 +374,43 @@ fn a_record_from_a_transactions_images_is_saved_as_changed() {
         let mut image = image.expect("it was there before");
         change(Arc::make_mut(&mut image));
         assert!(doc.replace_entity_arc(handle, image).is_some());
+        doc
+    });
+}
+
+/// The same entity with a change, and with the very bytes it was read from.
+fn changed_beside_its_bytes(image: &Arc<EntityType>, change: &mut dyn FnMut(&mut EntityType)) -> Arc<EntityType> {
+    let mut changed = (**image).clone();
+    change(&mut changed);
+    changed.common_mut().raw_record = image.common().raw_record.clone();
+    assert!(changed.common().raw_record.is_some(), "the bytes are there at the save");
+    Arc::new(changed)
+}
+
+/// Nothing on the way takes the bytes from the entity, and the document was
+/// never asked for it to be changed. A save has only its own comparison to
+/// tell that the entity is not what was read.
+#[test]
+fn a_change_that_stands_beside_the_very_bytes_of_the_reading_is_saved() {
+    check_way("replace_entity_arc, the bytes kept", |source, reading, handle, change| {
+        let mut doc = read(source, reading);
+        let image = doc.get_entity_arc(handle).expect("entity");
+        assert!(doc.replace_entity_arc(handle, changed_beside_its_bytes(&image, change)).is_some());
+        doc
+    });
+}
+
+#[test]
+fn a_change_of_an_undos_image_beside_its_bytes_is_saved() {
+    check_way("take_before_images, the bytes kept", |source, reading, handle, change| {
+        let mut doc = read(source, reading);
+        let recorder = doc.begin_entity_change_recording();
+        doc.get_entity_mut(handle).expect("entity").common_mut().linetype_scale = 9.0;
+        doc.end_entity_change_recording();
+        let images = recorder.take_before_images();
+        let image = images.into_iter().find(|(touched, _)| *touched == handle).expect("recorded").1;
+        let image = image.expect("it was there before");
+        assert!(doc.replace_entity_arc(handle, changed_beside_its_bytes(&image, change)).is_some());
         doc
     });
 }

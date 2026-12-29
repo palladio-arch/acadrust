@@ -36,16 +36,14 @@ use acadrust::entities::{
 use acadrust::io::dwg::dwg_stream_readers::object_reader::common::{
     is_entity_type, OBJ_LINE, OBJ_SEQEND, OBJ_VERTEX_2D, OBJ_VERTEX_3D,
 };
-use acadrust::io::dwg::dwg_stream_readers::object_reader::entities::read_insert;
-use acadrust::io::dwg::DwgVersion;
 use acadrust::objects::{Dictionary, ObjectType, XRecord};
 use acadrust::tables::Layer;
 use acadrust::types::{Color, LineWeight, Transparency, Vector3};
 use acadrust::xdata::{ExtendedDataRecord, XDataValue};
 use acadrust::{CadDocument, DxfVersion, EntityType, Handle};
 use dwg_records::{
-    assert_none, named_in, read, read_visiting, read_without_bytes, section, write, Reading, Records, FORMATS,
-    READINGS,
+    assert_none, named_in, read, read_visiting, read_without_bytes, section, try_read, write, Reading, Records,
+    FORMATS, READINGS,
 };
 use old_sequences::*;
 use std::collections::BTreeMap;
@@ -591,12 +589,8 @@ fn a_dictionary_that_is_taken_out_is_named_by_no_part() {
             for part in owners {
                 let dictionary = dictionary_of(part);
                 assert_eq!(Records::of(&file).common(part).xdictionary_handle, Some(dictionary), "{part:X}");
-                if !held.objects.contains_key(&Handle::new(dictionary)) {
-                    // What the document does not hold a caller cannot take out.
-                    println!("{version:?} {reading:?}: the document lacks the dictionary of {part:X}");
-                    assert!(part != CORNERS[2] && part != CORNERS_3D[2], "{version:?} {reading:?}: {part:X}");
-                    continue;
-                }
+                let is_held = held.objects.contains_key(&Handle::new(dictionary));
+                assert!(is_held, "{version:?} {reading:?}: the document has the dictionary of {part:X}");
                 let mut doc = read(&file, reading);
                 take_object(&mut doc, dictionary);
                 let mut without = read_without_bytes(&file, reading);
@@ -1085,6 +1079,16 @@ fn a_change_of_an_attribute_is_written() {
     check_cases(source, &cases);
 }
 
+/// The parts and the end marker that an owner's record lists: the references
+/// that follow those of its common data, and of a block reference its block.
+fn listed(records: &Records, sequence: &Sequence) -> Vec<u64> {
+    let mut references = records.drawn(sequence.owner).1;
+    if sequence.owner == REFERENCE {
+        references.read_handle();
+    }
+    (0..=sequence.parts.len()).map(|_| references.read_handle()).collect()
+}
+
 /// A reading puts attributes in the order of their handles, so the order is
 /// held by the list in the record of the reference.
 #[test]
@@ -1092,11 +1096,7 @@ fn attributes_in_another_order_are_listed_in_it() {
     let mut wrong = Vec::new();
     for version in FORMATS {
         let file = source(version);
-        let listed = |records: &Records| {
-            let mut bits = records.drawn(REFERENCE).1;
-            read_insert(&mut bits, DwgVersion::from_dxf_version(version).expect("format"));
-            [(); 4].map(|()| bits.read_handle())
-        };
+        let listed = |records: &Records| listed(records, sequence(REFERENCE));
         let [first, second, third] = ATTRIBUTES;
         let end = sequence(REFERENCE).end;
         assert_eq!(listed(&Records::of(&file)), [first, second, third, end], "{version:?}: the source");
@@ -1232,6 +1232,260 @@ fn a_row_that_was_handed_out_is_made_anew_as_a_whole() {
             for sequence in &SEQUENCES {
                 let what = format!("{version:?} {reading:?}, {}", sequence.what);
                 wrong.extend(other_records(&what, sequence.owner, &without, &written));
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// `owner`'s entity with a corner moved and with the very bytes it was read
+/// from: only the save's own comparison tells that it is not what was read.
+fn moved_beside_its_bytes(image: &Arc<EntityType>, without: bool) -> Arc<EntityType> {
+    let mut moved = (**image).clone();
+    move_a_corner(&mut moved);
+    moved.common_mut().raw_record = image.common().raw_record.clone();
+    assert_eq!(moved.common().raw_record.is_some(), !without, "the bytes are there at the save");
+    Arc::new(moved)
+}
+
+#[test]
+fn a_changed_row_beside_the_very_bytes_of_the_reading_is_written_as_changed() {
+    check_moved_outside(|file, reading, owner, without| {
+        let mut doc = read_either(file, reading, without);
+        let image = doc.get_entity_arc(owner).expect("owner");
+        assert!(doc.replace_entity_arc(owner, moved_beside_its_bytes(&image, without)).is_some());
+        doc
+    });
+}
+
+#[test]
+fn a_changed_row_of_an_undos_image_beside_its_bytes_is_written_as_changed() {
+    check_moved_outside(|file, reading, owner, without| {
+        let mut doc = read_either(file, reading, without);
+        let recorder = doc.begin_entity_change_recording();
+        doc.get_entity_mut(owner).expect("owner").common_mut().linetype_scale = 9.0;
+        doc.end_entity_change_recording();
+        let images = recorder.take_before_images();
+        let image = images.into_iter().find(|(touched, _)| *touched == owner).expect("recorded").1;
+        let image = image.expect("it was there before");
+        assert!(doc.replace_entity_arc(owner, moved_beside_its_bytes(&image, without)).is_some());
+        doc
+    });
+}
+
+// ── The entity as it was read, and its records fit no longer ────────────────
+
+/// Nobody changes an entity. `act` changes something else that its records
+/// state: each row is then the one of a save that knows no stored record, and
+/// `holds` says what of it is wrong.
+fn check_unfit(
+    from: DxfVersion,
+    source: impl Fn(DxfVersion) -> Vec<u8>,
+    act: impl Fn(&mut CadDocument),
+    holds: impl Fn(&Records) -> Option<String>,
+) {
+    let mut wrong = Vec::new();
+    for version in FORMATS.into_iter().filter(|version| *version >= from) {
+        let file = source(version);
+        let before = Records::of(&file);
+        for reading in READINGS {
+            let (mut doc, mut without) = (read(&file, reading), read_without_bytes(&file, reading));
+            act(&mut doc);
+            act(&mut without);
+            let (written, without) = (Records::of(&write(&doc)), Records::of(&write(&without)));
+            for (name, records) in [("the save", &written), ("the save that knows no stored record", &without)] {
+                if let Some(error) = holds(records) {
+                    wrong.push(format!("{version:?} {reading:?}, {name}: {error}"));
+                }
+            }
+            for sequence in &SEQUENCES {
+                let what = format!("{version:?} {reading:?} {}", sequence.what);
+                // Otherwise a stored row could pass for one made anew.
+                assert!(!other_records(&what, sequence.owner, &before, &without).is_empty(), "{what}: it shows");
+                wrong.extend(other_records(&what, sequence.owner, &without, &written));
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// Every record of a row that has data of an application, with the data.
+fn data_of_rows(records: &Records) -> Vec<(u64, u64, Vec<u8>)> {
+    let rows = SEQUENCES.iter().flat_map(|sequence| sequence.records()).filter(|record| records.holds(*record));
+    rows.flat_map(|record| {
+        let blocks = records.common(record).common.eed_raw;
+        blocks.into_iter().map(move |(application, bytes)| (record, application, bytes))
+    })
+    .collect()
+}
+
+#[test]
+fn a_row_with_data_of_an_application_that_is_taken_out_is_made_anew() {
+    check_unfit(DxfVersion::AC1018, source, |doc| {
+        doc.app_ids.remove(APPLICATION_NAME).expect("application");
+    }, |records| {
+        let old: Vec<_> = data_of_rows(records).into_iter()
+            .filter(|(_, application, _)| *application == APPLICATION).map(|(record, ..)| record).collect();
+        (!old.is_empty()).then(|| format!("{old:X?} have data under the application's old number"))
+    });
+}
+
+/// Each part that states data in the data store, one of every row.
+const IN_STORE: [u64; 5] = [CORNERS[2], CORNERS_3D[2], MESH_CORNERS[2], FACES_PARTS[2], ATTRIBUTES[2]];
+
+/// `remove_entity` lets go of the marks that an entity's parts have data in
+/// the data store. The entity itself comes back as it was, with its bytes, and
+/// these still state the mark.
+#[test]
+fn a_row_whose_mark_for_the_data_store_was_let_go_is_made_anew() {
+    let stated = |version| {
+        let file = source(version);
+        let records = Records::of(&file);
+        assert!(IN_STORE.iter().all(|part| records.common(*part).has_ds_data), "{version:?}: the source");
+        file
+    };
+    check_unfit(DxfVersion::AC1027, stated, |doc| {
+        for sequence in &SEQUENCES {
+            let owner = Handle::new(sequence.owner);
+            let image = doc.get_entity_arc(owner).expect("owner");
+            let objects = doc.objects.clone();
+            assert!(doc.remove_entity(owner).is_some());
+            doc.objects = objects;
+            assert_eq!(doc.restore_entity_arc(image), Some(owner));
+            doc.block_records.get_mut(MODEL).expect("model space").entity_handles.push(owner);
+        }
+    }, |records| {
+        let marked: Vec<_> = IN_STORE.iter().filter(|part| records.common(**part).has_ds_data).collect();
+        (!marked.is_empty()).then(|| format!("{marked:X?} state a mark that was let go"))
+    });
+}
+
+/// Extended data names a layer by its number, where no reference of a record
+/// does. The save lets such a block stand as it was read, also in a record it
+/// makes anew, so what is held here is that the row is made anew: in the source
+/// each record of a row differs from the one the library makes.
+#[test]
+fn a_row_whose_data_names_a_layer_that_is_taken_out_is_made_anew() {
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let file = source_with_layer_data(version);
+        let before = Records::of(&file);
+        let naming: Vec<u64> = data_of_rows(&before).into_iter()
+            .filter(|(.., bytes)| bytes[0] == 3 && bytes[1..] == DATA_LAYER.to_be_bytes()).map(|(record, ..)| record).collect();
+        assert_eq!(naming, SEQUENCES.iter().map(|sequence| sequence.parts[0]).collect::<Vec<_>>(), "{version:?}: the source");
+        for reading in READINGS {
+            for is_taken_out in [false, true] {
+                let mut doc = read(&file, reading);
+                if is_taken_out {
+                    doc.layers.remove(DATA_LAYER_NAME).expect("layer");
+                }
+                let written = Records::of(&write(&doc));
+                for sequence in &SEQUENCES {
+                    let stored: Vec<_> =
+                        sequence.records().filter(|record| written.bytes(*record) == before.bytes(*record)).collect();
+                    let wanted = if is_taken_out { 0 } else { sequence.records().count() };
+                    if stored.len() != wanted {
+                        wrong.push(format!(
+                            "{version:?} {reading:?} {}, taken out {is_taken_out}: stored bytes in {stored:X?}, {wanted} wanted",
+                            sequence.what
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// The list in an owner's record has a number that no record has, in the place
+/// of a part that names the owner all the same. A reading takes the part in,
+/// and the owner's bytes would leave it out again.
+#[test]
+fn a_row_whose_owner_does_not_list_a_part_is_made_anew() {
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let file = source_listing(version, false, false, |sequence| {
+            let mut parts = sequence.parts.to_vec();
+            parts[1] = NOBODY;
+            parts
+        });
+        for reading in READINGS {
+            let doc = match try_read(&file, reading) {
+                Ok(doc) => doc,
+                // A read as stored may refuse what does not fit together.
+                Err(error) => {
+                    assert_eq!(reading, Reading::Stored, "{version:?}: {error}");
+                    println!("{version:?}: read as stored, refused: {error}");
+                    continue;
+                }
+            };
+            assert_eq!(polyline(&doc).vertices.len(), CORNERS.len(), "{version:?}: the corner is in the document");
+            let written = Records::of(&write(&doc));
+            let without = Records::of(&write(&read_without_bytes(&file, reading)));
+            for sequence in &SEQUENCES {
+                let what = format!("{version:?} {reading:?} {}", sequence.what);
+                let lost: Vec<_> = listed(&written, sequence).into_iter().filter(|part| !written.holds(*part)).collect();
+                if !lost.is_empty() {
+                    wrong.push(format!("{what}: the owner lists {lost:X?}, which the file does not have"));
+                }
+                wrong.extend(other_records(&what, sequence.owner, &without, &written));
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// The parts of an owner in the order opposite to that of their numbers, the
+/// corners of a polyface mesh before its faces.
+fn listed_backwards(sequence: &Sequence) -> Vec<u64> {
+    let corners = if sequence.owner == FACES { 3 } else { sequence.parts.len() };
+    let (corners, faces) = sequence.parts.split_at(corners);
+    corners.iter().rev().chain(faces.iter().rev()).copied().collect()
+}
+
+#[test]
+fn an_untouched_row_goes_back_whatever_the_order_of_its_owners_list() {
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let file = source_listing(version, false, false, listed_backwards);
+        let before = Records::of(&file);
+        for reading in READINGS {
+            let written = Records::of(&write(&read(&file, reading)));
+            for sequence in &SEQUENCES {
+                let what = format!("{version:?} {reading:?} {}", sequence.what);
+                wrong.extend(other_records(&what, sequence.owner, &before, &written));
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// Once a row is made anew its owner lists the parts as the document has them.
+/// The corners of a polyline are in the order of the list. A limit of the
+/// reading: attributes are in the order of their numbers, so a reference that
+/// listed them otherwise lists them by their numbers from then on.
+#[test]
+fn a_changed_row_lists_its_parts_as_the_document_has_them() {
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let file = source_listing(version, false, false, listed_backwards);
+        for reading in READINGS {
+            for owner in [POLYLINE, POLYLINE_3D, REFERENCE] {
+                let sequence = sequence(owner);
+                let mut parts = listed_backwards(sequence);
+                let mut before = parts.clone();
+                before.push(sequence.end);
+                assert_eq!(listed(&Records::of(&file), sequence), before, "{version:?}: the source");
+                if owner == REFERENCE {
+                    parts.reverse();
+                }
+                parts.push(sequence.end);
+                let mut doc = read(&file, reading);
+                move_a_corner(doc.get_entity_mut(Handle::new(owner)).expect("owner"));
+                let now = listed(&Records::of(&write(&doc)), sequence);
+                if now != parts {
+                    wrong.push(format!("{version:?} {reading:?} {}: it lists {now:X?} and not {parts:X?}", sequence.what));
+                }
             }
         }
     }

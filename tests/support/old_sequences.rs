@@ -72,12 +72,15 @@ pub const REACTOR: u64 = 0x60190;
 pub const APPLICATION: u64 = 0x601a0;
 pub const OTHER_REACTOR: u64 = 0x601b0;
 pub const OTHER_DICTIONARY: u64 = 0x601c0;
+/// A layer that nothing names, but for the data in [`source_with_layer_data`].
+pub const DATA_LAYER: u64 = 0x601d0;
 /// Numbers that name nothing in the source.
 pub const NOBODY: u64 = 0x5fff1;
 pub const NO_DICTIONARY: u64 = 0x5fff3;
 
 pub const OWNER_LAYER: &str = "Owner";
 pub const PART_LAYER_NAME: &str = "Part";
+pub const DATA_LAYER_NAME: &str = "Named in data";
 pub const OTHER_LAYER: &str = "Other";
 pub const PART_LINE_TYPE_NAME: &str = "Part line";
 pub const OTHER_LINE_TYPE: &str = "Other line";
@@ -127,7 +130,16 @@ fn given_data(handle: u64) -> Option<Box<SubentityData>> {
 /// The drawing as the library makes it, before its rows are encoded anew.
 fn plain(version: DxfVersion, closed: bool) -> CadDocument {
     let mut doc = CadDocument::with_version(version);
-    for (name, handle) in [(OWNER_LAYER, None), (OTHER_LAYER, None), (PART_LAYER_NAME, Some(PART_LAYER))] {
+    // Objects and table records that are put in with a handle of their own are
+    // not counted. The document gives out its handles above all of these.
+    doc.header.handle_seed = 0x80000;
+    let layers = [
+        (OWNER_LAYER, None),
+        (OTHER_LAYER, None),
+        (PART_LAYER_NAME, Some(PART_LAYER)),
+        (DATA_LAYER_NAME, Some(DATA_LAYER)),
+    ];
+    for (name, handle) in layers {
         let mut layer = Layer::new(name);
         layer.handle = handle.map_or_else(|| doc.allocate_handle(), Handle::new);
         doc.layers.add(layer).unwrap();
@@ -591,11 +603,40 @@ fn encoded(records: &Records, handle: u64, owner: u64, nth: usize, stated: &Stat
 /// record of each row has two blocks of data of one application, which the
 /// library folds into one when it makes the record anew.
 pub fn source_of(version: DxfVersion, closed: bool, twice: bool) -> Vec<u8> {
+    source_listing(version, closed, twice, |sequence| sequence.parts.to_vec())
+}
+
+/// The same with the parts that `listed` gives in each owner's own list, as
+/// many as it has.
+pub fn source_listing(
+    version: DxfVersion,
+    closed: bool,
+    twice: bool,
+    listed: impl Fn(&Sequence) -> Vec<u64>,
+) -> Vec<u8> {
+    made(version, closed, twice, false, listed)
+}
+
+/// The same with a part in each row whose extended data names a layer: the
+/// kind 3, and the number of the layer in eight bytes.
+pub fn source_with_layer_data(version: DxfVersion) -> Vec<u8> {
+    made(version, false, false, true, |sequence| sequence.parts.to_vec())
+}
+
+fn made(
+    version: DxfVersion,
+    closed: bool,
+    twice: bool,
+    layer_data: bool,
+    listed: impl Fn(&Sequence) -> Vec<u64>,
+) -> Vec<u8> {
     let made = write(&plain(version, closed));
     let records = Records::of(&made);
     let mut replaced = Vec::new();
     for sequence in &SEQUENCES {
-        let lists: Vec<u64> = sequence.parts.iter().copied().chain([sequence.end]).collect();
+        let mut lists = listed(sequence);
+        assert_eq!(lists.len(), sequence.parts.len(), "the owner states how many it lists");
+        lists.push(sequence.end);
         // The owner: a true colour with a number beside it, and the number 28
         // for its line weight. What an owner's parts state beside these is in
         // the owner's own fields and comes back today.
@@ -615,8 +656,11 @@ pub fn source_of(version: DxfVersion, closed: bool, twice: bool) -> Vec<u8> {
             ..stated(sequence.owner, false)
         };
         replaced.push((sequence.owner, encoded(&records, sequence.owner, 0, 0, &owner, &lists)));
-        for (nth, handle) in lists.iter().enumerate() {
-            let common = stated(*handle, twice);
+        for (nth, handle) in sequence.parts.iter().chain([&sequence.end]).enumerate() {
+            let mut common = stated(*handle, twice);
+            if layer_data && nth == 0 {
+                common.blocks.push([&[3][..], &DATA_LAYER.to_be_bytes()].concat());
+            }
             replaced.push((*handle, encoded(&records, *handle, sequence.owner, nth, &common, &[])));
         }
     }
