@@ -8438,10 +8438,12 @@ impl CadDocument {
     /// Add `reactor` to a non-entity object's reactors, once.
     ///
     /// An object that was read from a DWG and that the library keeps only as the
-    /// bytes of its record cannot take one: a save in the format of the file
-    /// then returns an error that names both. The reactor cannot be taken back:
-    /// the save goes through once the object or what the reactor names is taken
-    /// out of the document.
+    /// bytes of its record can take none that these bytes do not name already: a
+    /// save in the format of the file then returns an error that names both.
+    /// Where the object had reactors in a public list of its own, taking the new
+    /// one out of that list takes it back. Where it had none, it cannot be taken
+    /// back, and the save goes through once the object or what the reactor names
+    /// is taken out of the document.
     pub fn add_object_reactor(&mut self, object: Handle, reactor: Handle) {
         let reactors = self.reactors_by_handle.entry(object).or_default();
         if !reactors.contains(&reactor) {
@@ -10289,7 +10291,9 @@ impl CadDocument {
             Arc::make_mut(&mut self.as_read).given_handles.insert(*new_h);
             if let Some(mut obj) = self.objects.remove(old_h) {
                 obj.set_handle(*new_h);
-                // Its bytes state the old handle, and it can be made anew.
+                // Its bytes state the old handle, and it can be made anew, as in
+                // the audit's repair. A text stream in its record, which the
+                // library does not hold, is lost.
                 if matches!(obj, ObjectType::RegisteredClass(_)) {
                     obj.clear_storage_data();
                 }
