@@ -3108,14 +3108,27 @@ impl<R: Read + Seek> DwgReader<R> {
                     }
                 }
             }
-            let bytes = self
-                .get_section_buffer("AcDb:VBAProject", &info)
-                .map_err(|error| error.to_string());
-            if super::vba_project::wanted(&mut document) {
-                let result = match &bytes {
-                    Ok(bytes) => super::vba_project::read(&mut document, bytes),
-                    Err(message) => Err(message.clone()),
+            let is_wanted = super::vba_project::wanted(&mut document);
+            // Where a record holds the project the part is read only to be
+            // compared, and takes no room from the parts that are read behind.
+            let mut written = if is_wanted { None } else { super::vba_project::write(&document) };
+            let used = self.decompressed_bytes_used;
+            let mut stored_bytes = None;
+            if is_wanted || written.is_some() {
+                let bytes = self
+                    .get_section_buffer("AcDb:VBAProject", &info)
+                    .map_err(|error| error.to_string());
+                let result = match (is_wanted, &bytes) {
+                    (false, _) => Ok(()),
+                    (true, Ok(bytes)) => super::vba_project::read(&mut document, bytes),
+                    (true, Err(message)) => Err(message.clone()),
                 };
+                stored_bytes = bytes.ok();
+                if is_wanted {
+                    written = super::vba_project::write(&document);
+                } else {
+                    self.decompressed_bytes_used = used;
+                }
                 if let Err(message) = result {
                     report_read_error(
                         &mut self.notifications,
@@ -3128,20 +3141,17 @@ impl<R: Read + Seek> DwgReader<R> {
                 }
             }
             let mut diagnostic = not_written_back(&unwritten_parts[at]);
-            let is_same = match (super::vba_project::write(&document), bytes) {
-                (None, _) => false,
-                (Some(written), Ok(bytes)) if written == bytes => true,
-                (Some(written), bytes) => {
-                    let other = match bytes {
-                        Ok(bytes) if bytes.len() == written.len() => ", with other bytes of the same length",
-                        Ok(_) => ", with another length",
-                        Err(_) => "",
-                    };
-                    diagnostic.message =
-                        format!("{} is written back otherwise than it was stored{other}", unwritten_parts[at]);
-                    false
-                }
-            };
+            let is_same = written.is_some() && written == stored_bytes;
+            if let Some(written) = written.filter(|_| !is_same) {
+                let how = match stored_bytes {
+                    Some(bytes) if bytes.len() == written.len() => {
+                        "is written back otherwise than it was stored, with other bytes of the same length"
+                    }
+                    Some(_) => "is written back otherwise than it was stored, with another length",
+                    None => "is written anew, and was not read to be compared with it",
+                };
+                diagnostic.message = format!("{} {how}", unwritten_parts[at]);
+            }
             if is_same {
                 unwritten_parts.remove(at);
                 before_aux_header -= usize::from(at < before_aux_header);

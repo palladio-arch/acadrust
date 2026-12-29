@@ -577,11 +577,21 @@ fn source_file(version: DxfVersion, app_name: &'static str, layers: &[SourceLaye
         let handle = add_layer(&mut seed, name);
         let mut pairs = Vec::new();
         for (place, (app, data)) in blocks.iter().enumerate() {
-            let mut filler = vec![0xA5; data.len() - 2];
-            filler[0] = index as u8;
-            attach(&mut seed, handle, fillers[place], vec![XDataValue::BinaryData(filler.clone())]);
-            let mut old = vec![4, filler.len() as u8];
-            old.extend(filler);
+            // Pieces of at most 255 bytes, each behind its code and its length.
+            let (mut old, mut values) = (Vec::with_capacity(data.len()), Vec::new());
+            while old.len() < data.len() {
+                let left = data.len() - old.len();
+                // No rest that is too short for a piece of its own.
+                let size = if (258..=259).contains(&left) { 255 } else { left.min(257) };
+                let mut piece = vec![0xA5; size - 2];
+                if old.is_empty() {
+                    piece[0] = index as u8;
+                }
+                old.extend([4, piece.len() as u8]);
+                old.extend_from_slice(&piece);
+                values.push(XDataValue::BinaryData(piece));
+            }
+            attach(&mut seed, handle, fillers[place], values);
             pairs.push((
                 handle_and_data(app_handle(&seed, fillers[place]), &old),
                 handle_and_data(app_handle(&seed, app), data),
@@ -1856,6 +1866,24 @@ fn a_text_too_long_for_the_written_format_is_refused() {
                 document.version = to;
                 assert_text_refused(&document, APP, 7 * LETTERS);
             }
+        }
+    }
+}
+
+/// The same for one text that is more by itself than the data of an
+/// application can be in the older format.
+#[test]
+fn a_text_too_long_for_a_whole_block_is_refused() {
+    const COUNT: usize = 5000;
+    let items = [number(0x0300_00DF), text(&"\u{15F}".repeat(COUNT)), XDataValue::Integer16(7)];
+    for from in VERSIONS.into_iter().filter(|&version| version >= AC1021) {
+        let mut document = read_layers(from, &[vec![(APP, stored(from, &items))]]);
+        let (data, _) = written_first_layer(&document);
+        assert_eq!(data, [stored(from, &items)], "{from:?}: written as read");
+        document.object_xdata.clear();
+        for to in VERSIONS.into_iter().filter(|&version| version < AC1021) {
+            document.version = to;
+            assert_text_refused(&document, APP, 7 * COUNT);
         }
     }
 }

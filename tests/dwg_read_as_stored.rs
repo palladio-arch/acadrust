@@ -4233,6 +4233,147 @@ mod added {
         }
     }
 
+    /// The least limit on what a read may unpack with which `is_whole` holds.
+    fn least_ordinary_room(source: &[u8], is_whole: impl Fn(&acadrust::io::read::ReadOutcome) -> bool) -> usize {
+        let (mut low, mut high) = (0, 1 << 26);
+        while low + 1 < high {
+            let middle = (low + high) / 2;
+            if ordinary_within(source, middle).is_ok_and(|outcome| is_whole(&outcome)) { high = middle } else { low = middle }
+        }
+        high
+    }
+
+    fn ordinary_within(source: &[u8], budget: usize) -> Result<acadrust::io::read::ReadOutcome, DxfError> {
+        let options = DwgReadOptions::default().with_max_decompressed_bytes(budget);
+        DwgReader::from_stream_with_options(Cursor::new(source), options).read_with_stats()
+    }
+
+    /// Where the limit of a read leaves no room to compare the part with what a
+    /// save writes, the read says so, and no difference that it did not see.
+    /// The comparison takes no room that the parts behind it need, not a byte:
+    /// with a part of that length under a name that no read asks for, a drawing
+    /// has the same summary, and nothing else is told of it but that part.
+    #[test]
+    fn a_macro_project_that_was_not_read_is_not_told_as_another() {
+        // As long as the project's name, so that the lists are of one length.
+        const BESIDE: &str = "Vendor:Projects";
+        let (mut unread, mut compared) = (0, 0);
+        // The parts behind the project need more room than the short one and
+        // less than the long one. At the limit where they just fit the one was
+        // compared and the other was not, and a byte kept would show.
+        for project in [&[7; 40][..], &[7; 3000]] {
+            for version in [AC1021, AC1024, AC1032] {
+                let case = format!("{version:?}, {} bytes", project.len());
+                let mut doc = CadDocument::with_version(version);
+                doc.dwg_source_version = Some(version);
+                doc.summary_info.title = "Title".into();
+                let body = acadrust::entities::acis::primitives::build_box([0.0; 3], 2.0, 3.0, 4.0).to_sat_string();
+                doc.add_entity(EntityType::Solid3D(acadrust::entities::Solid3D::from_sat(&body))).unwrap();
+                let record = raw_record(&doc, 81, false, 0, |w| {
+                    w.write_bit_long(project.len() as i32);
+                    w.write_bytes(project);
+                });
+                let base = record.write_into(doc, "VBA_PROJECT", false);
+                let written = section_bytes(&rewrite_ordinary(&base), MACROS).unwrap();
+                let made = repack(&base, version, &[Part::new(MACROS, written.len() as u64)], None);
+                let same = repack(&made, version, &[], Some((MACROS, &written)));
+                let beside = repack(&base, version, &[Part::new(BESIDE, written.len() as u64)], None);
+                let whole = read_ordinary(&same);
+                assert_eq!(whole.summary_info.title, "Title", "{case}");
+                assert_eq!(tellings(&same), [""; 0], "{case}");
+                let length = |name: &str| stated_parts(&same).into_iter().find(|part| part.name == name).unwrap().length;
+                let of_project = format!(
+                    "{MACROS}: part {MACROS} of {} bytes (a macro project, which a save does not give back as it was \
+                     stored) is written anew, and was not read to be compared with it",
+                    length(MACROS)
+                );
+                // The second header is read last, and is told for itself where
+                // the limit leaves no room for it either.
+                let of_header = format!(
+                    "{AUX_HEADER}: part {AUX_HEADER} of {} bytes (the limit on unpacked bytes leaves no room for it; \
+                     a save writes a new one) is not written back",
+                    length(AUX_HEADER)
+                );
+                // All that a read tells, and the words of what is not written back.
+                let told = |outcome: &acadrust::io::read::ReadOutcome| {
+                    let mut lines: Vec<_> = outcome.stats.diagnostics.iter().map(|found| {
+                        let said = if found.code == NOT_WRITTEN_BACK { &found.message } else { &found.code };
+                        format!("{}: {said}", found.section.as_deref().unwrap_or_default())
+                    }).collect();
+                    lines.sort_unstable();
+                    lines
+                };
+                // The objects are read before the project, and the bodies of
+                // AC1032 behind it. A part in front of the objects that finds
+                // no room takes none, and is told: the objects can then fit
+                // under a limit that is too small for all.
+                let holds_objects = |outcome: &acadrust::io::read::ReadOutcome| {
+                    let refused = |found: &acadrust::io::read::ReadDiagnostic| found.code.ends_with("-extract-failed");
+                    !outcome.stats.diagnostics.iter().any(refused) && outcome.document.objects == whole.objects
+                };
+                let holds_all = |outcome: &acadrust::io::read::ReadOutcome| {
+                    holds_objects(outcome) && outcome.document.entities().eq(whole.entities())
+                };
+                // Each search finds an edge. That nothing changes back above it
+                // is asked at every limit below.
+                let without = least_ordinary_room(&same, holds_all);
+                let without_beside = least_ordinary_room(&beside, holds_all);
+                assert_eq!(
+                    without - least_ordinary_room(&same, holds_objects),
+                    without_beside - least_ordinary_room(&beside, holds_objects),
+                    "{case}: the room for the bodies"
+                );
+                let with_room =
+                    least_ordinary_room(&same, |outcome| holds_all(outcome) && !told(outcome).contains(&of_project));
+                assert!(without <= with_room, "{case}: {without}, {with_room}");
+                let all_fit_beside = least_ordinary_room(&beside, |outcome| {
+                    holds_all(outcome) && outcome.document.summary_info == whole.summary_info && !told(outcome).contains(&of_header)
+                });
+                let all_fit = without + all_fit_beside - without_beside;
+                if all_fit < with_room {
+                    unread += 1;
+                } else if without < with_room {
+                    compared += 1;
+                }
+                for budget in without..=with_room.max(all_fit) {
+                    let outcome = ordinary_within(&same, budget).unwrap();
+                    let other = ordinary_within(&beside, budget - without + without_beside).unwrap();
+                    assert!(holds_all(&outcome) && holds_all(&other), "{case}, {budget}: {:?}", told(&other));
+                    let (parts, mut expected): (Vec<_>, Vec<_>) =
+                        told(&other).into_iter().partition(|line| line.starts_with(BESIDE));
+                    assert_eq!(parts.len(), 1, "{case}, {budget}: {parts:?}");
+                    assert!(
+                        expected.iter().all(|line| !line.starts_with(AUX_HEADER) || *line == of_header),
+                        "{case}, {budget}: {expected:?}"
+                    );
+                    if budget < with_room {
+                        expected.push(of_project.clone());
+                        expected.sort_unstable();
+                    }
+                    assert_eq!(told(&outcome), expected, "{case}, {budget}");
+                    assert_eq!(outcome.document.summary_info, other.document.summary_info, "{case}, {budget}");
+                }
+            }
+        }
+        assert!(unread > 0, "nowhere do the parts behind just fit where the project was not compared");
+        assert!(compared > 0, "nowhere do the parts behind just fit where the project was compared");
+    }
+
+    /// A part that no record waits for takes no room either.
+    #[test]
+    fn a_macro_part_without_a_record_takes_no_room() {
+        for version in [AC1021, AC1024, AC1032] {
+            let base = small_paged_source(version);
+            let made = repack(&base, version, &[Part::new(MACROS, 5213)], None);
+            let whole = read_ordinary(&base);
+            let holds_all = |outcome: &acadrust::io::read::ReadOutcome| {
+                outcome.document.entities().eq(whole.entities()) && outcome.document.objects == whole.objects
+            };
+            let (base, made) = (least_ordinary_room(&base, holds_all), least_ordinary_room(&made, holds_all));
+            assert!(made < base + 5213, "{version:?}: {made}, {base}");
+        }
+    }
+
     /// A project of which nothing is told takes no place among the diagnostics,
     /// and one that is told has its own, however many parts come behind it.
     #[test]

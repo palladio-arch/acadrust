@@ -186,10 +186,12 @@ characters is truncated.
 `part-not-written-back` is given once for each part of a DWG file that a file
 written from the drawing does not hold as it was and that the library cannot
 give back: a macro project that a save leaves out or writes with other bytes
-than the file has, a signature, a part under a name or a number that the library
-does not know, a part that the file names more than once, for each entry that
-the reader does not take, or a list of referenced files that is named more than
-once or stored in a way that the library does not write. It is also given for
+than the file has, or that the read could not compare with what a save writes,
+since it had no room left or the part is damaged, a signature, a part under a
+name or a number that the library does not know, a part that the file names more
+than once, for each entry that the reader does not take, or a list of referenced
+files that is named more than once or stored in a way that the library does not
+write. It is also given for
 `AcDb:AuxHeader`, the drawing's second header, from R2000 on, where the reader
 cannot keep it whole: a save then writes a new one, with the save counts of the
 file or, where those cannot be read, with those of a new drawing. Before R2000 it
