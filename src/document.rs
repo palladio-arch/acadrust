@@ -1976,6 +1976,7 @@ fn forget_read_form(entity: &mut EntityType) {
 pub(crate) struct VisitedRecord {
     handle: Handle,
     kind: std::mem::Discriminant<EntityType>,
+    surface: Option<crate::entities::SurfaceKind>,
     /// The sums of its bodies that a save would write otherwise.
     bodies: Vec<(u64, usize, u64)>,
 }
@@ -1988,7 +1989,16 @@ impl VisitedRecord {
                 bodies.push(second_body_sum(body).1);
             }
         });
-        Self { handle: entity.common().handle, kind: std::mem::discriminant(entity), bodies }
+        let surface = Self::surface_of(entity);
+        Self { handle: entity.common().handle, kind: std::mem::discriminant(entity), surface, bodies }
+    }
+
+    /// Each kind of surface is a class of its own in a file.
+    fn surface_of(entity: &EntityType) -> Option<crate::entities::SurfaceKind> {
+        match entity {
+            EntityType::Surface(surface) => Some(surface.kind),
+            _ => None,
+        }
     }
 }
 
@@ -7829,7 +7839,8 @@ impl CadDocument {
     /// is a body it did not have.
     pub(crate) fn note_visited(&mut self, handed: &VisitedRecord, returned: &mut EntityType) {
         let handle = returned.common().handle;
-        if (handle, std::mem::discriminant(returned)) != (handed.handle, handed.kind) {
+        let surface = VisitedRecord::surface_of(returned);
+        if (handle, std::mem::discriminant(returned), surface) != (handed.handle, handed.kind, handed.surface) {
             Arc::make_mut(&mut self.as_read).substituted.insert(handle);
         }
         let version = self.version;
