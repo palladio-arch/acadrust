@@ -548,13 +548,15 @@ pub struct Texts {
 }
 
 impl Texts {
-    /// Every text of the document that the library reads from the file as it is
-    /// stored.
+    /// Every text of the document that the library reads from the file: as it is
+    /// stored, or in the ordinary way where that is refused, as it is for some
+    /// drawings that were saved in another format than they came in.
     pub fn of(file: &[u8]) -> Self {
         let (_, info, version) = open(file);
         assert!(version < AC1021);
         let encoding = encoding_from_dwg_code_page(info.code_page);
-        let shown = format!("{:?}", read(file, Way::Stored));
+        let document = try_read(file, Way::Stored).unwrap_or_else(|_refused| read(file, Way::Ordinary));
+        let shown = format!("{document:?}");
         let mut letters = HashSet::new();
         let mut rest = shown.chars();
         while rest.by_ref().any(|letter| letter == '"') {
@@ -695,13 +697,15 @@ impl Texts {
 /// drawing in the format of AC1018.
 pub fn closed(file: &[u8]) -> Vec<u8> {
     let texts = Texts::of(file);
-    assert!(texts.in_records(file).iter().all(|text| !text.closed), "a drawing without a closed text");
     let header = texts.closed_header(&section(file, HEADER));
     let stored = Stored::open(file);
     let mut records = stored.records();
     for record in &mut records {
-        for (place, letters, _) in texts.places_in(record).into_iter().rev() {
-            record.replace(place, &text(&letters, true));
+        for (place, letters, closed) in texts.places_in(record).into_iter().rev() {
+            // The value in a table's content is closed already.
+            if !closed {
+                record.replace(place, &text(&letters, true));
+            }
         }
     }
     let mut classes = stored.classes();

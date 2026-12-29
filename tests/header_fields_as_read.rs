@@ -12,6 +12,8 @@
 //! file, so a header is read here by its bits, with a reader of the tests' own.
 //! In what it gives, a field without a name has a name in small letters.
 
+mod stored_records;
+
 use std::io::Cursor;
 
 use acadrust::io::dwg::crc::{crc16, CRC16_SEED};
@@ -2059,5 +2061,238 @@ fn control_the_variables_of_an_altered_header_are_those_of_the_drawing() {
         let (file, _) = altered(version);
         let own = Container::open(&base(version).bytes()).variables();
         assert_eq!(Container::open(&file).variables(), own, "{version:?}");
+    }
+}
+
+/// Before AC1021 a text is a length and that many bytes, and some programs count
+/// a zero behind the last letter. AutoCAD closes every text of a drawing so, and
+/// other programs none. The texts that have a name come back as they were.
+mod closing_zeros {
+    use super::*;
+    use super::stored_records::closed;
+    use acadrust::BlockRecord;
+
+    const CLOSED_FORMATS: [DxfVersion; 4] = [AC1012, AC1014, AC1015, AC1018];
+    const LATER: [DxfVersion; 4] = [AC1021, AC1024, AC1027, AC1032];
+
+    /// The texts with a name that a format has, each with letters of its own.
+    /// The three names of blocks are those of blocks of the drawing.
+    fn names(version: DxfVersion) -> &'static [(&'static str, &'static str)] {
+        static OLDEST: [(&str, &str); 6] = [
+            ("MENU", "acad"), ("DIMPOST", "<> cm"), ("DIMAPOST", "[] in"),
+            ("DIMBLK", "Arrow"), ("DIMBLK1", "Arrow1"), ("DIMBLK2", "Arrow2"),
+        ];
+        static FROM_AC1015: [(&str, &str); 8] = [
+            ("MENU", "acad"), ("DIMPOST", "<> cm"), ("DIMAPOST", "[] in"),
+            ("HYPERLINKBASE", "sheets/"), ("STYLESHEET", "office.ctb"),
+            ("FINGERPRINTGUID", "{01234567-89AB-CDEF-0123-456789ABCDEF}"),
+            ("VERSIONGUID", "{FEDCBA98-7654-3210-FEDC-BA9876543210}"),
+            ("PROJECTNAME", "Harbour"),
+        ];
+        match version {
+            AC1012 | AC1014 => &OLDEST,
+            AC1015 => &FROM_AC1015[..7],
+            AC1018 => &FROM_AC1015,
+            _ => panic!("{version:?} stores its texts otherwise"),
+        }
+    }
+
+    fn stored(version: DxfVersion, letters: &str, is_closed: bool) -> Bits {
+        let zero = if is_closed && !letters.is_empty() { "\0" } else { "" };
+        text(version, &format!("{letters}{zero}"))
+    }
+
+    fn new_drawing(version: DxfVersion) -> CadDocument {
+        let mut document = CadDocument::with_version(version);
+        document.header.menu_name = "acad".into();
+        for name in ["Arrow", "Arrow1", "Arrow2"] {
+            let mut block = BlockRecord::new(name);
+            block.handle = document.allocate_handle();
+            block.block_entity_handle = document.allocate_handle();
+            block.block_end_handle = document.allocate_handle();
+            document.block_records.add(block).unwrap();
+        }
+        document
+    }
+
+    /// A drawing all of whose texts are closed, or none, with these letters in
+    /// the texts of its header that have a name.
+    fn with_texts(version: DxfVersion, is_closed: bool, letters: impl Fn(&'static str) -> &'static str) -> Vec<u8> {
+        let mut file = write(&new_drawing(version));
+        if is_closed {
+            file = closed(&file);
+        }
+        let mut header = Header::of(&file);
+        let own = header.all_fields().filter(|field| field.kind == Text && !field.is_unnamed()).count();
+        assert_eq!(own, names(version).len(), "{version:?}: every text with a name");
+        for (name, usual) in names(version) {
+            header.set(name, stored(version, letters(usual), is_closed));
+        }
+        let file = with_header_part(&file, &header.part());
+        assert!(Header::of(&file) == header);
+        file
+    }
+
+    fn filled(version: DxfVersion, is_closed: bool) -> Vec<u8> { with_texts(version, is_closed, |usual| usual) }
+
+    /// Text by text, what the source has in bits and the written file has not.
+    fn changed(what: &str, source: &[u8], written: &[u8]) -> Vec<String> {
+        let [source, written] = [source, written].map(Header::of);
+        let texts = source.all_fields().filter(|field| field.kind == Text);
+        texts
+            .filter(|field| written.field(&field.name).bits != field.bits)
+            .map(|field| format!("{what}: {}: {} became {}", field.name, shown(&field.bits), shown(&written.field(&field.name).bits)))
+            .collect()
+    }
+
+    fn check_filled(version: DxfVersion, is_closed: bool) {
+        let source = filled(version, is_closed);
+        let faults = WAYS.map(|way| changed(&format!("{way:?}"), &source, &write(&read(&source, way))));
+        assert_none(&faults.concat(), WAYS.len());
+    }
+
+    #[test]
+    fn the_six_texts_of_an_ac1012_header_keep_their_closing_zero() { check_filled(AC1012, true); }
+
+    #[test]
+    fn the_six_texts_of_an_ac1014_header_keep_their_closing_zero() { check_filled(AC1014, true); }
+
+    #[test]
+    fn the_seven_texts_of_an_ac1015_header_keep_their_closing_zero() { check_filled(AC1015, true); }
+
+    #[test]
+    fn the_eight_texts_of_an_ac1018_header_keep_their_closing_zero() { check_filled(AC1018, true); }
+
+    /// The drawing that AutoCAD saved. The ordinary way of reading gives it
+    /// another next free handle, and its texts are held alone.
+    #[test]
+    fn the_header_of_a_drawing_of_autocads_is_written_with_its_closing_zeros() {
+        let source = drawing_at(COLUMNS_2004).bytes();
+        let zeros = |header: &Header| {
+            let texts = header.all_fields().filter(|field| field.kind == Text);
+            texts.filter(|field| field.bits.len() > 8 && field.bits.ends_with(&[false; 8])).count()
+        };
+        assert_eq!(zeros(&Header::of(&source)), 2, "VERSIONGUID and a text without a name");
+        let mut faults = Vec::new();
+        for way in WAYS {
+            let written = write(&read(&source, way));
+            let what = format!("{way:?}");
+            faults.extend(changed(&what, &source, &written));
+            if way == Way::Stored {
+                faults.extend(part_difference(&header_part(&written), &header_part(&source), &what));
+            }
+        }
+        assert_none(&faults, WAYS.len());
+    }
+
+    /// A text that a caller changes is stored as the drawing's others are, and
+    /// the others stay.
+    #[test]
+    fn a_changed_text_of_a_closed_header_is_closed() {
+        let mut faults = Vec::new();
+        for version in CLOSED_FORMATS {
+            let source = filled(version, true);
+            for way in WAYS {
+                let mut document = read(&source, way);
+                document.header.menu_name = "another menu".into();
+                let written = write(&document);
+                let what = format!("{version:?} {way:?}");
+                let others = changed(&what, &source, &written);
+                faults.extend(others.into_iter().filter(|fault| !fault.contains(": MENU: ")));
+                let menu = Header::of(&written).field("MENU").bits.clone();
+                if menu != stored(version, "another menu", true) {
+                    faults.push(format!("{what}: the changed MENU is {}", shown(&menu)));
+                }
+            }
+        }
+        assert_none(&faults, CLOSED_FORMATS.len() * WAYS.len());
+    }
+
+    /// In a save in another of these formats the texts are closed too, those that
+    /// both formats have.
+    #[test]
+    fn the_texts_of_a_closed_header_stay_closed_in_another_format_before_ac1021() {
+        let mut faults = Vec::new();
+        for version in CLOSED_FORMATS {
+            let source = filled(version, true);
+            for way in WAYS {
+                for target in CLOSED_FORMATS.into_iter().filter(|&target| target != version) {
+                    let mut document = read(&source, way);
+                    document.version = target;
+                    let written = Header::of(&write(&document));
+                    // From AC1015 on the blocks of the arrows are references.
+                    let is_text = |name: &str| names(target).iter().any(|text| text.0 == name);
+                    for (name, letters) in names(version).iter().filter(|text| is_text(text.0)) {
+                        let bits = &written.field(name).bits;
+                        if *bits != stored(target, letters, true) {
+                            faults.push(format!("{version:?} {way:?} as {target:?}: {name} is {}", shown(bits)));
+                        }
+                    }
+                }
+            }
+        }
+        assert_none(&faults, 2 * 12);
+    }
+
+    #[test]
+    fn control_the_texts_of_a_header_without_closing_zeros_get_none() {
+        for version in CLOSED_FORMATS {
+            check_filled(version, false);
+        }
+    }
+
+    #[test]
+    fn control_the_empty_texts_of_a_header_keep_the_length_zero() {
+        for version in CLOSED_FORMATS {
+            // One text is left, by which the drawing's header is closed too.
+            for is_closed in [true, false] {
+                let source = with_texts(version, is_closed, |usual| if usual == "acad" { usual } else { "" });
+                for way in WAYS {
+                    let written = Header::of(&write(&read(&source, way)));
+                    for (name, _) in &names(version)[1..] {
+                        assert_eq!(written.field(name).bits, short(0), "{version:?} {way:?}, closed {is_closed}: {name}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn control_a_new_drawing_and_one_of_a_later_format_have_no_closing_zero_in_the_header() {
+        for version in CLOSED_FORMATS {
+            let made = Header::of(&write(&new_drawing(version)));
+            assert_eq!(made.field("MENU").bits, stored(version, "acad", false), "{version:?}: a new drawing");
+            for later in LATER {
+                let source = write(&new_drawing(later));
+                for way in WAYS {
+                    let mut document = read(&source, way);
+                    document.version = version;
+                    let written = Header::of(&write(&document));
+                    let what = format!("{later:?} {way:?} as {version:?}");
+                    assert_eq!(written.field("MENU").bits, stored(version, "acad", false), "{what}");
+                }
+            }
+        }
+    }
+
+    /// The later formats store a text in letters of two bytes, and are written
+    /// from a closed drawing as from another.
+    #[test]
+    fn control_a_later_format_has_no_closing_zero_in_the_header() {
+        for version in CLOSED_FORMATS {
+            let sources = [true, false].map(|is_closed| filled(version, is_closed));
+            for way in WAYS {
+                for later in LATER {
+                    let [closed, open] = [&sources[0], &sources[1]].map(|source| {
+                        let mut document = read(source, way);
+                        document.version = later;
+                        write(&document)
+                    });
+                    let what = format!("{version:?} {way:?} as {later:?}");
+                    assert!(header_part(&closed) == header_part(&open), "{what}");
+                    assert_eq!(Header::of(&closed).field("MENU").bits, text(later, "acad"), "{what}");
+                }
+            }
+        }
     }
 }
