@@ -1199,11 +1199,12 @@ fn missing_objects_section_is_refused() { assert_unavailable_section_refused(OBJ
 const HEADER_LIST_AND_INDEX: [&str; 3] = [HEADER, CLASSES, HANDLES];
 
 /// `bytes` in the place of a part that a file has. AC1015 stores a part of
-/// another length anew at the end of the file; the other containers are put
+/// another length anew at the end of the file, and before it only the objects
+/// are put in place; the other containers are put
 /// together anew.
 fn set_part(file: &mut Vec<u8>, name: &str, bytes: &[u8]) {
     let version = DxfVersion::parse(std::str::from_utf8(&file[..6]).unwrap()).unwrap();
-    if version != DxfVersion::AC1015 {
+    if version > DxfVersion::AC1015 {
         *file = repack(file, version, &[], Some((name, bytes)));
         assert!(section_bytes(file, name).unwrap() == bytes, "{version:?} {name}");
         return;
@@ -10206,7 +10207,7 @@ mod names_nothing {
     }
 
     /// Let references in one record name other handles, in their places.
-    fn rename(file: &mut Vec<u8>, record: u64, names: &[(u64, u64)]) {
+    pub(super) fn rename(file: &mut Vec<u8>, record: u64, names: &[(u64, u64)]) {
         let mut objects = section_bytes(file, OBJECTS).unwrap();
         let raw = RawDrawing::read(file);
         let place = record_place(&raw, &objects, record);
@@ -15565,6 +15566,7 @@ mod untouched {
     use acadrust::entities::solid3d::AcisData;
     use super::numbers_of_records_in_the_list_of_classes::stated_and_held;
     use super::blocks_in_their_places::{blocks_of, blocks_of_entity, held_beside, places, put, Block, Read, ALL_WAYS};
+    use super::names_nothing::rename;
     use acadrust::entities::{
         Dimension, EmbeddedEntity, EntityCommon, Light, LwPolyline, LwVertex, R12EntityMetadata, Solid3D, Surface, SurfaceData,
         SurfaceKind, UnderlayDefinition,
@@ -15577,10 +15579,10 @@ mod untouched {
         Assoc2dConstraintGroup, AssocAction, AssocActionBody, AssocAnnotationActionBody, AssocAnnotationKind,
         AssocCurveValue, AssocDependency, AssocEdgeActionParam, AssocEvalValue, AssocEvalVariant, AssocImpliedSurfaceActionBody,
         AssocGeomDependency, AssocNetwork, AssocPersistentSubentId,
-        AssocSurfaceActionBody, AssocSurfaceActionKind, AssocValueParam, AssocValueParamVariable, AssocVariable, AssociativeData, AssociativeObject,
+        AssocSurfaceActionBody, AssocSurfaceActionKind, AssocTrimmingBodyActionParam, AssocValueParam, AssocValueParamVariable, AssocVariable, AssociativeData, AssociativeObject,
         DynamicBlockData, DynamicBlockObject, SolidHistoryBrep, SolidHistoryNodeBase, SolidHistoryOperation, SolidHistorySweep, XRecordValue,
     };
-    use acadrust::DxfVersion::{AC1009, AC1015, AC1018, AC1021, AC1024, AC1027, AC1032};
+    use acadrust::DxfVersion::{AC1009, AC1012, AC1014, AC1015, AC1018, AC1021, AC1024, AC1027, AC1032};
     use acadrust::{DxfReader, DxfWriter};
 
     // ── What is changed in a written file, and how two files are compared ───
@@ -16153,6 +16155,7 @@ mod untouched {
                 assert_eq!(source.stored_in(&written), whole, "{version:?}");
                 if others {
                     assert!(record_bytes(&written, source.record) == record_bytes(&source.file, source.record), "{version:?}: the record");
+                    assert_eq!(link_of(&written, source.polyline), link_of(&source.file, source.polyline), "{version:?}: the record the dictionary names");
                 }
             }
         }
@@ -16814,7 +16817,7 @@ mod untouched {
     }
 
     /// The formats before AC1027 that hold such objects.
-    const BEFORE_AC1027: [DxfVersion; 5] = [DxfVersion::AC1014, AC1015, AC1018, AC1021, AC1024];
+    const BEFORE_AC1027: [DxfVersion; 5] = [AC1014, AC1015, AC1018, AC1021, AC1024];
 
     /// From AC1027 on a body has no place for values, and an action of the
     /// older form has none in any format.
@@ -18030,26 +18033,32 @@ mod untouched {
         }
     }
 
-    /// A visitor of the read gives a light in the place of a line. It was not
-    /// read, and has the mark that the format asks for.
+    /// A visitor of the read gives a light in the place of a line, or a NURBS
+    /// surface. It was not read, and has the form that the format asks for.
     #[test]
     fn control_an_entity_that_a_visitor_gives_in_anothers_place_is_new() {
         let mut line = acadrust::Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
         line.common.handle = Handle::new(RAW_HANDLE);
         let mut doc = CadDocument::with_version(AC1018);
-        doc.classes.add_or_update(DxfClass::new_entity(LIGHT[0], LIGHT[1]));
+        for [name, class] in [LIGHT, NURBS] { doc.classes.add_or_update(DxfClass::new_entity(name, class)); }
         doc.add_entity(EntityType::Line(line)).unwrap();
         let source = write(&doc);
-        for stored in [true, false] {
+        let given: [(fn() -> EntityType, bool); 2] = [(new_light, true), (new_nurbs, false)];
+        for (stored, (given, is_light)) in [true, false].into_iter().flat_map(|stored| given.map(|given| (stored, given))) {
             let reader = DwgReader::from_stream(Cursor::new(&source[..]));
             let mut reader = if stored { reader.with_stored_form() } else { reader };
             let doc = reader.read_visiting(|_, entity| {
-                let mut light = new_light();
-                *light.common_mut() = entity.common().clone();
-                Some(if let EntityType::Line(_) = entity { light } else { entity })
+                let mut other = given();
+                *other.common_mut() = entity.common().clone();
+                Some(if let EntityType::Line(_) = entity { other } else { entity })
             }).unwrap();
-            assert!(matches!(doc.get_entity(Handle::new(RAW_HANDLE)), Some(EntityType::Light(_))), "the visitor's light");
-            assert_eq!(acad_values(&write(&doc), RAW_HANDLE, true), marked_values(MARK)[..2], "as stored {stored}");
+            assert!(!matches!(doc.get_entity(Handle::new(RAW_HANDLE)), None | Some(EntityType::Line(_))), "what the visitor gave");
+            let written = write(&doc);
+            if is_light {
+                assert_eq!(acad_values(&written, RAW_HANDLE, true), marked_values(MARK)[..2], "as stored {stored}");
+            } else {
+                assert_eq!(kind_in(&written, RAW_HANDLE), "SURFACE/AcDbSurface", "as stored {stored}");
+            }
         }
     }
 
@@ -19109,7 +19118,22 @@ mod untouched {
             doc.block_records.add(record).unwrap();
         }
         type Case<'a> = (&'a str, fn(&mut CadDocument, Handle), &'a [u8], fn(&CadDocument, Handle) -> bool);
-        let cases: [Case<'_>; 3] = [
+        fn put_dimension_style(doc: &mut CadDocument, handle: Handle) {
+            let mut style = DimStyle::new("Holder");
+            style.handle = handle;
+            doc.dim_styles.add(style).unwrap();
+        }
+        fn put_definition(doc: &mut CadDocument, handle: Handle) {
+            let mut definition = UnderlayDefinition::pdf("other.pdf", "1");
+            (definition.handle, definition.owner_handle) = (handle, doc.header.named_objects_dict_handle);
+            doc.objects.insert(handle, ObjectType::UnderlayDefinition(definition));
+        }
+        let unloaded = text("NOLOAD");
+        let cases: [Case<'_>; 5] = [
+            ("AcadAnnotative", put_dimension_style, &mark, |doc, handle| doc.dim_styles.iter().any(|style| style.handle == handle && style.annotative)),
+            ("ACAD", put_definition, &unloaded, |doc, handle| {
+                matches!(doc.objects.get(&handle), Some(ObjectType::UnderlayDefinition(definition)) if definition.unloaded)
+            }),
             ("ACAD", put_block, &units, |doc, handle| doc.block_records.iter().any(|record| record.handle == handle && record.units == 4)),
             ("AcadAnnotative", put_style, &mark, |doc, handle| doc.text_styles.iter().any(|style| style.handle == handle && style.annotative)),
             ("ACAD", put_style, &font, |doc, handle| doc.text_styles.iter().any(|style| style.handle == handle && style.true_type_font == "Arial")),
@@ -19151,12 +19175,61 @@ mod untouched {
         }
     }
 
-    /// A line, or an insert with an attribute, with one block of the
-    /// application ACAD on the line or the attribute.
-    fn on_an_entity(is_part: bool, version: DxfVersion, bytes: &[u8]) -> (Vec<u8>, u64) {
+    /// Puts an entity with these data on it, or on a part of it, into a drawing.
+    type Hold = fn(&mut CadDocument, acadrust::xdata::ExtendedData) -> Handle;
+
+    fn on_a_line(doc: &mut CadDocument, data: acadrust::xdata::ExtendedData) -> Handle {
+        let mut line = acadrust::Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        line.common.extended_data = data;
+        doc.add_entity(EntityType::Line(line)).unwrap()
+    }
+
+    fn on_a_viewport(doc: &mut CadDocument, data: acadrust::xdata::ExtendedData) -> Handle {
+        let mut viewport = acadrust::entities::Viewport::new();
+        viewport.common.extended_data = data;
+        doc.add_entity(EntityType::Viewport(Box::new(viewport))).unwrap()
+    }
+
+    fn on_a_corner(doc: &mut CadDocument, data: acadrust::xdata::ExtendedData) -> Handle {
+        let mut line = Polyline2D::new();
+        line.vertices = [0.0, 5.0].map(|x| Vertex2D::new(Vector3::new(x, 0.0, 0.0))).into();
+        let handle = doc.allocate_handle();
+        line.vertices[1].handle = handle;
+        line.vertices[1].subentity = Some(Box::new(acadrust::entities::SubentityData { extended_data: data, ..Default::default() }));
+        doc.add_entity(EntityType::Polyline2D(line)).unwrap();
+        handle
+    }
+
+    fn on_an_end_marker(doc: &mut CadDocument, data: acadrust::xdata::ExtendedData) -> Handle {
+        let mut line = Polyline2D::new();
+        line.vertices = [0.0, 5.0].map(|x| Vertex2D::new(Vector3::new(x, 0.0, 0.0))).into();
+        let handle = doc.allocate_handle();
+        line.seqend_handle = Some(handle);
+        line.seqend_data = Some(Box::new(acadrust::entities::SubentityData { extended_data: data, ..Default::default() }));
+        doc.add_entity(EntityType::Polyline2D(line)).unwrap();
+        handle
+    }
+
+    fn on_an_attribute(doc: &mut CadDocument, data: acadrust::xdata::ExtendedData) -> Handle {
+        let mut host = BlockRecord::new("Tagged");
+        host.handle = doc.allocate_handle();
+        (host.block_entity_handle, host.block_end_handle) = (doc.allocate_handle(), doc.allocate_handle());
+        doc.block_records.add(host).unwrap();
+        let mut attribute = AttributeEntity::new("TAG".into(), "value".into());
+        let handle = doc.allocate_handle();
+        attribute.common.handle = handle;
+        attribute.common.extended_data = data;
+        let mut insert = Insert::new("Tagged", Vector3::ZERO);
+        insert.attributes.push(attribute);
+        doc.add_entity(EntityType::Insert(insert)).unwrap();
+        handle
+    }
+
+    /// A drawing with one block of the application ACAD on such an entity.
+    fn on_an_entity(hold: Hold, version: DxfVersion, bytes: &[u8]) -> (Vec<u8>, u64) {
         let used = RawDrawing::read(&write(&CadDocument::with_version(version))).inventory();
         let mut doc = CadDocument::with_version(version);
-        let acad = doc.app_ids.get("ACAD").expect("the application").handle.value() as u8;
+        let acad = doc.app_ids.get("ACAD").expect("the application").handle.value();
         let mut held = AppId::new("HELD_DATA");
         held.handle = Handle::new((1..=0xFF).rev().find(|handle| !used.contains_key(handle)).unwrap());
         let (values, pieces) = as_long_as(bytes.len(), 0xA0);
@@ -19164,28 +19237,13 @@ mod untouched {
         let mut block = ExtendedDataRecord::new("HELD_DATA");
         block.values = values;
         doc.app_ids.add(held).unwrap();
-        let record = if is_part {
-            let mut host = BlockRecord::new("Tagged");
-            host.handle = doc.allocate_handle();
-            (host.block_entity_handle, host.block_end_handle) = (doc.allocate_handle(), doc.allocate_handle());
-            doc.block_records.add(host).unwrap();
-            let mut attribute = AttributeEntity::new("TAG".into(), "value".into());
-            attribute.common.handle = doc.allocate_handle();
-            attribute.common.extended_data.add_record(block);
-            let record = attribute.common.handle;
-            let mut insert = Insert::new("Tagged", Vector3::ZERO);
-            insert.attributes.push(attribute);
-            doc.add_entity(EntityType::Insert(insert)).unwrap();
-            record
-        } else {
-            let mut line = acadrust::Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-            line.common.extended_data.add_record(block);
-            doc.add_entity(EntityType::Line(line)).unwrap()
-        };
+        let mut data = acadrust::xdata::ExtendedData::default();
+        data.add_record(block);
+        let record = hold(&mut doc, data).value();
         let mut file = write(&doc);
-        put(&mut file, record.value(), &given, &[&[acad][..], bytes].concat());
-        assert_eq!(blocks_of_entity(&file, record.value()), [(u64::from(acad), bytes.to_vec())], "{version:?}: the source");
-        (file, record.value())
+        put(&mut file, record, &given, &[&[acad as u8][..], bytes].concat());
+        assert!(blocks_of_entity(&file, record).contains(&(acad, bytes.to_vec())), "{version:?}: the source");
+        (file, record)
     }
 
     /// The values of an application on a record, or none if a drawing does not
@@ -19193,11 +19251,21 @@ mod untouched {
     fn values_under(doc: &CadDocument, record: u64, app: &str) -> Option<Vec<XDataValue>> {
         let handle = Handle::new(record);
         let of_entity = doc.entities().find_map(|entity| match entity {
-            EntityType::Insert(insert) => insert.attributes.iter().find(|part| part.common.handle == handle).map(|part| &part.common),
-            _ => Some(entity.common()).filter(|common| common.handle == handle),
+            EntityType::Insert(insert) => {
+                insert.attributes.iter().find(|part| part.common.handle == handle).map(|part| &part.common.extended_data)
+            }
+            EntityType::Polyline2D(line) => {
+                let corner = line.vertices.iter().find(|corner| corner.handle == handle).map(|corner| &corner.subentity);
+                let data = corner.or_else(|| (line.seqend_handle == Some(handle)).then_some(&line.seqend_data))?;
+                data.as_ref().map(|data| &data.extended_data)
+            }
+            _ => Some(entity.common()).filter(|common| common.handle == handle).map(|common| &common.extended_data),
         });
         let is_there = of_entity.is_some() || doc.objects.contains_key(&handle) || doc.layers.iter().any(|layer| layer.handle == handle);
-        let data = of_entity.map(|common| &common.extended_data).or_else(|| doc.object_xdata.get(&handle));
+        let data = of_entity.or_else(|| match doc.objects.get(&handle) {
+            Some(ObjectType::Field(field)) => Some(&field.xdata),
+            _ => doc.object_xdata.get(&handle),
+        });
         let values = data.into_iter().flat_map(|data| data.records()).filter(|record| record.application_name == app);
         is_there.then(|| values.flat_map(|record| record.values.clone()).collect())
     }
@@ -19206,6 +19274,13 @@ mod untouched {
     /// AC1021 a byte says its length, and a letter that the page of the drawing
     /// does not hold takes seven bytes.
     fn have_no_room(values: &[XDataValue], version: DxfVersion) -> bool {
+        let (longest, whole) = sizes_anew(values, version);
+        version < AC1021 && longest > 255 || whole > 32767
+    }
+
+    /// The bytes of the longest text, and those of all with what is in front of
+    /// each.
+    fn sizes_anew(values: &[XDataValue], version: DxfVersion) -> (usize, usize) {
         let lengths = values.iter().map(|value| match value {
             XDataValue::String(text) if version >= AC1021 => 2 * text.encode_utf16().count(),
             XDataValue::String(text) => text.chars().map(|letter| if letter.is_ascii() { 1_usize } else { 7 }).sum(),
@@ -19213,8 +19288,7 @@ mod untouched {
         });
         let lengths: Vec<usize> = lengths.collect();
         let in_front = if version >= AC1021 { 3 } else { 4 };
-        (version < AC1021 && lengths.iter().any(|length| *length > 255))
-            || lengths.iter().map(|length| length + in_front).sum::<usize>() > 32767
+        (lengths.iter().copied().max().unwrap_or(0), lengths.iter().map(|length| length + in_front).sum())
     }
 
     fn put_dictionary(doc: &mut CadDocument, handle: Handle) {
@@ -19234,9 +19308,15 @@ mod untouched {
         type Build = fn(DxfVersion, &[u8]) -> (Vec<u8>, u64);
         // Whether the record goes out whole by its bytes, and so into a file of
         // its own format alone.
-        let kinds: [(&str, &str, bool, Build); 7] = [
-            ("a line", "ACAD", false, |version, bytes| on_an_entity(false, version, bytes)),
-            ("an attribute", "ACAD", false, |version, bytes| on_an_entity(true, version, bytes)),
+        let kinds: [(&str, &str, bool, Build); 10] = [
+            ("a line", "ACAD", false, |version, bytes| on_an_entity(on_a_line, version, bytes)),
+            ("an attribute", "ACAD", false, |version, bytes| on_an_entity(on_an_attribute, version, bytes)),
+            ("a corner", "ACAD", false, |version, bytes| on_an_entity(on_a_corner, version, bytes)),
+            ("an end marker", "ACAD", false, |version, bytes| on_an_entity(on_an_end_marker, version, bytes)),
+            ("a field", "ACAD", false, |version, bytes| {
+                let (file, record, _) = registered("ACAD", put_field, version, &[(false, bytes.to_vec())]);
+                (file, record)
+            }),
             ("a dictionary", "ACAD", false, |version, bytes| {
                 let (file, record, _) = registered("ACAD", put_dictionary, version, &[(false, bytes.to_vec())]);
                 (file, record)
@@ -19260,13 +19340,13 @@ mod untouched {
                     let entries = [0xFF, 0x7F, 1, 2, 3];
                     w.write_bit_long(entries.len() as i32);
                     for byte in entries { w.write_byte(byte); }
-                    w.write_bit_short(1);
+                    if version >= AC1015 { w.write_bit_short(1); }
                 });
                 (file, RAW_HANDLE)
             }),
         ];
         let mut found = Vec::new();
-        for version in [AC1015, AC1018, AC1032] {
+        for version in [AC1014, AC1015, AC1018, AC1024, AC1032] {
             let plain = text_bytes(version, &"a".repeat(200));
             let mut blocks = vec![
                 ("one text", text_bytes(version, "text")),
@@ -19278,21 +19358,41 @@ mod untouched {
             for ((kind, app, is_whole, build), (what, bytes)) in kinds.iter().flat_map(|kind| blocks.iter().map(move |block| (*kind, block))) {
                 let (source, record) = build(version, bytes);
                 let stored = values_under(&read_ordinary(&source), record, app).expect("the record");
+                let blocks_in = if ["a line", "an attribute", "a corner", "an end marker"].contains(&kind) { blocks_of_entity } else { blocks_of };
+                let stored_blocks = blocks_in(&source, record);
                 assert!(!stored.is_empty(), "{kind} in {version:?} with {what}: the source");
-                for target in [AC1015, AC1018, AC1021, AC1032] {
+                // Its own format, another with the same texts, and two across.
+                for target in [version, if version == AC1018 { AC1014 } else { AC1018 }, AC1021, AC1027] {
                     let is_alike = (version >= AC1021) == (target >= AC1021);
                     let has_no_room = !is_alike && have_no_room(&stored, target);
                     for mode in ["as stored", "in the ordinary way"] {
                         let case = format!("{kind} in {version:?} with {what}, read {mode}, as {target:?}");
                         let read = if mode == "as stored" { read_as_stored(&source, ReadMode::Ordinary) } else { Ok(read_ordinary(&source)) };
-                        let written = read.and_then(|mut doc| {
-                            doc.version = target;
-                            DwgWriter::write_to_vec(&doc)
-                        });
-                        match written {
+                        let mut doc = match read {
+                            Ok(doc) => doc,
+                            Err(error) => {
+                                found.push(format!("{case}: not read: {error}"));
+                                continue;
+                            }
+                        };
+                        doc.version = target;
+                        match DwgWriter::write_to_vec(&doc) {
                             Ok(file) => match values_under(&read_ordinary(&file), record, app) {
                                 None if is_whole && target != version => {}
-                                Some(values) if values == stored && !has_no_room => {}
+                                Some(values) if values == stored && !has_no_room => {
+                                    // Each block for itself, under its own
+                                    // application, with the bytes it had where
+                                    // a text is stored as it was.
+                                    let written = blocks_in(&file, record);
+                                    let is_kept = if is_alike {
+                                        written == stored_blocks
+                                    } else {
+                                        let owners = |blocks: &[Block]| blocks.iter().map(|block| block.0).collect::<Vec<_>>();
+                                        let sizes: usize = written.iter().map(|block| block.1.len()).sum();
+                                        owners(&written) == owners(&stored_blocks) && sizes == sizes_anew(&stored, target).1
+                                    };
+                                    if !is_kept { found.push(format!("{case}: the values are there, in other blocks or bytes")); }
+                                }
                                 values => found.push(format!("{case}: written with {} values for {}", values.map_or(0, |values| values.len()), stored.len())),
                             },
                             Err(error) => {
@@ -19350,6 +19450,113 @@ mod untouched {
         }
     }
 
+    /// A record of a toolset that is made for another format tells of a block
+    /// that has no room in it, and stays as it was; a save then refuses it.
+    #[cfg(feature = "arch")]
+    #[test]
+    fn a_toolset_record_is_not_made_anew_without_a_block_that_has_no_room() {
+        let class = ["AEC_WALL_STYLE", "AecDbWallStyle"];
+        for (letters, left) in [(30, 0), (40, 1)] {
+            let source = CadDocument::with_version(AC1024);
+            let file = with_record_and_data(source, class, &[], false, &[foreign(AC1024, letters)], |w| w.write_bit_long(77));
+            for (way, read) in ALL_WAYS {
+                let mut doc = read(&file);
+                doc.version = AC1018;
+                assert_eq!(acadrust::classes::aec::convert_native_records(&mut doc).unwrap(), left, "{letters} letters, read {way}");
+                match DwgWriter::write_to_vec(&doc) {
+                    Ok(file) => {
+                        let sizes: Vec<_> = blocks_of(&file, RAW_HANDLE).iter().map(|block| block.1.len()).collect();
+                        assert_eq!((left, sizes), (0, vec![4 + 7 * 30]), "{letters} letters, read {way}");
+                    }
+                    Err(error) => assert!(left == 1 && says(&error.to_string(), &[&hex(RAW_HANDLE)]), "{letters} letters, read {way}: {error}"),
+                }
+            }
+        }
+    }
+
+    /// Names that fall together in capitals are two applications, as a table
+    /// and the data tell them apart. A save registers both.
+    #[test]
+    fn applications_whose_names_meet_in_capitals_are_both_registered() {
+        let own = |names: &[&str]| {
+            let mut data = acadrust::xdata::ExtendedData::default();
+            for name in names {
+                let mut record = ExtendedDataRecord::new(*name);
+                record.add_value(XDataValue::Integer16(7));
+                data.add_record(record);
+            }
+            data
+        };
+        for version in [AC1015, AC1032] {
+            let mut doc = CadDocument::with_version(version);
+            doc.app_ids.remove("AcadAnnotative");
+            let style = doc.allocate_handle();
+            put_text_style(&mut doc, style);
+            doc.text_styles.iter_mut().find(|held| held.handle == style).expect("the style").annotative = true;
+            let names = ["PLUGIN_SS", "PLUGIN_\u{DF}", "AcadAnnotat\u{131}ve"];
+            let corner = on_a_corner(&mut doc, own(&names)).value();
+            let back = read_ordinary(&write(&doc));
+            for name in names {
+                assert_eq!(values_under(&back, corner, name), Some(vec![XDataValue::Integer16(7)]), "{version:?}: {name}");
+            }
+            assert!(back.text_styles.iter().any(|held| held.handle == style && held.annotative), "{version:?}: the style's mark");
+        }
+    }
+
+    /// Data that a caller puts straight on an object under an application that
+    /// nobody registered is left out of the file, but not a block without room:
+    /// that is refused.
+    #[test]
+    fn a_block_without_room_of_an_unregistered_application_is_refused_by_name() {
+        for version in [AC1015, AC1032] {
+            for (count, is_refused) in [(3, false), (11_000, true)] {
+                let mut doc = CadDocument::with_version(version);
+                let handle = doc.allocate_handle();
+                put_dictionary(&mut doc, handle);
+                let mut record = ExtendedDataRecord::new("NOBODY_REGISTERED");
+                record.values = vec![XDataValue::Integer16(5); count];
+                doc.object_xdata.entry(handle).or_default().add_record(record);
+                match DwgWriter::write_to_vec(&doc) {
+                    Ok(file) => assert!(!is_refused && blocks_of(&file, handle.value()).is_empty(), "{version:?}, {count} numbers"),
+                    Err(error) => {
+                        let error = error.to_string();
+                        assert!(is_refused && says(&error, &[&hex(handle.value()), "33000", "NOBODY_REGISTERED"]), "{version:?}, {count} numbers: {error}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A viewport of R13 and of R14 has its view in a block of the same
+    /// application.
+    #[test]
+    fn a_viewports_block_beside_its_view_is_copied() {
+        for version in [AC1012, AC1014] {
+            let bytes = texts_without_room_together();
+            let (source, record) = on_an_entity(on_a_viewport, version, &bytes);
+            let stored = blocks_of_entity(&source, record);
+            assert_eq!(stored.len(), 2, "{version:?}: the block and the view");
+            for (way, read) in ALL_WAYS {
+                assert!(blocks_of_entity(&write(&read(&source)), record) == stored, "{version:?}, read {way}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_callers_font_with_a_name_too_long_is_refused_by_name() {
+        for (version, has_room) in [(AC1015, false), (AC1018, false), (AC1021, true)] {
+            let mut doc = CadDocument::with_version(version);
+            let style = doc.allocate_handle();
+            put_text_style(&mut doc, style);
+            let name = "a".repeat(300);
+            doc.text_styles.iter_mut().find(|held| held.handle == style).expect("the style").true_type_font = name.clone();
+            match DwgWriter::write_to_vec(&doc) {
+                Ok(file) => assert!(has_room && read_ordinary(&file).text_styles.iter().any(|style| style.true_type_font == name), "{version:?}"),
+                Err(error) => assert!(!has_room && says(&error.to_string(), &[&hex(style.value()), "300"]), "{version:?}: {error}"),
+            }
+        }
+    }
+
     /// The version mark goes into the block that has it, and the one before it
     /// is copied.
     #[test]
@@ -19368,7 +19575,7 @@ mod untouched {
     /// refused leaves a file at the path as it was, and nothing in a stream.
     #[test]
     fn a_save_refused_for_a_block_without_room_writes_nothing() {
-        let (source, record) = on_an_entity(false, AC1018, &text_bytes(AC1018, &"a".repeat(200)).repeat(100));
+        let (source, record) = on_an_entity(on_a_line, AC1018, &text_bytes(AC1018, &"a".repeat(200)).repeat(100));
         let mut doc = read_ordinary(&source);
         doc.version = AC1032;
         let path = std::env::temp_dir().join(format!("acadrust-refused-{}.dwg", std::process::id()));
@@ -19378,12 +19585,14 @@ mod untouched {
         std::fs::remove_file(&path).unwrap();
         let mut stream = Cursor::new(Vec::new());
         let to_stream = DwgWriter::write_to_writer(&mut stream, &doc);
-        for error in [to_path, to_stream, DwgWriter::write_to_vec(&doc).map(drop)] {
+        let mut unpacked = Cursor::new(Vec::new());
+        let to_unpacked = DwgWriter::write_to_writer_no_lz77(&mut unpacked, &doc);
+        for error in [to_path, to_stream, to_unpacked, DwgWriter::write_to_vec(&doc).map(drop)] {
             let error = error.expect_err("a block of 40,300 bytes").to_string();
             assert!(says(&error, &[&hex(record), "XDATA of ACAD"]), "{error}");
         }
         assert_eq!(left, b"the file before");
-        assert!(stream.into_inner().is_empty());
+        assert!(stream.into_inner().is_empty() && unpacked.into_inner().is_empty());
         let handle = Handle::new(record);
         assert!(DwgWriter::encode_records(&doc, [handle]).unwrap().is_empty(), "the record by itself");
         doc.version = AC1018;
@@ -19422,5 +19631,757 @@ mod untouched {
         assert_eq!(repeated(&written), repeated(&source));
         assert_eq!(stated(&written), stated(&source));
         assert_eq!(definitions(&written), 2);
+    }
+
+    /// The sum behind a record of AC1009.
+    fn sum(bytes: &[u8]) -> u16 {
+        bytes.iter().fold(0xC0C1, |sum, byte| {
+            (0..8).fold(sum ^ u16::from(*byte), |sum, _| if sum & 1 == 1 { sum >> 1 ^ 0xA001 } else { sum >> 1 })
+        })
+    }
+
+    /// A REPEAT that states no handle, made without the writer, in the place of
+    /// a point behind a block reference. The number after the reference's is its
+    /// attribute's, and stays so.
+    #[test]
+    fn a_repeat_without_a_handle_leaves_the_parts_before_it_their_numbers() {
+        use acadrust::entities::Point;
+        let attribute = |file: &[u8]| read_ordinary(file).entities().find_map(|entity| match entity {
+            EntityType::Insert(insert) => insert.attributes.first().map(|attribute| attribute.common.handle),
+            _ => None,
+        });
+        let mut doc = read_ordinary(STATED);
+        doc.add_entity(EntityType::Point(Point { location: Vector3::new(7.125, 8.25, 9.375), ..Default::default() })).unwrap();
+        let mut source = write(&doc);
+        let place: Vec<u8> = [7.125_f64, 8.25, 9.375].iter().flat_map(|number| number.to_le_bytes()).collect();
+        let end = source.windows(place.len()).position(|bytes| bytes == place).expect("the point") + place.len();
+        // The record says its length, with the sum, behind its kind and flags.
+        let start = (0..end).rev().find(|start| {
+            source[*start] == 2 && usize::from(u16::from_le_bytes([source[start + 2], source[start + 3]])) == end + 2 - start
+        }).expect("the point's record");
+        // Without a flag nothing is read behind the first eight bytes.
+        (source[start], source[start + 1]) = (5, 0);
+        let own = sum(&source[start..end]).to_le_bytes();
+        source[end..end + 2].copy_from_slice(&own);
+
+        let written = rewrite_ordinary(&source);
+        for (what, file) in [("the source", &source), ("written", &written)] {
+            assert_eq!(attribute(file), attribute(STATED), "{what}: the attribute's number");
+            assert_eq!(stated(file), stated(STATED), "{what}");
+        }
+        assert!(written.windows(4).any(|bytes| bytes == [5, 0, 10, 0]), "a REPEAT of its head and sum alone");
+    }
+
+    /// The same of a LOAD, in a file that this library did not write as a whole:
+    /// the record takes the place of a point.
+    #[test]
+    fn an_ac1009_drawing_with_a_shape_file_to_load_is_written_back() {
+        use acadrust::entities::{ExtendedEntityData, LegacyEntityData, Point};
+        let mut doc = read_ordinary(STATED);
+        let mut copy = doc.entities().find(|entity| matches!(entity, EntityType::AttributeDefinition(_))).expect("a definition").clone();
+        copy.common_mut().handle = Handle::NULL;
+        doc.add_entity(copy).unwrap();
+        doc.add_entity(EntityType::Point(Point { location: Vector3::new(7.125, 8.25, 9.375), ..Default::default() })).unwrap();
+        let mut source = write(&doc);
+        let place: Vec<u8> = [7.125_f64, 8.25, 9.375].iter().flat_map(|number| number.to_le_bytes()).collect();
+        let at = source.windows(place.len()).position(|bytes| bytes == place).expect("the point");
+        // Its kind, flags and length are in front, its sum behind.
+        let length = |start: usize| usize::from(u16::from_le_bytes([source[start + 2], source[start + 3]]));
+        let start = (at - 40..at).rev().find(|&start| source[start] == 2 && start + length(start) == at + place.len() + 2).expect("its record");
+        let end = at + place.len();
+        assert_eq!(source[end..end + 2], sum(&source[start..end]).to_le_bytes(), "the point's sum");
+        let name = "a-file-with-shapes.shx";
+        source[start] = 10;
+        source[at..end].copy_from_slice(&[&(name.len() as u16).to_le_bytes()[..], name.as_bytes()].concat());
+        let own = sum(&source[start..end]).to_le_bytes();
+        source[end..end + 2].copy_from_slice(&own);
+
+        let held = |file: &[u8]| {
+            let doc = read_ordinary(file);
+            let data = doc.entities().filter_map(|entity| match entity {
+                EntityType::Extended(extended) => Some(&extended.data),
+                _ => None,
+            });
+            let load = data.filter_map(|data| match data {
+                ExtendedEntityData::Legacy(LegacyEntityData::Load { filename }) => Some(filename.clone()),
+                _ => None,
+            }).next();
+            (load, doc.entities().filter(|entity| matches!(entity, EntityType::AttributeDefinition(_))).count())
+        };
+        assert_eq!(held(&source), (Some(name.to_string()), 2), "the source");
+        let written = DwgWriter::write_to_vec(&read_ordinary(&source));
+        assert_eq!(written.map(|file| held(&file)).map_err(|error| error.to_string()), Ok((Some(name.to_string()), 2)));
+    }
+
+    /// The version mark goes into a save in another format before AC1021 only
+    /// where the block has room for it, and else the block is copied.
+    #[test]
+    fn a_text_without_room_keeps_the_version_mark_out_of_another_old_format() {
+        let mut found = Vec::new();
+        let source = with_body_and_data(new_light(), AC1015, LIGHT, &[letters_without_room()]);
+        let stored = blocks_of_entity(&source, RAW_HANDLE);
+        let mut check = |what: &str, written: acadrust::Result<Vec<u8>>, blocks: fn(&[u8], u64) -> Vec<Block>, handle: u64, stored: &[Block]| {
+            match written.map(|file| blocks(&file, handle)) {
+                Ok(written) if written == stored => {}
+                other => found.push(format!("{what}: {other:X?}")),
+            }
+        };
+        for (way, read) in ALL_WAYS {
+            let mut doc = read(&source);
+            doc.version = AC1018;
+            check(&format!("a light read {way}"), DwgWriter::write_to_vec(&doc), blocks_of_entity, RAW_HANDLE, &stored);
+        }
+        for class in HISTORIES {
+            for (version, target) in [(AC1015, AC1015), (AC1018, AC1018), (AC1015, AC1018)] {
+                let source = history(class, version, &[letters_without_room()]);
+                let stored = blocks_of(&source, RAW_HANDLE);
+                for (way, read) in ALL_WAYS {
+                    let mut doc = read(&source);
+                    doc.version = target;
+                    check(&format!("{class:?} of {version:?} as {target:?}, read {way}"), DwgWriter::write_to_vec(&doc), blocks_of, RAW_HANDLE, &stored);
+                }
+            }
+        }
+        assert_as_read(found);
+    }
+
+    fn put_field(doc: &mut CadDocument, handle: Handle) {
+        doc.classes.add_or_update(DxfClass::new("FIELD", "AcDbField"));
+        let owner = doc.header.named_objects_dict_handle;
+        let field = acadrust::objects::Field { handle, owner, ..Default::default() };
+        doc.objects.insert(handle, ObjectType::Field(Box::new(field)));
+    }
+
+    /// The data of a FIELD is checked like any other: a caller's text without
+    /// room is refused by name, and one that was read is copied.
+    #[test]
+    fn a_text_without_room_in_a_fields_data_is_refused_or_copied() {
+        for version in [AC1015, AC1018] {
+            let (source, field, _) = registered("ACAD", put_field, version, &[(false, letters_without_room())]);
+            assert_as_read(refused_or_altered(&format!("{version:?}"), &source, field));
+            for (way, read) in ALL_WAYS {
+                let mut doc = read(&source);
+                let Some(ObjectType::Field(held)) = doc.objects.get_mut(&Handle::new(field)) else { panic!("the field") };
+                let mut record = ExtendedDataRecord::new("ACAD");
+                record.add_value(XDataValue::String("x".repeat(300)));
+                held.xdata = acadrust::xdata::ExtendedData::default();
+                held.xdata.add_record(record);
+                let error = DwgWriter::write_to_vec(&doc).map(drop).expect_err("a text of 300 bytes").to_string();
+                assert!(says(&error, &[&hex(field)]) && says(&error, &["300"]), "{version:?}, read {way}: {error}");
+            }
+        }
+    }
+
+    fn solid_of(doc: &mut CadDocument, handle: u64) -> &mut Solid3D {
+        let Some(EntityType::Solid3D(solid)) = doc.get_entity_mut(Handle::new(handle)) else { panic!("the solid {handle:X}") };
+        solid
+    }
+
+    /// Data of a later release that was read with one solid is new in another,
+    /// of the same drawing or of a second one, also under the same handle.
+    #[test]
+    fn a_later_body_that_a_caller_copies_from_a_solid_that_was_read_is_converted() {
+        let own = || {
+            let mut solid = Solid3D::new();
+            solid.acis_data = AcisData::from_sab(solid_data(215));
+            EntityType::Solid3D(solid)
+        };
+        let later = solid_data(LATER);
+        let both = with_added(&later_solid(), read_ordinary, own());
+        let alone = with_body_of(own(), AC1024, ["3DSOLID", ""]);
+        assert_eq!(lacks(&both, RAW_HANDLE, &later, "the source"), None);
+        for (way, read) in ALL_WAYS {
+            let mut doc = read(&both);
+            let copy = solid_of(&mut doc, RAW_HANDLE).acis_data.clone();
+            solid_of(&mut doc, ADDED).acis_data = copy.clone();
+            let written = write(&doc);
+            assert_eq!(lacks(&written, RAW_HANDLE, &later, "the body that stayed"), None, "read {way}");
+            assert!(lacks(&written, ADDED, &later, "").is_some(), "read {way}: the later body is in another solid");
+            let mut doc = read(&alone);
+            solid_of(&mut doc, RAW_HANDLE).acis_data = copy;
+            assert!(lacks(&write(&doc), RAW_HANDLE, &later, "").is_some(), "read {way}: the later body is in another drawing");
+        }
+    }
+
+    /// Ids that a caller takes off a polyline do not come back from its
+    /// record, whose other entries stay.
+    #[test]
+    fn vertex_ids_that_a_caller_clears_stay_cleared() {
+        let mut found = Vec::new();
+        for version in [AC1018, AC1021].into_iter().chain(FROM_AC1024) {
+            for (others, own) in [(false, false), (true, false), (false, true), (true, true)] {
+                if own && version < AC1024 { continue; }
+                let source = WithIds::new(version, 3, others, own);
+                for ((way, read), with_new_corners) in ALL_WAYS.into_iter().flat_map(|way| [(way, false), (way, true)]) {
+                    let what = format!("{version:?}, others {others}, own {own}, read {way}, new corners {with_new_corners}");
+                    let mut doc = read(&source.file);
+                    assert_eq!(ids_of(&doc, source.polyline), STORED_IDS, "{what}");
+                    let Some(EntityType::LwPolyline(light)) = doc.get_entity_mut(Handle::new(source.polyline)) else { panic!("{what}") };
+                    if with_new_corners {
+                        light.vertices = (0..3).map(|at| LwVertex::from_coords(5.0 * f64::from(at), 1.0)).collect();
+                    } else {
+                        light.vertices.iter_mut().for_each(|corner| corner.vertex_id = 0);
+                    }
+                    let written = write(&doc);
+                    for (again, read) in ALL_WAYS {
+                        let ids = ids_of(&read(&written), source.polyline);
+                        if ids != [0; 3] { found.push(format!("{what}, read again {again}: {ids:?}")); }
+                    }
+                    let left = source.stored_in(&written).unwrap_or_default();
+                    if others && left != other_entries() { found.push(format!("{what}: the other entries are {left:?}")); }
+                }
+            }
+        }
+        assert!(found.is_empty(), "ids that a caller took off\n{}", found.join("\n"));
+    }
+
+    /// A layer that a caller puts at the handle of an object makes the repair
+    /// move the object. Gives the object's new handle.
+    fn moved_away(doc: &mut CadDocument, handle: Handle) -> u64 {
+        let object = std::mem::discriminant(&doc.objects[&handle]);
+        let before: Vec<_> = doc.objects.keys().copied().collect();
+        put_layer(doc, handle);
+        doc.repair();
+        let mut new = doc.objects.iter().filter(|(at, held)| !before.contains(at) && std::mem::discriminant(*held) == object);
+        let moved = new.next().expect("the object at another handle").0.value();
+        assert!(new.next().is_none());
+        moved
+    }
+
+    /// The repair gives the definition another handle, and nobody touched the
+    /// underlay. One that shows another definition is the library's own.
+    #[test]
+    fn an_underlay_whose_definition_a_repair_moves_stays_as_stored() {
+        for version in [AC1015, AC1018, AC1032] {
+            let source = underlay(version);
+            let (bits, references) = body_of(&source, RAW_HANDLE, true);
+            for (way, read) in ALL_WAYS {
+                let mut doc = read(&source);
+                let definition = |doc: &CadDocument| {
+                    let mut all = doc.objects.iter().filter(|(_, object)| matches!(object, ObjectType::UnderlayDefinition(_)));
+                    *all.next().expect("the definition").0
+                };
+                let at = definition(&doc);
+                let moved = moved_away(&mut doc, at);
+                let written = write(&doc);
+                assert_eq!(kind_in(&written, RAW_HANDLE), kind_in(&source, RAW_HANDLE), "{version:?}, read {way}");
+                let (written_bits, written_references) = body_of(&written, RAW_HANDLE, true);
+                assert!(written_bits == bits, "{version:?}, read {way}: another body");
+                assert_eq!(written_references, [(moved, references[0].1)], "{version:?}, read {way}");
+
+                let mut other = UnderlayDefinition::pdf("other.pdf", "1");
+                other.handle = doc.allocate_handle();
+                other.owner_handle = doc.header.named_objects_dict_handle;
+                let Some(EntityType::Underlay(shown)) = doc.get_entity_mut(Handle::new(RAW_HANDLE)) else { panic!("the underlay") };
+                shown.definition_handle = other.handle;
+                doc.objects.insert(other.handle, ObjectType::UnderlayDefinition(other));
+                let written = write(&doc);
+                assert!(kind_in(&written, RAW_HANDLE).starts_with("PDFUNDERLAY"), "{version:?}, read {way}: another definition");
+                // The flags with the one that the library does not know.
+                assert!(body_of(&written, RAW_HANDLE, true).0 == bits, "{version:?}, read {way}: another body");
+            }
+        }
+    }
+
+    #[test]
+    fn a_faces_material_that_a_repair_moves_keeps_the_kind_of_its_reference() {
+        for version in [AC1018, AC1032] {
+            let mut donor = DynamicBlockObject::new("ACSH_BOOLEAN_CLASS", "AcDbShBoolean");
+            donor.data = DynamicBlockData::SolidHistoryNode(SolidHistoryOperation::Boolean(Box::default()));
+            let (mut bits, references) = history_body(donor, version);
+            bits.truncate(bits.len() - 12);
+            let mut doc = CadDocument::with_version(version);
+            // Any object of the drawing serves as the material.
+            let material = doc.allocate_handle();
+            let mut object = Dictionary::new();
+            (object.handle, object.owner) = (material, doc.header.named_objects_dict_handle);
+            object.add_entry("ENTRY", doc.header.named_objects_dict_handle);
+            doc.objects.insert(material, ObjectType::Dictionary(object));
+            let source = with_record(doc, ["ACSH_SUBENT_MATERIAL_CLASS", "AcDbShSubentMaterial"], &[], false, |w| {
+                write_body((bits, references))(w);
+                w.write_bit_long(300);
+                w.write_bit_long(400);
+                w.write_handle(DwgReferenceType::HardPointer, material.value());
+            });
+            for (way, read) in ALL_WAYS {
+                let mut doc = read(&source);
+                let moved = moved_away(&mut doc, material);
+                let held = body_of(&write(&doc), RAW_HANDLE, false).1;
+                assert_eq!(held.last(), Some(&(moved, DwgReferenceType::HardPointer)), "{version:?}, read {way}");
+            }
+        }
+    }
+
+    /// A text without a direction that is moved or enlarged and not turned has
+    /// none afterwards.
+    #[test]
+    fn a_text_without_direction_that_a_caller_moves_has_none() {
+        use acadrust::entities::Entity;
+        use acadrust::types::Transform;
+        for version in [AC1015, AC1018, AC1032] {
+            let (source, handle) = tilted_text(version, Vector3::UNIT_Y);
+            for (way, read) in ALL_WAYS {
+                let moves = [
+                    ("shifted", Transform::from_translation(Vector3::new(5.0, 6.0, 7.0)), true),
+                    ("enlarged", Transform::from_scale(2.0), true),
+                    ("turned", Transform::from_rotation(Vector3::UNIT_Y, 0.5), false),
+                ];
+                for (what, transform, has_none) in moves {
+                    let mut doc = read(&source);
+                    let Some(EntityType::MText(text)) = doc.get_entity_mut(Handle::new(handle)) else { panic!("the text") };
+                    text.apply_transform(&transform);
+                    let direction = direction_in(&write(&doc), handle);
+                    assert_eq!(direction == Vector3::ZERO, has_none, "{version:?}, read {way}, {what}: {direction:?}");
+                }
+            }
+        }
+    }
+
+    /// A reactor that a caller adds to an object which would else be copied by
+    /// its bytes is written.
+    #[test]
+    fn a_reactor_that_a_caller_adds_to_autolisp_data_is_written() {
+        for version in [AC1015, AC1018, AC1032] {
+            let source = lisp_data(version);
+            for (way, read) in ALL_WAYS {
+                let mut doc = read(&source);
+                let layer = doc.layers.get("0").expect("the layer").handle;
+                assert!(!doc.object_reactors(Handle::new(RAW_HANDLE)).contains(&layer));
+                doc.add_object_reactor(Handle::new(RAW_HANDLE), layer);
+                let written = read_ordinary(&write(&doc));
+                assert!(written.object_reactors(Handle::new(RAW_HANDLE)).contains(&layer), "{version:?}, read {way}");
+            }
+        }
+    }
+
+    /// A body inside a parameter of an action stays where a caller changes the
+    /// parameter's number.
+    #[test]
+    fn a_later_body_in_a_trimming_parameter_stays_beside_a_callers_change() {
+        let [own, later] = own_and_later();
+        let mut value = AssocTrimmingBodyActionParam { index: 3, ..Default::default() };
+        value.body.acis_data = AcisData::from_sab(own.clone());
+        let class = ["ACDBASSOCTRIMMINGBODYACTIONPARAM", "AcDbAssocTrimmingBodyActionParam"];
+        let mut doc = document_with(vec![(PARAMETER, class, None, AssociativeData::TrimmingBodyActionParam(Box::new(value)))]);
+        doc.version = AC1024;
+        let mut source = write(&doc);
+        put(&mut source, PARAMETER, &own, &later);
+        for (way, read) in ALL_WAYS {
+            let mut doc = read(&source);
+            let Some(ObjectType::Associative(object)) = doc.objects.get_mut(&Handle::new(PARAMETER)) else { panic!("the parameter") };
+            let AssociativeData::TrimmingBodyActionParam(value) = &mut object.data else { panic!("the parameter") };
+            value.index = 77;
+            let written = write(&doc);
+            assert!(record_bytes(&written, PARAMETER) != record_bytes(&source, PARAMETER), "read {way}: the caller's change");
+            assert_eq!(lacks(&written, PARAMETER, &later, "the body"), None, "read {way}");
+        }
+    }
+
+    /// The second body is of the format's own release and of another program:
+    /// it needs no conversion, and stays where a caller replaces the first.
+    #[test]
+    fn a_surfaces_second_body_of_another_program_stays_where_a_caller_replaces_the_first() {
+        let [second, _] = own_and_later();
+        let mut surface = Surface::new(SurfaceKind::Plane);
+        surface.acis_data = AcisData::from_sab(solid_data(215));
+        surface.acis_data.wireframe_data_present = true;
+        surface.acis_data.extra_acis_data = Some(Box::new(AcisData::from_sab(second.clone())));
+        let source = with_body_of(EntityType::Surface(Box::new(surface)), AC1024, ["PLANESURFACE", "AcDbPlaneSurface"]);
+        assert_eq!(lacks(&source, RAW_HANDLE, &second, "the source"), None);
+        for (way, read) in ALL_WAYS {
+            let mut doc = read(&source);
+            let Some(EntityType::Surface(surface)) = doc.get_entity_mut(Handle::new(RAW_HANDLE)) else { panic!("the surface") };
+            surface.acis_data.sab_data = solid_data(LATER);
+            let written = write(&doc);
+            assert!(lacks(&written, RAW_HANDLE, &solid_data(LATER), "").is_some(), "read {way}: the later body is in the file");
+            assert_eq!(lacks(&written, RAW_HANDLE, &second, "the second body"), None, "read {way}");
+        }
+    }
+
+    #[test]
+    fn a_group_that_a_repair_moves_keeps_the_order_of_its_nodes() {
+        let source = group_out_of_order(AC1032);
+        let mut doc = read_as_stored(&source, ReadMode::Ordinary).unwrap();
+        let moved = moved_away(&mut doc, Handle::new(GROUP));
+        let AssociativeData::ConstraintGroup(group) = group_at(&write(&doc), moved) else { panic!("the group") };
+        assert_eq!(group.nodes.iter().map(|node| node.node_id).collect::<Vec<_>>(), [0, 7, 4]);
+    }
+
+    /// The action was read in its later form and keeps it. The body that a
+    /// caller puts under it was not read.
+    #[test]
+    fn a_body_that_a_caller_puts_under_an_action_that_was_read_takes_the_older_form() {
+        for version in [AC1018, AC1024] {
+            for (way, read) in ALL_WAYS {
+                let mut doc = read(&later_action(version));
+                let Some(ObjectType::Associative(action)) = doc.objects.get_mut(&Handle::new(RAW_HANDLE)) else { panic!("the action") };
+                action_in(&mut action.data).action_body = Handle::new(BODY);
+                let (_, [name, class], owner, data) = trim_body(Some(RAW_HANDLE), Vec::new());
+                let mut body = AssociativeObject::new(name, class);
+                (body.handle, body.owner, body.data) = (Handle::new(BODY), Handle::new(owner.unwrap()), data);
+                doc.objects.insert(body.handle, ObjectType::Associative(body));
+                let written = write(&doc);
+                let AssociativeData::Action(action) = group_at(&written, RAW_HANDLE) else { panic!("the action") };
+                assert_eq!((action.class_version, action.owned_parameters.len()), (2, 1), "{version:?}, read {way}: the action");
+                let AssociativeData::SurfaceActionBody(body) = group_at(&written, BODY) else { panic!("the body") };
+                assert_eq!(body.action_body.version, 1, "{version:?}, read {way}: the body");
+                assert!(body.parameter_body.dependencies.is_empty(), "{version:?}, read {way}: the action has the list");
+            }
+        }
+    }
+
+    /// From AC1027 on the action has the parameters, and owns those that its
+    /// body lists as well.
+    #[test]
+    fn a_parameter_that_an_action_and_its_body_list_goes_to_the_action() {
+        let list = || vec![Handle::new(PARAMETER)];
+        let action = AssocAction { class_version: 2, action_body: Handle::new(BODY), owned_parameters: list(), ..Default::default() };
+        let mut body = trim_body(Some(HOLDER), Vec::new());
+        let AssociativeData::SurfaceActionBody(data) = &mut body.3 else { panic!("the body") };
+        data.parameter_body.dependencies = list();
+        let doc = document_with(vec![plain_action(action), body, parameter(Some(BODY), Vec::new(), 0)]);
+        let read = read_ordinary(&write(&doc));
+        let Some(ObjectType::Associative(parameter)) = read.objects.get(&Handle::new(PARAMETER)) else { panic!("the parameter") };
+        assert_eq!(parameter.owner, Handle::new(HOLDER));
+    }
+
+    /// A direction of (0,0,0) that a caller gives a text of his own was in no
+    /// record.
+    #[test]
+    fn control_a_new_text_that_a_caller_gives_no_direction_gets_that_of_its_angle() {
+        let (source, _) = text_without_direction(AC1018);
+        for (way, read) in ALL_WAYS {
+            let mut doc = read(&source);
+            let mut text = MText::new();
+            text.value = "Added".into();
+            text.common.handle = Handle::new(ADDED);
+            doc.add_entity(EntityType::MText(Box::new(text))).unwrap();
+            let Some(EntityType::MText(text)) = doc.get_entity_mut(Handle::new(ADDED)) else { panic!("the text") };
+            text.dwg_x_direction = Some(Vector3::ZERO);
+            assert_eq!(direction_in(&write(&doc), ADDED), Vector3::UNIT_X, "read {way}");
+        }
+    }
+
+    /// The ids of this polyline are in the record alone. A caller who changes
+    /// them there changes the polyline's where it is copied: what he wrote is
+    /// what the next read gives. After the ordinary read the polyline is made
+    /// anew with the ids that the read gave it, and the record keeps his.
+    #[test]
+    fn control_ids_that_a_caller_changes_in_the_record_are_the_polylines() {
+        for version in FROM_AC1024 {
+            let source = WithIds::new(version, 3, false, false);
+            for (way, read) in ALL_WAYS {
+                let mut doc = read(&source.file);
+                let numbers = [4, 21, 22, 23].into_iter().flat_map(i32::to_le_bytes).collect();
+                let record = doc.xrecord_mut(Handle::new(source.polyline), STYLE_ROUNDTRIP).expect("the record");
+                record.entries[1] = XRecordEntry::new(310, XRecordValue::Chunk(numbers));
+                let entries = record.entries.clone();
+                let written = write(&doc);
+                assert_eq!(source.stored_in(&written), Some(entries), "{version:?}, read {way}");
+                let expected = if way == "as stored" { [21, 22, 23] } else { STORED_IDS };
+                assert_eq!(ids_of(&read_ordinary(&written), source.polyline), expected, "{version:?}, read {way}");
+            }
+        }
+    }
+
+    /// Records encoded by themselves are held to the same bounds: the one with
+    /// a text without room is left out, and the other is there.
+    #[test]
+    fn a_text_without_room_leaves_its_own_record_out_of_the_records_encoded_by_themselves() {
+        let mut doc = CadDocument::with_version(AC1015);
+        let handles = ["x".repeat(256), "x".repeat(255)].map(|text| {
+            let mut line = acadrust::Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            let mut record = ExtendedDataRecord::new("ACAD");
+            record.add_value(XDataValue::String(text));
+            line.common.extended_data.add_record(record);
+            doc.add_entity(EntityType::Line(line)).unwrap()
+        });
+        let records = DwgWriter::encode_records(&doc, handles).unwrap();
+        assert_eq!(handles.map(|handle| records.contains_key(&handle)), [false, true]);
+    }
+
+    /// The note that an attribute was read with a second point goes with the
+    /// attribute: a new definition under its handle, which its justification
+    /// gives no second point, gets none.
+    #[test]
+    fn control_a_definition_under_the_handle_of_an_attribute_that_is_gone_has_no_second_point() {
+        for of_reference in [false, true] {
+            let mut doc = read_ordinary(STATED);
+            let found = doc.entities().find_map(|entity| match entity {
+                EntityType::AttributeDefinition(definition) if !of_reference => Some((definition.common.handle, definition.common.handle)),
+                EntityType::Insert(insert) if of_reference => Some((insert.common.handle, insert.attributes[0].common.handle)),
+                _ => None,
+            });
+            let (removed, freed) = found.expect("an attribute or a definition");
+            doc.remove_entity(removed).expect("the entity");
+            let mut definition = AttributeDefinition::new("ADDED".into(), "Prompt".into(), "Value".into());
+            definition.common.handle = freed;
+            definition.insertion_point = Vector3::new(70.0, 80.0, 0.0);
+            definition.alignment_point = Vector3::new(7.0, 8.0, 0.0);
+            doc.add_entity(EntityType::AttributeDefinition(definition)).unwrap();
+            let written = read_ordinary(&write(&doc));
+            let point = written.entities().find_map(|entity| match entity {
+                EntityType::AttributeDefinition(definition) if definition.tag == "ADDED" => Some(definition.alignment_point),
+                _ => None,
+            });
+            assert_ne!(point.expect("the new definition"), Vector3::new(7.0, 8.0, 0.0), "of a block reference {of_reference}");
+        }
+    }
+
+    /// A solid that a visitor gives another handle is a new one.
+    #[test]
+    fn control_a_solid_that_a_visitor_gives_another_handle_is_converted() {
+        let source = later_solid();
+        let mut reader = DwgReader::from_stream(Cursor::new(&source[..]));
+        let doc = reader.read_visiting(|_, mut entity| {
+            if entity.common().handle == Handle::new(RAW_HANDLE) { entity.common_mut().handle = Handle::new(ADDED); }
+            Some(entity)
+        }).unwrap();
+        assert!(lacks(&write(&doc), ADDED, &solid_data(LATER), "").is_some(), "the later body is in the file");
+    }
+
+    // ── The reactors of an object that a save copies by its bytes ───────────
+
+    /// Two circles that react to an object. In the source nothing has the
+    /// second one's handle: the record names [`NO_ONES`] there.
+    const WATCHERS: [u64; 2] = [0x63110, 0x63220];
+    const NO_ONES: u64 = 0x64110;
+
+    /// The one kind here that a save makes anew from what the read gave, and
+    /// does not copy by its bytes.
+    const MADE_ANEW: &str = "a boolean step of a solid's history";
+    const NAME_ALONE: &str = "an object of a class with a name alone";
+
+    /// Puts an object that names others into a drawing, under [`RAW_HANDLE`] and
+    /// with these reactors. All kinds but [`MADE_ANEW`] are copied by their bytes.
+    type Watched = (&'static str, fn(&mut CadDocument, Vec<Handle>));
+    const WATCHED: [Watched; 5] = [
+        ("AutoLISP's data", |doc, reactors| {
+            use acadrust::objects::{ClassObject, ClassObjectData, VisualLispData};
+            doc.classes.add_or_update(DxfClass::new("VLO-VL", "vlo_VL"));
+            let data = VisualLispData { flags: -64512, values: Vec::new(), text: "(\"own\")".into() };
+            let mut object = ClassObject::new(ClassObjectData::VisualLispData(data));
+            (object.handle, object.owner, object.reactors) = (Handle::new(RAW_HANDLE), doc.header.named_objects_dict_handle, reactors);
+            doc.objects.insert(object.handle, ObjectType::ClassObject(object));
+        }),
+        (MADE_ANEW, |doc, reactors| {
+            let mut object = DynamicBlockObject::new("ACSH_BOOLEAN_CLASS", "AcDbShBoolean");
+            object.data = DynamicBlockData::SolidHistoryNode(SolidHistoryOperation::Boolean(Box::default()));
+            (object.handle, object.owner, object.reactors) = (Handle::new(RAW_HANDLE), doc.header.named_objects_dict_handle, reactors);
+            doc.objects.insert(object.handle, ObjectType::DynamicBlock(object));
+        }),
+        ("a constraint's parameter", |doc, reactors| {
+            let (_, [name, class], _, data) = parameter(None, Vec::new(), 0);
+            let mut object = AssociativeObject::new(name, class);
+            (object.handle, object.owner, object.reactors) = (Handle::new(RAW_HANDLE), doc.header.named_objects_dict_handle, reactors);
+            object.data = data;
+            doc.objects.insert(object.handle, ObjectType::Associative(object));
+        }),
+        (NAME_ALONE, |doc, reactors| {
+            let [name, class] = ["EXACXREFPANELOBJECT", "ExAcXREFPanelObject"];
+            doc.classes.add_or_update(DxfClass::new(name, class));
+            let object = acadrust::objects::RegisteredClassObject {
+                handle: Handle::new(RAW_HANDLE),
+                owner: doc.header.named_objects_dict_handle,
+                reactors,
+                dxf_name: name.into(),
+                cpp_class_name: class.into(),
+                ..Default::default()
+            };
+            doc.objects.insert(object.handle, ObjectType::RegisteredClass(Box::new(object)));
+        }),
+        ("an extrusion in a solid's history", |doc, reactors| {
+            let mut object = history_object(["ACSH_EXTRUSION_CLASS", "AcDbShExtrusion"]);
+            (object.handle, object.owner, object.reactors) = (Handle::new(RAW_HANDLE), doc.header.named_objects_dict_handle, reactors);
+            doc.objects.insert(object.handle, ObjectType::DynamicBlock(object));
+        }),
+    ];
+
+    fn reactors_of(file: &[u8]) -> Vec<u64> {
+        let raw = RawDrawing::read(file);
+        let (code, mut frame) = raw.record(RAW_HANDLE);
+        raw.objects.read_common_non_entity_data(&mut frame, code).reactors
+    }
+
+    fn add_circle(doc: &mut CadDocument, handle: u64) {
+        let mut circle = Circle::new();
+        circle.common.handle = Handle::new(handle);
+        doc.add_entity(EntityType::Circle(circle)).unwrap();
+    }
+
+    fn watched(version: DxfVersion, put_object: fn(&mut CadDocument, Vec<Handle>)) -> Vec<u8> {
+        let mut doc = CadDocument::with_version(version);
+        WATCHERS.iter().for_each(|handle| add_circle(&mut doc, *handle));
+        put_object(&mut doc, WATCHERS.map(Handle::new).into());
+        let mut file = write(&doc);
+        rename(&mut file, RAW_HANDLE, &[(WATCHERS[1], NO_ONES)]);
+        assert_eq!(reactors_of(&file), [WATCHERS[0], NO_ONES], "{version:?}: the source");
+        file
+    }
+
+    /// Hold the reactors that are written after `edit` against those that
+    /// `expected` gives for a drawing read as it is stored, or else.
+    fn check_reactors(edit: impl Fn(&mut CadDocument), expected: impl Fn(bool) -> Vec<u64>) {
+        let mut found = Vec::new();
+        for version in [AC1018, AC1024, AC1032] {
+            for (kind, put_object) in WATCHED {
+                let source = watched(version, put_object);
+                for (way, read) in ALL_WAYS {
+                    let mut doc = read(&source);
+                    edit(&mut doc);
+                    let (written, expected) = (reactors_of(&write(&doc)), expected(way == "as stored"));
+                    if written != expected { found.push(format!("{kind} in {version:?}, read {way}: {written:X?}, not {expected:X?}")); }
+                }
+            }
+        }
+        assert!(found.is_empty(), "the reactors of an object\n{}", found.join("\n"));
+    }
+
+    #[test]
+    fn a_reactor_that_a_caller_adds_beside_those_of_the_file_is_written() {
+        let layer = CadDocument::with_version(AC1032).layers.get("0").expect("the layer").handle;
+        check_reactors(
+            |doc| {
+                assert_eq!(doc.layers.get("0").expect("the layer").handle, layer);
+                doc.add_object_reactor(Handle::new(RAW_HANDLE), layer);
+            },
+            // The library's own record has no reactor that names nothing, but
+            // in a drawing read as it is stored.
+            |is_stored| if is_stored { vec![WATCHERS[0], NO_ONES, layer.value()] } else { vec![WATCHERS[0], layer.value()] },
+        );
+    }
+
+    /// A toolset's record is copied while its own head says what the drawing
+    /// does.
+    #[cfg(feature = "arch")]
+    #[test]
+    fn a_reactor_that_a_caller_adds_to_a_toolset_object_is_written_and_goes_with_its_object() {
+        for version in [AC1018, AC1032] {
+            let mut doc = CadDocument::with_version(version);
+            add_circle(&mut doc, WATCHERS[0]);
+            let source = with_record(doc, ["AEC_WALL_STYLE", "AecDbWallStyle"], &[], false, |w| w.write_bit_long(77));
+            for (way, read) in ALL_WAYS {
+                let mut doc = read(&source);
+                doc.add_object_reactor(Handle::new(RAW_HANDLE), Handle::new(WATCHERS[0]));
+                let written = write(&doc);
+                assert_eq!(reactors_of(&written), [WATCHERS[0]], "{version:?}, read {way}: the reactor added");
+                let mut doc = read(&written);
+                doc.remove_entity(Handle::new(WATCHERS[0])).expect("the circle");
+                assert_eq!(reactors_of(&write(&doc)), [0; 0], "{version:?}, read {way}: the circle is gone");
+            }
+        }
+    }
+
+    /// The repair gives the object another handle, and its old one is a layer's.
+    #[cfg(feature = "arch")]
+    #[test]
+    fn a_reactor_of_a_toolset_object_follows_the_object_that_a_repair_moves() {
+        for version in [AC1018, AC1032] {
+            let mut doc = CadDocument::with_version(version);
+            let named = doc.allocate_handle();
+            put_dictionary(&mut doc, named);
+            let source = with_record(doc, ["AEC_WALL_STYLE", "AecDbWallStyle"], &[], false, |w| w.write_bit_long(77));
+            let mut doc = read_ordinary(&source);
+            let record = doc.objects.get_mut(&Handle::new(RAW_HANDLE)).and_then(ObjectType::toolset_record_mut);
+            record.expect("a toolset's record").1.reactors.push(named);
+            let source = write(&doc);
+            assert_eq!(reactors_of(&source), [named.value()], "{version:?}: the source");
+            for (way, read) in ALL_WAYS {
+                let mut doc = read(&source);
+                let moved = moved_away(&mut doc, named);
+                assert_eq!(reactors_of(&write(&doc)), [moved], "{version:?}, read {way}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reactor_whose_object_is_gone_goes_from_an_object_that_was_copied() {
+        check_reactors(
+            |doc| drop(doc.remove_entity(Handle::new(WATCHERS[0])).expect("the circle")),
+            |is_stored| if is_stored { vec![NO_ONES] } else { Vec::new() },
+        );
+    }
+
+    #[test]
+    fn an_object_that_was_copied_does_not_come_to_name_a_new_object() {
+        check_reactors(|doc| add_circle(doc, NO_ONES), |_| vec![WATCHERS[0]]);
+    }
+
+    /// Nobody changed the object or what it names, whatever else is new.
+    #[test]
+    fn control_an_object_keeps_its_bytes_with_a_reactor_that_names_nothing() {
+        for version in [AC1018, AC1024, AC1032] {
+            for (kind, put_object) in WATCHED.into_iter().filter(|(kind, _)| *kind != MADE_ANEW) {
+                let source = watched(version, put_object);
+                for (way, read) in ALL_WAYS {
+                    let mut doc = read(&source);
+                    add_circle(&mut doc, ADDED);
+                    let is_kept = record_bytes(&write(&doc), RAW_HANDLE) == record_bytes(&source, RAW_HANDLE);
+                    assert!(is_kept, "{kind} in {version:?}, read {way}");
+                }
+            }
+        }
+    }
+
+    /// A limit: of a record with entries that do not decode the bytes are the
+    /// one whole form. They are copied, and so is a reactor whose object is
+    /// gone.
+    #[test]
+    fn limit_a_record_that_does_not_decode_keeps_a_reactor_whose_object_is_gone() {
+        let code = (0..500).find(|code| fixed_type_name(*code) == Some("XRECORD")).expect("the type");
+        for version in [AC1018, AC1032] {
+            let mut doc = CadDocument::with_version(version);
+            doc.dwg_source_version = Some(version);
+            add_circle(&mut doc, WATCHERS[0]);
+            let record = raw_record(&doc, code, false, 1, |w| {
+                w.write_handle(DwgReferenceType::SoftPointer, WATCHERS[0]);
+                let entries = [0xFF, 0x7F, 1, 2, 3];
+                w.write_bit_long(entries.len() as i32);
+                for byte in entries { w.write_byte(byte); }
+                w.write_bit_short(1);
+            });
+            let source = record.write_into(doc, "XRECORD", false);
+            assert_eq!(reactors_of(&source), [WATCHERS[0]], "{version:?}: the source");
+            for (way, read) in ALL_WAYS {
+                let mut doc = read(&source);
+                doc.remove_entity(Handle::new(WATCHERS[0])).expect("the circle");
+                assert_eq!(reactors_of(&write(&doc)), [WATCHERS[0]], "{version:?}, read {way}");
+            }
+        }
+    }
+
+    /// A limit of the ordinary read, which keeps the last registration of an
+    /// application alone: data under the first is lost on a part of an entity,
+    /// and an object that is copied by its bytes still names the first.
+    #[test]
+    fn limit_the_ordinary_read_loses_a_parts_data_and_leaves_that_of_a_copied_object_without_its_application() {
+        let twice = |source: &[u8]| {
+            let mut doc = read_as_stored(source, ReadMode::Ordinary).expect("the drawing");
+            let first = doc.app_ids.get("ACAD").expect("the application").handle.value();
+            let mut again = AppId::new("ACAD");
+            again.handle = doc.allocate_handle();
+            doc.app_ids.add_allow_duplicate(again);
+            (write(&doc), first)
+        };
+        for version in [AC1015, AC1018] {
+            let own = [&[0, 4, 0, 30][..], b"text"].concat();
+            for hold in [on_a_corner, on_an_end_marker] {
+                let (source, part) = on_an_entity(hold, version, &own);
+                let (source, first) = twice(&source);
+                assert_eq!(blocks_of_entity(&source, part), [(first, own.clone())], "{version:?}: the source");
+                assert!(blocks_of_entity(&rewrite_ordinary(&source), part).is_empty(), "{version:?}: a part");
+                assert_eq!(blocks_of_entity(&rewrite_stored(&source), part), [(first, own.clone())], "{version:?}: read as stored");
+            }
+            let source = with_record_and_data(CadDocument::with_version(version), ["VLO-VL", "vlo_VL"], &[], false, &[own.clone()], |w| {
+                w.write_bit_long(-64512);
+                w.write_bit_long(5);
+                w.write_bit_long(0);
+                w.write_bytes(b"(own)");
+            });
+            let (source, first) = twice(&source);
+            let written = rewrite_ordinary(&source);
+            assert_eq!(blocks_of(&written, RAW_HANDLE), [(first, own)], "{version:?}: an object");
+            assert!(!RawDrawing::read(&written).inventory().contains_key(&first), "{version:?}: its application");
+        }
     }
 }
