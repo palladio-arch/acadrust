@@ -508,7 +508,7 @@ pub fn add_native_objects(document: &mut CadDocument, new: &[NewObject]) -> Resu
             object.reactors.push(*owner);
         }
         let body = encode(record, version, text)?;
-        let (raw, bits) = writer.new_aec_object(type_code, handle, *owner, &object.reactors, body);
+        let (raw, bits) = writer.new_aec_object(type_code, handle, *owner, &object.reactors, body)?;
         object.raw_dwg_data = Some(raw);
         object.raw_dwg_handle_bits = bits;
         object.raw_dwg_version = Some(version);
@@ -564,7 +564,7 @@ pub fn add_native_entities(
     let mut writer = DwgObjectWriter::new(document)?;
     let mut added = Vec::with_capacity(placed.len());
     for (type_code, dxf_name, common, record) in placed {
-        let (raw, bits) = writer.new_aec_entity(type_code, &common, encode(&record, version, text)?);
+        let (raw, bits) = writer.new_aec_entity(type_code, &common, encode(&record, version, text)?)?;
         let mut data = ToolsetEntity::from_parts(dxf_name, record.class_name.clone(), None);
         data.dwg_type_code = type_code;
         data = with_entity_body(&data, version, raw, bits);

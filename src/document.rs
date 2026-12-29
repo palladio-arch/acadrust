@@ -3453,17 +3453,24 @@ impl CadDocument {
     /// [`crate::xdata::mark_object_version`] in the ACAD data of a record as it
     /// is: the record was read in that format, and the pair it was read with is
     /// still there, or it had none and has none, in a drawing read as it is
-    /// stored or where a block cannot hold the pair with the data.
+    /// stored or where a block cannot hold the pair with the data. The last goes
+    /// for every save into a format before R2007 of a record read from one: the
+    /// block is then copied.
     pub(crate) fn keeps_version_mark(
         &self,
         version: DxfVersion,
         record: Handle,
         data: Option<&crate::xdata::ExtendedData>,
     ) -> bool {
-        let Some(form) = self.as_read.formed.get(&record).filter(|_| self.is_format_read(version)) else {
+        let Some(form) = self.as_read.formed.get(&record) else {
             return false;
         };
         let mark = data.and_then(crate::xdata::version_mark).map(|(_, number)| number);
+        if !self.is_format_read(version) {
+            let are_bytes_alike = version < DxfVersion::AC1021
+                && self.dwg_source_version.is_some_and(|source| source < DxfVersion::AC1021);
+            return are_bytes_alike && mark.is_none() && form.mark.is_none() && !self.has_room_for_mark(version, data);
+        }
         mark == form.mark
             && (mark.is_some() || self.is_read_as_stored() || !self.has_room_for_mark(version, data))
     }

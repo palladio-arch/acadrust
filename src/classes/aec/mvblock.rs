@@ -397,7 +397,7 @@ pub fn add_mv_block_def(doc: &mut CadDocument, def: &MvBlockDef) -> Result<Handl
         for text in &texts[2..] {
             w.write_variable_text(text);
         }
-    });
+    })?;
     let mut object = ToolsetObject::new("AEC_MVBLOCK_DEF", handle, dictionary);
     object.cpp_class_name = "AecDbMvBlockDef".into();
     object.reactors.push(dictionary);
@@ -477,7 +477,7 @@ pub fn add_mv_block_ref(doc: &mut CadDocument, reference: &MvBlockRef, layer: Op
         for text in &texts[3..] {
             w.write_variable_text(text);
         }
-    });
+    })?;
     let mut data = ToolsetEntity::from_parts("AEC_MVBLOCK_REF", "AecDbMvBlockRef", None);
     data.dwg_type_code = type_code;
     data.dwg_handle_bits = handle_bits;

@@ -360,7 +360,7 @@ fn put_record(
         }
         fields(w);
         finish(w, &body);
-    });
+    })?;
     let mut object = ToolsetObject::new(dxf, handle, owner);
     object.cpp_class_name = CLASSES.iter().find(|c| c.dxf == dxf).map(|c| c.cpp).unwrap_or("").into();
     object.reactors = reactors;
@@ -381,7 +381,7 @@ pub(super) fn rewrite_object(doc: &mut CadDocument, handle: Handle, fields: impl
         w.write_bit_short(VERSION);
         fields(w);
         finish(w, &body);
-    });
+    })?;
     let mut object = old;
     object.raw_dwg_data = Some(raw);
     object.raw_dwg_handle_bits = handle_bits;
@@ -448,7 +448,7 @@ pub(super) fn rewrite_object_keeping_handle_tail(
         w.write_bit_short(VERSION);
         fields(w);
         finish(w, &body);
-    });
+    })?;
     if let (Some((old_raw, old_bits)), true) = (carried, refs_unchanged) {
         let prefix_bits = raw.len() as i64 * 8 - handle_bits;
         let old_total_bits = old_raw.len() as i64 * 8;
@@ -515,7 +515,7 @@ pub(super) fn put_entity(
     let (raw, handle_bits) = writer.encode_aec_entity(type_code, &common, |w| {
         fields(w);
         finish(w, &body);
-    });
+    })?;
     let cpp = CLASSES.iter().find(|c| c.dxf == dxf).map(|c| c.cpp).unwrap_or("");
     let mut data = ToolsetEntity::from_parts(dxf, cpp, common.graphic_data.as_deref());
     data.dwg_type_code = type_code;
@@ -552,15 +552,15 @@ pub(super) fn put_new_entities(
             let (raw, handle_bits) = writer.encode_aec_entity(type_code, &common, |w| {
                 fields(i, w);
                 finish(w, body);
-            });
+            })?;
             let mut data = ToolsetEntity::from_parts(dxf, cpp, common.graphic_data.as_deref());
             data.dwg_type_code = type_code;
             data.dwg_handle_bits = handle_bits;
             data.dwg_source_version = Some(doc.version);
             data.raw_dwg_data = Some(raw);
-            EntityType::Extended(Box::new(ExtendedEntity { common, data: ExtendedEntityData::Civil(data) }))
+            Ok(EntityType::Extended(Box::new(ExtendedEntity { common, data: ExtendedEntityData::Civil(data) })))
         })
-        .collect();
+        .collect::<Result<_, DxfError>>()?;
     drop(writer);
     entities
         .into_iter()

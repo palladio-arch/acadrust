@@ -1477,9 +1477,12 @@ impl<'a> DwgObjectWriter<'a> {
 
     /// Put what was told of the record just written under its handle.
     fn refuse_cut_eed(&mut self, handle: Handle) {
-        if let Some((application, cut)) = self.eed_cut.take() {
-            self.refused_eed.push(RefusedEed { handle, application, cut });
-        }
+        let refused = self.take_cut_eed(handle);
+        self.refused_eed.extend(refused);
+    }
+
+    fn take_cut_eed(&mut self, handle: Handle) -> Option<RefusedEed> {
+        self.eed_cut.take().map(|(application, cut)| RefusedEed { handle, application, cut })
     }
 
     /// The stretches of data under the description's application where one of
@@ -1695,6 +1698,10 @@ impl<'a> DwgObjectWriter<'a> {
             == Some((style.true_type_font.as_str(), style.true_type_font_flags));
         if !is_stored && !style.true_type_font.trim().is_empty() {
             if let Some(app) = self.document.app_ids.get("ACAD") {
+                let name = crate::xdata::XDataValue::String(style.true_type_font.trim().to_string());
+                if let Some(bytes) = self.text_too_long(&[name]) {
+                    self.cut_eed("ACAD", EedCut::Text(bytes));
+                }
                 eed.push((
                     app.handle.value(),
                     crate::io::dwg::typeface_eed::encode(

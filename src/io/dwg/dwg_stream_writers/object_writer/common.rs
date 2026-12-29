@@ -1405,11 +1405,14 @@ impl DwgObjectWriter<'_> {
         // where another collection was put in its place.
         let unclaimed_goes =
             source.is_some() && matches!(object, Some(crate::objects::ObjectType::Field(_)));
+        let of_acad = match object {
+            Some(crate::objects::ObjectType::UnderlayDefinition(_)) => standing_eed::registrations(self.document, "ACAD"),
+            _ => Vec::new(),
+        };
         // The mark a caller took off by loading the file again.
         if matches!(object, Some(crate::objects::ObjectType::UnderlayDefinition(def)) if !def.unloaded) {
-            let acad = self.document.app_ids.get("ACAD").map(|app| app.handle.value());
             eed.raw_dwg_eed.retain(|(app, bytes)| {
-                Some(*app) != acad
+                !of_acad.contains(app)
                     || !self
                         .decoded_eed(bytes)
                         .is_some_and(|values| crate::xdata::is_unloaded_mark(&values))
@@ -1442,14 +1445,14 @@ impl DwgObjectWriter<'_> {
                 replacement.values = values;
                 // The mark is a block of its own, never a value of another one
                 // that was read. Each that was read goes out as it was.
-                if has_blocks
+                if eed.raw_dwg_eed.iter().any(|(app, _)| of_acad.contains(app))
                     && matches!(object, Some(crate::objects::ObjectType::UnderlayDefinition(_)))
                     && crate::xdata::is_unloaded_mark(&replacement.values)
                 {
                     let marks: Vec<_> = eed
                         .raw_dwg_eed
                         .iter()
-                        .filter(|(app, _)| *app == app_handle)
+                        .filter(|(app, _)| of_acad.contains(app))
                         .filter_map(|(_, bytes)| self.decoded_eed(bytes))
                         .enumerate()
                         .filter(|(_, values)| crate::xdata::is_unloaded_mark(values))
@@ -1853,6 +1856,8 @@ impl DwgObjectWriter<'_> {
                 stored_at = Some(blocks.len());
             }
             let Some(app) = self.document.app_ids.get(&record.application_name) else {
+                // Left out in any case, but no block without room goes unsaid.
+                self.encode_xdata_values(&record.application_name, &record.values);
                 continue;
             };
             let app = app.handle.value();

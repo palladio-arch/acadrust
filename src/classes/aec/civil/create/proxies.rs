@@ -79,7 +79,7 @@ pub fn adopt_proxies(doc: &mut CadDocument) -> Result<usize, DxfError> {
         let Some((number, dxf, cpp)) = class_of(p.class_id) else { continue };
         let (raw, handle_bits) = writer.encode_civil_object_with(*number, *handle, p.owner, &p.reactors, &p.xdictionary_handle, |w| {
             write_body(w, &p.payload, &p.text_payload, &p.object_ids);
-        });
+        })?;
         let mut object = ToolsetObject::new(dxf.as_str(), *handle, p.owner);
         object.cpp_class_name.clone_from(cpp);
         object.reactors.clone_from(&p.reactors);
@@ -100,7 +100,7 @@ pub fn adopt_proxies(doc: &mut CadDocument) -> Result<usize, DxfError> {
         }
         let (raw, handle_bits) = writer.encode_aec_entity(*number, &common, |w| {
             write_body(w, &p.payload, &p.text_payload, &p.object_ids);
-        });
+        })?;
         let mut data = ToolsetEntity::from_parts(dxf.as_str(), cpp.as_str(), common.graphic_data.as_deref());
         data.dwg_type_code = *number;
         data.dwg_handle_bits = handle_bits;

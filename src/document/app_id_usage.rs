@@ -2,6 +2,7 @@
 
 use super::CadDocument;
 use crate::entities::EntityType;
+use crate::tables::normalize_name;
 use crate::objects::ObjectType;
 use crate::types::Handle;
 use crate::xdata::ExtendedData;
@@ -28,7 +29,7 @@ impl CadDocument {
         let mut names: HashSet<String> = found.into_keys().collect();
 
         names.insert("ACAD".to_owned());
-        names.extend(WRITER_APPS.iter().map(|name| name.to_uppercase()));
+        names.extend(WRITER_APPS.iter().map(|name| normalize_name(name)));
         // A record that owns objects (its extension dictionary) stays, or
         // they would name a missing owner.
         handles.extend(self.xdic_by_handle.keys().map(|owner| owner.value()));
@@ -41,7 +42,7 @@ impl CadDocument {
         self.app_ids
             .iter()
             .filter(|app| {
-                !handles.contains(&app.handle.value()) && !names.contains(&app.name.to_uppercase())
+                !handles.contains(&app.handle.value()) && !names.contains(&normalize_name(&app.name))
             })
             .map(|app| app.handle)
             .collect()
@@ -83,8 +84,8 @@ impl CadDocument {
         }
     }
 
-    /// The extended-data application handles and names (upper case, with
-    /// the name as written) the drawing's data refers to.
+    /// The extended-data application handles and names (as a table looks
+    /// them up, with the name as written) the drawing's data refers to.
     fn app_usage(&self) -> (HashSet<u64>, BTreeMap<String, String>) {
         let mut handles = HashSet::new();
         let mut names = BTreeMap::new();
@@ -92,7 +93,7 @@ impl CadDocument {
             handles.extend(xdata.raw_dwg_eed.iter().map(|(app, _)| *app));
             for record in xdata.records() {
                 names
-                    .entry(record.application_name.to_uppercase())
+                    .entry(normalize_name(&record.application_name))
                     .or_insert_with(|| record.application_name.clone());
             }
         };
@@ -134,7 +135,7 @@ impl CadDocument {
         for (code, name) in raw_names {
             if *code == 1001 {
                 names
-                    .entry(name.to_uppercase())
+                    .entry(normalize_name(name))
                     .or_insert_with(|| name.clone());
             }
         }
@@ -162,7 +163,7 @@ impl CadDocument {
         let mut note = |xdata: &ExtendedData| {
             for record in xdata.records() {
                 names
-                    .entry(record.application_name.to_uppercase())
+                    .entry(normalize_name(&record.application_name))
                     .or_insert_with(|| record.application_name.clone());
             }
         };
@@ -180,7 +181,7 @@ impl CadDocument {
                     .is_some_and(|data| data.get_record(app).is_some())
             {
                 names
-                    .entry(app.to_uppercase())
+                    .entry(normalize_name(app))
                     .or_insert_with(|| app.to_owned());
             }
         };

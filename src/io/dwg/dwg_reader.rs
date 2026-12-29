@@ -1444,6 +1444,10 @@ impl DwgReadOptions {
 
     /// Read without the bytes kept for a byte-exact re-save
     /// (see [`Self::skip_roundtrip_data`]).
+    ///
+    /// A block of extended data that had room in the file only as it was
+    /// stored, its text in another code page than the drawing's, has none when
+    /// it is written anew: a save then refuses the drawing and names the record.
     pub fn without_roundtrip_data(mut self) -> Self {
         self.skip_roundtrip_data = true;
         self

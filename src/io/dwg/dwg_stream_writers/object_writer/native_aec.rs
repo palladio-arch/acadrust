@@ -239,7 +239,7 @@ impl DwgObjectWriter<'_> {
             self.entity_preamble(type_code, common);
             self.write_new_class_body(new, Vec::new(), common.handle, None);
         }
-        Ok(self.finish_aec_record())
+        self.finish_aec_record(common.handle)
     }
 
     /// An Arch object record with its class body replaced. The record may be
@@ -277,7 +277,7 @@ impl DwgObjectWriter<'_> {
             body.owner_form,
         );
         self.write_new_class_body(new, body.reference_forms, object.handle, body.final_pad);
-        Ok(self.finish_aec_record())
+        self.finish_aec_record(object.handle)
     }
 
     /// The class body of an entity record stored in another version, as this
@@ -319,18 +319,18 @@ impl DwgObjectWriter<'_> {
         owner: Handle,
         reactors: &[Handle],
         body: NewClassBody,
-    ) -> (Vec<u8>, i64) {
+    ) -> crate::error::Result<(Vec<u8>, i64)> {
         self.write_common_non_entity_data(type_code, handle, owner, reactors, &None);
         self.write_new_class_body(body, Vec::new(), handle, None);
-        self.finish_aec_record()
+        self.finish_aec_record(handle)
     }
 
     /// An entity record that has not been stored before, with its class body.
     #[cfg(feature = "aec")]
-    pub(crate) fn new_aec_entity(&mut self, type_code: i16, common: &EntityCommon, body: NewClassBody) -> (Vec<u8>, i64) {
+    pub(crate) fn new_aec_entity(&mut self, type_code: i16, common: &EntityCommon, body: NewClassBody) -> crate::error::Result<(Vec<u8>, i64)> {
         self.entity_preamble(type_code, common);
         self.write_new_class_body(body, Vec::new(), common.handle, None);
-        self.finish_aec_record()
+        self.finish_aec_record(common.handle)
     }
 
     /// The class body in the open record. The references keep the forms the
@@ -359,7 +359,7 @@ impl DwgObjectWriter<'_> {
         type_code: i16,
         common: &EntityCommon,
         body: impl FnOnce(&mut DwgMergedWriter),
-    ) -> (Vec<u8>, i64) {
+    ) -> crate::error::Result<(Vec<u8>, i64)> {
         self.pending_has_ds_data = Some(false);
         self.write_common_entity_data(
             type_code,
@@ -389,7 +389,7 @@ impl DwgObjectWriter<'_> {
             &common.edge_visual_style_handle,
         );
         body(&mut self.writer);
-        self.finish_aec_record()
+        self.finish_aec_record(common.handle)
     }
 
     pub(crate) fn encode_aec_object(
@@ -398,10 +398,10 @@ impl DwgObjectWriter<'_> {
         handle: Handle,
         owner: Handle,
         body: impl FnOnce(&mut DwgMergedWriter),
-    ) -> (Vec<u8>, i64) {
+    ) -> crate::error::Result<(Vec<u8>, i64)> {
         self.write_common_non_entity_data(type_code, handle, owner, &[owner], &None);
         body(&mut self.writer);
-        self.finish_aec_record()
+        self.finish_aec_record(handle)
     }
 
     /// Re-encodes an Arch entity record with its class-body references edited
@@ -487,7 +487,7 @@ impl DwgObjectWriter<'_> {
                 .write_text_bit(text[bit / 8] & (0x80 >> (bit % 8)) != 0);
         }
         self.writer.set_final_pad(body.final_pad);
-        Ok(self.finish_aec_record())
+        self.finish_aec_record(common.handle)
     }
 
     /// A civil record: like an Arch object, with the reactors given.
@@ -499,7 +499,7 @@ impl DwgObjectWriter<'_> {
         owner: Handle,
         reactors: &[Handle],
         body: impl FnOnce(&mut DwgMergedWriter),
-    ) -> (Vec<u8>, i64) {
+    ) -> crate::error::Result<(Vec<u8>, i64)> {
         self.encode_civil_object_with(type_code, handle, owner, reactors, &None, body)
     }
 
@@ -513,7 +513,7 @@ impl DwgObjectWriter<'_> {
         reactors: &[Handle],
         xdictionary: &Option<Handle>,
         body: impl FnOnce(&mut DwgMergedWriter),
-    ) -> (Vec<u8>, i64) {
+    ) -> crate::error::Result<(Vec<u8>, i64)> {
         self.encode_civil_object_with_owner_form(
             type_code, handle, owner, reactors, xdictionary, None, body,
         )
@@ -534,7 +534,7 @@ impl DwgObjectWriter<'_> {
         xdictionary: &Option<Handle>,
         owner_form: Option<HandleRefForm>,
         body: impl FnOnce(&mut DwgMergedWriter),
-    ) -> (Vec<u8>, i64) {
+    ) -> crate::error::Result<(Vec<u8>, i64)> {
         self.write_common_non_entity_data_owner_formed(
             type_code,
             handle,
@@ -545,15 +545,19 @@ impl DwgObjectWriter<'_> {
             owner_form,
         );
         body(&mut self.writer);
-        self.finish_aec_record()
+        self.finish_aec_record(handle)
     }
 
-    fn finish_aec_record(&mut self) -> (Vec<u8>, i64) {
+    /// The open record, or the block of its extended data that it cannot hold.
+    fn finish_aec_record(&mut self, handle: Handle) -> crate::error::Result<(Vec<u8>, i64)> {
         let raw = self.writer.merge();
         let handle_bits = raw.len() as i64 * 8 - self.writer.handle_start_bits();
         self.writer.reset();
         self.pending_type_code = None;
-        (raw, handle_bits)
+        match self.take_cut_eed(handle) {
+            Some(refused) => Err(refused.error()),
+            None => Ok((raw, handle_bits)),
+        }
     }
 }
 

@@ -50,8 +50,8 @@ pub(crate) fn put_view(data: &mut ExtendedData, v: &Viewport, document: &CadDocu
         }
         return;
     }
-    let acad = document.app_ids.get("ACAD").map(|app| app.handle.value());
-    if data.raw_dwg_eed.iter().any(|(app, _)| Some(*app) == acad) {
+    let acad = super::standing_eed::registrations(document, "ACAD");
+    if data.raw_dwg_eed.iter().any(|(app, _)| acad.contains(app)) {
         let mut own = ExtendedDataRecord::new("ACAD");
         own.values = view(v, document);
         data.add_record(own);

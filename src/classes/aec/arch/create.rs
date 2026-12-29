@@ -364,7 +364,7 @@ fn construct(
             _ => unreachable!(),
         }
         entity_tail(w, kind);
-    });
+    })?;
     let mut data = ToolsetEntity::from_parts(name, cpp, common.graphic_data.as_deref());
     data.dwg_type_code = type_code;
     data.dwg_handle_bits = handle_bits;
@@ -439,7 +439,7 @@ fn add_style(
     let (raw, handle_bits) = writer.encode_aec_object(type_code, handle, owner, |w| {
         object_prefix(w, schema);
         body(w);
-    });
+    })?;
     let mut object = ToolsetObject::new(name, handle, owner);
     object.cpp_class_name = cpp.into();
     object.reactors.push(owner);

@@ -4200,7 +4200,9 @@ impl DwgDocumentBuilder {
 
         // ── Unloaded underlay definitions: NOLOAD in their ACAD EED ──
         // The flag moves onto the definition (and out of the raw EED) so the
-        // model is its one source; the writer emits it back from there.
+        // model is its one source; the writer emits it back from there. One
+        // under another registration than that the writer names stays.
+        let acad_apps = crate::io::dwg::standing_eed::registrations(document, "ACAD");
         if let Some(acad) = document.app_ids.get("ACAD").map(|a| a.handle.value()) {
             let wide = self.obj_reader.version().r2007_plus();
             let is_noload = |bytes: &[u8]| {
@@ -4218,14 +4220,14 @@ impl DwgDocumentBuilder {
                     document.eed_by_handle.get(handle).is_some_and(|blocks| {
                         blocks
                             .iter()
-                            .any(|(app, bytes)| *app == acad && is_noload(bytes))
+                            .any(|(app, bytes)| acad_apps.contains(app) && is_noload(bytes))
                     })
                 })
                 .collect();
             for handle in unloaded {
                 if let Some(blocks) = document.eed_by_handle.get_mut(&handle) {
                     // A block among others holds its place in the order.
-                    if blocks.len() == 1 {
+                    if blocks.len() == 1 && blocks[0].0 == acad {
                         blocks.clear();
                     }
                 }
@@ -4462,7 +4464,6 @@ impl DwgDocumentBuilder {
         // The decoded record stays in `object_xdata` above, the way a DXF read
         // leaves it: the model does not depend on the input format.
         // So does one under another registration than that the writer names.
-        let acad_apps = crate::io::dwg::standing_eed::registrations(document, "ACAD");
         if let Some(acad) = document.app_ids.get("ACAD").map(|a| a.handle.value()) {
             let wide = self.obj_reader.version().r2007_plus();
             let handles: Vec<Handle> = document.text_styles.iter().map(|s| s.handle).collect();
