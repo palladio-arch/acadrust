@@ -10,6 +10,7 @@
 
 use crate::dwg_records::{framed, Records};
 use acadrust::entities::EntityCommon;
+use acadrust::io::dwg::crc::{crc16, CRC16_SEED};
 use acadrust::types::{Color, LineWeight};
 use acadrust::DxfVersion;
 
@@ -230,12 +231,18 @@ impl Common {
     /// multiline text inside an attribute from its beginning. `next` gives the
     /// handle of the next reference.
     pub fn from_mode(read: &mut Bits<'_>, version: DxfVersion, next: &mut dyn FnMut() -> u64) -> Self {
+        Self::with_color_place(read, version, next).0
+    }
+
+    /// The same, and the place of the bit at which the colour's word begins.
+    fn with_color_place(read: &mut Bits<'_>, version: DxfVersion, next: &mut dyn FnMut() -> u64) -> (Self, usize) {
         let mode = read.number(2) as u8;
         let owner = if mode == 0 { next() } else { 0 };
         let reactors = (0..read.bit_long()).map(|_| next()).collect();
         let dictionary = (!read.bit()).then(&mut *next);
         let in_store = version >= DxfVersion::AC1027 && read.bit();
 
+        let color_at = read.at;
         let word = read.bit_short();
         let is_of_a_book = word & 0x4000 != 0;
         assert!(!is_of_a_book || word & 0x1fff <= 257, "a colour's name in the record");
@@ -261,7 +268,7 @@ impl Common {
         }
         let invisibility = read.bit_short();
         let line_weight = read.byte();
-        Self {
+        let common = Self {
             data: Vec::new(),
             picture: None,
             mode,
@@ -280,7 +287,8 @@ impl Common {
             visual_styles,
             invisibility,
             line_weight,
-        }
+        };
+        (common, color_at)
     }
 
     /// The same values written, and their references put behind `references`.
@@ -425,6 +433,33 @@ pub fn record_bits(records: &Records, handle: u64) -> (Vec<bool>, Option<usize>)
     (bits, references)
 }
 
+/// The bytes of a record from its length to its checksum with 0 for the index
+/// beside a true colour, and that index. What stands there differs between a
+/// save that knows the stored bytes and one that does not, also where no other
+/// bit does. Beside a true colour the word is always written in full, so the
+/// index is 13 bits whatever it is and moves nothing behind it. The checksum in
+/// the file is held to be right, and is made anew for the bytes given back.
+pub fn bytes_without_index(records: &Records, handle: u64) -> (Vec<u8>, u16) {
+    assert!(records.checksum_is_right(handle), "{handle:X}: the record's checksum");
+    let mut bytes = records.bytes(handle).to_vec();
+    let (record, color_at) = Record::with_color_place(records, handle);
+    let color = record.common.color;
+    if color.long.is_none() {
+        return (bytes, 0);
+    }
+    // The place is counted from behind the record's length. The two bits before
+    // the word say that all of it follows, its lower byte first.
+    let sum_at = bytes.len() - 2;
+    let word_at = 8 * sum_at - record_bits(records, handle).0.len() + color_at + 2;
+    // The first three bits of its higher byte are not of the index.
+    for bit in (word_at..word_at + 8).chain(word_at + 11..word_at + 16) {
+        bytes[bit / 8] &= !(0x80_u8 >> (bit % 8));
+    }
+    let sum = crc16(CRC16_SEED, &bytes[..sum_at]).to_le_bytes();
+    bytes[sum_at..].copy_from_slice(&sum);
+    (bytes, color.word & 0x1fff)
+}
+
 /// The record's kind, and where its references begin.
 pub fn head(read: &mut Bits<'_>, version: DxfVersion, references: Option<usize>) -> (u16, usize) {
     let Some(references) = references else {
@@ -468,6 +503,11 @@ pub fn extended_data(read: &mut Bits<'_>) -> Vec<(u64, Vec<u8>)> {
 
 impl Record {
     pub fn of(records: &Records, handle: u64) -> Self {
+        Self::with_color_place(records, handle).0
+    }
+
+    /// The record, and the place of the colour's word among [`record_bits`].
+    fn with_color_place(records: &Records, handle: u64) -> (Self, usize) {
         let version = records.version;
         let (all, count) = record_bits(records, handle);
         let mut read = Bits::new(&all, 0);
@@ -489,20 +529,22 @@ impl Record {
             };
             read.bytes(size as usize)
         });
-        let common = Common { data, picture, ..Common::from_mode(&mut read, version, &mut next) };
+        let (common, color_at) = Common::with_color_place(&mut read, version, &mut next);
+        let common = Common { data, picture, ..common };
 
         // The library's reader drops values and yet comes to the same place.
         let (_, library) = records.drawn(handle);
         let places = (library.position_in_bits(), library.handle_start());
         assert_eq!(places, (read.at as i64, end as i64), "{version:?} {handle:X}: the end of the common values");
-        Self {
+        let record = Self {
             version,
             kind,
             handle,
             common,
             own: all[read.at..end].to_vec(),
             own_references: all_references[used..].to_vec(),
-        }
+        };
+        (record, color_at)
     }
 
     /// What the references behind the common ones lead to.

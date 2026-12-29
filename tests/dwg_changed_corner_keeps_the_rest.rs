@@ -37,7 +37,7 @@ use dwg_records::{
     assert_none, named_in, read, read_visiting, read_visiting_without_bytes, with_records, write, Reading, Records,
     FORMATS, READINGS,
 };
-use old_sequences::record_bits::{Common, Record, StoredColor};
+use old_sequences::record_bits::{bytes_without_index, Common, Record, StoredColor};
 use old_sequences::*;
 use std::sync::Arc;
 
@@ -1192,8 +1192,8 @@ fn a_row_names_the_renamed_one_of_two_line_types_by_its_number() {
 }
 
 /// The stored bytes are of one format and give no value to another. A record
-/// that was read is as in a save that knows no stored bytes, but that it has 0
-/// beside a true colour.
+/// that was read has the bytes that a save gives it which knows no stored ones,
+/// but that it has 0 beside a true colour.
 #[test]
 fn a_changed_row_in_another_format_takes_no_stored_values() {
     let mut wrong = Vec::new();
@@ -1212,8 +1212,8 @@ fn a_changed_row_in_another_format_takes_no_stored_values() {
                 for row in &SEQUENCES {
                     let what = format!("{from:?} to {to:?} {reading:?} {}", row.what);
                     for record in folded(row) {
-                        let (has, index) = without_index(&saved.written, record);
-                        let is_as_anew = has == without_index(&saved.anew, record).0;
+                        let (has, index) = bytes_without_index(&saved.written, record);
+                        let is_as_anew = has == bytes_without_index(&saved.anew, record).0;
                         if !is_as_anew || index != 0 {
                             wrong.push(format!("{what}: {record:X}, as made anew {is_as_anew}, has {index} beside it"));
                         }

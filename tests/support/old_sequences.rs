@@ -1030,20 +1030,6 @@ fn is_same_color(one: StoredColor, other: StoredColor) -> bool {
     one.book.is_none() && other.book.is_none() && says(one) == says(other)
 }
 
-/// The record with 0 for the index beside a true colour, and that index. What
-/// stands there differs between a save that knows the stored bytes and one that
-/// does not, also where nothing else does.
-pub fn without_index(records: &Records, handle: u64) -> (Record, u16) {
-    let mut record = Record::of(records, handle);
-    let color = &mut record.common.color;
-    if color.long.is_none() {
-        return (record, 0);
-    }
-    let index = color.word & 0x1fff;
-    color.word -= index;
-    (record, index)
-}
-
 /// `anew` with each of the three numbers of `stored` whose value it still has.
 fn with_kept_numbers(anew: &Common, stored: &Common) -> Common {
     let mut wanted = anew.clone();
