@@ -297,10 +297,11 @@ fn control_a_drawing_whose_texts_have_no_zero_gets_none() {
 }
 
 /// A drawing of which one table's record is named without the zero, among texts
-/// that all have it, gets none: no program is known to write such a drawing, and
-/// nobody can say how it would store another text.
+/// that all have it, gets none where a record is written anew: no program is
+/// known to write such a drawing, and nobody can say how it would store another
+/// text. A record that goes back by its bytes keeps what it has.
 #[test]
-fn control_a_drawing_that_mixes_the_two_gets_no_closing_zero() {
+fn control_a_drawing_that_mixes_the_two_gets_no_closing_zero_in_a_new_record() {
     for version in FORMATS {
         let source = Stored::open(&closed_drawing(version)).with_changed(|record| {
             if record.code == LAYER {
@@ -313,7 +314,19 @@ fn control_a_drawing_that_mixes_the_two_gets_no_closing_zero() {
         for way in WAYS {
             let mut document = read(&source, way);
             recolour_note(&mut document);
-            assert_open(&format!("{version:?} {way:?}"), &write(&document));
+            let written = write(&document);
+            let what = format!("{version:?} {way:?}");
+            let known = Texts::of(&written);
+            assert!(known.in_classes(&written).iter().all(|text| !text.closed), "{what}: the classes");
+            let (before, after) = (Stored::open(&source), Stored::open(&written));
+            let texts = known.in_records(&written);
+            let note = texts.iter().find(|text| text.letters == NOTE.as_bytes()).expect("the note");
+            for text in texts.iter().filter(|text| text.closed) {
+                let record = after.record(text.handle);
+                let is_new = text.handle == note.handle || [&TABLE_RECORDS[..], &[DICTIONARY]].concat().contains(&record.code);
+                assert!(!is_new, "{what}: {:?} is closed in a record that is written anew", letters_of(text));
+                assert!(record == before.record(text.handle), "{what}: {:?} is closed in a changed record", letters_of(text));
+            }
         }
     }
 }

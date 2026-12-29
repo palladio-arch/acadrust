@@ -2175,11 +2175,12 @@ impl DwgDocumentBuilder {
             }
         }
 
-        // Every drawing has texts in its tables. In 1,353 drawings that were
-        // counted no two names of blocks, layers, text styles, linetypes,
-        // applications, dimension styles or viewports were stored in different
-        // ways. The other texts here were not counted: a view's name, say, or
-        // a colour's. One of them that is open leaves all open.
+        // Every drawing has texts in its tables. In each of 1,353 drawings that
+        // were counted, the names of all blocks, layers, text styles, linetypes,
+        // applications, dimension styles and viewports are stored in one way.
+        // The other texts here were not counted: a view's name, say, or a
+        // colour's. If one of all these is open, a save adds no zero; what it
+        // copies keeps its own.
         if !self.obj_reader.version().r2007_plus() {
             document.keep_text_ends(text_ends.closed && !text_ends.open);
         }

@@ -1994,7 +1994,8 @@ fn validate_version(version: DxfVersion) -> Result<()> {
 /// none was encoded and there are as many as the drawing was read with, the
 /// number that its file states stays in that file's format, whatever it is.
 /// That goes for layouts and placeholders too, which are always encoded, under
-/// type codes of the format's own.
+/// type codes of the format's own. Where nothing in the drawing is copied, a
+/// class with no object states 0, but for those two.
 fn reconciled_classes(
     document: &CadDocument,
     instance_counts: &std::collections::HashMap<i16, ClassRecords>,
