@@ -10,16 +10,23 @@
 //! the width the first time, and the width before the height the second time.
 //! The text inside an attribute of several lines, inside the definition of one
 //! and inside a geographic position marker is the same kind of object and has the
-//! same two orders. A pair that is read or written the other way round does not
-//! show where a reading and a save agree on it, so the drawings of these tests
-//! have both pairs laid by hand, and what is read is held against the numbers
-//! they were made with.
+//! same two orders.
 //!
 //! Each test holds the record in the saved file by its fields, read here one by
-//! one: the library's reader lets the second ones go. The width and the height
-//! of every text made here differ, so that a pair written the other way round
-//! shows. The tests whose name begins with `control` hold what stands beside the
-//! extents, and the texts that have them once or not at all.
+//! one: the library's reader lets the second ones go. What each group checks:
+//!
+//! - *A text by itself:* that both pairs are the text's own, where it is new,
+//!   changed, brought from the format before, or one that AutoCAD wrote. Among
+//!   the sizes are some with a zero.
+//! - *A text inside another object, read or saved again:* a pair that is read and
+//!   written the other way round does not show in the file. So these drawings
+//!   have their pairs laid by hand, and what is read is held against the width
+//!   and the height that they were made with, which are never the same.
+//! - *A text inside another object, new:* what a save gives it, with nothing laid
+//!   by hand; for a marker also in AC1027, and read and changed there.
+//! - *The tests whose name begins with `control`:* the other fields that stand
+//!   twice, the texts that have their extents once or have none, and records that
+//!   nobody changed, which go back by their bytes.
 
 #[path = "support/dwg_records.rs"]
 mod dwg_records;
@@ -389,6 +396,21 @@ impl Hosts {
     /// The drawing with both pairs laid by hand in AutoCAD's order, whatever
     /// order a save gives them.
     fn as_autocad_writes_it(&self) -> Vec<u8> {
+        let file = self.with_second_pair(false);
+        let records = Records::of(&file);
+        for (what, host, size) in self.with_sizes() {
+            let fields = self.fields(&records, host);
+            assert_eq!((fields.first.extents_width, fields.first.extents_height), size, "{what}: the source");
+            if fields.again.is_some() {
+                assert_eq!(wrong_extents(what, &fields, size), None, "the source");
+            }
+        }
+        file
+    }
+
+    /// The drawing with the first pair in AutoCAD's order, and the second in it
+    /// or the other way round.
+    fn with_second_pair(&self, is_exchanged: bool) -> Vec<u8> {
         let file = write(&self.doc);
         let records = Records::of(&file);
         let real = |value: f64| format!("00{}", as_bits(&value.to_le_bytes()));
@@ -401,7 +423,8 @@ impl Hosts {
                 // Two short numbers of 1 stand before the first pair, and the
                 // height of the rectangle before the second.
                 let ones = "0100000001".repeat(2);
-                for (before, first, second) in [(ones, height, width), (real(20.0), width, height)] {
+                let (one, two) = if is_exchanged { (height, width) } else { (width, height) };
+                for (before, first, second) in [(ones, height, width), (real(20.0), one, two)] {
                     let wanted = [before.as_str(), &real(first), &real(second)].concat();
                     let other = [before.as_str(), &real(second), &real(first)].concat();
                     if as_bits(&record).contains(&other) {
@@ -411,16 +434,7 @@ impl Hosts {
                 (record != old).then_some((host.value(), record))
             })
             .collect();
-        let file = if changed.is_empty() { file } else { with_changed(&file, &changed) };
-        let records = Records::of(&file);
-        for (what, host, size) in self.with_sizes() {
-            let fields = self.fields(&records, host);
-            assert_eq!((fields.first.extents_width, fields.first.extents_height), size, "{what}: the source");
-            if fields.again.is_some() {
-                assert_eq!(wrong_extents(what, &fields, size), None, "the source");
-            }
-        }
-        file
+        if changed.is_empty() { file } else { with_changed(&file, &changed) }
     }
 }
 
@@ -480,8 +494,9 @@ fn a_dxf_of_a_dwg_has_the_width_and_the_height_of_a_text_inside_an_attribute() {
     assert_none(&wrong);
 }
 
-/// Saved again: untouched the records are the source's, and with a change of the
-/// host beside its text both pairs stand as they stood.
+/// Saved again with a change beside the text: of the block reference alone, by
+/// which its attribute is made anew though nobody changed that, and of each
+/// object itself.
 #[test]
 fn a_text_inside_another_object_keeps_its_extents_in_their_order() {
     let mut wrong = Vec::new();
@@ -490,27 +505,29 @@ fn a_text_inside_another_object_keeps_its_extents_in_their_order() {
         let file = hosts.as_autocad_writes_it();
         let before = Records::of(&file);
         for reading in READINGS {
-            let after = Records::of(&write(&read(&file, reading)));
-            for (what, host, _) in hosts.with_sizes() {
-                if after.bytes(host.value()) != before.bytes(host.value()) {
-                    wrong.push(format!("{reading:?}, annotative {is_annotative}: {what}, which nobody changed, is another record"));
+            for is_each_changed in [false, true] {
+                let mut doc = read(&file, reading);
+                match doc.get_entity_mut(hosts.insert) {
+                    Some(EntityType::Insert(insert)) => {
+                        insert.insert_point = Vector3::new(4.0, 5.0, 6.0);
+                        insert.attributes[0].common.invisible = is_each_changed;
+                    }
+                    other => panic!("{other:?}"),
                 }
-            }
-            let mut doc = read(&file, reading);
-            for changed in [hosts.definition, hosts.insert, hosts.marker] {
-                doc.get_entity_mut(changed).expect("entity").common_mut().invisible = true;
-            }
-            // The attribute is made anew by a change of its own.
-            match doc.get_entity_mut(hosts.insert) {
-                Some(EntityType::Insert(insert)) => insert.attributes[0].common.invisible = true,
-                other => panic!("{other:?}"),
-            }
-            let after = Records::of(&write(&doc));
-            for (what, host, size) in hosts.with_sizes() {
-                assert_ne!(after.bytes(host.value()), before.bytes(host.value()), "{what} is changed");
-                let fields = hosts.fields(&after, host);
-                let wrong_here = if is_annotative { wrong_annotative } else { wrong_extents };
-                wrong.extend(wrong_here(&format!("{reading:?}, changed: {what}"), &fields, size));
+                if is_each_changed {
+                    for changed in [hosts.definition, hosts.marker] {
+                        doc.get_entity_mut(changed).expect("entity").common_mut().invisible = true;
+                    }
+                }
+                let after = Records::of(&write(&doc));
+                assert_ne!(after.bytes(hosts.insert.value()), before.bytes(hosts.insert.value()), "the reference");
+                for (what, host, size) in hosts.with_sizes() {
+                    let is_other = after.bytes(host.value()) != before.bytes(host.value());
+                    assert!(is_other || !is_each_changed, "{what} is changed");
+                    let fields = hosts.fields(&after, host);
+                    let wrong_here = if is_annotative { wrong_annotative } else { wrong_extents };
+                    wrong.extend(wrong_here(&format!("{reading:?}, each changed {is_each_changed}: {what}"), &fields, size));
+                }
             }
         }
     }
@@ -667,4 +684,30 @@ fn control_a_multiline_text_that_nobody_changed_goes_back_by_its_bytes() {
             }
         }
     }
+}
+
+/// The same of a text inside another object. The second pair stands here in an
+/// order that no save gives it, against a writer that makes the record of an
+/// unchanged object anew, or puts its second pair right by the first.
+#[test]
+fn control_a_text_inside_an_object_that_nobody_changed_goes_back_by_its_bytes() {
+    let hosts = hosts(false);
+    let file = hosts.with_second_pair(true);
+    let before = Records::of(&file);
+    for (what, host, (width, height)) in hosts.with_sizes() {
+        let fields = hosts.fields(&before, host);
+        assert_eq!((fields.first.extents_width, fields.first.extents_height), (width, height), "{what}: the source");
+        let again = fields.again.expect("a second pair").sizes;
+        assert_eq!((again.extents_width, again.extents_height), (height, width), "{what}: the source");
+    }
+    let mut wrong = Vec::new();
+    for reading in READINGS {
+        let after = Records::of(&write(&read(&file, reading)));
+        for (what, host, _) in hosts.with_sizes() {
+            if after.bytes(host.value()) != before.bytes(host.value()) {
+                wrong.push(format!("{reading:?}: {what} is another record"));
+            }
+        }
+    }
+    assert_none(&wrong);
 }
