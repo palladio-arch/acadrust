@@ -32,8 +32,9 @@ fn build_into(document: &mut CadDocument, entities: Vec<EntityType>) {
 }
 
 /// A caller changes an entity, puts its record back on it by hand, and builds
-/// more records into the same document. The build decoded others: the changed
-/// entity is not what its record says, and the untouched one still is.
+/// more records into the same document. The build decoded others, and ends what
+/// the first one vouched for: the changed entity is not what its record says,
+/// and the one that nobody touched is new as well.
 #[test]
 fn a_second_build_vouches_for_no_record_that_it_did_not_decode() {
     let [changed, untouched, added] = [0x8_1000, 0x8_2000, 0x8_3000].map(Handle::new);
@@ -52,7 +53,7 @@ fn a_second_build_vouches_for_no_record_that_it_did_not_decode() {
 
     build_into(&mut document, vec![line(added.value())]);
     assert!(is_as_read(&document, added), "one that the second build decoded");
-    assert!(is_as_read(&document, untouched), "one that nobody changed");
+    assert!(!is_as_read(&document, untouched), "one of the first build that nobody changed");
     assert!(!is_as_read(&document, changed), "a changed entity after the second build");
 }
 
@@ -78,4 +79,18 @@ fn a_repair_leaves_an_entity_that_names_no_moved_object_as_it_was_read() {
     assert!(!document.objects.contains_key(&taken), "the object got another handle");
     assert_eq!(place(&document), before, "the entity was copied");
     assert!(document.is_as_read(document.get_entity(handle).unwrap()));
+}
+
+/// Two drawings that are read in one process never get the same number, also
+/// where nothing but the count tells the readings apart: here the start, which
+/// is made of chance and the time, stands still. It is tried at both ends of
+/// its range, where the count goes over the highest number.
+#[test]
+fn no_two_readings_have_one_number_where_the_start_stands_still() {
+    for start in [0, 1, 0x0123_4567_89ab_cdef, u64::MAX - 1, u64::MAX] {
+        let mut numbers: Vec<_> = (0..10_000).map(|count| super::stored_parts::reading_number(start, count)).collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        assert_eq!(numbers.len(), 10_000, "from {start:X}");
+    }
 }
