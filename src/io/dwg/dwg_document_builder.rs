@@ -39,6 +39,9 @@ pub(crate) fn viewport_override_base_layer(name: &str) -> Option<&str> {
 /// A layer whose record has extended data under this application is no such
 /// override, whatever its name.
 pub(crate) const DECOMPOSITION_APP: &str = "AcadAnnotativeDecomposition";
+/// The application under which an unnamed block's data has the name that its
+/// author gave it.
+pub(crate) const HIDDEN_NAME_APP: &str = "AcDbDynamicBlockTrueName";
 use crate::io::dwg::dwg_stream_readers::object_reader::{DwgObjectReader, EntityCommonData};
 
 /// Report relationships the file itself leaves inconsistent, which the reader
@@ -2226,7 +2229,7 @@ impl DwgDocumentBuilder {
             // and the document notes the public name beside them.
             let mut hidden_names: Vec<(Handle, String)> = Vec::new();
             let true_name_app = parsed_entries.iter().find_map(|entry| match entry {
-                ParsedEntry::AppId(handle, data) if data.name == "AcDbDynamicBlockTrueName" => {
+                ParsedEntry::AppId(handle, data) if data.name == HIDDEN_NAME_APP => {
                     Some(*handle)
                 }
                 _ => None,

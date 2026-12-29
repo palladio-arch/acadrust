@@ -9,6 +9,7 @@ use super::{
     OwnedRecord, RecordNotes, SeededMap,
 };
 use crate::entities::{AttributeEntity, Block, EntityCommon, EntityType, RawRecord};
+use crate::io::dwg::dwg_document_builder::HIDDEN_NAME_APP;
 use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
 use crate::io::dwg::dwg_stream_writers::object_writer::begin_names;
 use crate::io::dwg::parallel::map_slice;
@@ -541,10 +542,12 @@ impl CadDocument {
 
     /// The name that the author gave an unnamed block, where a drawing read as
     /// it is stored keeps the block's own: the one by which the ordinary
-    /// reading knows it.
+    /// reading knows it, for as long as the block's data has it.
     pub(crate) fn hidden_block_name(&self, block: &BlockRecord) -> Option<&str> {
         let name = self.as_read.records.hidden_block_names.get(&block.handle)?;
-        block.name.starts_with("*U").then_some(name)
+        let data = self.object_xdata(block.handle)?.get_record(HIDDEN_NAME_APP)?;
+        let has_name = data.values.iter().any(|value| matches!(value, XDataValue::String(text) if text == name));
+        (has_name && block.name.starts_with("*U")).then_some(name)
     }
 
     /// Note of each block what a save writes at its beginning by it now.
