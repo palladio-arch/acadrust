@@ -366,6 +366,52 @@ fn without(file: &[u8], handle: Handle) -> Vec<u8> {
     with_sections(file, &[("AcDb:Handles", write_handles(&pairs, 0))])
 }
 
+/// The record of this entity, whose colour is [`COLOR`], with a number beside it.
+fn with_number_beside(records: &Records, handle: u64, number: u8) -> Vec<u8> {
+    // The word also says whether a transparency follows.
+    let word = if records.common(handle).transparency.is_by_layer() { 0x80 } else { 0xA0 };
+    let colour = |number: u8| format!("00{}00{}", as_bits(&[number, word]), as_bits(&[0x56, 0x34, 0x12, 0xC2]));
+    with_bits(records.bytes(handle), &colour(0), &colour(number))
+}
+
+/// The ordinary reading gives an unnamed block the name its author gave it, so
+/// its begin is made anew in a drawing that nobody changed. It has the new name
+/// then, and the number that stood beside its colour.
+#[test]
+fn a_begin_of_a_block_that_the_reading_names_keeps_the_number_beside_its_colour() {
+    const BESIDE: u8 = 7;
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let mut doc = CadDocument::with_version(version);
+        add_block(&mut doc, "*U0");
+        // The begin and the end are entities of the document once it is read.
+        let mut doc = read(&write(&doc), Reading::Stored);
+        application(&mut doc, TRUE_NAME);
+        let block = doc.block_records.get("*U0").expect("block");
+        let (block, marks) = (block.handle, [block.block_entity_handle, block.block_end_handle]);
+        doc.set_object_xdata_record(block, data(TRUE_NAME, "Door"));
+        for mark in marks {
+            doc.get_entity_mut(mark).expect("mark").common_mut().color = COLOR;
+        }
+        let file = write(&doc);
+        let records = Records::of(&file);
+        let marks = marks.map(|mark| mark.value());
+        let source = with_changed(&file, &marks.map(|mark| (mark, with_number_beside(&records, mark, BESIDE))));
+
+        let doc = read(&source, Reading::Ordinary);
+        assert!(doc.block_records.get("Door").is_some(), "{version:?}: the reading names the block");
+        let after = Records::of(&write(&doc));
+        assert_eq!(begin_name(&after, marks[0]), "Door", "{version:?}");
+        for (mark, what) in marks.into_iter().zip(["begin", "end"]) {
+            let beside = after.common(mark).color_word & 0x1FFF;
+            if beside != u16::from(BESIDE) {
+                wrong.push(format!("{version:?}: the {what} has {beside} beside its colour, not {BESIDE}"));
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
 /// A record with data of an application that the file itself does not have is
 /// made anew although nobody changed the drawing. A viewport, which is still the
 /// very one read, takes nothing from its record then, as any other entity. A
@@ -389,11 +435,7 @@ fn control_a_begin_and_an_end_alone_take_their_numbers_for_every_reason() {
             .iter()
             .map(|handle| {
                 let handle = handle.value();
-                // The word also says whether a transparency follows.
-                let word = if records.common(handle).transparency.is_by_layer() { 0x80 } else { 0xA0 };
-                let colour =
-                    |number: u8| format!("00{}00{}", as_bits(&[number, word]), as_bits(&[0x56, 0x34, 0x12, 0xC2]));
-                (handle, with_bits(records.bytes(handle), &colour(0), &colour(BESIDE)))
+                (handle, with_number_beside(&records, handle, BESIDE))
             })
             .collect();
         let source = without(&with_changed(&file, &changed), gone);
