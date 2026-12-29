@@ -195,6 +195,40 @@ fn an_extension_record_of_a_dxf_that_a_caller_empties_holds_nothing() {
     }
 }
 
+/// The same with a text and chunks under two codes, in whatever order they go,
+/// and with a chunk that the caller put in himself.
+#[test]
+fn an_extension_record_of_a_dxf_is_empty_in_whatever_order_its_items_go() {
+    let mut doc = CadDocument::with_version(AC1015);
+    let root = doc.header.named_objects_dict_handle;
+    let mut record = XRecord::new();
+    record.handle = doc.allocate_handle();
+    record.owner = root;
+    record.add_string(1, "kept");
+    let chunk = |code: i32, bytes: &[u8]| XRecordEntry { code, value: XRecordValue::Chunk(bytes.to_vec()) };
+    record.add_entry(chunk(310, &[0xDE, 0xAD, 0xBE, 0xEF]));
+    record.add_entry(chunk(311, &UNKNOWN));
+    let handle = record.handle;
+    doc.objects.insert(handle, ObjectType::XRecord(record));
+    let Some(ObjectType::Dictionary(entries)) = doc.objects.get_mut(&root) else { panic!("the root dictionary") };
+    entries.add_entry("HOLDER", handle);
+    let dxf = DxfWriter::new(&doc).write_to_vec().unwrap();
+    for order in [[1, 310, 311], [1, 311, 310], [310, 1, 311], [310, 311, 1], [311, 1, 310], [311, 310, 1]] {
+        for adds in [false, true] {
+            let mut doc = DxfReader::from_reader(Cursor::new(dxf.clone())).unwrap().read().unwrap();
+            let record = record_of(&mut doc, handle);
+            assert_eq!(record.entries.len(), 3, "the source");
+            if adds {
+                record.add_entry(chunk(310, &[7]));
+            }
+            for code in order {
+                record.remove_by_code(code);
+            }
+            assert_empty(&doc, handle, &format!("{order:?}, {adds}"));
+        }
+    }
+}
+
 /// An item of a kind that the library does not know, and all behind it.
 const UNKNOWN: [u8; 5] = [0xF4, 1, 7, 7, 7];
 
