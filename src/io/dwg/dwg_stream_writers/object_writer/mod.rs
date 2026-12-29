@@ -341,9 +341,9 @@ pub struct DwgObjectWriter<'a> {
     pub(super) live_handles: std::sync::Arc<HashSet<u64>>,
     /// See [`Self::build_taken_handles`].
     pub(super) taken_handles: std::sync::Arc<HashSet<Handle>>,
-    /// Whether the object being written is one a caller added: a body in it is
-    /// then new, also where it is a copy of one that was read.
-    is_in_new_object: bool,
+    /// The number that the read gave the record being written, where a body in
+    /// it can be one it was read with.
+    body_record: Option<u64>,
     /// See [`CadDocument::changed_reactors`].
     changed_reactors: std::sync::Arc<HashSet<Handle>>,
     /// See [`Self::find_broken_names`]; `None` where that cannot be asked.
@@ -532,7 +532,7 @@ impl<'a> DwgObjectWriter<'a> {
                 paper_space_block_handle(document),
             )),
             taken_handles: std::sync::Arc::new(Self::build_taken_handles(document, &live_handles)),
-            is_in_new_object: false,
+            body_record: None,
             live_handles: std::sync::Arc::new(live_handles),
             block_ordinals: std::sync::Arc::new(
                 control_order(document, paper_space_block_handle(document))
@@ -685,9 +685,9 @@ impl<'a> DwgObjectWriter<'a> {
 
     /// Write an object that can hold a body.
     fn write_object_with_body(&mut self, object: Handle, write: impl FnOnce(&mut Self)) {
-        self.is_in_new_object = !self.document.has_read_form(object);
+        self.body_record = self.document.body_record(object);
         write(self);
-        self.is_in_new_object = false;
+        self.body_record = None;
     }
 
     /// The members of a record's list that are written: those that name
@@ -2865,7 +2865,7 @@ impl<'a> DwgObjectWriter<'a> {
             entity_modes: std::sync::Arc::clone(&self.entity_modes),
             live_handles: std::sync::Arc::clone(&self.live_handles),
             taken_handles: std::sync::Arc::clone(&self.taken_handles),
-            is_in_new_object: false,
+            body_record: None,
             changed_reactors: std::sync::Arc::clone(&self.changed_reactors),
             broken_names: self.broken_names.clone(),
             records_read: None,

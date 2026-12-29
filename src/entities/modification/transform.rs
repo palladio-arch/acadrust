@@ -73,7 +73,7 @@ pub(crate) fn compose_acis_placement(acis: &mut AcisData, transform: &Transform)
         acis.sat_data = AcisData::strip_sat_terminator(&doc.to_sat_string());
     }
     if is_read {
-        acis.note_read_form();
+        acis.renew_read_form();
     }
 }
 

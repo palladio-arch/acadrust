@@ -192,6 +192,7 @@ impl<'a> DwgObjectWriter<'a> {
         {
             return;
         }
+        self.body_record = self.document.body_record(entity.common().handle);
         // Verbatim passthrough: the entity still carries the exact bytes it was read
         // from, the target is the same version, and nothing the writer would
         // rewrite differs. Skipped for pre-R2004 (records embed prev/next entity
@@ -5969,9 +5970,9 @@ impl<'a> DwgObjectWriter<'a> {
     }
 
     /// Whether the file is written in the format of the one that held this
-    /// body.
+    /// body, in the record that held it.
     fn is_body_read(&self, acis: &AcisData) -> bool {
-        self.is_format_read() && !self.is_in_new_object && acis.has_read_form()
+        self.is_format_read() && self.body_record.is_some_and(|record| acis.is_body_of(record))
     }
 
     /// The body in the format of an older version, where it is converted.
@@ -6046,6 +6047,7 @@ impl<'a> DwgObjectWriter<'a> {
             EntityType::Surface(entity) => &entity.acis_data,
             _ => return,
         };
+        self.body_record = self.document.body_record(entity.common().handle);
         self.queue_sab_entry(acis, entity.common().handle);
     }
 

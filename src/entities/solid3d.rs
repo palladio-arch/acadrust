@@ -337,8 +337,9 @@ pub struct AcisData {
     /// Whether this is a body as a DWG file held it that a save in the format
     /// of that file would write otherwise.
     ///
-    /// A body put in the place of another has the default here, and adding an
-    /// entity to a document takes the note off its bodies.
+    /// It counts in the record it was read from alone: a body put in the place
+    /// of another is a new one there, also where it is a copy of one that was
+    /// read. Adding an entity to a document takes the note off its bodies.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub dwg_read_form: ReadBodyForm,
 }
@@ -348,14 +349,23 @@ pub struct AcisData {
 ///
 /// Set by the DWG reader alone. It counts while the content is still the same,
 /// and a move or a turn of the body, which rewrites the content, renews it. It
-/// stays with a copy of the body. It says how a body was stored and not what
-/// the body is, so it has no part in comparing two bodies.
+/// stays with a copy of the body, and names the record the body was read from.
+/// It says how a body was stored and not what the body is, so it has no part
+/// in comparing two bodies.
 #[derive(Debug, Clone, Default)]
-pub struct ReadBodyForm(Option<Box<(usize, u64)>>);
+pub struct ReadBodyForm(Option<Box<ReadBody>>);
 
-impl ReadBodyForm {
+#[derive(Debug, Clone, PartialEq)]
+struct ReadBody {
+    /// The length and the sum of the content.
+    content: (usize, u64),
+    /// The number that the read gave the record, in no other drawing the same.
+    record: u64,
+}
+
+impl ReadBody {
     /// The sum of no content.
-    const REPLACED: (usize, u64) = (usize::MAX, 0);
+    const REPLACED: Self = Self { content: (usize::MAX, 0), record: 0 };
 }
 
 impl PartialEq for ReadBodyForm {
@@ -556,23 +566,37 @@ impl AcisData {
         (length, hash)
     }
 
-    /// Note that this is the content the file has.
-    pub(crate) fn note_read_form(&mut self) {
-        self.dwg_read_form = ReadBodyForm(Some(Box::new(self.content_sum())));
+    /// Note that this is the content that the record of this number has.
+    pub(crate) fn note_read_form(&mut self, record: u64) {
+        let content = self.content_sum();
+        self.dwg_read_form = ReadBodyForm(Some(Box::new(ReadBody { content, record })));
     }
 
-    /// Whether the content is still the one the file has.
+    /// Note that the content is another and the body still the one read.
+    pub(crate) fn renew_read_form(&mut self) {
+        let content = self.content_sum();
+        if let Some(read) = &mut self.dwg_read_form.0 {
+            read.content = content;
+        }
+    }
+
+    /// Whether the content is still the one that was read.
     pub(crate) fn has_read_form(&self) -> bool {
-        self.dwg_read_form.0.as_deref().is_some_and(|read| *read == self.content_sum())
+        self.dwg_read_form.0.as_deref().is_some_and(|read| read.content == self.content_sum())
+    }
+
+    /// Whether this is the body that the record of this number was read with.
+    pub(crate) fn is_body_of(&self, record: u64) -> bool {
+        self.dwg_read_form.0.as_deref().is_some_and(|read| read.record == record) && self.has_read_form()
     }
 
     /// Note that a reading's visitor put this body in.
     pub(crate) fn note_replaced(&mut self) {
-        self.dwg_read_form = ReadBodyForm(Some(Box::new(ReadBodyForm::REPLACED)));
+        self.dwg_read_form = ReadBodyForm(Some(Box::new(ReadBody::REPLACED)));
     }
 
     pub(crate) fn is_replaced(&self) -> bool {
-        self.dwg_read_form.0.as_deref() == Some(&ReadBodyForm::REPLACED)
+        self.dwg_read_form.0.as_deref() == Some(&ReadBody::REPLACED)
     }
 
     /// Put the flags in the head of this binary body into the head of another.

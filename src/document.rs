@@ -44,6 +44,7 @@ use std::hash::BuildHasher;
 /// See [`SeededState`].
 pub(crate) type SeededMap<K, V> = HashMap<K, V, SeededState>;
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// The entries of `map`, lowest key first. A map iterates in an order of its
@@ -2425,6 +2426,10 @@ pub(crate) struct AsRead {
     formed: SeededMap<Handle, ReadForm>,
     /// The entities a reading's visitor put in the place of another.
     substituted: HashSet<Handle, SeededState>,
+    /// The records that were read with a body of which a save in their format
+    /// would write another, by a number that no other record has, in any
+    /// drawing. The body names it.
+    bodies: BodyRecords,
     /// The reactors of every object that a save can copy by its bytes.
     kept_reactors: SeededMap<Handle, Vec<Handle>>,
     /// Each of those reactors, and whether it named something at the end of
@@ -2437,6 +2442,17 @@ pub(crate) struct AsRead {
     /// second point that their justification does not use.
     pub(crate) r12_second_points: HashSet<Handle, SeededState>,
     records: RecordNotes,
+}
+
+/// See [`AsRead::bodies`]. Every read gives other numbers, so two of these are
+/// the same where they number the same records.
+#[derive(Debug, Clone, Default)]
+struct BodyRecords(SeededMap<Handle, u64>);
+
+impl PartialEq for BodyRecords {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len() && self.0.keys().all(|record| other.0.contains_key(record))
+    }
 }
 
 /// The entities as they were read, and what the stored records beside them say
@@ -2633,14 +2649,27 @@ fn for_each_profile<'a>(
     }
 }
 
+/// The first body of an entity.
+fn main_body(entity: &mut EntityType) -> Option<&mut AcisData> {
+    match entity {
+        EntityType::Solid3D(solid) => Some(&mut solid.acis_data),
+        EntityType::Region(region) => Some(&mut region.acis_data),
+        EntityType::Body(body) => Some(&mut body.acis_data),
+        EntityType::Surface(surface) => Some(&mut surface.acis_data),
+        _ => None,
+    }
+}
+
 /// [`for_each_body`] for an object: a step in a solid's history, and a
-/// constraint's parameter that is a body.
+/// constraint's parameter that is a body or holds one.
 fn for_each_object_body(object: &mut ObjectType, visit: &mut dyn FnMut(&mut AcisData)) {
     use crate::objects::SolidHistoryOperation::{Brep, Extrusion, Loft, Revolve, Sweep};
     match object {
         ObjectType::Associative(object) => {
-            if let AssociativeData::AsmBodyActionParam(value) = &mut object.data {
-                visit(&mut value.acis_data);
+            match &mut object.data {
+                AssociativeData::AsmBodyActionParam(value) => visit(&mut value.acis_data),
+                AssociativeData::TrimmingBodyActionParam(value) => visit(&mut value.body.acis_data),
+                _ => {}
             }
         }
         ObjectType::DynamicBlock(object) => {
@@ -7529,7 +7558,6 @@ impl CadDocument {
         as_read.object_xdata = object_xdata;
         as_read.entities = entities;
         as_read.formed = formed;
-        as_read.substituted = HashSet::default();
         as_read.kept_reactors = kept_reactors;
         as_read.reactor_standing = reactor_standing;
     }
@@ -7591,18 +7619,44 @@ impl CadDocument {
     /// Note each body as the file's that a save in its format would write
     /// otherwise, but those a reading's visitor put in.
     fn note_bodies(&mut self) {
+        static LAST: AtomicU64 = AtomicU64::new(0);
         let version = self.version;
-        let mut note = |body: &mut AcisData| {
-            if body.is_rewritten_for(version) && !body.is_replaced() {
-                body.note_read_form();
+        let mut bodies: SeededMap<Handle, u64> = SeededMap::default();
+        let mut note = |handle: Handle, body: &mut AcisData| {
+            if !body.is_replaced() {
+                let record = bodies.entry(handle).or_insert_with(|| LAST.fetch_add(1, Ordering::Relaxed) + 1);
+                body.note_read_form(*record);
             }
         };
+        let substituted = &self.as_read.substituted;
         for entity in self.entities.iter_mut().filter(|entity| has_bodies(entity)) {
-            for_each_body(Arc::make_mut(entity), &mut note);
+            let handle = entity.common().handle;
+            if substituted.contains(&handle) {
+                continue;
+            }
+            let entity = Arc::make_mut(entity);
+            for_each_body(entity, &mut |body| {
+                if body.is_rewritten_for(version) {
+                    note(handle, body);
+                }
+            });
+            // A conversion of the first body would take the second away.
+            if version < DxfVersion::AC1027 {
+                if let Some(second) = main_body(entity).and_then(|body| body.extra_acis_data.as_deref_mut()) {
+                    note(handle, second);
+                }
+            }
         }
         #[expect(clippy::iter_over_hash_type, reason = "each body gets its own note")]
-        for object in self.objects.values_mut() {
-            for_each_object_body(object, &mut note);
+        for (handle, object) in &mut self.objects {
+            for_each_object_body(object, &mut |body| {
+                if body.is_rewritten_for(version) {
+                    note(*handle, body);
+                }
+            });
+        }
+        if !(bodies.is_empty() && self.as_read.bodies.0.is_empty()) {
+            Arc::make_mut(&mut self.as_read).bodies = BodyRecords(bodies);
         }
     }
 
@@ -7646,6 +7700,11 @@ impl CadDocument {
         }
         let now = self.standing_now(read);
         read.iter().filter(|(reactor, stood)| now.get(*reactor) != Some(*stood)).map(|(reactor, _)| *reactor).collect()
+    }
+
+    /// The number of this record in [`AsRead::bodies`].
+    pub(crate) fn body_record(&self, record: Handle) -> Option<u64> {
+        self.as_read.bodies.0.get(&record).copied()
     }
 
     /// The records for [`AsRead::formed`].
@@ -7725,6 +7784,12 @@ impl CadDocument {
         }
         if self.as_read.vertex_ids.contains_key(&handle) {
             Arc::make_mut(&mut self.as_read).vertex_ids.remove(&handle);
+        }
+        if self.as_read.bodies.0.contains_key(&handle) {
+            Arc::make_mut(&mut self.as_read).bodies.0.remove(&handle);
+        }
+        if self.as_read.substituted.contains(&handle) {
+            Arc::make_mut(&mut self.as_read).substituted.remove(&handle);
         }
     }
 
@@ -7848,6 +7913,7 @@ impl CadDocument {
             solid_points: _,
             solid_lists: _,
             formed: _,
+            bodies: _,
             kept_reactors: _,
             reactor_standing: _,
             substituted: _,
@@ -7940,6 +8006,9 @@ impl CadDocument {
         if old != new {
             let form = self.as_read.formed.get(&old).copied();
             let ids = self.as_read.vertex_ids.get(&old).cloned();
+            if let Some(bodies) = self.body_record(old) {
+                Arc::make_mut(&mut self.as_read).bodies.0.insert(new, bodies);
+            }
             self.forget_solid_point(old);
             if let Some(ids) = ids {
                 Arc::make_mut(&mut self.as_read).vertex_ids.insert(new, ids);
