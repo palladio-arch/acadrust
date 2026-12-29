@@ -1676,6 +1676,8 @@ impl DwgDocumentBuilder {
             VxControl(Vec<u64>),
         }
         let mut parsed_entries: Vec<ParsedEntry> = Vec::new();
+        // The entries whose record says that something used them.
+        let mut used_entries: HashSet<u64> = HashSet::new();
         let catalog_started = web_time::Instant::now();
         enum CatalogFailure {
             MissingOffset,
@@ -2050,6 +2052,9 @@ impl DwgDocumentBuilder {
                 }));
                 match table_result {
                     Ok(Some(mut entry)) if reader.check_error().is_ok() => {
+                        if reader.is_used_entry {
+                            used_entries.insert(obj_handle);
+                        }
                         // Populate handle→name maps (needed by Pass 2)
                         match &mut entry {
                             ParsedEntry::Layer(h, data) => {
@@ -2407,6 +2412,7 @@ impl DwgDocumentBuilder {
             document.vports.clear();
             document.app_ids.clear();
         }
+        let read_note = |handle: u64| crate::tables::RecordNote { is_used: used_entries.contains(&handle) };
         let mut imported_linetypes = HashSet::new();
         if parsed_entries
             .iter()
@@ -2495,6 +2501,7 @@ impl DwgDocumentBuilder {
                     // Real drawings can contain several distinct records with an
                     // empty name. Preserve each handle, including its properties.
                     document.layers.add_allow_duplicate(layer);
+                    document.layers.keep_note(Handle::from(*h), read_note(*h));
                 }
                 ParsedEntry::Block(h, data) => {
                     let mut br = crate::tables::BlockRecord::new(&data.name);
@@ -2532,6 +2539,7 @@ impl DwgDocumentBuilder {
                         document.header.paper_space_block_handle = br.handle;
                     }
                     document.block_records.add_last(br);
+                    document.block_records.keep_note(Handle::from(*h), read_note(*h));
                 }
                 ParsedEntry::Style(h, data) => {
                     let mut style = crate::tables::TextStyle::new(&data.name);
@@ -2558,6 +2566,7 @@ impl DwgDocumentBuilder {
                     } else {
                         document.text_styles.add_or_replace(style);
                     }
+                    document.text_styles.keep_note(Handle::from(*h), read_note(*h));
                 }
                 ParsedEntry::Ltype(h, data) => {
                     let mut lt = crate::tables::LineType::new(&data.name);
@@ -2609,6 +2618,7 @@ impl DwgDocumentBuilder {
                     } else {
                         document.line_types.add_allow_duplicate(lt);
                     }
+                    document.line_types.keep_note(Handle::from(*h), read_note(*h));
                 }
                 ParsedEntry::DimStyle(h, data) => {
                     let mut ds = crate::tables::DimStyle::new(&data.name);

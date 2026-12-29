@@ -677,6 +677,12 @@ impl<'a> DwgObjectWriter<'a> {
         self.document.is_format_read(self.dxf_version)
     }
 
+    /// Whether the record that an entry of `table` was read from said that
+    /// something used the entry, for a save in the format of that record.
+    fn was_used<T: TableEntry>(&self, table: &crate::tables::Table<T>, entry: Handle) -> bool {
+        self.is_format_read() && table.note(entry).is_used
+    }
+
     /// Whether the record keeps the form it was read in: it was read, and the
     /// file is written in the format of its own.
     pub(super) fn keeps_read_form(&self, record: Handle) -> bool {
@@ -1589,8 +1595,8 @@ impl<'a> DwgObjectWriter<'a> {
         // Entry name
         self.writer.write_variable_text(&layer.name);
 
-        // Xref-dependant bit
-        self.write_xref_dependant_bit_value(layer.flags.xref_dependent);
+        let is_used = self.was_used(&self.document.layers, layer.handle);
+        self.write_xref_table_flags(is_used, false, layer.flags.xref_dependent);
 
         if self.version.r2000_plus() {
             let lw_index = layer.line_weight.to_dwg_index() as i16;
@@ -1725,8 +1731,8 @@ impl<'a> DwgObjectWriter<'a> {
         // Entry name
         self.writer.write_variable_text(&style.name);
 
-        // Xref-dependent flag
-        self.write_xref_dependant_bit_value(style.xref_dependent);
+        let is_used = self.was_used(&self.document.text_styles, style.handle);
+        self.write_xref_table_flags(is_used, false, style.xref_dependent);
 
         // Shape file flag
         self.writer.write_bit(style.is_shape_file || as_shape_file);
@@ -1783,7 +1789,8 @@ impl<'a> DwgObjectWriter<'a> {
         self.writer.write_variable_text(&ltype.name);
         // Xref-dependent flag (linetypes that came in through an xref keep it,
         // otherwise AUDIT renames every "xref|name" record).
-        self.write_xref_dependant_bit_value(ltype.xref_dependent);
+        let is_used = self.was_used(&self.document.line_types, ltype.handle);
+        self.write_xref_table_flags(is_used, false, ltype.xref_dependent);
         // Description
         self.writer.write_variable_text(&ltype.description);
         // Pattern length
@@ -2957,8 +2964,8 @@ impl<'a> DwgObjectWriter<'a> {
             dwg_block_name(self.document, record, self.paper_space_block_handle)
         };
         self.writer.write_variable_text(dwg_name);
-        // Xref dependant
-        self.write_xref_dependant_bit();
+        let is_used = self.was_used(&self.document.block_records, record.handle);
+        self.write_xref_table_flags(is_used, false, false);
 
         // Anonymous flag
         self.writer.write_bit(record.flags.anonymous);

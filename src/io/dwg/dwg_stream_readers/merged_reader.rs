@@ -82,6 +82,9 @@ pub struct DwgMergedReader {
     /// The material that a step of a solid's history gives a face, and the
     /// kind of the reference to it.
     pub(crate) face_material: Option<(u64, crate::io::dwg::dwg_reference_type::DwgReferenceType)>,
+    /// Before AC1021: whether the record of a table's entry says that something
+    /// in the drawing used the entry when the drawing was last edited.
+    pub(crate) is_used_entry: bool,
     /// Bit position where the handle stream starts.
     /// For R2007: equals the RL field (total_size_bits).
     /// For R2010+: equals total_data_bits - handle_bits.
@@ -157,6 +160,7 @@ impl DwgMergedReader {
                     wires: WireReading::default(),
                     solid_lists: None,
                     face_material: None,
+                    is_used_entry: false,
                     handle_start_bit: handle_start_bits,
                     text_start_bit: handle_start_bits,
                 }
@@ -184,6 +188,7 @@ impl DwgMergedReader {
                     wires: WireReading::default(),
                     solid_lists: None,
                     face_material: None,
+                    is_used_entry: false,
                     handle_start_bit: 0, // set later when RL is known
                     text_start_bit: 0,
                 }
@@ -220,6 +225,7 @@ impl DwgMergedReader {
             wires: WireReading::default(),
             solid_lists: None,
             face_material: None,
+            is_used_entry: false,
             handle_start_bit: 0,
             text_start_bit: 0,
         }

@@ -14,7 +14,7 @@
 //! | [`VPort`] | Viewport configurations |
 //! | [`Ucs`] | User coordinate systems |
 
-use crate::document::SeededState;
+use crate::document::{SeededMap, SeededState};
 use crate::error::DxfError;
 use crate::types::Handle;
 use indexmap::IndexMap;
@@ -113,6 +113,29 @@ pub trait TableEntry {
     }
 }
 
+/// What the DWG record of an entry stated that the entry has no field for. A
+/// save in the format of that record writes it again.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct RecordNote {
+    /// Before AC1021: something in the drawing used the entry when the drawing
+    /// was last edited.
+    pub(crate) is_used: bool,
+}
+
+/// The notes of a table's entries, by their handles. A note stays with an entry
+/// that is changed or renamed, and goes when the entry is taken out.
+///
+/// How a drawing was read is no content of it: this has no part in comparing
+/// two tables.
+#[derive(Debug, Clone, Default)]
+struct RecordNotes(SeededMap<Handle, RecordNote>);
+
+impl PartialEq for RecordNotes {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// Generic table for storing named entries
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -121,15 +144,15 @@ pub struct Table<T: TableEntry> {
     entries: IndexMap<String, T, SeededState>,
     /// Table handle
     handle: Handle,
+    /// Set by the DWG reader alone, and not serialized.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    notes: RecordNotes,
 }
 
 impl<T: TableEntry> Table<T> {
     /// Create a new empty table
     pub fn new() -> Self {
-        Table {
-            entries: IndexMap::with_hasher(SeededState::default()),
-            handle: Handle::NULL,
-        }
+        Self::with_handle(Handle::NULL)
     }
 
     /// Create a table with a specific handle
@@ -137,6 +160,32 @@ impl<T: TableEntry> Table<T> {
         Table {
             entries: IndexMap::with_hasher(SeededState::default()),
             handle,
+            notes: RecordNotes::default(),
+        }
+    }
+
+    /// What the record read for the entry with this handle stated beside it.
+    pub(crate) fn note(&self, handle: Handle) -> RecordNote {
+        self.notes.0.get(&handle).copied().unwrap_or_default()
+    }
+
+    /// Keep what the record of an entry that was just added stated beside it.
+    pub(crate) fn keep_note(&mut self, handle: Handle, note: RecordNote) {
+        if note != RecordNote::default() {
+            self.notes.0.insert(handle, note);
+        }
+    }
+
+    /// Forget the note under the handle of `new`, which is added and was not
+    /// read, and that of an entry whose place it takes. One put in the place of
+    /// an entry with the same handle is that entry, changed.
+    fn forget_for(notes: &mut RecordNotes, new: Handle, replaced: Option<&T>) {
+        let replaced = replaced.map(TableEntry::handle);
+        if replaced != Some(new) {
+            notes.0.remove(&new);
+            if let Some(replaced) = replaced {
+                notes.0.remove(&replaced);
+            }
         }
     }
 
@@ -161,6 +210,7 @@ impl<T: TableEntry> Table<T> {
         if self.entries.contains_key(&name) {
             return Err(format!("Entry '{}' already exists in table", entry.name()).into());
         }
+        Self::forget_for(&mut self.notes, entry.handle(), None);
         self.entries.insert(name, entry);
         Ok(())
     }
@@ -168,21 +218,27 @@ impl<T: TableEntry> Table<T> {
     /// Add or replace an entry in the table (parsed data wins over defaults)
     pub fn add_or_replace(&mut self, entry: T) {
         let name = normalize_name(entry.name());
-        self.entries.insert(name, entry);
+        let handle = entry.handle();
+        let replaced = self.entries.insert(name, entry);
+        Self::forget_for(&mut self.notes, handle, replaced.as_ref());
     }
 
     /// Add an entry the caller knows is absent; an entry of the same name
     /// stays as it is.
     pub(crate) fn add_missing(&mut self, entry: T) {
         let name = normalize_name(entry.name());
-        self.entries.entry(name).or_insert(entry);
+        if let indexmap::map::Entry::Vacant(place) = self.entries.entry(name) {
+            Self::forget_for(&mut self.notes, entry.handle(), None);
+            place.insert(entry);
+        }
     }
 
     /// Add an entry after all the others, in place of any entry of the same
     /// name.
     pub(crate) fn add_last(&mut self, entry: T) {
         let name = normalize_name(entry.name());
-        self.entries.shift_remove(&name);
+        let replaced = self.entries.shift_remove(&name);
+        Self::forget_for(&mut self.notes, entry.handle(), replaced.as_ref());
         self.entries.insert(name, entry);
     }
 
@@ -191,6 +247,7 @@ impl<T: TableEntry> Table<T> {
     /// viewports can all be named "*Active".
     pub fn add_allow_duplicate(&mut self, entry: T) {
         let name = normalize_name(entry.name());
+        Self::forget_for(&mut self.notes, entry.handle(), None);
         if !self.entries.contains_key(&name) {
             self.entries.insert(name, entry);
             return;
@@ -234,7 +291,9 @@ impl<T: TableEntry> Table<T> {
     /// Remove an entry by name (case-insensitive)
     #[inline]
     pub fn remove(&mut self, name: &str) -> Option<T> {
-        with_normalized_name(name, |key| self.entries.shift_remove(key))
+        let removed = with_normalized_name(name, |key| self.entries.shift_remove(key))?;
+        self.notes.0.remove(&removed.handle());
+        Some(removed)
     }
 
     /// Check if an entry exists (case-insensitive)
@@ -353,6 +412,7 @@ impl<T: TableEntry> Table<T> {
     /// Clear all entries
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.notes.0.clear();
     }
 }
 
@@ -367,6 +427,7 @@ impl<T: TableEntry> Table<T> {
         let Self {
             entries: _,
             handle: _,
+            notes: _,
         } = self;
     }
 }

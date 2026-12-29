@@ -429,8 +429,10 @@ fn read_xref_table_flags(reader: &mut DwgMergedReader, version: DwgVersion) -> X
             dependent: resolved,
         }
     } else {
+        let reference = reader.read_bit();
+        reader.is_used_entry = reference;
         XrefTableFlags {
-            reference: reader.read_bit(),
+            reference,
             resolved: reader.read_bit_short() == 256,
             dependent: reader.read_bit(),
         }
