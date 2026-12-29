@@ -231,7 +231,12 @@ impl<T: TableEntry> Table<T> {
         Ok(())
     }
 
-    /// Add or replace an entry in the table (parsed data wins over defaults)
+    /// Add or replace an entry in the table (parsed data wins over defaults).
+    ///
+    /// An entry put in the place of one that was read, under the same name and
+    /// the same handle, counts as that entry, changed. It keeps what was noted
+    /// of the read one's DWG record beside its fields, such as whether the
+    /// drawing used it, and a save in the format of that record writes it.
     pub fn add_or_replace(&mut self, entry: T) {
         let name = normalize_name(entry.name());
         let handle = entry.handle();
