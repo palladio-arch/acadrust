@@ -1949,7 +1949,7 @@ impl DwgStatedForms {
 /// An entity that is added to a document is a new one there, also where it is
 /// a copy of one that was read or was read itself and taken out.
 fn forget_read_form(entity: &mut EntityType) {
-    for_each_body(entity, &mut |body| body.dwg_read_form = Default::default());
+    for_each_body(entity, &mut |body, _| body.dwg_read_form = Default::default());
     match entity {
         EntityType::MText(text) => {
             text.dwg_frame_form = Default::default();
@@ -1983,18 +1983,28 @@ pub(crate) struct VisitedRecord {
     surface: Option<crate::entities::SurfaceKind>,
     /// The sums of its bodies that a save would write otherwise.
     bodies: Vec<(u64, usize, u64)>,
+    /// The number of its record in the notes of how its bodies are stored, or 0
+    /// where it has none.
+    record: u64,
 }
 
 impl VisitedRecord {
     pub(crate) fn of(entity: &mut EntityType, version: DxfVersion) -> Self {
         let mut bodies = Vec::new();
-        for_each_body(entity, &mut |body| {
+        let mut record = 0;
+        for_each_body(entity, &mut |body, place| {
             if body.is_rewritten_for(version) {
                 bodies.push(second_body_sum(body).1);
             }
+            body.note_place(place, || {
+                if record == 0 {
+                    record = next_body_record();
+                }
+                record
+            });
         });
         let surface = Self::surface_of(entity);
-        Self { handle: entity.common().handle, kind: std::mem::discriminant(entity), surface, bodies }
+        Self { handle: entity.common().handle, kind: std::mem::discriminant(entity), surface, bodies, record }
     }
 
     /// Each kind of surface is a class of its own in a file.
@@ -2648,9 +2658,20 @@ fn has_bodies(entity: &EntityType) -> bool {
     )
 }
 
-/// Every body in the entity, those of a surface's profiles and the second one
-/// of a body among them.
-fn for_each_body(entity: &mut EntityType, visit: &mut dyn FnMut(&mut AcisData)) {
+/// A number for a record with bodies that no other has, in any drawing. The one
+/// behind it is the second body's.
+fn next_body_record() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(2, Ordering::Relaxed) + 1
+}
+
+/// The place in its record of the first profile that is a body. The record's
+/// own body is at 0, and its second one at 1.
+pub(crate) const FIRST_PROFILE_BODY: u64 = 2;
+
+/// Every body in the entity with its place in the record, those of a surface's
+/// profiles and the second one of a body among them.
+fn for_each_body(entity: &mut EntityType, visit: &mut dyn FnMut(&mut AcisData, u64)) {
     use crate::entities::SurfaceData::{Extruded, Lofted, Revolved, Swept};
     let main = match entity {
         EntityType::Solid3D(solid) => &mut solid.acis_data,
@@ -2673,19 +2694,21 @@ fn for_each_body(entity: &mut EntityType, visit: &mut dyn FnMut(&mut AcisData)) 
         }
         _ => return,
     };
-    visit(main);
+    visit(main, 0);
     if let Some(second) = main.extra_acis_data.as_deref_mut() {
-        visit(second);
+        visit(second, 1);
     }
 }
 
 fn for_each_profile<'a>(
     profiles: impl IntoIterator<Item = &'a mut crate::entities::EmbeddedEntity>,
-    visit: &mut dyn FnMut(&mut AcisData),
+    visit: &mut dyn FnMut(&mut AcisData, u64),
 ) {
+    let mut place = FIRST_PROFILE_BODY;
     for profile in profiles {
         if let crate::entities::EmbeddedEntity::Body { acis_data, .. } = profile {
-            visit(acis_data);
+            visit(acis_data, place);
+            place += 1;
         }
     }
 }
@@ -2703,13 +2726,13 @@ fn main_body(entity: &mut EntityType) -> Option<&mut AcisData> {
 
 /// [`for_each_body`] for an object: a step in a solid's history, and a
 /// constraint's parameter that is a body or holds one.
-fn for_each_object_body(object: &mut ObjectType, visit: &mut dyn FnMut(&mut AcisData)) {
+fn for_each_object_body(object: &mut ObjectType, visit: &mut dyn FnMut(&mut AcisData, u64)) {
     use crate::objects::SolidHistoryOperation::{Brep, Extrusion, Loft, Revolve, Sweep};
     match object {
         ObjectType::Associative(object) => {
             match &mut object.data {
-                AssociativeData::AsmBodyActionParam(value) => visit(&mut value.acis_data),
-                AssociativeData::TrimmingBodyActionParam(value) => visit(&mut value.body.acis_data),
+                AssociativeData::AsmBodyActionParam(value) => visit(&mut value.acis_data, 0),
+                AssociativeData::TrimmingBodyActionParam(value) => visit(&mut value.body.acis_data, 0),
                 _ => {}
             }
         }
@@ -2718,7 +2741,7 @@ fn for_each_object_body(object: &mut ObjectType, visit: &mut dyn FnMut(&mut Acis
                 return;
             };
             match node {
-                Brep(value) => visit(&mut value.acis_data),
+                Brep(value) => visit(&mut value.acis_data, 0),
                 Sweep(value) | Extrusion(value) => {
                     for_each_profile(value.sweep_entity.iter_mut().chain(&mut value.path_entity), visit);
                 }
@@ -7799,16 +7822,9 @@ impl CadDocument {
     /// Note each body as the file's that a save in its format would write
     /// otherwise, but those a reading's visitor put in.
     fn note_bodies(&mut self) {
-        static LAST: AtomicU64 = AtomicU64::new(0);
         let version = self.version;
         let mut bodies: SeededMap<Handle, u64> = SeededMap::default();
-        // The second body of a record has the number after that of the record.
-        let mut note = |handle: Handle, body: &mut AcisData, place: u64| {
-            if !body.is_replaced() {
-                let record = bodies.entry(handle).or_insert_with(|| LAST.fetch_add(2, Ordering::Relaxed) + 1);
-                body.note_read_form(*record + place);
-            }
-        };
+        let mut record_of = |handle: Handle| *bodies.entry(handle).or_insert_with(next_body_record);
         let substituted = &self.as_read.substituted;
         for entity in self.entities.iter_mut().filter(|entity| has_bodies(entity)) {
             let handle = entity.common().handle;
@@ -7816,24 +7832,28 @@ impl CadDocument {
                 continue;
             }
             let entity = Arc::make_mut(entity);
-            for_each_body(entity, &mut |body| {
-                if body.is_rewritten_for(version) {
-                    note(handle, body, 0);
+            for_each_body(entity, &mut |body, place| {
+                if body.is_rewritten_for(version) && !body.is_replaced() {
+                    body.note_read_form(record_of(handle));
                 }
+                body.note_place(place, || record_of(handle));
             });
             // A conversion of the first body would take the second away.
             if let Some(second) = main_body(entity).and_then(|body| body.extra_acis_data.as_deref_mut()) {
-                if version < DxfVersion::AC1027 || second.is_rewritten_for(version) {
-                    note(handle, second, 1);
+                let is_noted = version < DxfVersion::AC1027 || second.is_rewritten_for(version);
+                if is_noted && !second.is_replaced() {
+                    // The second body has the number after that of the record.
+                    second.note_read_form(record_of(handle) + 1);
                 }
             }
         }
         #[expect(clippy::iter_over_hash_type, reason = "each body gets its own note")]
         for (handle, object) in &mut self.objects {
-            for_each_object_body(object, &mut |body| {
-                if body.is_rewritten_for(version) {
-                    note(*handle, body, 0);
+            for_each_object_body(object, &mut |body, place| {
+                if body.is_rewritten_for(version) && !body.is_replaced() {
+                    body.note_read_form(record_of(*handle));
                 }
+                body.note_place(place, || record_of(*handle));
             });
         }
         if !(bodies.is_empty() && self.as_read.bodies.0.is_empty()) {
@@ -8001,10 +8021,11 @@ impl CadDocument {
             Arc::make_mut(&mut self.as_read).substituted.insert(handle);
         }
         let version = self.version;
-        for_each_body(returned, &mut |body| {
+        for_each_body(returned, &mut |body, place| {
             if body.is_rewritten_for(version) && !handed.bodies.contains(&second_body_sum(body).1) {
                 body.note_replaced();
             }
+            body.forget_stored_elsewhere(handed.record, place);
         });
     }
 

@@ -5640,7 +5640,8 @@ pub(super) fn read_extra_acis_data(
         return None;
     }
     let prefix_start = reader.position_in_bits();
-    let _unknown = reader.read_bit();
+    let is_older = reader.dxf_version() < DxfVersion::AC1018;
+    let unknown = reader.read_bit() && is_older;
     let extra_version = reader.read_bit_short();
 
     if extra_version == 2 {
@@ -5658,9 +5659,9 @@ pub(super) fn read_extra_acis_data(
         if let Ok((_, used)) = crate::entities::acis::SabReader::read_with_consumed(&probe) {
             if used <= probe.len() {
                 reader.set_position_in_bits(data_start + used as i64 * 8);
-                return Some(crate::entities::solid3d::AcisData::from_sab(
-                    probe[..used].to_vec(),
-                ));
+                let mut acis = crate::entities::solid3d::AcisData::from_sab(probe[..used].to_vec());
+                acis.note_stored(None, Some(unknown));
+                return Some(acis);
             }
         }
         reader.set_position_in_bits(prefix_start);
@@ -5689,8 +5690,8 @@ pub(super) fn read_extra_acis_data(
             return None;
         }
         let decoded: Vec<u8> = encrypted
-            .into_iter()
-            .map(|byte| {
+            .iter()
+            .map(|&byte| {
                 if byte <= 32 {
                     byte
                 } else {
@@ -5699,7 +5700,9 @@ pub(super) fn read_extra_acis_data(
             })
             .collect();
         let sat = String::from_utf8_lossy(&decoded);
-        return Some(crate::entities::solid3d::AcisData::from_sat(&sat));
+        let mut acis = crate::entities::solid3d::AcisData::from_sat(&sat);
+        acis.note_stored(is_older.then_some(encrypted), Some(unknown));
+        return Some(acis);
     }
 
     reader.set_position_in_bits(prefix_start);
@@ -5905,6 +5908,7 @@ fn read_acis_entity_impl(
             }
             sat_data = String::from_utf8_lossy(&decoded).to_string();
             sat_data = crate::entities::solid3d::AcisData::strip_sat_terminator(&sat_data);
+            reader.body_text = version.r13_15_only().then_some(all_bytes);
         } else if let Some(end) = inline_end {
             // Embedded bodies have no handle/text streams. Bound the SAB
             // probe by the enclosing entity's meaningful bit count instead

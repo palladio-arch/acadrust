@@ -401,6 +401,8 @@ pub struct DwgObjectWriter<'a> {
     /// The number that the read gave the record being written, where a body in
     /// it can be one it was read with.
     body_record: Option<u64>,
+    /// How many of the record's profiles that are bodies are written.
+    profile_bodies: u64,
     /// See [`CadDocument::changed_reactors`].
     changed_reactors: std::sync::Arc<HashSet<Handle>>,
     /// The numbers that no longer stand for what they did at the read (see
@@ -594,6 +596,7 @@ impl<'a> DwgObjectWriter<'a> {
             )),
             taken_handles: std::sync::Arc::new(Self::build_taken_handles(document, &live_handles)),
             body_record: None,
+            profile_bodies: 0,
             live_handles: std::sync::Arc::new(live_handles),
             block_ordinals: std::sync::Arc::new(block_ordinals(
                 document,
@@ -752,6 +755,7 @@ impl<'a> DwgObjectWriter<'a> {
     /// Write an object that can hold a body.
     fn write_object_with_body(&mut self, object: Handle, write: impl FnOnce(&mut Self)) {
         self.body_record = self.document.body_record(object);
+        self.profile_bodies = 0;
         write(self);
         self.body_record = None;
     }
@@ -2956,6 +2960,7 @@ impl<'a> DwgObjectWriter<'a> {
             live_handles: std::sync::Arc::clone(&self.live_handles),
             taken_handles: std::sync::Arc::clone(&self.taken_handles),
             body_record: None,
+            profile_bodies: 0,
             changed_reactors: std::sync::Arc::clone(&self.changed_reactors),
             gone_names: std::sync::Arc::clone(&self.gone_names),
             broken_names: self.broken_names.clone(),

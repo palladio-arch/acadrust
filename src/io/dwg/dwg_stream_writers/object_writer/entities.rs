@@ -14,7 +14,7 @@ use crate::io::dwg::dwg_stream_writers::merged_writer::DwgMergedWriter;
 use crate::io::dwg::file_headers::file_header_ac18::own_maintenance_word;
 use crate::types::{Color, Handle, LineWeight, Vector2, Vector3};
 
-use crate::document::{second_body_sum, SolidLists};
+use crate::document::{second_body_sum, SolidLists, FIRST_PROFILE_BODY};
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use super::common;
@@ -192,6 +192,7 @@ impl<'a> DwgObjectWriter<'a> {
             return;
         }
         self.body_record = self.document.body_record(entity.common().handle);
+        self.profile_bodies = 0;
         // The beginning and the end of a block say what the block is, so they
         // go out with it (see `write_stored_marker`) and not by themselves.
         if matches!(entity, EntityType::Block(_) | EntityType::BlockEnd(_)) {
@@ -5615,6 +5616,8 @@ impl<'a> DwgObjectWriter<'a> {
             acis_data,
         } = entity
         {
+            let place = FIRST_PROFILE_BODY + self.profile_bodies;
+            self.profile_bodies += 1;
             // Type, a presence bit (set when there is no body), then the
             // modeler block. The reference application writes the binary form.
             self.writer.write_bit_long(*type_code);
@@ -5624,7 +5627,7 @@ impl<'a> DwgObjectWriter<'a> {
                     .then(|| acis_data.parse_sat())
                     .flatten()
                     .map(|doc| AcisData::from_sab(self.sab_from_sat(&doc)));
-                self.write_modeler_block(binary.as_ref().unwrap_or(acis_data));
+                self.write_modeler_block(binary.as_ref().unwrap_or(acis_data), place);
             }
             return;
         }
@@ -5926,7 +5929,7 @@ impl<'a> DwgObjectWriter<'a> {
                 self.writer.write_bit(bytes[bit / 8] & (128 >> (bit % 8)) != 0);
             }
             self.writer.write_bit(acis.extra_acis_data.is_none());
-            self.write_extra_acis_data(acis);
+            self.write_extra_acis_data(acis, false);
             return;
         }
         self.writer.write_bit(point.is_some());
@@ -5952,7 +5955,7 @@ impl<'a> DwgObjectWriter<'a> {
         // COMMON_3DSOLID has an extra-modeler-data gate only when the
         // AcDs-backed entity contains a wireframe section.
         self.writer.write_bit(acis.extra_acis_data.is_none());
-        self.write_extra_acis_data(acis);
+        self.write_extra_acis_data(acis, false);
     }
 
     /// Write the R2013+ modeler-geometry revision block (`COMMON_3DSOLID`).
@@ -5983,10 +5986,10 @@ impl<'a> DwgObjectWriter<'a> {
         }
     }
 
-    fn write_extra_acis_data(&mut self, acis: &AcisData) {
+    fn write_extra_acis_data(&mut self, acis: &AcisData, inline: bool) {
         if let Some(extra) = &acis.extra_acis_data {
             let older = if self.is_body_at(extra, 1) { None } else { self.converted_body(extra) };
-            self.write_modeler_data(older.as_ref().unwrap_or(extra));
+            self.write_modeler_data(older.as_ref().unwrap_or(extra), (!inline).then_some(1));
         }
     }
 
@@ -6034,13 +6037,18 @@ impl<'a> DwgObjectWriter<'a> {
         }
     }
 
-    fn write_modeler_block(&mut self, extra: &AcisData) {
+    fn write_modeler_block(&mut self, extra: &AcisData, place: u64) {
         let older = self.older_body(extra);
-        self.write_modeler_data(older.as_ref().unwrap_or(extra));
+        self.write_modeler_data(older.as_ref().unwrap_or(extra), Some(place));
     }
 
-    fn write_modeler_data(&mut self, extra: &AcisData) {
-        self.writer.write_bit(false);
+    /// A body behind the first one, by its place in the record. The second body
+    /// of a region that is kept as a profile has none: such a region is read as
+    /// one only where these bytes are the file's, so its lines end with one
+    /// byte in every format.
+    fn write_modeler_data(&mut self, extra: &AcisData, place: Option<u64>) {
+        let as_read = place.and_then(|place| self.body_as_read(extra, place));
+        self.writer.write_bit(as_read.is_some_and(|(_, bit)| bit));
         if extra.is_binary && !extra.sab_data.is_empty() {
             self.writer.write_bit_short(2);
             self.writer.write_bytes(&extra.sab_data);
@@ -6048,6 +6056,13 @@ impl<'a> DwgObjectWriter<'a> {
         }
 
         self.writer.write_bit_short(1);
+        if self.version.r13_15_only() && place.is_some() {
+            match as_read.and_then(|(text, _)| text) {
+                Some(text) => self.write_sat_blocks(text),
+                None => self.write_sat_blocks(&AcisData::dwg_text(&extra.sat_data, true)),
+            }
+            return;
+        }
         let stripped = AcisData::strip_sat_terminator(&extra.sat_data);
         let encrypted: Vec<u8> = stripped
             .bytes()
@@ -6060,6 +6075,15 @@ impl<'a> DwgObjectWriter<'a> {
             })
             .collect();
         self.write_sat_blocks(&encrypted);
+    }
+
+    /// What a save as the format that was read keeps of a body before AC1018 in
+    /// the place of the record that it was read from: its text, where
+    /// [`AcisData::dwg_text`] makes another of it, and the bit before a second
+    /// body's version.
+    fn body_as_read<'b>(&self, acis: &'b AcisData, place: u64) -> Option<(Option<&'b [u8]>, bool)> {
+        let record = self.body_record.filter(|_| self.version.r13_15_only() && self.is_format_read())?;
+        acis.stored(record, place)
     }
 
     /// Encrypted SAT text as BL-sized blocks ended by an empty one. AutoCAD
@@ -6239,7 +6263,7 @@ impl<'a> DwgObjectWriter<'a> {
                         self.write_acis_wireframe(point, acis, wires, silhouettes);
                     if inline || wireframe_present || !self.version.r2013_plus(self.dxf_version) {
                         self.writer.write_bit(acis.extra_acis_data.is_none());
-                        self.write_extra_acis_data(acis);
+                        self.write_extra_acis_data(acis, inline);
                     }
                     self.write_acis_materials(acis, inline);
                     if self.version.r2013_plus(self.dxf_version) {
@@ -6285,24 +6309,12 @@ impl<'a> DwgObjectWriter<'a> {
                 } else {
                     &sat_text
                 };
-                let stripped = AcisData::strip_sat_terminator(sat_text);
                 // DWG's length-delimited SAT blocks omit the standalone-file
                 // terminator and use CRLF between records.
-                let full = stripped.replace('\n', "\r\n");
-                let plain = full.as_bytes();
-
-                // Spaces/control bytes pass through. DWG uses substitution,
-                // unlike the DXF SAT cipher's XOR mapping.
-                let mut encrypted = Vec::with_capacity(plain.len());
-                for &b in plain.iter() {
-                    if (33..=126).contains(&b) {
-                        encrypted.push(159u8.wrapping_sub(b));
-                    } else {
-                        encrypted.push(b);
-                    }
+                match self.body_as_read(acis, 0).and_then(|(text, _)| text) {
+                    Some(text) => self.write_sat_blocks(text),
+                    None => self.write_sat_blocks(&AcisData::dwg_text(sat_text, false)),
                 }
-
-                self.write_sat_blocks(&encrypted);
             }
         }
 
@@ -6310,7 +6322,7 @@ impl<'a> DwgObjectWriter<'a> {
         if inline || wireframe_present || !self.version.r2013_plus(self.dxf_version) {
             // True terminates the modeler payload chain.
             self.writer.write_bit(acis.extra_acis_data.is_none());
-            self.write_extra_acis_data(acis);
+            self.write_extra_acis_data(acis, inline);
         }
         if self.version.r2007_plus() {
             self.writer.write_bit_long(0); // unknown_2007

@@ -6888,6 +6888,7 @@ impl DwgDocumentBuilder {
                         AcisVersion::Version1
                     };
                     e.acis_data.sat_data = data.sat_data;
+                    e.acis_data.note_stored(reader.body_text.take(), None);
                     e.acis_data.sab_data = data.sab_data;
                     e.acis_data.is_binary = data.is_binary;
                     e.acis_data.revision = data.revision;
@@ -6944,6 +6945,7 @@ impl DwgDocumentBuilder {
                         AcisVersion::Version1
                     };
                     e.acis_data.sat_data = data.sat_data;
+                    e.acis_data.note_stored(reader.body_text.take(), None);
                     e.acis_data.sab_data = data.sab_data;
                     e.acis_data.is_binary = data.is_binary;
                     e.acis_data.revision = data.revision;
@@ -6991,6 +6993,7 @@ impl DwgDocumentBuilder {
                         AcisVersion::Version1
                     };
                     e.acis_data.sat_data = data.sat_data;
+                    e.acis_data.note_stored(reader.body_text.take(), None);
                     e.acis_data.sab_data = data.sab_data;
                     e.acis_data.is_binary = data.is_binary;
                     e.acis_data.revision = data.revision;
@@ -7053,6 +7056,7 @@ impl DwgDocumentBuilder {
                         AcisVersion::Version1
                     };
                     e.acis_data.sat_data = data.acis.sat_data;
+                    e.acis_data.note_stored(reader.body_text.take(), None);
                     e.acis_data.sab_data = data.acis.sab_data;
                     e.acis_data.is_binary = data.acis.is_binary;
                     e.acis_data.revision = data.acis.revision;

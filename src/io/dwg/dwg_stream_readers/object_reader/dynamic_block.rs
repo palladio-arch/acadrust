@@ -575,6 +575,7 @@ pub fn read_solid_history_data(
             let data = super::entities::read_history_acis_entity(reader, version, dxf_version);
             let mut acis_data = crate::entities::AcisData::new();
             acis_data.sat_data = data.sat_data;
+            acis_data.note_stored(reader.body_text.take(), None);
             acis_data.sab_data = data.sab_data;
             acis_data.is_binary = data.is_binary;
             acis_data.revision = data.revision;

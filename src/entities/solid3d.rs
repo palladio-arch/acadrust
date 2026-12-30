@@ -353,7 +353,24 @@ pub struct AcisData {
 /// It says how a body was stored and not what the body is, so it has no part
 /// in comparing two bodies.
 #[derive(Debug, Clone, Default)]
-pub struct ReadBodyForm(Option<Box<ReadBody>>);
+pub struct ReadBodyForm(Option<Box<ReadBody>>, Option<StoredBody>);
+
+/// What a record before AC1018 has for a body, where a save would write it
+/// otherwise.
+#[derive(Debug, Clone)]
+struct StoredBody {
+    /// The length and the sum of the content.
+    content: (usize, u64),
+    /// The bytes of the text, where [`AcisData::dwg_text`] makes others of it: a
+    /// line ends with one byte, or a byte is no letter.
+    text: Option<std::sync::Arc<[u8]>>,
+    /// The bit before the version of a second body, for which no name is known.
+    bit: bool,
+    /// The number that the read gave the record, and the body's place in it, as
+    /// `for_each_body` in the document's module counts them. No record has the
+    /// number 0.
+    at: (u64, u64),
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct ReadBody {
@@ -391,7 +408,7 @@ impl AcisData {
             extra_acis_data: None,
             wireframe_isolines: 0,
             reference_point_deferred: false,
-            dwg_read_form: ReadBodyForm(None),
+            dwg_read_form: ReadBodyForm::default(),
         }
     }
 
@@ -414,7 +431,7 @@ impl AcisData {
             extra_acis_data: None,
             wireframe_isolines: 0,
             reference_point_deferred: false,
-            dwg_read_form: ReadBodyForm(None),
+            dwg_read_form: ReadBodyForm::default(),
         }
     }
 
@@ -434,7 +451,7 @@ impl AcisData {
             extra_acis_data: None,
             wireframe_isolines: 0,
             reference_point_deferred: false,
-            dwg_read_form: ReadBodyForm(None),
+            dwg_read_form: ReadBodyForm::default(),
         }
     }
 
@@ -566,10 +583,54 @@ impl AcisData {
         (length, hash)
     }
 
+    /// The bytes that a record before AC1018 has for a text: the lines end with
+    /// two bytes, without the one that ends a file of its own. Spaces and
+    /// control bytes stand as they are, and in a first body the bytes of a
+    /// letter beyond ASCII as well. DWG uses substitution, unlike the DXF SAT
+    /// cipher's XOR mapping.
+    pub(crate) fn dwg_text(sat: &str, is_second: bool) -> Vec<u8> {
+        let last = if is_second { u8::MAX } else { 126 };
+        let text = Self::strip_sat_terminator(sat).replace('\n', "\r\n");
+        text.bytes().map(|byte| if (33..=last).contains(&byte) { 159_u8.wrapping_sub(byte) } else { byte }).collect()
+    }
+
+    /// Note the bytes that a record before AC1018 has for this text, where a
+    /// save would write others, and the bit before the version, which a second
+    /// body alone has. The note counts nowhere before [`Self::note_place`].
+    pub(crate) fn note_stored(&mut self, text: Option<Vec<u8>>, second_bit: Option<bool>) {
+        let text = text
+            .filter(|bytes| Self::dwg_text(&self.sat_data, second_bit.is_some()) != *bytes)
+            .map(Into::into);
+        let bit = second_bit == Some(true);
+        if text.is_some() || bit {
+            self.dwg_read_form.1 = Some(StoredBody { content: self.content_sum(), text, bit, at: (0, 0) });
+        }
+    }
+
+    /// Note where the body stands that [`Self::note_stored`] took a note of:
+    /// `record` gives the number of its record.
+    pub(crate) fn note_place(&mut self, place: u64, record: impl FnOnce() -> u64) {
+        if let Some(stored) = &mut self.dwg_read_form.1 {
+            stored.at = (record(), place);
+        }
+    }
+
+    /// Let go of what was noted of a body in another record or place.
+    pub(crate) fn forget_stored_elsewhere(&mut self, record: u64, place: u64) {
+        self.dwg_read_form.1.take_if(|stored| stored.at != (record, place));
+    }
+
+    /// The bytes noted for the text, and the bit, while the body is still the
+    /// one that this place of the record was read with.
+    pub(crate) fn stored(&self, record: u64, place: u64) -> Option<(Option<&[u8]>, bool)> {
+        let stored = self.dwg_read_form.1.as_ref().filter(|stored| stored.at == (record, place))?;
+        (stored.content == self.content_sum()).then_some((stored.text.as_deref(), stored.bit))
+    }
+
     /// Note that this is the content that the record of this number has.
     pub(crate) fn note_read_form(&mut self, record: u64) {
         let content = self.content_sum();
-        self.dwg_read_form = ReadBodyForm(Some(Box::new(ReadBody { content, record })));
+        self.dwg_read_form.0 = Some(Box::new(ReadBody { content, record }));
     }
 
     /// Note that the content is another and the body still the one read.
@@ -592,7 +653,7 @@ impl AcisData {
 
     /// Note that a reading's visitor put this body in.
     pub(crate) fn note_replaced(&mut self) {
-        self.dwg_read_form = ReadBodyForm(Some(Box::new(ReadBody::REPLACED)));
+        self.dwg_read_form.0 = Some(Box::new(ReadBody::REPLACED));
     }
 
     pub(crate) fn is_replaced(&self) -> bool {
