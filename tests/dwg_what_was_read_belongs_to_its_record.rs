@@ -144,6 +144,13 @@ fn stating(file: &[u8], handle: u64) -> Vec<u8> {
     file
 }
 
+/// Where the line with this number ends in a saved file.
+fn end_in(file: &[u8], handle: u64) -> Vector3 {
+    let doc = read(file, Reading::Ordinary);
+    let Some(EntityType::Line(line)) = doc.get_entity(Handle::new(handle)) else { panic!("the line {handle:X}") };
+    line.end
+}
+
 /// The drawing of the rows without them, and with this entity.
 fn with_entity(version: DxfVersion, entity: EntityType) -> (Vec<u8>, u64) {
     let mut doc = read(&source_without_rows(version), Reading::Ordinary);
@@ -490,7 +497,7 @@ fn with_own_values(file: &[u8], corner: u64, heavy: bool) -> Vec<u8> {
     };
     set(end - 24, 3);
     if heavy {
-        set(end - 8, 11);
+        set(end - 8, HALF);
     }
     assert_eq!(bits(&bytes, end - 26, 10), 0x103, "{corner:X}: a colour of one byte");
     let old = records.bytes(corner);
@@ -502,6 +509,7 @@ fn with_own_values(file: &[u8], corner: u64, heavy: bool) -> Vec<u8> {
     let held = Records::of(&file);
     assert!(held.checksum_is_right(corner), "{corner:X}: the checksum");
     assert_eq!(held.common(corner).color, Color::Index(3), "{corner:X}: the source");
+    assert_eq!(held.common(corner).line_weight == HALF, heavy, "{corner:X}: the weight in the source");
     file
 }
 
@@ -529,8 +537,12 @@ fn polylines_of_ac1015() -> Vec<u8> {
     file
 }
 
+/// The number that a record states for a weight of 0.50 mm.
+const HALF: u8 = 11;
+
 /// In a drawing of AC1015 no record goes back by its bytes. What a corner has
-/// of its own is still there when its polyline comes back.
+/// of its own is still there when its polyline comes back: the colour, and of
+/// the 3D one the line weight.
 #[test]
 fn a_polyline_of_ac1015_that_comes_back_has_its_corners_own_values() {
     let file = polylines_of_ac1015();
@@ -547,6 +559,8 @@ fn a_polyline_of_ac1015_that_comes_back_has_its_corners_own_values() {
             for corner in corners {
                 let (has, wanted) = (stated(&doc, corner), stated(&untouched, corner));
                 assert_eq!(wanted.0, Color::Index(3), "{reading:?}: {corner:X} of a drawing nobody changed");
+                let is_heavy = wanted.1 == HALF;
+                assert_eq!(is_heavy, owner == POLYLINE_3D, "{reading:?}: {corner:X} of a drawing nobody changed: {wanted:?}");
                 if has != wanted {
                     wrong.push(format!("{reading:?} {}: {corner:X} states {has:?} and not {wanted:?}", sequence(owner).what));
                 }
@@ -897,8 +911,9 @@ fn rebuilt(file: &[u8], reading: Reading, handle: u64, rebuild: Rebuild) -> Reco
 }
 
 /// What a line states beside its values, what the corners of polylines of
-/// AC1015 have of their own, and which parts of a row say that they have data
-/// in the store: kept if `is_kept` says so, and otherwise as of something new.
+/// AC1015 have of their own, and which records of a row say that they have data
+/// in the store: kept if `is_kept` says so, and otherwise as of something new. A
+/// record that did not say so in the source does not in either case.
 fn check_rebuilt(rebuild: Rebuild, is_kept: bool) {
     let mut wrong = Vec::new();
     let mut hold = |what: String, has: String, wanted: String| {
@@ -927,13 +942,13 @@ fn check_rebuilt(rebuild: Rebuild, is_kept: bool) {
             let before = Records::of(&file);
             for row in &SEQUENCES {
                 let written = rebuilt(&file, reading, row.owner, rebuild);
-                let marked: Vec<u64> =
-                    row.records().filter(|record| Record::of(&before, *record).common.in_store).collect();
-                assert!(!marked.is_empty(), "{version:?} {}: the source", row.what);
-                for record in marked {
+                let is_marked = |record: u64| Record::of(&before, record).common.in_store;
+                let marked = row.records().filter(|record| is_marked(*record)).count();
+                assert!((1..row.records().count()).contains(&marked), "{version:?} {}: the source", row.what);
+                for record in row.records() {
                     let has = Record::of(&written, record).common.in_store;
                     let what = format!("{version:?} {reading:?} {}: for data in the store {record:X}", row.what);
-                    hold(what, has.to_string(), is_kept.to_string());
+                    hold(what, has.to_string(), (is_kept && is_marked(record)).to_string());
                 }
             }
         }
@@ -1318,7 +1333,8 @@ fn limit_a_second_file_ends_what_was_kept_of_the_first() {
 /// and is carried over entity by entity. Here a line of the first file says that
 /// it has data in the store and is taken out for an undo. The second file has a
 /// line under the same number that says it has none. Once that line is changed,
-/// it is written as having data there: the first one's mark stands on it.
+/// it is written as having data there: the first one's mark stands on it, and
+/// not the first one's line, since the change is in the file.
 #[test]
 fn limit_a_second_files_line_gets_the_mark_of_a_first_ones() {
     for version in WITH_STORE {
@@ -1337,7 +1353,9 @@ fn limit_a_second_files_line_gets_the_mark_of_a_first_ones() {
             let EntityType::Line(line) = entity else { panic!("the second file's line") };
             line.end.x += 1.0;
         });
-        assert!(is_marked(&write(&doc)), "{version:?}: the second file's line has the first one's mark");
+        let saved = write(&doc);
+        assert!(is_marked(&saved), "{version:?}: the second file's line has the first one's mark");
+        assert_eq!(end_in(&saved, handle), Vector3::new(11.0, 0.0, 0.0), "{version:?}: the line as it was changed");
     }
 }
 
@@ -1395,7 +1413,8 @@ fn limit_a_face_loses_its_mark_when_a_mesh_that_had_it_for_a_while_is_removed() 
 
 /// The method alone makes the difference: a line that a caller made from
 /// nothing but a number and a colour is new without it, and with it the one
-/// that was read. This fails where the method does not say so.
+/// that was read. This fails where the method does not say so. In both cases the
+/// line in the file is the caller's and not the old one.
 #[test]
 fn preserve_storage_data_from_says_that_an_entity_is_the_one_read() {
     let mut wrong = Vec::new();
@@ -1417,9 +1436,14 @@ fn preserve_storage_data_from_says_that_an_entity_is_the_one_read() {
                     }
                     *entity = new;
                 });
-                let states = numbers_of(&Records::of(&write(&doc)), handle);
+                let saved = write(&doc);
+                let states = numbers_of(&Records::of(&saved), handle);
                 if states != wanted {
                     wrong.push(format!("{version:?} {reading:?}, told {is_told}: the line states {states:X?}"));
+                }
+                let end = end_in(&saved, handle);
+                if end != Vector3::new(12.0, 0.0, 0.0) {
+                    wrong.push(format!("{version:?} {reading:?}, told {is_told}: the line ends at {end:?}"));
                 }
             }
         }

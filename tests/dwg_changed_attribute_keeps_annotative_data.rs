@@ -726,8 +726,14 @@ fn a_copy_of_a_multiline_attribute_has_nothing_behind_its_text() {
 
 /// The line type and the material that the text inside each of the attributes
 /// of several lines states after `act` on that text, where they are not
-/// `wanted`.
-fn wrong_inner_styles(what: &str, wanted: [(u8, u64); 2], act: fn(&mut AttributeEntity)) -> Vec<String> {
+/// `wanted`, and its words in the saved file, where they are not `words`. The
+/// value of the attribute itself stays what it was read as.
+fn wrong_inner_styles(
+    what: &str,
+    wanted: [(u8, u64); 2],
+    words: &str,
+    act: fn(&mut AttributeEntity),
+) -> Vec<String> {
     let file = source();
     let before = Records::of(&file);
     let styles = |records: &Records, handle: u64| {
@@ -740,10 +746,17 @@ fn wrong_inner_styles(what: &str, wanted: [(u8, u64); 2], act: fn(&mut Attribute
             assert_eq!(styles(&before, handle), [(3, LINE_TYPE), (3, MATERIAL)], "{handle:X}: the source");
             let mut doc = read(&file, reading);
             edit(&mut doc, REFERENCE, |entity| act(attribute(entity, handle)));
-            let has = styles(&Records::of(&write(&doc)), handle);
+            let saved = write(&doc);
+            let has = styles(&Records::of(&saved), handle);
             if has != wanted {
                 wrong.push(format!("{reading:?}, {what}: the text in {handle:X} has {has:X?} and not {wanted:X?}"));
             }
+            edit(&mut read(&saved, Reading::Ordinary), REFERENCE, |entity| {
+                let says = &text_of(attribute(entity, handle)).value;
+                if says != words {
+                    wrong.push(format!("{reading:?}, {what}: the text in {handle:X} says {says:?} and not {words:?}"));
+                }
+            });
         }
     }
     wrong
@@ -754,7 +767,7 @@ fn wrong_inner_styles(what: &str, wanted: [(u8, u64); 2], act: fn(&mut Attribute
 /// that one are not its.
 #[test]
 fn a_fresh_inner_text_takes_no_line_type_or_material_of_the_old_one() {
-    let wrong = wrong_inner_styles("a fresh text inside", [(0, 0); 2], |attribute| {
+    let wrong = wrong_inner_styles("a fresh text inside", [(0, 0); 2], "first\\Pas changed", |attribute| {
         let fresh = MText::with_value("first\\Pas changed", Vector3::new(1.0, 2.0, 0.0));
         attribute.embedded_mtext = Some(Box::new(fresh));
     });
@@ -764,7 +777,8 @@ fn a_fresh_inner_text_takes_no_line_type_or_material_of_the_old_one() {
 /// The other half: the text that was read, with other words, keeps both.
 #[test]
 fn an_inner_text_with_other_words_keeps_its_line_type_and_material() {
-    let wrong = wrong_inner_styles("other words inside", [(3, LINE_TYPE), (3, MATERIAL)], |attribute| {
+    let styles = [(3, LINE_TYPE), (3, MATERIAL)];
+    let wrong = wrong_inner_styles("other words inside", styles, "first\\Pas changed", |attribute| {
         text_of(attribute).value = "first\\Pas changed".into();
     });
     assert_none(&wrong);
@@ -790,8 +804,10 @@ fn limit_the_default_takes_no_line_type_or_material_from_an_inner_text() {
             text_of(attribute).common.material_handle = Some(Handle::NULL);
         }),
     ];
-    let wrong: Vec<String> =
-        changes.into_iter().flat_map(|(what, wanted, act)| wrong_inner_styles(what, wanted, act)).collect();
+    let wrong: Vec<String> = changes
+        .into_iter()
+        .flat_map(|(what, wanted, act)| wrong_inner_styles(what, wanted, "as read\\Psecond", act))
+        .collect();
     assert_none(&wrong);
 }
 
