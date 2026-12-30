@@ -544,6 +544,177 @@ fn a_profile_that_is_a_body_keeps_the_bit_in_its_own_place() {
     }
 }
 
+/// A surface that is made from these curves, a body among them.
+fn made_from(kind: SurfaceKind, (mut profiles, guides, path): Lists) -> Surface {
+    let usual = text_of(&shape(SatVersion::V4_0));
+    let mut surface = Surface::new(kind);
+    surface.acis_data = bodies(&usual, Some(&usual));
+    match &mut surface.surface_data {
+        SurfaceData::Swept { sweep_entity, path_entity, .. } => {
+            (*sweep_entity, *path_entity) = (profiles.pop(), path);
+        }
+        SurfaceData::Lofted { cross_section_entities, guide_entities, path_entity, .. } => {
+            (*cross_section_entities, *guide_entities, *path_entity) = (profiles, guides, path);
+        }
+        _ => panic!("a surface of another kind"),
+    }
+    surface
+}
+
+/// The curves of a surface: its profiles, its guides and its path.
+type Lists = (Vec<EmbeddedEntity>, Vec<EmbeddedEntity>, Option<EmbeddedEntity>);
+
+fn lists_of(surface: Surface) -> Lists {
+    match surface.surface_data {
+        SurfaceData::Swept { sweep_entity, path_entity, .. } => {
+            (sweep_entity.into_iter().collect(), Vec::new(), path_entity)
+        }
+        SurfaceData::Lofted { cross_section_entities, guide_entities, path_entity, .. } => {
+            (cross_section_entities, guide_entities, path_entity)
+        }
+        _ => panic!("a surface of another kind"),
+    }
+}
+
+fn sab() -> Vec<u8> {
+    let mut document = build_box([0.0; 3], 2.0, 3.0, 4.0);
+    document.header = SatHeader::with_version(SatVersion::V4_0);
+    SabWriter::write(&document)
+}
+
+/// The surface that is read, what a caller does with its curves, and whether the
+/// body among them then stands where it stood.
+type Case = (&'static str, SurfaceKind, Lists, fn(&mut Lists), bool);
+
+/// The body has the bit before it set in the file. A save unchanged gives the
+/// surface's own data back, and one of the changed surface has the bit where the
+/// body stands in its place.
+fn wrong_with_moved(cases: &[Case]) -> Vec<String> {
+    // The version 2 stands before a binary body, which ends itself.
+    let behind = format!("0100000010{}", as_bits(&sab()));
+    let mut wrong = Vec::new();
+    for version in OLDER {
+        for (case, kind, lists, change, stays) in cases {
+            let surface = made_from(*kind, lists.clone());
+            let mut document = CadDocument::with_version(version);
+            let handle = document.add_entity(EntityType::Surface(Box::new(surface))).expect("add");
+            let file = with_bit_set(&write(&document), handle, &behind);
+            for reading in READINGS {
+                let what = format!("{version:?}, {reading:?}, {case}");
+                let mut document = read(&file, reading);
+                if own(&file, handle) != own(&write(&document), handle) {
+                    wrong.push(format!("{what}: unchanged, its own data are other"));
+                }
+                let Some(EntityType::Surface(surface)) = document.get_entity_mut(handle) else {
+                    panic!("the surface")
+                };
+                let mut lists = lists_of((**surface).clone());
+                change(&mut lists);
+                surface.surface_data = made_from(*kind, lists).surface_data;
+                let file = write(&document);
+                let bit = u8::from(*stays);
+                if !holds_bits(&Records::of(&file), handle, &format!("{bit}{behind}")) {
+                    wrong.push(format!("{what}: the bit before the body is not {bit}"));
+                }
+            }
+        }
+    }
+    wrong
+}
+
+fn body_among_curves() -> EmbeddedEntity {
+    EmbeddedEntity::Body { type_code: 15, acis_data: AcisData::from_sab(sab()) }
+}
+
+/// A body's place is the list and the number in it, whatever stands in the
+/// others: moved to where a curve stood, or nothing, it is a new one there. In
+/// each case it is the surface's only such body before and after.
+#[test]
+fn a_body_moved_among_the_curves_of_a_surface_is_a_new_one_there() {
+    use SurfaceKind::{Lofted, Swept};
+    let body = body_among_curves;
+    let two = || vec![circle(0.0, 2.0), circle(5.0, 4.0)];
+    assert_none(&wrong_with_moved(&[
+        (
+            "a sweep's profile exchanged with the curve of its path",
+            Swept,
+            (vec![body()], vec![], Some(circle(0.0, 2.0))),
+            |(profiles, _, path)| std::mem::swap(&mut profiles[0], path.as_mut().expect("a path")),
+            false,
+        ),
+        (
+            "a sweep's profile moved to the empty path",
+            Swept,
+            (vec![body()], vec![], None),
+            |(profiles, _, path)| *path = profiles.pop(),
+            false,
+        ),
+        (
+            "a loft's section moved behind a curve",
+            Lofted,
+            (vec![body(), circle(5.0, 4.0)], vec![], None),
+            |(sections, _, _)| sections.swap(0, 1),
+            false,
+        ),
+        (
+            "a loft's section moved by a curve put before it",
+            Lofted,
+            (vec![body(), circle(5.0, 4.0)], vec![], None),
+            |(sections, _, _)| sections.insert(0, circle(0.0, 2.0)),
+            false,
+        ),
+        (
+            "a loft's section moved to its guides",
+            Lofted,
+            ([two(), vec![body()]].concat(), vec![], None),
+            |(sections, guides, _)| guides.extend(sections.pop()),
+            false,
+        ),
+        (
+            "a loft's guide moved to its path",
+            Lofted,
+            (two(), vec![body()], None),
+            |(_, guides, path)| *path = guides.pop(),
+            false,
+        ),
+        (
+            "a loft's path exchanged with a section",
+            Lofted,
+            (two(), vec![], Some(body())),
+            |(sections, _, path)| std::mem::swap(&mut sections[0], path.as_mut().expect("a path")),
+            false,
+        ),
+    ]));
+}
+
+/// In its own place it keeps the bit, also where the lists have another curve or
+/// one more.
+#[test]
+fn control_a_body_among_curves_keeps_its_place() {
+    use SurfaceKind::{Lofted, Swept};
+    let body = body_among_curves;
+    assert_none(&wrong_with_moved(&[
+        ("a sweep, nothing changed", Swept, (vec![body()], vec![], Some(circle(0.0, 2.0))), |_| {}, true),
+        ("a sweep, its path taken out", Swept, (vec![body()], vec![], Some(circle(0.0, 2.0))), |lists| lists.2 = None, true),
+        ("a sweep, a body as its path", Swept, (vec![circle(0.0, 2.0)], vec![], Some(body())), |_| {}, true),
+        ("a loft, nothing changed", Lofted, (vec![circle(0.0, 2.0), body()], vec![], None), |_| {}, true),
+        (
+            "a loft, one more section behind the body",
+            Lofted,
+            (vec![circle(0.0, 2.0), body()], vec![], None),
+            |(sections, _, _)| sections.push(circle(5.0, 4.0)),
+            true,
+        ),
+        (
+            "a loft, a section before its guide",
+            Lofted,
+            (vec![circle(0.0, 2.0), circle(5.0, 4.0)], vec![body()], None),
+            |(sections, _, _)| sections.insert(0, circle(-5.0, 1.0)),
+            true,
+        ),
+    ]));
+}
+
 /// A body that a caller makes or changes has the bit before it not set, also
 /// where the one it takes the place of had it.
 #[test]
