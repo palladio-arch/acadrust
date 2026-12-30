@@ -413,7 +413,7 @@ fn with_number_beside(records: &Records, handle: u64, number: u8) -> Vec<u8> {
     // The word also says whether a transparency follows.
     let word = if records.common(handle).transparency.is_by_layer() { 0x80 } else { 0xA0 };
     let colour = |number: u8| format!("00{}00{}", as_bits(&[number, word]), as_bits(&[0x56, 0x34, 0x12, 0xC2]));
-    with_bits(records.bytes(handle), &colour(0), &colour(number))
+    with_bits(records.bytes(handle), &colour(148), &colour(number))
 }
 
 /// The ordinary reading gives an unnamed block the name its author gave it, so

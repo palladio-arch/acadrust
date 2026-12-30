@@ -218,12 +218,12 @@ fn viewports_with_data_of_their_own_go_back_as_stored() {
 }
 
 /// Beside a true colour a record has room for the number of a colour, and its
-/// first byte says what kind of colour it is. A save writes no number and one
-/// kind.
+/// first byte says what kind of colour it is. A save writes the nearest number,
+/// 148 here, and one kind.
 #[test]
 fn a_viewport_keeps_the_bits_beside_a_true_colour() {
     for_each_reading(|source, reading, wrong| {
-        for (what, number, kind) in [("number", 7, 0xC2), ("kind", 0, 0x00)] {
+        for (what, number, kind) in [("number", 7, 0xC2), ("kind", 148, 0x00)] {
             let records = Records::of(&source.file);
             let changed: Vec<_> = source
                 .own()
@@ -234,7 +234,7 @@ fn a_viewport_keeps_the_bits_beside_a_true_colour() {
                     let colour = |number: u8, kind: u8| {
                         format!("00{}00{}", as_bits(&[number, word]), as_bits(&[BLUE, GREEN, RED, kind]))
                     };
-                    (handle, with_bits(records.bytes(handle), &colour(0, 0xC2), &colour(number, kind)))
+                    (handle, with_bits(records.bytes(handle), &colour(148, 0xC2), &colour(number, kind)))
                 })
                 .collect();
             let file = with_changed(&source.file, &changed);

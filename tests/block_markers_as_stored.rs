@@ -282,8 +282,8 @@ fn a_begin_keeps_a_name_that_no_save_would_give_it() {
 }
 
 /// Beside a true colour a record has room for the number of a colour, and its
-/// first byte says what kind of colour it is. A save writes no number and one
-/// kind.
+/// first byte says what kind of colour it is. A save writes the nearest number,
+/// 148 here, and one kind.
 #[test]
 fn a_begin_and_an_end_keep_the_bits_beside_a_true_colour() {
     for_each_reading(|source, reading, wrong| {
@@ -292,7 +292,7 @@ fn a_begin_and_an_end_keep_the_bits_beside_a_true_colour() {
             let word = if common.transparency.is_by_layer() { 0x80 } else { 0xA0 };
             format!("00{}00{}", as_bits(&[number, word]), as_bits(&[BLUE, GREEN, RED, kind]))
         };
-        for (what, number, kind) in [("number", 7, 0xC2), ("kind", 0, 0x00)] {
+        for (what, number, kind) in [("number", 7, 0xC2), ("kind", 148, 0x00)] {
             let records = Records::of(&source.file);
             let block = source.block("Named");
             let markers = [block.begin, block.end];
@@ -301,7 +301,7 @@ fn a_begin_and_an_end_keep_the_bits_beside_a_true_colour() {
                 .map(|marker| {
                     let marker = marker.value();
                     let common = records.common(marker);
-                    let (old, new) = (colour(&common, 0, 0xC2), colour(&common, number, kind));
+                    let (old, new) = (colour(&common, 148, 0xC2), colour(&common, number, kind));
                     (marker, with_bits(records.bytes(marker), &old, &new))
                 })
                 .collect();
