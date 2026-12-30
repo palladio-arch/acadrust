@@ -196,7 +196,10 @@ fn control_a_third_sheet_gives_nothing_to_what_was_not_on_the_shown_one() {
             let mut doc = read(&file, reading);
             let untouched = Records::of(&write(&doc));
             doc.header.paper_space_block_handle = third;
-            let written = Records::of(&write(&doc));
+            let saved = write(&doc);
+            let shown = read(&saved, Reading::Ordinary).header.paper_space_block_handle;
+            assert_eq!(shown, third, "{what}: the sheet that the saved drawing shows");
+            let written = Records::of(&saved);
             let common = Record::of(&written, LINE).common;
             assert_eq!((common.mode, common.owner), (0, second.value()), "{what}: the line is on the second sheet");
             assert_eq!(numbers_of(&written, LINE), taking_nothing(reading), "{what}: the line");

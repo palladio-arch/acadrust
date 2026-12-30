@@ -893,6 +893,15 @@ const WAYS: &[(&str, Way)] = &[
     }),
 ];
 
+/// Where the block reference stands in a saved file.
+fn place_in(file: &[u8]) -> Vector3 {
+    let doc = read(file, Reading::Ordinary);
+    let Some(EntityType::Insert(reference)) = doc.get_entity(Handle::new(REFERENCE)) else {
+        panic!("a block reference")
+    };
+    reference.insert_point
+}
+
 /// What the text inside this attribute states otherwise than in the source.
 fn wrong_untouched(what: &str, written: &Records, before: &Records, handle: u64) -> Vec<String> {
     let [has, wanted] = [written, before].map(|records| inside(&Record::of(records, handle)).0);
@@ -906,9 +915,10 @@ fn wrong_untouched(what: &str, written: &Records, before: &Records, handle: u64)
 /// One attribute of several lines gets other words, by each way that a caller
 /// has. The text inside it keeps the line type and the material that the file
 /// states and has nothing behind it; the other attribute of several lines, which
-/// nobody changed, keeps all. A document beside the changed one is saved as
-/// stored. This passes today, and fails where what is kept of the attributes is
-/// taken after the change, or not for each way.
+/// nobody changed, keeps all. The reference stands where the caller left it. A
+/// document beside the changed one is saved as stored. This passes today, and
+/// fails where what is kept of the attributes is taken after the change, or not
+/// for each way.
 #[test]
 fn an_attribute_changed_by_any_way_keeps_what_was_read_of_its_text() {
     let file = source();
@@ -931,6 +941,11 @@ fn an_attribute_changed_by_any_way_keeps_what_was_read_of_its_text() {
                 let mut saved = read(&file, Reading::Ordinary);
                 let saved = saved.get_entity_mut(Handle::new(REFERENCE)).expect("the reference");
                 assert_eq!(attribute(saved, changed).value, "first\\Pas changed", "{what}: the change is in the file");
+                let x = if way.starts_with("the reference moved") { 4.0 } else { 3.0 };
+                let place = place_in(&file);
+                if place != Vector3::new(x, 4.0, 0.0) {
+                    wrong.push(format!("{what}, {changed:X} changed: the reference stands at {place:?} and not at x {x}"));
+                }
                 if let Some(beside) = beside {
                     let written = Records::of(&write(&beside));
                     for record in [REFERENCE, SINGLE, WITH_DATA, WITHOUT_DATA, 0x62990] {
@@ -946,8 +961,8 @@ fn an_attribute_changed_by_any_way_keeps_what_was_read_of_its_text() {
 }
 
 /// A reading's visitor gets the reference before its attributes, so it can
-/// change none of them there. It moves the reference, and the texts inside its
-/// attributes keep all. This passes today.
+/// change none of them there. It moves the reference, which is saved in its new
+/// place, and the texts inside its attributes keep all. This passes today.
 #[test]
 fn a_reference_that_a_readings_visitor_moved_keeps_the_texts_of_its_attributes() {
     let file = source();
@@ -963,8 +978,12 @@ fn a_reference_that_a_readings_visitor_moved_keeps_the_texts_of_its_attributes()
             Some(entity)
         });
         assert_eq!(attributes, Some(0), "{reading:?}: what the visitor gets");
-        let written = Records::of(&write(&doc));
-        assert_ne!(written.bytes(REFERENCE), before.bytes(REFERENCE), "{reading:?}: the reference is moved");
+        let saved = write(&doc);
+        let place = place_in(&saved);
+        if place != Vector3::new(4.0, 4.0, 0.0) {
+            wrong.push(format!("{reading:?}: the reference was moved and stands at {place:?}"));
+        }
+        let written = Records::of(&saved);
         for handle in [WITH_DATA, WITHOUT_DATA] {
             wrong.extend(wrong_untouched(&format!("{reading:?}"), &written, &before, handle));
         }
@@ -984,14 +1003,15 @@ fn one_of_many(n: u64) -> [u64; 5] {
 }
 
 /// What the text inside an attribute of the `n`th reference states, and the
-/// data behind it. The colour, the scale and the data are of no other one, and
-/// the line type and the material change from one to the next.
+/// data behind it. The colour, the scale and the data are of no other one. The
+/// line type and the material both differ from those of the other attribute of
+/// several lines beside it, and change from one reference to another.
 fn of_its_own(n: u64, attribute: u64, common: &Common) -> (Common, [u8; 6]) {
     let common = Common {
         color: StoredColor::long(0xc200_0000 | attribute as u32, 17),
         scale: attribute as f64,
-        line_type: (3, [LINE_TYPE, OTHER_LINE_TYPE][(n % 2) as usize]),
-        material: (3, [MATERIAL, OTHER_MATERIAL][(n % 3 / 2) as usize]),
+        line_type: (3, [LINE_TYPE, OTHER_LINE_TYPE][((n / 2 + attribute / 2) % 2) as usize]),
+        material: (3, [MATERIAL, OTHER_MATERIAL][((n / 3 + attribute / 2) % 2) as usize]),
         ..odd(common)
     };
     let [low, high] = (attribute as u16).to_le_bytes();

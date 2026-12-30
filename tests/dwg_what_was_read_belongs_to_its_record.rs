@@ -1490,7 +1490,8 @@ fn of_the_second_class(file: &[u8], handle: u64) -> Vec<u8> {
 
 /// A block reference that names a view is of one of two classes, and the
 /// library writes the first for both. One that was read as of the second and is
-/// moved is the same reference: it keeps its numbers.
+/// moved is the same reference: it is saved in its new place and keeps its
+/// numbers.
 #[test]
 fn a_moved_block_reference_of_the_second_class_keeps_its_numbers() {
     let mut wrong = Vec::new();
@@ -1509,6 +1510,14 @@ fn a_moved_block_reference_of_the_second_class_keeps_its_numbers() {
                 });
                 let written = write(&doc);
                 assert_eq!(class_of(&written, handle), VIEW_CLASSES[0].0, "{version:?} {reading:?}: as it is written");
+                let saved = read(&written, Reading::Ordinary);
+                let Some(EntityType::Insert(reference)) = saved.get_entity(Handle::new(handle)) else {
+                    panic!("a block reference")
+                };
+                let place = reference.insert_point;
+                if place != Vector3::new(4.0, 4.0, 0.0) {
+                    wrong.push(format!("{version:?} {reading:?}, read as {class}: it was moved and stands at {place:?}"));
+                }
                 let states = numbers_of(&Records::of(&written), handle);
                 if states != STATED {
                     wrong.push(format!("{version:?} {reading:?}, read as {class}: it states {states:X?}"));
