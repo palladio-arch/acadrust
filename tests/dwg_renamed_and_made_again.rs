@@ -16,7 +16,7 @@ mod old_sequences;
 use acadrust::tables::{BlockRecord, Layer, TextStyle};
 use acadrust::{CadDocument, DxfVersion, EntityType, Handle};
 use dwg_records::{assert_none, read, read_without_bytes, write, Reading, Records, FORMATS, READINGS};
-use old_sequences::record_bits::bytes_without_index;
+use old_sequences::record_bits::{bytes_without_index, head, record_bits, references, target, Bits};
 use old_sequences::*;
 
 /// The records of a row that have other bytes in `written` than in `wanted`.
@@ -24,23 +24,47 @@ fn other(sequence: &Sequence, wanted: &Records, written: &Records) -> Vec<u64> {
     sequence.records().filter(|record| wanted.bytes(*record) != written.bytes(*record)).collect()
 }
 
+/// The references of this record that lead to `made`, each as it is stored: the
+/// kind of the pointer, and the number or the distance.
+fn references_to(records: &Records, record: u64, made: u64) -> Vec<Vec<bool>> {
+    let (all, count) = record_bits(records, record);
+    let (_, end) = head(&mut Bits::new(&all, 0), records.version, count);
+    references(&all, end).into_iter().filter(|bits| target(record, bits) == made).collect()
+}
+
 /// `act` leaves every row alone and makes something again that the rows at
 /// `owners` name. Those are then made anew as a changed row is: with the data and
 /// the names that the drawing has now, and with the values that their records
 /// state (`Saved::wrong_row`). All others go back by their bytes. `says` asks the
-/// saved file whether the rows name what was made again.
-fn check_made_anew(what: &str, owners: &[u64], act: impl Fn(&mut CadDocument), says: impl Fn(&CadDocument) -> bool) {
+/// saved file whether the rows name what was made again. `act` gives its number,
+/// and the records at `naming` name it in the form in which a save does that
+/// knows no stored record.
+fn check_made_anew(
+    what: &str,
+    owners: &[u64],
+    naming: &[u64],
+    act: impl Fn(&mut CadDocument) -> Handle,
+    says: impl Fn(&CadDocument) -> bool,
+) {
     let mut wrong = Vec::new();
     for version in FORMATS {
         let file = source(version);
         let before = Records::of(&file);
         for reading in READINGS {
             let what = format!("{version:?} {reading:?}, {what}");
-            let [saved, anew] = [read(&file, reading), read_without_bytes(&file, reading)].map(|mut doc| {
-                act(&mut doc);
-                write(&doc)
-            });
+            let [(saved, made), (anew, again)] =
+                [read(&file, reading), read_without_bytes(&file, reading)].map(|mut doc| {
+                    let made = act(&mut doc).value();
+                    (write(&doc), made)
+                });
+            assert_eq!(made, again, "{what}: the number of what was made again");
             let save = Saved { before: &before, anew: Records::of(&anew), written: Records::of(&saved) };
+            for record in naming {
+                let [has, wanted] = [&save.written, &save.anew].map(|records| references_to(records, *record, made));
+                if has.is_empty() || has != wanted {
+                    wrong.push(format!("{what}: {record:X} names {made:X} by {has:?} and not by {wanted:?}"));
+                }
+            }
             for sequence in &SEQUENCES {
                 if owners.contains(&sequence.owner) {
                     let what = format!("{what}: {}", sequence.what);
@@ -85,11 +109,14 @@ fn a_row_on_a_layer_made_again_under_its_name_is_written_on_the_new_one() {
     check_made_anew(
         "the layer renamed and made again",
         &all,
+        &all,
         |doc| {
             rename_layer(doc);
             let mut layer = Layer::new(OWNER_LAYER);
             layer.handle = doc.allocate_handle();
+            let made = layer.handle;
             doc.layers.add(layer).unwrap();
+            made
         },
         |doc| all.iter().all(|owner| entity(doc, *owner).common().layer == OWNER_LAYER),
     );
@@ -100,13 +127,16 @@ fn a_reference_to_a_block_made_again_under_its_name_is_written_to_the_new_one() 
     check_made_anew(
         "the block renamed and made again",
         &[REFERENCE],
+        &[REFERENCE],
         |doc| {
             rename_block(doc);
             let mut block = BlockRecord::new("Tagged");
             block.handle = doc.allocate_handle();
             block.block_entity_handle = doc.allocate_handle();
             block.block_end_handle = doc.allocate_handle();
+            let made = block.handle;
             doc.block_records.add(block).unwrap();
+            made
         },
         |doc| matches!(entity(doc, REFERENCE), EntityType::Insert(insert) if insert.block_name == "Tagged"),
     );
@@ -117,11 +147,14 @@ fn an_attribute_in_a_style_made_again_under_its_name_is_written_in_the_new_one()
     check_made_anew(
         "the text style renamed and made again",
         &[REFERENCE],
+        &ATTRIBUTES,
         |doc| {
             rename_style(doc);
             let mut style = TextStyle::new("Standard");
             style.handle = doc.allocate_handle();
+            let made = style.handle;
             doc.text_styles.add(style).unwrap();
+            made
         },
         |doc| {
             matches!(entity(doc, REFERENCE), EntityType::Insert(insert)
