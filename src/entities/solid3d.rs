@@ -353,7 +353,26 @@ pub struct AcisData {
 /// It says how a body was stored and not what the body is, so it has no part
 /// in comparing two bodies.
 #[derive(Debug, Clone, Default)]
-pub struct ReadBodyForm(Option<Box<ReadBody>>, Option<StoredBody>);
+pub struct ReadBodyForm(Option<Box<BodyNotes>>);
+
+/// Behind one pointer, since most bodies have neither and an entity holds its
+/// body in itself.
+#[derive(Debug, Clone, Default)]
+struct BodyNotes {
+    read: Option<ReadBody>,
+    stored: Option<StoredBody>,
+}
+
+impl ReadBodyForm {
+    fn read(&self) -> Option<&ReadBody> {
+        self.0.as_ref()?.read.as_ref()
+    }
+
+    /// The notes to put one in, made where there are none yet.
+    fn notes(&mut self) -> &mut BodyNotes {
+        self.0.get_or_insert_with(Default::default)
+    }
+}
 
 /// What a record before AC1018 has for a body, where a save would write it
 /// otherwise.
@@ -613,61 +632,65 @@ impl AcisData {
             .map(Into::into);
         let bit = second_bit == Some(true);
         if text.is_some() || bit {
-            self.dwg_read_form.1 = Some(StoredBody { content: self.content_sum(), text, bit, at: (0, BodyPlace::First) });
+            let content = self.content_sum();
+            self.dwg_read_form.notes().stored = Some(StoredBody { content, text, bit, at: (0, BodyPlace::First) });
         }
     }
 
     /// Note where the body stands that [`Self::note_stored`] took a note of:
     /// `record` gives the number of its record.
     pub(crate) fn note_place(&mut self, place: BodyPlace, record: impl FnOnce() -> u64) {
-        if let Some(stored) = &mut self.dwg_read_form.1 {
+        if let Some(stored) = self.dwg_read_form.0.as_mut().and_then(|notes| notes.stored.as_mut()) {
             stored.at = (record(), place);
         }
     }
 
     /// Let go of what was noted of a body in another record or place.
     pub(crate) fn forget_stored_elsewhere(&mut self, record: u64, place: BodyPlace) {
-        self.dwg_read_form.1.take_if(|stored| stored.at != (record, place));
+        self.dwg_read_form.0.take_if(|notes| {
+            notes.stored.take_if(|stored| stored.at != (record, place));
+            notes.read.is_none() && notes.stored.is_none()
+        });
     }
 
     /// The bytes noted for the text, and the bit, while the body is still the
     /// one that this place of the record was read with.
     pub(crate) fn stored(&self, record: u64, place: BodyPlace) -> Option<(Option<&[u8]>, bool)> {
-        let stored = self.dwg_read_form.1.as_ref().filter(|stored| stored.at == (record, place))?;
+        let stored = self.dwg_read_form.0.as_ref()?.stored.as_ref().filter(|stored| stored.at == (record, place))?;
         (stored.content == self.content_sum()).then_some((stored.text.as_deref(), stored.bit))
     }
 
     /// Note that this is the content that the record of this number has.
     pub(crate) fn note_read_form(&mut self, record: u64) {
         let content = self.content_sum();
-        self.dwg_read_form.0 = Some(Box::new(ReadBody { content, record }));
+        self.dwg_read_form.notes().read = Some(ReadBody { content, record });
     }
 
     /// Note that the content is another and the body still the one read.
     pub(crate) fn renew_read_form(&mut self) {
         let content = self.content_sum();
-        if let Some(read) = &mut self.dwg_read_form.0 {
+        if let Some(read) = self.dwg_read_form.0.as_mut().and_then(|notes| notes.read.as_mut()) {
             read.content = content;
         }
     }
 
     /// Whether the content is still the one that was read.
     pub(crate) fn has_read_form(&self) -> bool {
-        self.dwg_read_form.0.as_deref().is_some_and(|read| read.content == self.content_sum())
+        self.dwg_read_form.read().is_some_and(|read| read.content == self.content_sum())
     }
 
     /// Whether this is the body that the record of this number was read with.
     pub(crate) fn is_body_of(&self, record: u64) -> bool {
-        self.dwg_read_form.0.as_deref().is_some_and(|read| read.record == record) && self.has_read_form()
+        self.dwg_read_form.read().is_some_and(|read| read.record == record) && self.has_read_form()
     }
 
     /// Note that a reading's visitor put this body in.
     pub(crate) fn note_replaced(&mut self) {
-        self.dwg_read_form.0 = Some(Box::new(ReadBody::REPLACED));
+        self.dwg_read_form.notes().read = Some(ReadBody::REPLACED);
     }
 
     pub(crate) fn is_replaced(&self) -> bool {
-        self.dwg_read_form.0.as_deref() == Some(&ReadBody::REPLACED)
+        self.dwg_read_form.read() == Some(&ReadBody::REPLACED)
     }
 
     /// Put the flags in the head of this binary body into the head of another.
