@@ -48,6 +48,7 @@ use dwg_records::{
     assert_none, named_in, read, read_visiting, read_without_bytes, section, try_read, write, Reading, Records,
     FORMATS, READINGS,
 };
+use old_sequences::record_bits::{bytes_without_index, Record, StoredColor};
 use old_sequences::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -84,15 +85,47 @@ fn wrong_row(what: &str, owner: u64, files: [&[u8]; 3], gone: Option<Gone>) -> V
     Saved { before: &before, anew: without, written }.wrong_row(what, owner, gone)
 }
 
+/// The same of a row that nobody changed, some of whose parts the save gave
+/// other numbers (`Saved::wrong_renumbered_row`).
+fn wrong_renumbered_row(what: &str, owner: u64, files: [&[u8]; 3]) -> Vec<String> {
+    let [before, without, written] = files.map(Records::of);
+    Saved { before: &before, anew: without, written }.wrong_renumbered_row(what, owner)
+}
+
 /// What of the row at `owner` is other in one file than in another.
 fn other_records(what: &str, owner: u64, wanted: &Records, written: &Records) -> Vec<String> {
+    let is_other = |record: u64| wanted.bytes(record) != written.bytes(record);
+    records_where(is_other, what, owner, wanted, written)
+}
+
+/// What of the row at `owner` is other than in `anew`, a save that knows no
+/// stored bytes, where the row was read and is made anew by no act of a caller
+/// on it. Nobody chose its colours: each record states 0 beside a true one,
+/// where `anew` has the nearest index. No other bit differs.
+fn other_than_anew(what: &str, owner: u64, anew: &Records, written: &Records) -> Vec<String> {
+    let is_other = |record: u64| {
+        let (has, index) = bytes_without_index(written, record);
+        index != 0 || has != bytes_without_index(anew, record).0
+    };
+    records_where(is_other, what, owner, anew, written)
+}
+
+/// The records of the row at `owner` of which `is_other` holds, or that the row
+/// is not of the same records in both files.
+fn records_where(
+    is_other: impl Fn(u64) -> bool,
+    what: &str,
+    owner: u64,
+    wanted: &Records,
+    written: &Records,
+) -> Vec<String> {
     let (all, none) = (rows(written), Vec::new());
     let row = |rows: &BTreeMap<u64, Vec<u64>>| rows.get(&owner).unwrap_or(&none).clone();
     let (want, have) = (row(&rows(wanted)), row(&all));
     if want != have {
         return vec![format!("{what}: the row of {owner:X} has the records {have:X?} and not {want:X?}")];
     }
-    let other: Vec<_> = want.iter().filter(|handle| wanted.bytes(**handle) != written.bytes(**handle)).collect();
+    let other: Vec<_> = want.iter().filter(|handle| is_other(**handle)).collect();
     if other.is_empty() { Vec::new() } else { vec![format!("{what}: other bytes in {other:X?} of {want:X?}")] }
 }
 
@@ -687,7 +720,8 @@ fn a_row_that_names_an_object_that_a_repair_renumbered_is_made_anew() {
 
 /// `take` adds a record under the number of a part. That record is in the file
 /// under the number, the row keeps all its parts, and none of them is an old
-/// record under a number that is no longer its own.
+/// record under a number that is no longer its own. Nobody changed the row, so
+/// a part that got another number states 0 beside its colour.
 fn check_taken_number(what: &str, kind: Option<i16>, take: impl Fn(&mut CadDocument, Handle)) {
     let mut wrong = Vec::new();
     for version in FORMATS {
@@ -716,7 +750,7 @@ fn check_taken_number(what: &str, kind: Option<i16>, take: impl Fn(&mut CadDocum
                 {
                     wrong.push(format!("{what}: a corner is elsewhere"));
                 }
-                wrong.extend(wrong_row(&what, owner, [&file, &write(&without), &written], None));
+                wrong.extend(wrong_renumbered_row(&what, owner, [&file, &write(&without), &written]));
             }
         }
     }
@@ -789,9 +823,21 @@ fn another_polylines_corner_that_takes_a_corners_number_is_written_as_the_new_on
     assert_none(&wrong);
 }
 
+/// The index nearest to each of the two true colours that the records of the
+/// source state.
+fn nearest(color: StoredColor) -> u16 {
+    match color.long {
+        Some(0xc211_2233) => 158,
+        Some(0xc240_80c0) => 163,
+        other => panic!("{other:X?} is no true colour of the source"),
+    }
+}
+
 /// A copy that keeps the numbers of the parts stands before its original, so
 /// it claims them. No number is in the file twice, both have all their parts,
-/// and no old record or value stands under the copy.
+/// and no old record or value stands under the copy. The copy is new, and it and
+/// its parts state the nearest index beside a true colour. Nobody changed the
+/// original: its parts, which the save gives other numbers, state 0.
 #[test]
 fn a_copy_before_its_original_gets_no_stored_record() {
     let mut wrong = Vec::new();
@@ -815,13 +861,25 @@ fn a_copy_before_its_original_gets_no_stored_record() {
                 assert_eq!(act(&mut without), copy);
                 let (written, without) = (write(&doc), write(&without));
                 let what = format!("{version:?} {reading:?} {}", sequence.what);
-                let rows = rows(&Records::of(&written));
+                let records = Records::of(&written);
+                let rows = rows(&records);
+                for record in rows.get(&copy).into_iter().flatten() {
+                    let color = Record::of(&records, *record).common.color;
+                    let index = color.word & 0x1fff;
+                    if color.long.is_some() && index != nearest(color) {
+                        wrong.push(format!("{what}: {record:X} of the copy has {index} beside its colour"));
+                    }
+                }
                 for owner in [copy, sequence.owner] {
                     let count = rows.get(&owner).map_or(0, Vec::len);
                     if count != sequence.records().count() {
                         wrong.push(format!("{what}: {owner:X} has {count} records"));
                     }
-                    wrong.extend(wrong_row(&what, owner, [&file, &without, &written], None));
+                    wrong.extend(if owner == copy {
+                        wrong_row(&what, owner, [&file, &without, &written], None)
+                    } else {
+                        wrong_renumbered_row(&what, owner, [&file, &without, &written])
+                    });
                 }
             }
         }
@@ -1420,7 +1478,8 @@ fn a_row_whose_data_names_a_layer_that_is_taken_out_is_made_anew() {
 
 /// The list in an owner's record has a number that no record has, in the place
 /// of a part that names the owner all the same. A reading takes the part in,
-/// and the owner's bytes would leave it out again.
+/// and the owner's bytes would leave it out again. No caller changed the row, so
+/// its records state 0 beside a true colour.
 #[test]
 fn a_row_whose_owner_does_not_list_a_part_is_made_anew() {
     let mut wrong = Vec::new();
@@ -1449,7 +1508,7 @@ fn a_row_whose_owner_does_not_list_a_part_is_made_anew() {
                 if !lost.is_empty() {
                     wrong.push(format!("{what}: the owner lists {lost:X?}, which the file does not have"));
                 }
-                wrong.extend(other_records(&what, sequence.owner, &without, &written));
+                wrong.extend(other_than_anew(&what, sequence.owner, &without, &written));
             }
         }
     }
@@ -1511,7 +1570,8 @@ fn a_changed_row_lists_its_parts_as_the_document_has_them() {
 
 // ── Another format ──────────────────────────────────────────────────────────
 
-/// The stored bytes are of one format and serve no other.
+/// The stored bytes are of one format and serve no other. A record that was read
+/// states 0 beside a true colour there.
 #[test]
 fn a_save_in_another_format_makes_every_record_anew() {
     let mut wrong = Vec::new();
@@ -1526,7 +1586,7 @@ fn a_save_in_another_format_makes_every_record_anew() {
                 assert_eq!(written.version, to);
                 for sequence in &SEQUENCES {
                     let what = format!("{from:?} to {to:?} {reading:?} {}", sequence.what);
-                    wrong.extend(other_records(&what, sequence.owner, &without, &written));
+                    wrong.extend(other_than_anew(&what, sequence.owner, &without, &written));
                 }
             }
         }

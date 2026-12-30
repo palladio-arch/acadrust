@@ -26,7 +26,7 @@ use acadrust::objects::{BookColor, Dictionary, Material, ObjectType, PlaceHolder
 use acadrust::tables::{AppId, BlockRecord, Layer, LineType, TextStyle};
 use acadrust::types::{Color, LineWeight, Vector3};
 use acadrust::{CadDocument, DxfVersion, EntityType, Handle};
-use record_bits::{Common, Record, StoredColor};
+use record_bits::{bytes_without_index, Common, Record, StoredColor};
 
 /// An entity and the records behind it: its corners, faces or attributes and
 /// its end marker, by their handles.
@@ -838,6 +838,19 @@ impl<'s> Saved<'s> {
     /// number, if a repair gave it one; else nothing is named there. A value
     /// that no field holds names nothing in either case.
     pub fn wrong_row(&self, what: &str, owner: u64, gone: Option<Gone>) -> Vec<String> {
+        self.wrong_row_with(what, owner, gone, false)
+    }
+
+    /// The same of a row that nobody changed, where a record that the source
+    /// has not under its number is a part that the save itself gave another
+    /// one. Nobody chose its colour: it states 0 beside a true one, where the
+    /// save that knows no stored bytes states the nearest index. All its other
+    /// bits are that save's.
+    pub fn wrong_renumbered_row(&self, what: &str, owner: u64) -> Vec<String> {
+        self.wrong_row_with(what, owner, None, true)
+    }
+
+    fn wrong_row_with(&self, what: &str, owner: u64, gone: Option<Gone>, is_renumbered: bool) -> Vec<String> {
         let is_gone = |number: u64| gone.is_some_and(|gone| gone.number == number);
         let listed = |records: &Records| records.holds(owner).then(|| Record::of(records, owner).own_targets());
         let (has, wanted) = (listed(&self.written), listed(&self.anew));
@@ -854,7 +867,13 @@ impl<'s> Saved<'s> {
         for record in std::iter::once(owner).chain(parts) {
             let kind = self.anew.kind(record);
             if !self.is_of_source(record, owner) {
-                if self.written.bytes(record) != self.anew.bytes(record) {
+                if is_renumbered {
+                    let (has, index) = bytes_without_index(&self.written, record);
+                    let is_as_anew = has == bytes_without_index(&self.anew, record).0;
+                    if !is_as_anew || index != 0 {
+                        wrong.push(format!("{what}: {record:X}, as made anew {is_as_anew}, has {index} beside its colour"));
+                    }
+                } else if self.written.bytes(record) != self.anew.bytes(record) {
                     wrong.push(format!("{what}: {record:X} is not as a new one"));
                 }
                 continue;
