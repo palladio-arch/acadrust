@@ -19339,6 +19339,20 @@ mod untouched {
         }
     }
 
+    /// A document that was taken through `serde` no longer tells that the layer
+    /// was read. Its changed data stays under the registration it had.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn control_changed_data_stays_under_the_second_of_two_registrations_after_serde() {
+        let (source, layer, stored) = registered("ACAD", put_layer, AC1018, &[(true, vec![70, 7, 0])]);
+        let read = read_as_stored(&source, ReadMode::Ordinary).expect("the drawing");
+        let mut doc: CadDocument = serde_json::from_str(&serde_json::to_string(&read).unwrap()).unwrap();
+        let mut record = ExtendedDataRecord::new("ACAD");
+        record.add_value(XDataValue::Integer16(8));
+        doc.object_xdata.get_mut(&Handle::new(layer)).expect("the data").upsert_record(record);
+        assert_eq!(blocks_of(&write(&doc), layer), [(stored[0].0, vec![70, 8, 0])]);
+    }
+
     /// So many letters of a page that the drawing's does not hold.
     fn foreign(version: DxfVersion, letters: u16) -> Vec<u8> {
         let count = usize::from(letters);

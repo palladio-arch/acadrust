@@ -1099,6 +1099,115 @@ fn copying_evaluated_block_metadata_does_not_copy_read_order_provenance() {
 }
 
 #[test]
+fn copying_an_evaluated_block_with_the_same_units_does_not_copy_read_order() {
+    for version in [DxfVersion::AC1015, DxfVersion::AC1018] {
+        let (mut seed, definition) = evaluated_block_source(version);
+        let original = seed.create_evaluated_block(definition).unwrap();
+        put_evaluated_block_units(&mut seed, original);
+        let mut source = roundtrip(&seed);
+        assert_eq!(applications(records(&source, original)), [BLOCK_REP_TAG, "ACAD"]);
+
+        let mut target = acadrust::tables::BlockRecord::new("*U20");
+        target.handle = source.allocate_handle();
+        target.block_entity_handle = source.allocate_handle();
+        target.block_end_handle = source.allocate_handle();
+        target.flags.anonymous = true;
+        target.units = 4;
+        let block = target.handle;
+        source.block_records.add(target).unwrap();
+        source.copy_evaluated_block_metadata(original, block).unwrap();
+        attach_vendor(&mut source, block, VENDOR, 31);
+        check_evaluated_block_applications(
+            &source, block, definition, &[BLOCK_REP_TAG, VENDOR, "ACAD"],
+        );
+    }
+}
+
+#[test]
+fn a_copy_of_a_drawn_entity_writes_changed_data_behind() {
+    use acadrust::entities::{EntityType, Line};
+
+    fn record(app: &str, value: i16) -> ExtendedDataRecord {
+        let mut record = ExtendedDataRecord::new(app);
+        record.add_value(XDataValue::Integer16(value));
+        record
+    }
+
+    for version in VERSIONS {
+        let mut seed = CadDocument::with_version(version);
+        register(&mut seed, "ZEBRA");
+        register(&mut seed, VENDOR);
+        let mut line = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        line.common.extended_data.add_record(record("ZEBRA", 31));
+        line.common.extended_data.add_record(record(VENDOR, 47));
+        let original = seed.add_entity(EntityType::Line(line)).unwrap();
+        let file = DwgWriter::write_to_vec(&seed).expect("write DWG");
+        let as_stored = DwgReader::from_stream(Cursor::new(&file)).with_stored_form().read();
+        for (way, mut source) in [("ordinary", read_dwg(&file)), ("stored", as_stored.expect("read DWG"))] {
+            let case = format!("{version:?}, {way} read");
+            let data = |document: &CadDocument, handle: Handle| {
+                document.get_entity(handle).unwrap().common().extended_data.records().to_vec()
+            };
+            assert_eq!(applications(&data(&source, original)), ["ZEBRA", VENDOR], "{case}");
+
+            let mut copy = source.get_entity(original).unwrap().clone();
+            copy.common_mut().handle = Handle::NULL;
+            let copy = source.add_entity(copy).unwrap();
+            for handle in [original, copy] {
+                let entity = source.get_entity_mut(handle).unwrap();
+                entity.common_mut().extended_data.upsert_record(record("ZEBRA", 61));
+            }
+            // As an undo puts back what was taken out.
+            let taken_out = source.remove_entity_arc(original).unwrap();
+            source.restore_entity_arc(taken_out).unwrap();
+
+            let saved = roundtrip(&source);
+            let changed = [record("ZEBRA", 61), record(VENDOR, 47)];
+            assert_eq!(data(&saved, original), changed, "{case}: the line that was read");
+            let after = data(&saved, copy);
+            assert_same_values(&changed, &after, &format!("{case}: the copy"));
+            assert_eq!(applications(&after), [VENDOR, "ZEBRA"], "{case}: the copy");
+        }
+    }
+}
+
+#[test]
+fn a_new_field_writes_its_own_data_behind_the_documents() {
+    use acadrust::classes::{DxfClass, ProxyFlags};
+    use acadrust::objects::{Field, ObjectType};
+
+    for version in VERSIONS {
+        let mut seed = CadDocument::with_version(version);
+        register(&mut seed, "ZEBRA");
+        register(&mut seed, VENDOR);
+        let mut source = roundtrip(&seed);
+        let mut class = DxfClass::new("FIELD", "AcDbField");
+        class.proxy_flags = ProxyFlags(1152);
+        source.classes.add_or_update(class);
+        let owner = source.header.named_objects_dict_handle;
+        let mut field = Field { handle: source.allocate_handle(), owner, ..Default::default() };
+        let handle = field.handle;
+        let mut own = ExtendedDataRecord::new("ZEBRA");
+        own.add_value(XDataValue::Integer16(31));
+        field.xdata.add_record(own);
+        source.objects.insert(handle, ObjectType::Field(Box::new(field)));
+        let Some(ObjectType::Dictionary(dictionary)) = source.objects.get_mut(&owner) else {
+            panic!("named object dictionary");
+        };
+        dictionary.add_entry("NEW_FIELD", handle);
+        attach_vendor(&mut source, handle, VENDOR, 47);
+
+        let saved = roundtrip(&source);
+        let Some(ObjectType::Field(field)) = saved.objects.get(&handle) else {
+            panic!("{version:?}: the FIELD is read back");
+        };
+        let after = field.xdata.records();
+        assert_eq!(applications(after), [VENDOR, "ZEBRA"], "{version:?}: a new FIELD");
+        assert_eq!(after[1].values, [XDataValue::Integer16(31)]);
+    }
+}
+
+#[test]
 fn a_copied_solid_history_node_keeps_first_write_order() {
     use acadrust::entities::{EntityType, solid3d::Solid3D};
     use acadrust::objects::{SolidHistoryBox, SolidHistoryNodeBase, SolidHistoryOperation};
