@@ -31,6 +31,19 @@ pub(crate) fn is_of_class(type_code: i16) -> bool {
     type_code >= 500 || matches!(type_code, OBJ_LAYOUT | OBJ_PLACEHOLDER)
 }
 
+/// The order in which the applications of a record are written.
+enum EedOrder<'a> {
+    /// Of an object that was read: as the file had them, new ones last.
+    Read(ObjectEedSource<'a>),
+    /// Of a drawn entity that was read or made: the blocks in their places,
+    /// then the records without one.
+    InPlace,
+    /// Of any other: the stored blocks nobody changed, then the records, then
+    /// the applications given here, whose data says what fields of the object
+    /// say. An application with several stored blocks keeps their places.
+    New(Vec<u64>),
+}
+
 struct ObjectEedSource<'a> {
     raw: &'a [(u64, Vec<u8>)],
     decoded: &'a [crate::xdata::ExtendedDataRecord],
@@ -1107,6 +1120,51 @@ impl DwgObjectWriter<'_> {
         Cow::Owned(made)
     }
 
+    /// The applications whose data the writer makes from fields of an object,
+    /// in the order in which it makes them.
+    fn applications_of_fields(&self, type_code: i16, handle: Handle) -> Vec<u64> {
+        const ANNOTATIVE: &str = "AcadAnnotative";
+        const ACAD: &str = "ACAD";
+        let says = |application: &str, is_said: fn(&[crate::xdata::XDataValue]) -> bool| {
+            self.existing_xdata_records(handle, application).iter().any(|values| is_said(values))
+        };
+        let has_mark = |is_annotative: bool| {
+            is_annotative || says(ANNOTATIVE, |values| library_eed::annotative_in(values).is_some())
+        };
+        let mut names: Vec<&str> = Vec::new();
+        match (type_code, self.document.objects.get(&handle)) {
+            (_, Some(crate::objects::ObjectType::Field(field))) => {
+                names.extend(field.xdata.records().iter().map(|record| record.application_name.as_str()));
+            }
+            (_, Some(crate::objects::ObjectType::UnderlayDefinition(definition))) if definition.unloaded => {
+                names.push(ACAD);
+            }
+            (OBJ_STYLE, _) => {
+                if let Some(style) = self.document.text_styles.iter().find(|style| style.handle == handle) {
+                    names.extend(has_mark(style.annotative).then_some(ANNOTATIVE));
+                    names.extend((!style.true_type_font.trim().is_empty()).then_some(ACAD));
+                }
+            }
+            (OBJ_DIMSTYLE, _) => {
+                if let Some(style) = self.document.dim_styles.iter().find(|style| style.handle == handle) {
+                    names.extend(has_mark(style.annotative).then_some(ANNOTATIVE));
+                }
+            }
+            (OBJ_BLOCK_HEADER, _) if !self.version.r2007_plus() => {
+                use crate::tables::block_record::design_center_units;
+                let mut records = self.document.block_records.iter();
+                let has_units = records.any(|record| record.handle == handle && record.units != 0)
+                    || says(ACAD, |values| design_center_units(values).is_some());
+                names.extend(has_units.then_some(ACAD));
+            }
+            _ => {}
+        }
+        names
+            .into_iter()
+            .filter_map(|name| self.document.app_ids.get(name).map(|app| app.handle.value()))
+            .collect()
+    }
+
     /// Whether an application has a block on an object as read from a file.
     pub(super) fn has_stored_eed(&self, handle: Handle, application: &str) -> bool {
         let apps = standing_eed::registrations(self.document, application);
@@ -1577,7 +1635,14 @@ impl DwgObjectWriter<'_> {
         }
         let unclaimed =
             Unclaimed { beside_opaque: Some(&modeled), goes: unclaimed_goes, is_apart: false };
-        self.write_extended_data_with_source(&eed, &opaque_extra, source, stored_eed, merged, unclaimed);
+        let order = match source {
+            Some(source) => EedOrder::Read(source),
+            None if eed.len() + eed.raw_dwg_eed.len() > 1 => {
+                EedOrder::New(self.applications_of_fields(type_code, handle))
+            }
+            None => EedOrder::New(Vec::new()),
+        };
+        self.write_extended_data_in_order(&eed, &opaque_extra, order, stored_eed, merged, unclaimed);
 
         // ── R13-R14 Only: size placeholder (after xdata, before owner) ──
         if self.version.r13_14_only() {
@@ -1814,7 +1879,8 @@ impl DwgObjectWriter<'_> {
         // beside a block that does not decode.
         let is_apart = self.document.dwg_source_version.is_some() && !xdata.is_decoded();
         let unclaimed = Unclaimed { beside_opaque: None, goes: false, is_apart };
-        self.write_extended_data_with_source(xdata, extra, None, &[], 0, unclaimed);
+        let order = if xdata.is_copied() { EedOrder::New(Vec::new()) } else { EedOrder::InPlace };
+        self.write_extended_data_in_order(xdata, extra, order, &[], 0, unclaimed);
     }
 
     /// The values of a stored block of extended data, in the text form of the
@@ -1826,11 +1892,11 @@ impl DwgObjectWriter<'_> {
 
     /// `stored` blocks are the whole data of their applications and are written
     /// as given, before the last `merged` records of `xdata`.
-    fn write_extended_data_with_source(
+    fn write_extended_data_in_order(
         &mut self,
         xdata: &crate::xdata::ExtendedData,
         extra: &[(u64, Vec<u8>)],
-        source: Option<ObjectEedSource<'_>>,
+        order: EedOrder<'_>,
         stored: &[(u64, Vec<u8>)],
         merged: usize,
         unclaimed: Unclaimed<'_>,
@@ -1876,8 +1942,20 @@ impl DwgObjectWriter<'_> {
                 .filter(|bytes| !bytes.is_empty())
                 .map(Cow::Owned)
         };
-        let read_places = source.as_ref().map_or_else(Vec::new, |source| source.places_of(&read));
+        let read_places = match &order {
+            EedOrder::Read(source) => source.places_of(&read),
+            _ => Vec::new(),
+        };
         let mut places = Vec::new();
+        // For a new object, what each block is and which among its like.
+        let is_new = matches!(order, EedOrder::New(_));
+        let mut ranks = Vec::new();
+        // Under whichever registrations of the application they stand.
+        let has_several = |app: u64| {
+            let entry = self.document.app_ids.iter().find(|entry| entry.handle.value() == app);
+            let own = entry.map(|entry| standing_eed::registrations(self.document, &entry.name));
+            own.is_some_and(|own| read.iter().filter(|(owner, _)| own.contains(owner)).count() > 1)
+        };
         let mut blocks: Vec<(u64, Cow<'_, [u8]>)> = Vec::with_capacity(read.len());
         for (index, (app, bytes)) in read.iter().enumerate() {
             let bytes = match standing.blocks[index] {
@@ -1888,6 +1966,12 @@ impl DwgObjectWriter<'_> {
             if let Some(bytes) = bytes {
                 blocks.push((*app, bytes));
                 places.push(read_places.get(index).copied().flatten());
+                if is_new {
+                    ranks.push(match standing.blocks[index] {
+                        Standing::Record(record) if !has_several(*app) => (1, record),
+                        _ => (0, index),
+                    });
+                }
             }
         }
         let placed_count = blocks.len();
@@ -1926,9 +2010,15 @@ impl DwgObjectWriter<'_> {
                 .filter(|bytes| !bytes.is_empty())
             {
                 blocks.push((app, Cow::Owned(bytes)));
+                if is_new {
+                    ranks.push(if index + merged < xdata.len() { (1, index) } else { (3, index) });
+                }
             }
         }
         let stored_at = stored_at.unwrap_or(blocks.len());
+        if is_new {
+            ranks.splice(stored_at..stored_at, (0..stored.len()).map(|index| (2, index)));
+        }
         blocks.splice(
             stored_at..stored_at,
             stored
@@ -1942,12 +2032,25 @@ impl DwgObjectWriter<'_> {
                 .map(|(app, bytes)| (*app, Cow::Borrowed(bytes.as_slice()))),
         );
 
-        if blocks.len() > 1 && blocks.len() > placed_count {
-            if let Some(source) = source {
+        match order {
+            EedOrder::Read(source) if blocks.len() > 1 && blocks.len() > placed_count => {
                 places.resize(blocks.len(), None);
                 let is_known = |app| read.iter().any(|(owner, _)| *owner == app);
                 source.restore_order(self.document, &mut blocks, &mut places, is_known);
             }
+            EedOrder::New(of_fields) if blocks.len() > 1 => {
+                ranks.resize(blocks.len(), (4, 0));
+                for ((app, _), rank) in blocks.iter().zip(&mut ranks) {
+                    let place = of_fields.iter().position(|owner| owner == app);
+                    if let Some(place) = place.filter(|_| !has_several(*app)) {
+                        *rank = (3, place);
+                    }
+                }
+                let mut ranked: Vec<_> = ranks.into_iter().zip(blocks).collect();
+                ranked.sort_by_key(|(rank, _)| *rank);
+                blocks = ranked.into_iter().map(|(_, block)| block).collect();
+            }
+            _ => {}
         }
         if let Some(kept) = &mut self.kept_xdata {
             kept.extend(blocks.iter().map(|(app, bytes)| (*app, bytes.to_vec())));

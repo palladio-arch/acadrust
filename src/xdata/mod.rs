@@ -135,6 +135,9 @@ struct HeldRecords {
     /// Whether the reader made the records from the blocks beside them. It does
     /// not for every part of an entity.
     is_decoded: bool,
+    /// Whether the collection came with an entity that was added since: its
+    /// blocks are those of another one and say nothing of an order.
+    is_copied: bool,
 }
 
 impl Records {
@@ -328,7 +331,20 @@ impl ExtendedData {
 
     /// Say that the records are those of the blocks beside them.
     pub(crate) fn set_decoded(&mut self) {
-        self.records.held().is_decoded = true;
+        let held = self.records.held();
+        held.is_decoded = true;
+        held.is_copied = false;
+    }
+
+    /// Say that the entity which has the collection is a new one.
+    pub(crate) fn set_copied(&mut self) {
+        if let Some(held) = &mut self.records.0 {
+            held.is_copied = held.is_decoded;
+        }
+    }
+
+    pub(crate) fn is_copied(&self) -> bool {
+        self.records.0.as_deref().is_some_and(|held| held.is_copied)
     }
 
     pub(crate) fn is_decoded(&self) -> bool {

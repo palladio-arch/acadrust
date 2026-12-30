@@ -114,6 +114,27 @@ pub(crate) fn for_each_part_common(entity: &mut EntityType, visit: &mut dyn FnMu
     }
 }
 
+/// The data that [`subentity_records`] gives, to change it.
+fn for_each_subentity_data(entity: &mut EntityType, visit: &mut dyn FnMut(&mut SubentityData)) {
+    let seqend = match entity {
+        EntityType::Polyline2D(p) => {
+            p.vertices.iter_mut().filter_map(|v| v.subentity.as_deref_mut()).for_each(&mut *visit);
+            &mut p.seqend_data
+        }
+        EntityType::Polyline3D(p) => {
+            p.vertices.iter_mut().filter_map(|v| v.subentity.as_deref_mut()).for_each(&mut *visit);
+            &mut p.seqend_data
+        }
+        EntityType::PolyfaceMesh(p) => &mut p.seqend_data,
+        EntityType::PolygonMesh(p) => &mut p.seqend_data,
+        EntityType::Insert(p) => &mut p.seqend_data,
+        _ => return,
+    };
+    if let Some(data) = seqend.as_deref_mut() {
+        visit(data);
+    }
+}
+
 /// Visits each reference to an object that an entity holds in a field: those of
 /// its common data in the first function, those of its own in the second.
 macro_rules! object_references {
@@ -1951,6 +1972,9 @@ impl DwgStatedForms {
 /// a copy of one that was read or was read itself and taken out.
 fn forget_read_form(entity: &mut EntityType) {
     for_each_body(entity, &mut |body, _| body.dwg_read_form = Default::default());
+    entity.common_mut().extended_data.set_copied();
+    for_each_part_common(entity, &mut |part| part.extended_data.set_copied());
+    for_each_subentity_data(entity, &mut |data| data.extended_data.set_copied());
     match entity {
         EntityType::MText(text) => {
             text.dwg_frame_form = Default::default();
