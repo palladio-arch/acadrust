@@ -26,6 +26,7 @@ fn synthetic_r2010_inline_group_loads_and_roundtrips_after_edit() {
         .unwrap();
     assert_eq!(document.version, DxfVersion::AC1024);
     let g = group(&document);
+    assert_eq!(g.action.class_version, 2);
     assert_eq!(g.version, 2);
     assert_eq!(g.next_node_id, 9);
     assert_eq!(g.nodes.len(), 3);
@@ -52,20 +53,23 @@ fn synthetic_r2010_inline_group_loads_and_roundtrips_after_edit() {
             }
         }
     }
-    // The hand-made fixture has the later form of an action in its R2010 file;
-    // it is written in that of the version, 1, as AutoCAD's own have.
-    let mut expected = group(&document).clone();
-    assert_eq!(expected.action.class_version, 2);
-    expected.action.class_version = 1;
+    // Upstream writes version 1 here (#1846, #1847) after AutoCAD rejected a
+    // later DWG saved down to R2010. This fork still converts on that
+    // down-save, but keeps the action's stored form when saving in the format
+    // it was read in, even when editing the flag rewrites the group record.
     let dwg = DwgReader::from_stream(Cursor::new(DwgWriter::write_to_vec(&document).unwrap()))
         .read()
         .unwrap();
+    assert_eq!(group(&dwg), group(&document));
+
+    // The DXF writer always converts, so the action uses version 1 in R2010.
+    let mut expected_dxf = group(&document).clone();
+    expected_dxf.action.class_version = 1;
     let dxf = DxfReader::from_reader(Cursor::new(
         DxfWriter::new(&document).write_to_vec().unwrap(),
     ))
     .unwrap()
     .read()
     .unwrap();
-    assert_eq!(group(&dwg), &expected);
-    assert_eq!(group(&dxf), &expected);
+    assert_eq!(group(&dxf), &expected_dxf);
 }

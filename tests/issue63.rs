@@ -157,8 +157,12 @@ fn plain_polyline2d_downsaves_to_lwpolyline_r2000_plus() {
         "SEQEND records must not be written"
     );
 
-    // Round-trip fidelity: geometry, bulge, widths and elevation survive the
-    // down-save with the defaults baked into each vertex.
+    // Upstream's lightweight DXF conversion replaces each zero width with the
+    // polyline's default. This fork uses the defaults only when no
+    // vertex has a nonzero width; otherwise every vertex keeps its own widths,
+    // including zero. For mixed widths, upstream's DWG and, since upstream
+    // issue #1833, its legacy DXF also preserve a zero that differs from the
+    // polyline default.
     let rt = read_bytes(DxfWriter::new(&doc).write_to_vec().unwrap());
     assert_eq!(rt.entity_count(), 1);
     for entity in rt.entities() {
@@ -170,13 +174,13 @@ fn plain_polyline2d_downsaves_to_lwpolyline_r2000_plus() {
                 assert_eq!(lw.vertices[0].location.x, 0.0);
                 assert_eq!(lw.vertices[0].location.y, 0.0);
                 assert_eq!(lw.vertices[0].bulge, 0.5);
-                assert_eq!(lw.vertices[0].start_width, 0.5, "default width baked in");
+                assert_eq!(lw.vertices[0].start_width, 0.0, "zero width preserved");
                 assert_eq!(
                     lw.vertices[1].start_width, 1.0,
                     "per-vertex width preserved"
                 );
                 assert_eq!(lw.vertices[1].end_width, 0.25);
-                assert_eq!(lw.vertices[2].start_width, 0.5, "default width baked in");
+                assert_eq!(lw.vertices[2].start_width, 0.0, "zero width preserved");
                 assert_eq!(lw.vertices[2].end_width, 0.0);
             }
             other => panic!("expected LwPolyline after down-save, got {:?}", other),

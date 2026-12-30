@@ -1593,11 +1593,18 @@ fn control_a_blocks_own_beginning_and_end_are_added_and_added_again() {
         (dwg.name, &dwg.doc, &dwg.block),
         ("a DXF", &from_dxf, &new.block),
     ] {
-        let before = write(doc, MODERN);
+        let record = doc.block_records.get(block).unwrap();
+        // Adding the block's own markers again must leave no record missing,
+        // duplicated or changed. Touch the markers on a baseline copy so both
+        // files write them anew instead of comparing against stored bytes.
+        let mut baseline = doc.clone();
+        for handle in [record.block_entity_handle, record.block_end_handle] {
+            let _marker = baseline.get_entity_mut(handle);
+        }
+        let before = write(&baseline, MODERN);
         let count = next(doc);
         let mut doc = doc.clone();
-        let record = doc.block_records.get(block).unwrap().clone();
-        for entity in [beginning(&record), ending(&record)] {
+        for entity in [beginning(record), ending(record)] {
             let handle = entity.common().handle;
             let kind = entity.as_entity().entity_type();
             if doc.get_entity(handle).is_none() {
@@ -1660,16 +1667,21 @@ fn a_blocks_beginning_or_end_is_not_added_under_the_handle_of_another() {
 #[test]
 fn control_a_paper_space_blocks_own_beginning_and_end_are_added_into_it() {
     for (drawing, versions) in drawings() {
-        let before = files(&drawing, versions);
         for way in [Way::AddPaperSpaceEntity, Way::AddEntityToLayout] {
             let space = way.space(&drawing);
             let record = drawing.doc.block_records.iter().find(|r| r.handle == space).unwrap();
             for marker in [beginning(record), ending(record)] {
+                let handle = marker.common().handle;
+                // Adding the paper-space block's own marker again must leave no
+                // record missing, duplicated or changed. Touch only that marker
+                // on a baseline copy so both files write it anew.
+                let mut baseline = drawing.doc.clone();
+                let _marker = baseline.get_entity_mut(handle);
+                let before: Vec<_> = versions.iter().map(|&version| write(&baseline, version)).collect();
                 for owner in [space, Handle::NULL] {
                     let mut doc = drawing.doc.clone();
                     let mut marker = marker.clone();
                     marker.common_mut().owner_handle = owner;
-                    let handle = marker.common().handle;
                     // A drawing as read has it as an entity.
                     doc.remove_entity(handle);
                     let what = format!("{}: {way:?} of {handle:X} of {owner:X}", drawing.name);
