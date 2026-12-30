@@ -366,10 +366,20 @@ struct StoredBody {
     text: Option<std::sync::Arc<[u8]>>,
     /// The bit before the version of a second body, for which no name is known.
     bit: bool,
-    /// The number that the read gave the record, and the body's place in it, as
-    /// `for_each_body` in the document's module counts them. No record has the
-    /// number 0.
-    at: (u64, u64),
+    /// The number that the read gave the record, and the body's place in it. No
+    /// record has the number 0.
+    at: (u64, BodyPlace),
+}
+
+/// Where a record keeps a body.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum BodyPlace {
+    /// The record's own body.
+    First,
+    /// The one that goes with it.
+    Second,
+    /// Among the curves that a surface is made from.
+    Curve(crate::io::dwg::embedded_entity::CurveSlot),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -603,26 +613,26 @@ impl AcisData {
             .map(Into::into);
         let bit = second_bit == Some(true);
         if text.is_some() || bit {
-            self.dwg_read_form.1 = Some(StoredBody { content: self.content_sum(), text, bit, at: (0, 0) });
+            self.dwg_read_form.1 = Some(StoredBody { content: self.content_sum(), text, bit, at: (0, BodyPlace::First) });
         }
     }
 
     /// Note where the body stands that [`Self::note_stored`] took a note of:
     /// `record` gives the number of its record.
-    pub(crate) fn note_place(&mut self, place: u64, record: impl FnOnce() -> u64) {
+    pub(crate) fn note_place(&mut self, place: BodyPlace, record: impl FnOnce() -> u64) {
         if let Some(stored) = &mut self.dwg_read_form.1 {
             stored.at = (record(), place);
         }
     }
 
     /// Let go of what was noted of a body in another record or place.
-    pub(crate) fn forget_stored_elsewhere(&mut self, record: u64, place: u64) {
+    pub(crate) fn forget_stored_elsewhere(&mut self, record: u64, place: BodyPlace) {
         self.dwg_read_form.1.take_if(|stored| stored.at != (record, place));
     }
 
     /// The bytes noted for the text, and the bit, while the body is still the
     /// one that this place of the record was read with.
-    pub(crate) fn stored(&self, record: u64, place: u64) -> Option<(Option<&[u8]>, bool)> {
+    pub(crate) fn stored(&self, record: u64, place: BodyPlace) -> Option<(Option<&[u8]>, bool)> {
         let stored = self.dwg_read_form.1.as_ref().filter(|stored| stored.at == (record, place))?;
         (stored.content == self.content_sum()).then_some((stored.text.as_deref(), stored.bit))
     }

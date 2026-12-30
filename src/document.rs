@@ -18,7 +18,7 @@
 //! ```
 
 use crate::classes::DxfClassCollection;
-use crate::entities::solid3d::AcisData;
+use crate::entities::solid3d::{AcisData, BodyPlace};
 use crate::entities::{
     Dimension, EntityCommon, EntityExtras, EntityType, RawRecord, ReadAs, SubentityData, Vertex2D,
     Vertex3DPolyline,
@@ -29,7 +29,7 @@ use crate::io::dwg::dwg_stream_readers::object_reader::OwnData;
 use crate::io::dwg::dwg_stream_writers::object_writer::{are_same_items, paper_space_block_handle};
 use crate::io::dwg::dwg_stream_writers::object_writer::common::is_of_class;
 use crate::io::dwg::dwg_stream_writers::DwgObjectWriter;
-use crate::io::dwg::embedded_entity::FilledCurve;
+use crate::io::dwg::embedded_entity::{CurveList, CurveSlot, FilledCurve};
 use crate::objects::{
     AssociativeData, BlockEvaluationEdge, BlockEvaluationGraph, BlockEvaluationNode,
     DataObjectData, DynamicBlockData, DynamicBlockObject, MaterialColor, MaterialTexture,
@@ -2730,28 +2730,28 @@ fn next_body_record() -> u64 {
     LAST.fetch_add(2, Ordering::Relaxed) + 1
 }
 
-/// The place in its record of the first profile that is a body. The record's
-/// own body is at 0, and its second one at 1.
-pub(crate) const FIRST_PROFILE_BODY: u64 = 2;
-
 /// Every body in the entity with its place in the record, those of a surface's
 /// profiles and the second one of a body among them.
-fn for_each_body(entity: &mut EntityType, visit: &mut dyn FnMut(&mut AcisData, u64)) {
+fn for_each_body(entity: &mut EntityType, visit: &mut dyn FnMut(&mut AcisData, BodyPlace)) {
     use crate::entities::SurfaceData::{Extruded, Lofted, Revolved, Swept};
+    use CurveList::{Guides, Path, Profiles};
     let main = match entity {
         EntityType::Solid3D(solid) => &mut solid.acis_data,
         EntityType::Region(region) => &mut region.acis_data,
         EntityType::Body(body) => &mut body.acis_data,
         EntityType::Surface(surface) => {
+            let kind = surface.kind;
             match &mut surface.surface_data {
-                Extruded { sweep_entity, .. } => for_each_profile(sweep_entity, visit),
-                Revolved { revolve_entity, .. } => for_each_profile(revolve_entity, visit),
+                Extruded { sweep_entity, .. } => for_each_curve_body(kind, Profiles, sweep_entity, visit),
+                Revolved { revolve_entity, .. } => for_each_curve_body(kind, Profiles, revolve_entity, visit),
                 Swept { sweep_entity, path_entity, .. } => {
-                    for_each_profile(sweep_entity.iter_mut().chain(path_entity), visit);
+                    for_each_curve_body(kind, Profiles, sweep_entity, visit);
+                    for_each_curve_body(kind, Path, path_entity, visit);
                 }
                 Lofted { cross_section_entities, guide_entities, path_entity, .. } => {
-                    let curves = cross_section_entities.iter_mut().chain(guide_entities);
-                    for_each_profile(curves.chain(path_entity), visit);
+                    for_each_curve_body(kind, Profiles, cross_section_entities, visit);
+                    for_each_curve_body(kind, Guides, guide_entities, visit);
+                    for_each_curve_body(kind, Path, path_entity, visit);
                 }
                 _ => {}
             }
@@ -2759,21 +2759,22 @@ fn for_each_body(entity: &mut EntityType, visit: &mut dyn FnMut(&mut AcisData, u
         }
         _ => return,
     };
-    visit(main, 0);
+    visit(main, BodyPlace::First);
     if let Some(second) = main.extra_acis_data.as_deref_mut() {
-        visit(second, 1);
+        visit(second, BodyPlace::Second);
     }
 }
 
-fn for_each_profile<'a>(
-    profiles: impl IntoIterator<Item = &'a mut crate::entities::EmbeddedEntity>,
-    visit: &mut dyn FnMut(&mut AcisData, u64),
+/// Those in one list of the curves that a surface of this kind is made from.
+fn for_each_curve_body<'a>(
+    surface: crate::entities::SurfaceKind,
+    list: CurveList,
+    curves: impl IntoIterator<Item = &'a mut crate::entities::EmbeddedEntity>,
+    visit: &mut dyn FnMut(&mut AcisData, BodyPlace),
 ) {
-    let mut place = FIRST_PROFILE_BODY;
-    for profile in profiles {
-        if let crate::entities::EmbeddedEntity::Body { acis_data, .. } = profile {
-            visit(acis_data, place);
-            place += 1;
+    for (index, curve) in curves.into_iter().enumerate() {
+        if let crate::entities::EmbeddedEntity::Body { acis_data, .. } = curve {
+            visit(acis_data, BodyPlace::Curve(CurveSlot { surface, list, index }));
         }
     }
 }
@@ -2791,13 +2792,15 @@ fn main_body(entity: &mut EntityType) -> Option<&mut AcisData> {
 
 /// [`for_each_body`] for an object: a step in a solid's history, and a
 /// constraint's parameter that is a body or holds one.
-fn for_each_object_body(object: &mut ObjectType, visit: &mut dyn FnMut(&mut AcisData, u64)) {
+fn for_each_object_body(object: &mut ObjectType, visit: &mut dyn FnMut(&mut AcisData, BodyPlace)) {
+    use crate::entities::SurfaceKind::{Lofted, Revolved, Swept};
     use crate::objects::SolidHistoryOperation::{Brep, Extrusion, Loft, Revolve, Sweep};
+    use CurveList::{Guides, Path, Profiles};
     match object {
         ObjectType::Associative(object) => {
             match &mut object.data {
-                AssociativeData::AsmBodyActionParam(value) => visit(&mut value.acis_data, 0),
-                AssociativeData::TrimmingBodyActionParam(value) => visit(&mut value.body.acis_data, 0),
+                AssociativeData::AsmBodyActionParam(value) => visit(&mut value.acis_data, BodyPlace::First),
+                AssociativeData::TrimmingBodyActionParam(value) => visit(&mut value.body.acis_data, BodyPlace::First),
                 _ => {}
             }
         }
@@ -2806,16 +2809,20 @@ fn for_each_object_body(object: &mut ObjectType, visit: &mut dyn FnMut(&mut Acis
                 return;
             };
             match node {
-                Brep(value) => visit(&mut value.acis_data, 0),
+                Brep(value) => visit(&mut value.acis_data, BodyPlace::First),
                 Sweep(value) | Extrusion(value) => {
-                    for_each_profile(value.sweep_entity.iter_mut().chain(&mut value.path_entity), visit);
+                    for_each_curve_body(Swept, Profiles, &mut value.sweep_entity, visit);
+                    for_each_curve_body(Swept, Path, &mut value.path_entity, visit);
                 }
                 Loft(value) => {
-                    let curves = value.cross_sections.iter_mut().chain(&mut value.guides);
+                    for_each_curve_body(Lofted, Profiles, &mut value.cross_sections, visit);
+                    for_each_curve_body(Lofted, Guides, &mut value.guides, visit);
+                    for_each_curve_body(Lofted, Path, &mut value.path_entity, visit);
+                    // A save writes one of the two for the path.
                     let parameters = value.parameters.as_mut().and_then(|loft| loft.path_entity.as_mut());
-                    for_each_profile(curves.chain(&mut value.path_entity).chain(parameters), visit);
+                    for_each_curve_body(Lofted, Path, parameters, visit);
                 }
-                Revolve(value) => for_each_profile(&mut value.sweep_entity, visit),
+                Revolve(value) => for_each_curve_body(Revolved, Profiles, &mut value.sweep_entity, visit),
                 _ => {}
             }
         }

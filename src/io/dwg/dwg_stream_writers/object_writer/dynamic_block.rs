@@ -1,5 +1,7 @@
 use super::DwgObjectWriter;
+use crate::entities::SurfaceKind;
 use crate::io::dwg::dwg_reference_type::DwgReferenceType;
+use crate::io::dwg::embedded_entity::{CurveList, CurveSlot};
 use crate::objects::*;
 use crate::types::Handle;
 
@@ -170,14 +172,19 @@ impl DwgObjectWriter<'_> {
             .write_handle(DwgReferenceType::HardPointer, value.material.value());
     }
 
-    fn write_history_entity(&mut self, entity: Option<&crate::entities::EmbeddedEntity>) {
+    fn write_history_entity(
+        &mut self,
+        surface: SurfaceKind,
+        (list, index): (CurveList, usize),
+        entity: Option<&crate::entities::EmbeddedEntity>,
+    ) {
         let Some(entity) = entity else {
             self.writer.write_bit_long(0);
             return;
         };
         // A polyline kept as a wire body writes its modeler block, as in
         // surface records.
-        self.write_surface_embedded_entity(entity, true, None);
+        self.write_surface_embedded_entity(entity, true, CurveSlot { surface, list, index }, None);
     }
 
     fn write_solid_history_sweep(&mut self, value: &SolidHistorySweep) {
@@ -206,8 +213,8 @@ impl DwgObjectWriter<'_> {
         for item in crate::entities::surface::transpose_matrix(value.path_entity_transform) {
             self.writer.write_bit_double(item);
         }
-        self.write_history_entity(value.sweep_entity.as_ref());
-        self.write_history_entity(value.path_entity.as_ref());
+        self.write_history_entity(SurfaceKind::Swept, (CurveList::Profiles, 0), value.sweep_entity.as_ref());
+        self.write_history_entity(SurfaceKind::Swept, (CurveList::Path, 0), value.path_entity.as_ref());
     }
 
     fn write_solid_history_operation(&mut self, object: Handle, value: &SolidHistoryOperation) {
@@ -341,15 +348,15 @@ impl DwgObjectWriter<'_> {
                 self.write_solid_history_base(&value.base);
                 self.writer
                     .write_bit_long(value.cross_sections.len() as i32);
-                for entity in &value.cross_sections {
-                    self.write_history_entity(Some(entity));
+                for (index, entity) in value.cross_sections.iter().enumerate() {
+                    self.write_history_entity(SurfaceKind::Lofted, (CurveList::Profiles, index), Some(entity));
                 }
                 self.writer.write_bit_long(value.guides.len() as i32);
-                for entity in &value.guides {
-                    self.write_history_entity(Some(entity));
+                for (index, entity) in value.guides.iter().enumerate() {
+                    self.write_history_entity(SurfaceKind::Lofted, (CurveList::Guides, index), Some(entity));
                 }
                 let (path, options) = value.native();
-                self.write_history_entity(path);
+                self.write_history_entity(SurfaceKind::Lofted, (CurveList::Path, 0), path);
                 self.writer.write_bit_double(options.start_draft_angle);
                 self.writer.write_bit_double(options.end_draft_angle);
                 self.writer.write_bit_double(options.start_magnitude);
@@ -373,7 +380,7 @@ impl DwgObjectWriter<'_> {
                 self.writer.write_bit_double(value.twist_angle);
                 self.writer.write_bit(value.flag_290);
                 self.writer.write_bit(value.close_to_axis);
-                self.write_history_entity(value.sweep_entity.as_ref());
+                self.write_history_entity(SurfaceKind::Revolved, (CurveList::Profiles, 0), value.sweep_entity.as_ref());
             }
         }
     }

@@ -14,7 +14,9 @@ use crate::io::dwg::dwg_stream_writers::merged_writer::DwgMergedWriter;
 use crate::io::dwg::file_headers::file_header_ac18::own_maintenance_word;
 use crate::types::{Color, Handle, LineWeight, Vector2, Vector3};
 
-use crate::document::{second_body_sum, GivenPoint, SolidLists, FIRST_PROFILE_BODY};
+use crate::document::{second_body_sum, GivenPoint, SolidLists};
+use crate::entities::solid3d::BodyPlace;
+use crate::io::dwg::embedded_entity::{CurveList, CurveSlot};
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use super::common;
@@ -192,7 +194,6 @@ impl<'a> DwgObjectWriter<'a> {
             return;
         }
         self.body_record = self.document.body_record(entity.common().handle);
-        self.profile_bodies = 0;
         // The beginning and the end of a block say what the block is, so they
         // go out with it (see `write_stored_marker`) and not by themselves.
         if matches!(entity, EntityType::Block(_) | EntityType::BlockEnd(_)) {
@@ -5606,12 +5607,14 @@ impl<'a> DwgObjectWriter<'a> {
         }
     }
 
-    /// `read` is the curve noted for this place of the record that was read, in
-    /// a save in the format of that record.
+    /// `slot` is the place that the record has for it, and `read` the curve
+    /// noted for this place of the record that was read, in a save in the format
+    /// of that record.
     pub(super) fn write_surface_embedded_entity(
         &mut self,
         entity: &EmbeddedEntity,
         byte_aligned: bool,
+        slot: CurveSlot,
         read: Option<&crate::io::dwg::embedded_entity::FilledCurve>,
     ) {
         if let EmbeddedEntity::Body {
@@ -5619,8 +5622,6 @@ impl<'a> DwgObjectWriter<'a> {
             acis_data,
         } = entity
         {
-            let place = FIRST_PROFILE_BODY + self.profile_bodies;
-            self.profile_bodies += 1;
             // Type, a presence bit (set when there is no body), then the
             // modeler block. The reference application writes the binary form.
             self.writer.write_bit_long(*type_code);
@@ -5630,7 +5631,7 @@ impl<'a> DwgObjectWriter<'a> {
                     .then(|| acis_data.parse_sat())
                     .flatten()
                     .map(|doc| AcisData::from_sab(self.sab_from_sat(&doc)));
-                self.write_modeler_block(binary.as_ref().unwrap_or(acis_data), place);
+                self.write_modeler_block(binary.as_ref().unwrap_or(acis_data), slot);
             }
             return;
         }
@@ -5726,6 +5727,7 @@ impl<'a> DwgObjectWriter<'a> {
         let read = document.as_read.surface_curves.get(&e.common.handle).filter(|_| is_kept);
         let read = read.map_or(&[][..], |curves| &**curves);
         let mut curves = crate::io::dwg::embedded_entity::curves_as_read(&e.surface_data, read);
+        let slot = |list, index| CurveSlot { surface: e.kind, list, index };
         match &e.surface_data {
             _ if kind != e.kind => {}
             SurfaceData::Generic | SurfaceData::Plane { .. } => {}
@@ -5739,7 +5741,8 @@ impl<'a> DwgObjectWriter<'a> {
                 self.writer.write_3bit_double(*sweep_vector);
                 self.write_surface_matrix(sweep_transform);
                 if let Some(entity) = sweep_entity {
-                    self.write_surface_embedded_entity(entity, true, curves.next().flatten());
+                    let slot = slot(CurveList::Profiles, 0);
+                    self.write_surface_embedded_entity(entity, true, slot, curves.next().flatten());
                 } else {
                     self.writer.write_bit_long(0);
                     self.writer.write_bit_long(0);
@@ -5783,14 +5786,17 @@ impl<'a> DwgObjectWriter<'a> {
                 self.writer.write_bit(*ruled_surface);
                 self.writer.write_bit(*virtual_guide);
                 self.writer.write_bit_long(*plane_normal_lofting_type);
-                for entity in cross_section_entities {
-                    self.write_surface_embedded_entity(entity, true, curves.next().flatten());
+                for (index, entity) in cross_section_entities.iter().enumerate() {
+                    let slot = slot(CurveList::Profiles, index);
+                    self.write_surface_embedded_entity(entity, true, slot, curves.next().flatten());
                 }
-                for entity in guide_entities {
-                    self.write_surface_embedded_entity(entity, true, curves.next().flatten());
+                for (index, entity) in guide_entities.iter().enumerate() {
+                    let slot = slot(CurveList::Guides, index);
+                    self.write_surface_embedded_entity(entity, true, slot, curves.next().flatten());
                 }
                 if let Some(entity) = path_entity {
-                    self.write_surface_embedded_entity(entity, true, curves.next().flatten());
+                    let slot = slot(CurveList::Path, 0);
+                    self.write_surface_embedded_entity(entity, true, slot, curves.next().flatten());
                 }
             }
             SurfaceData::Revolved {
@@ -5820,7 +5826,8 @@ impl<'a> DwgObjectWriter<'a> {
                 self.writer.write_bit_double(*start_angle);
                 self.write_surface_matrix(entity_transform);
                 if let Some(entity) = revolve_entity {
-                    self.write_surface_embedded_entity(entity, true, curves.next().flatten());
+                    let slot = slot(CurveList::Profiles, 0);
+                    self.write_surface_embedded_entity(entity, true, slot, curves.next().flatten());
                 } else {
                     self.writer.write_bit_long(0);
                     self.writer.write_bit_long(0);
@@ -5838,13 +5845,15 @@ impl<'a> DwgObjectWriter<'a> {
                 self.write_surface_matrix(sweep_transform);
                 self.write_surface_matrix(path_transform);
                 if let Some(entity) = sweep_entity {
-                    self.write_surface_embedded_entity(entity, true, curves.next().flatten());
+                    let slot = slot(CurveList::Profiles, 0);
+                    self.write_surface_embedded_entity(entity, true, slot, curves.next().flatten());
                 } else {
                     self.writer.write_bit_long(0);
                     self.writer.write_bit_long(0);
                 }
                 if let Some(entity) = path_entity {
-                    self.write_surface_embedded_entity(entity, true, curves.next().flatten());
+                    let slot = slot(CurveList::Path, 0);
+                    self.write_surface_embedded_entity(entity, true, slot, curves.next().flatten());
                 } else {
                     self.writer.write_bit_long(0);
                     self.writer.write_bit_long(0);
@@ -6014,7 +6023,7 @@ impl<'a> DwgObjectWriter<'a> {
     fn write_extra_acis_data(&mut self, acis: &AcisData, inline: bool) {
         if let Some(extra) = &acis.extra_acis_data {
             let older = if self.is_body_at(extra, 1) { None } else { self.converted_body(extra) };
-            self.write_modeler_data(older.as_ref().unwrap_or(extra), (!inline).then_some(1));
+            self.write_modeler_data(older.as_ref().unwrap_or(extra), (!inline).then_some(BodyPlace::Second));
         }
     }
 
@@ -6062,16 +6071,16 @@ impl<'a> DwgObjectWriter<'a> {
         }
     }
 
-    fn write_modeler_block(&mut self, extra: &AcisData, place: u64) {
+    fn write_modeler_block(&mut self, extra: &AcisData, slot: CurveSlot) {
         let older = self.older_body(extra);
-        self.write_modeler_data(older.as_ref().unwrap_or(extra), Some(place));
+        self.write_modeler_data(older.as_ref().unwrap_or(extra), Some(BodyPlace::Curve(slot)));
     }
 
     /// A body behind the first one, by its place in the record. The second body
     /// of a region that is kept as a profile has none: such a region is read as
     /// one only where these bytes are the file's, so its lines end with one
     /// byte in every format.
-    fn write_modeler_data(&mut self, extra: &AcisData, place: Option<u64>) {
+    fn write_modeler_data(&mut self, extra: &AcisData, place: Option<BodyPlace>) {
         let as_read = place.and_then(|place| self.body_as_read(extra, place));
         self.writer.write_bit(as_read.is_some_and(|(_, bit)| bit));
         if extra.is_binary && !extra.sab_data.is_empty() {
@@ -6106,7 +6115,7 @@ impl<'a> DwgObjectWriter<'a> {
     /// the place of the record that it was read from: its text, where
     /// [`AcisData::dwg_text`] makes another of it, and the bit before a second
     /// body's version.
-    fn body_as_read<'b>(&self, acis: &'b AcisData, place: u64) -> Option<(Option<&'b [u8]>, bool)> {
+    fn body_as_read<'b>(&self, acis: &'b AcisData, place: BodyPlace) -> Option<(Option<&'b [u8]>, bool)> {
         let record = self.body_record.filter(|_| self.version.r13_15_only() && self.is_format_read())?;
         acis.stored(record, place)
     }
@@ -6336,7 +6345,7 @@ impl<'a> DwgObjectWriter<'a> {
                 };
                 // DWG's length-delimited SAT blocks omit the standalone-file
                 // terminator and use CRLF between records.
-                match self.body_as_read(acis, 0).and_then(|(text, _)| text) {
+                match self.body_as_read(acis, BodyPlace::First).and_then(|(text, _)| text) {
                     Some(text) => self.write_sat_blocks(text),
                     None => self.write_sat_blocks(&AcisData::dwg_text(sat_text, false)),
                 }

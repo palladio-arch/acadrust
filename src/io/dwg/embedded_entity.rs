@@ -59,25 +59,32 @@ impl EncodedEmbeddedEntity {
 
 /// A list of curves in a surface's record.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
-enum CurveList {
+pub(crate) enum CurveList {
     Profiles,
     Guides,
     Path,
 }
 
-/// Where a surface keeps a curve: in which list, and as which of how many.
+/// Where a surface, or a step in a solid's history that makes one, keeps a
+/// curve: in which list, and as which of it. A curve can be a body.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CurveSlot {
+    pub surface: SurfaceKind,
+    pub list: CurveList,
+    pub index: usize,
+}
+
+/// The same, and of how many.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct CurvePlace {
-    surface: SurfaceKind,
-    list: CurveList,
-    index: usize,
+    slot: CurveSlot,
     count: usize,
 }
 
 impl CurvePlace {
     /// Where it stands in the order of the record.
     fn order(&self) -> (CurveList, usize) {
-        (self.list, self.index)
+        (self.slot.list, self.slot.index)
     }
 }
 
@@ -112,7 +119,7 @@ fn curves_of(data: &SurfaceData) -> impl Iterator<Item = (CurvePlace, &EmbeddedE
         .into_iter()
         .flat_map(move |(list, curves)| {
             let count = curves.len();
-            let place = move |index| CurvePlace { surface, list, index, count };
+            let place = move |index| CurvePlace { slot: CurveSlot { surface, list, index }, count };
             curves.iter().enumerate().map(move |(index, curve)| (place(index), curve))
         })
 }
