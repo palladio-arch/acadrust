@@ -14,7 +14,7 @@ use crate::io::dwg::dwg_stream_writers::merged_writer::DwgMergedWriter;
 use crate::io::dwg::file_headers::file_header_ac18::own_maintenance_word;
 use crate::types::{Color, Handle, LineWeight, Vector2, Vector3};
 
-use crate::document::{second_body_sum, SolidLists, FIRST_PROFILE_BODY};
+use crate::document::{second_body_sum, GivenPoint, SolidLists, FIRST_PROFILE_BODY};
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use super::common;
@@ -5501,7 +5501,7 @@ impl<'a> DwgObjectWriter<'a> {
             false
         } else {
             self.write_entity_acis_data(
-                e.point_of_reference,
+                self.point_to_state((e.common.handle, e.entity_type()), e.point_of_reference, &e.acis_data),
                 &e.acis_data,
                 &e.wires,
                 &e.silhouettes,
@@ -5542,7 +5542,7 @@ impl<'a> DwgObjectWriter<'a> {
             false
         } else {
             self.write_entity_acis_data(
-                e.point_of_reference,
+                self.point_to_state((e.common.handle, e.entity_type()), e.point_of_reference, &e.acis_data),
                 &e.acis_data,
                 &e.wires,
                 &e.silhouettes,
@@ -5577,7 +5577,7 @@ impl<'a> DwgObjectWriter<'a> {
             false
         } else {
             self.write_entity_acis_data(
-                e.point_of_reference,
+                self.point_to_state((e.common.handle, e.entity_type()), e.point_of_reference, &e.acis_data),
                 &e.acis_data,
                 &e.wires,
                 &e.silhouettes,
@@ -5884,6 +5884,20 @@ impl<'a> DwgObjectWriter<'a> {
         let read = &document.raw_acds_fingerprint;
         let at = read.binary_search_by_key(&handle.value(), |entry| entry.0).ok()?;
         (crate::io::dwg::sab_fingerprint([(handle, body)])[0] == read[at]).then_some(point)
+    }
+
+    /// The point that a record before AC1027 states: the entity's, or (0, 0, 0)
+    /// where the record was read with that or, without the mark, with none and
+    /// the reading gave the entity one, for a save in the format read while the
+    /// kind, the point and its mark and both bodies are as they were read.
+    fn point_to_state(&self, (handle, kind): (Handle, &'static str), point: Vector3, acis: &AcisData) -> Vector3 {
+        let document = self.document;
+        let is_kept = document.as_read.given_points.get(&handle).is_some_and(|read| {
+            document.is_read_as_stored()
+                && self.is_format_read()
+                && *read == GivenPoint::of(kind, point, acis)
+        });
+        if is_kept { Vector3::ZERO } else { point }
     }
 
     /// The lists that the record was read with, for a save in the format read

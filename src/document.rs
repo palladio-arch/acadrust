@@ -2447,6 +2447,9 @@ pub(crate) struct AsRead {
     /// The curves in a surface's record whose last byte a save would fill up
     /// otherwise. A surface without one is not listed.
     pub(crate) surface_curves: SeededMap<Handle, Arc<[FilledCurve]>>,
+    /// The records before AC1027 that stated the point (0, 0, 0), or none,
+    /// where the entity was given one. Of a drawing read as it is stored alone.
+    pub(crate) given_points: SeededMap<Handle, GivenPoint>,
     /// The names of the layers by their handles.
     layer_names: SeededMap<Handle, String>,
     /// The records read whose form or extended data depends on the format: a
@@ -2653,6 +2656,28 @@ pub(crate) struct SolidLists {
     /// The count of isolines and the mark of the wires' list in these bits.
     pub(crate) isolines: (i32, bool),
     pub(crate) second_body: Option<(bool, (u64, usize, u64))>,
+}
+
+/// What an entity was read with whose record stated the point (0, 0, 0) or
+/// none. While the entity still has all of it, a save states what the record did.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct GivenPoint {
+    /// The DXF name of the entity that the record held.
+    kind: &'static str,
+    /// The point that the entity was given: the centre of its shape.
+    given: Vector3,
+    /// Whether the record had the mark of a point.
+    is_marked: bool,
+    body: (bool, (u64, usize, u64)),
+    second_body: Option<(bool, (u64, usize, u64))>,
+}
+
+impl GivenPoint {
+    pub(crate) fn of(kind: &'static str, given: Vector3, acis: &AcisData) -> Self {
+        let second_body = acis.extra_acis_data.as_deref().map(second_body_sum);
+        let is_marked = acis.wireframe_point_present;
+        Self { kind, given, is_marked, body: second_body_sum(acis), second_body }
+    }
 }
 
 fn has_bodies(entity: &EntityType) -> bool {
@@ -8082,6 +8107,9 @@ impl CadDocument {
         if self.as_read.surface_curves.contains_key(&handle) {
             Arc::make_mut(&mut self.as_read).surface_curves.remove(&handle);
         }
+        if self.as_read.given_points.contains_key(&handle) {
+            Arc::make_mut(&mut self.as_read).given_points.remove(&handle);
+        }
         if self.as_read.formed.contains_key(&handle) {
             Arc::make_mut(&mut self.as_read).formed.remove(&handle);
         }
@@ -8219,6 +8247,7 @@ impl CadDocument {
             solid_points: _,
             solid_lists: _,
             surface_curves: _,
+            given_points: _,
             formed: _,
             bodies: _,
             kept_reactors: _,

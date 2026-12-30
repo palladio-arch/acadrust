@@ -14,8 +14,8 @@
 //! block name) using the maps built in Pass 1.
 
 use crate::document::{
-    second_body_sum, CadDocument, DwgList, DwgReadNotes, DwgStatedForms, PartRecord, SolidLists,
-    StoredParts,
+    second_body_sum, CadDocument, DwgList, DwgReadNotes, DwgStatedForms, GivenPoint, PartRecord,
+    SolidLists, StoredParts,
 };
 use crate::entities::*;
 use crate::entities::mtext::{ReadFrameForm, ReadTextBytes};
@@ -798,6 +798,8 @@ struct Pass2Output {
     solid_points: HashMap<Handle, crate::types::Vector3>,
     solid_lists: HashMap<Handle, std::sync::Arc<SolidLists>>,
     surface_curves: HashMap<Handle, std::sync::Arc<[FilledCurve]>>,
+    /// See `AsRead::given_points`.
+    given_points: HashMap<Handle, GivenPoint>,
     read_notes: DwgReadNotes,
     warnings: Vec<(u64, String)>,
 }
@@ -837,6 +839,7 @@ impl Pass2Output {
             solid_points: HashMap::new(),
             solid_lists: HashMap::new(),
             surface_curves: HashMap::new(),
+            given_points: HashMap::new(),
             read_notes: DwgReadNotes::default(),
             warnings: Vec::new(),
         }
@@ -869,6 +872,7 @@ impl Pass2Output {
         self.solid_points.remove(&handle);
         self.solid_lists.remove(&handle);
         self.surface_curves.remove(&handle);
+        self.given_points.remove(&handle);
     }
 
     fn note_solid_point(&mut self, handle: Handle, data: &entities::AcisEntityData) {
@@ -896,6 +900,23 @@ impl Pass2Output {
             let isolines = (data.isolines, data.wireframe_isoline_present);
             let second_body = data.extra_acis_data.as_ref().map(second_body_sum);
             self.solid_lists.insert(handle, SolidLists { kind, bits, isolines, second_body }.into());
+        }
+    }
+
+    /// Note that a record before AC1027 stated the point (0, 0, 0), or none,
+    /// where the entity was given one. A record without the part that holds the
+    /// point is written with one and is not noted.
+    fn note_given_point(
+        &mut self,
+        is_stored: bool,
+        (handle, kind): (Handle, &'static str),
+        stated: crate::types::Vector3,
+        given: crate::types::Vector3,
+        acis: &AcisData,
+    ) {
+        let is_other = stated == crate::types::Vector3::ZERO && given != stated;
+        if is_stored && self.version < crate::types::DxfVersion::AC1027 && acis.wireframe_data_present && is_other {
+            self.given_points.insert(handle, GivenPoint::of(kind, given, acis));
         }
     }
 }
@@ -3474,6 +3495,10 @@ impl DwgDocumentBuilder {
                 if !chunk.output.surface_curves.is_empty() {
                     let as_read = std::sync::Arc::make_mut(&mut document.as_read);
                     as_read.surface_curves.extend(chunk.output.surface_curves.drain());
+                }
+                if !chunk.output.given_points.is_empty() {
+                    let as_read = std::sync::Arc::make_mut(&mut document.as_read);
+                    as_read.given_points.extend(chunk.output.given_points.drain());
                 }
                 read_notes.missing.extend(chunk.output.read_notes.missing.drain());
                 read_notes.empty_plot_styles.extend(chunk.output.read_notes.empty_plot_styles.drain());
@@ -6919,6 +6944,8 @@ impl DwgDocumentBuilder {
                             .or_else(|| e.acis_data.placement_origin())
                             .unwrap_or(data.point)
                     };
+                    let record = (e.common.handle, "3DSOLID");
+                    document.note_given_point(is_stored, record, data.point, e.point_of_reference, &e.acis_data);
                     e.wires = data.wires;
                     e.silhouettes = data.silhouettes;
 
@@ -6976,6 +7003,8 @@ impl DwgDocumentBuilder {
                             .or_else(|| e.acis_data.placement_origin())
                             .unwrap_or(data.point)
                     };
+                    let record = (e.common.handle, "REGION");
+                    document.note_given_point(is_stored, record, data.point, e.point_of_reference, &e.acis_data);
                     e.wires = data.wires;
                     e.silhouettes = data.silhouettes;
                     document.push_entity(EntityType::Region(e));
@@ -7024,6 +7053,8 @@ impl DwgDocumentBuilder {
                             .or_else(|| e.acis_data.placement_origin())
                             .unwrap_or(data.point)
                     };
+                    let record = (e.common.handle, "BODY");
+                    document.note_given_point(is_stored, record, data.point, e.point_of_reference, &e.acis_data);
                     e.wires = data.wires;
                     e.silhouettes = data.silhouettes;
                     // Some native R2007 BODY records end after common handles
