@@ -6,9 +6,6 @@
 //! that a save could take from the drawn record it was read from. Its values
 //! are read here from the bits of its record, in each format from AC1018 on
 //! and in both ways of reading.
-//!
-//! The tests that wait are of values that a save still loses, each by a cause
-//! of its own.
 
 #[path = "support/dwg_records.rs"]
 mod dwg_records;
@@ -225,7 +222,8 @@ fn check(from: DxfVersion, to: DxfVersion, compared: impl Fn(&mut Stated)) {
 
 /// The description, the transparency's number and another application's data,
 /// the plot style, the material, the line type, the line weight and the flags.
-/// This passes today. It leaves out what the tests below wait for.
+/// The first flag and the visual style are left out: the two tests below hold
+/// them.
 #[test]
 fn a_layer_with_another_colour_keeps_its_description_and_its_plot_style() {
     check(DxfVersion::AC1018, DxfVersion::AC1032, |stated| {
@@ -234,24 +232,24 @@ fn a_layer_with_another_colour_keeps_its_description_and_its_plot_style() {
     });
 }
 
-/// Today the flag is cleared.
+/// Changing the colour of a layer of AC1018 and saving in the same format keeps
+/// the stored bit that says the layer was used.
 #[test]
-#[ignore = "waits for the change that table_record_flag_as_read tests"]
 fn a_layer_with_another_colour_keeps_its_first_flag() {
     check(DxfVersion::AC1018, DxfVersion::AC1018, |_| {});
 }
 
-/// Today the reference leads to nothing.
+/// Changing the layer's colour and saving in the same format keeps its reference
+/// to the visual style that is still in the drawing.
 #[test]
-#[ignore = "waits for the change that layer_visual_style_reference tests"]
 fn a_layer_with_another_colour_keeps_its_visual_style() {
     check(DxfVersion::AC1027, DxfVersion::AC1032, |_| {});
 }
 
 /// The word beside a layer's true colour is 0, for a layer that is new and for
 /// one whose colour a caller set. AutoCAD writes it so for layers, other than
-/// for drawn records, which have the nearest index there. This passes today,
-/// and fails where a layer gets an index too.
+/// for drawn records, which have the nearest index there. This fails where a
+/// layer gets an index too.
 #[test]
 fn control_a_layer_states_0_beside_a_true_colour() {
     let mut wrong = Vec::new();
