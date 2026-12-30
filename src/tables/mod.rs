@@ -114,7 +114,7 @@ pub trait TableEntry {
 }
 
 /// What the DWG record of an entry stated that the entry has no field for. A
-/// save in the format of that record writes it again.
+/// save in the format of that record writes it again, where it still holds.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct RecordNote {
     /// Before AC1021: something in the drawing used the entry when the drawing
@@ -235,8 +235,10 @@ impl<T: TableEntry> Table<T> {
     ///
     /// An entry put in the place of one that was read, under the same name and
     /// the same handle, counts as that entry, changed. It keeps what was noted
-    /// of the read one's DWG record beside its fields, such as whether the
-    /// drawing used it, and a save in the format of that record writes it.
+    /// of the read one's DWG record beside its fields. A save in the format of
+    /// that record writes whether the drawing used the entry; a text style's last
+    /// height only while the entry still has it, and the visual style that a layer
+    /// names only while the drawing has it.
     pub fn add_or_replace(&mut self, entry: T) {
         let name = normalize_name(entry.name());
         let handle = entry.handle();
