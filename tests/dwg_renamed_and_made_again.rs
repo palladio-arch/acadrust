@@ -16,6 +16,7 @@ mod old_sequences;
 use acadrust::tables::{BlockRecord, Layer, TextStyle};
 use acadrust::{CadDocument, DxfVersion, EntityType, Handle};
 use dwg_records::{assert_none, read, read_without_bytes, write, Reading, Records, FORMATS, READINGS};
+use old_sequences::record_bits::bytes_without_index;
 use old_sequences::*;
 
 /// The records of a row that have other bytes in `written` than in `wanted`.
@@ -150,21 +151,35 @@ fn control_a_row_goes_back_by_its_bytes_when_what_it_names_is_only_renamed() {
 }
 
 /// A caller can set the format that a document says it was read in. The names
-/// in the bytes cannot be asked then, and one of them is gone.
+/// in the bytes cannot be asked then, and one of them is gone. Every row is
+/// written as by a save that knows no stored record, and as one that was read:
+/// nobody chose its colours, so each record states 0 beside a true one, where
+/// that save has the nearest index.
 #[test]
 fn a_row_is_made_anew_when_the_document_states_another_format_than_it_is_saved_in() {
-    let all = SEQUENCES.each_ref().map(|sequence| sequence.owner);
-    for stated in [None, Some(DxfVersion::AC1015)] {
-        check_made_anew(
-            &format!("read in {stated:?} by its own word"),
-            &all,
-            |doc| {
-                doc.dwg_source_version = stated;
-                doc.objects.remove(&Handle::new(REACTOR)).expect("the reactor");
-            },
-            |_| true,
-        );
+    let mut wrong = Vec::new();
+    for version in FORMATS {
+        let file = source(version);
+        for reading in READINGS {
+            for stated in [None, Some(DxfVersion::AC1015)] {
+                let [written, anew] = [read(&file, reading), read_without_bytes(&file, reading)].map(|mut doc| {
+                    doc.dwg_source_version = stated;
+                    doc.objects.remove(&Handle::new(REACTOR)).expect("the reactor");
+                    Records::of(&write(&doc))
+                });
+                for record in SEQUENCES.iter().flat_map(Sequence::records) {
+                    let (has, index) = bytes_without_index(&written, record);
+                    let is_as_anew = has == bytes_without_index(&anew, record).0;
+                    if !is_as_anew || index != 0 {
+                        wrong.push(format!(
+                            "{version:?} {reading:?}, read in {stated:?} by its own word: {record:X}, as made anew {is_as_anew}, has {index} beside its colour"
+                        ));
+                    }
+                }
+            }
+        }
     }
+    assert_none(&wrong);
 }
 
 #[test]
