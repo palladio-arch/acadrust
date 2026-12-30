@@ -177,7 +177,7 @@ impl DwgObjectWriter<'_> {
         };
         // A polyline kept as a wire body writes its modeler block, as in
         // surface records.
-        self.write_surface_embedded_entity(entity, true);
+        self.write_surface_embedded_entity(entity, true, None);
     }
 
     fn write_solid_history_sweep(&mut self, value: &SolidHistorySweep) {

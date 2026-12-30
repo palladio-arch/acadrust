@@ -25,6 +25,7 @@ use crate::io::dwg::dwg_stream_readers::object_reader::common::*;
 use crate::io::dwg::dwg_stream_readers::object_reader::entities;
 use crate::io::dwg::dwg_stream_readers::object_reader::objects;
 use crate::io::dwg::dwg_stream_readers::object_reader::tables;
+use crate::io::dwg::embedded_entity::{filled_curves, FilledCurve};
 
 /// Recognize ACAD's hidden per-viewport layer-override records.
 ///
@@ -796,6 +797,7 @@ struct Pass2Output {
     /// See `AsRead::solid_points`.
     solid_points: HashMap<Handle, crate::types::Vector3>,
     solid_lists: HashMap<Handle, std::sync::Arc<SolidLists>>,
+    surface_curves: HashMap<Handle, std::sync::Arc<[FilledCurve]>>,
     read_notes: DwgReadNotes,
     warnings: Vec<(u64, String)>,
 }
@@ -834,6 +836,7 @@ impl Pass2Output {
             stated_forms: DwgStatedForms::default(),
             solid_points: HashMap::new(),
             solid_lists: HashMap::new(),
+            surface_curves: HashMap::new(),
             read_notes: DwgReadNotes::default(),
             warnings: Vec::new(),
         }
@@ -865,6 +868,7 @@ impl Pass2Output {
         self.stated_forms.forget(handle);
         self.solid_points.remove(&handle);
         self.solid_lists.remove(&handle);
+        self.surface_curves.remove(&handle);
     }
 
     fn note_solid_point(&mut self, handle: Handle, data: &entities::AcisEntityData) {
@@ -3466,6 +3470,10 @@ impl DwgDocumentBuilder {
                 if !chunk.output.solid_lists.is_empty() {
                     let as_read = std::sync::Arc::make_mut(&mut document.as_read);
                     as_read.solid_lists.extend(chunk.output.solid_lists.drain());
+                }
+                if !chunk.output.surface_curves.is_empty() {
+                    let as_read = std::sync::Arc::make_mut(&mut document.as_read);
+                    as_read.surface_curves.extend(chunk.output.surface_curves.drain());
                 }
                 read_notes.missing.extend(chunk.output.read_notes.missing.drain());
                 read_notes.empty_plot_styles.extend(chunk.output.read_notes.empty_plot_styles.drain());
@@ -7048,6 +7056,15 @@ impl DwgDocumentBuilder {
                         kind,
                     );
                     document.note_solid_lists(is_stored, (entity_common.handle, kind.dxf_name()), &data.acis, reader);
+                    let curves = filled_curves(
+                        &data.surface_data,
+                        &reader.curve_ends,
+                        self.obj_reader.version(),
+                        self.obj_reader.dxf_version(),
+                    );
+                    if !curves.is_empty() {
+                        document.surface_curves.insert(entity_common.handle, curves.into());
+                    }
                     let mut e = Surface::new(kind);
                     e.common = entity_common;
                     e.acis_data.version = if data.acis.is_binary {

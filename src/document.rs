@@ -28,6 +28,7 @@ use crate::io::dwg::dwg_reference_type::DwgReferenceType;
 use crate::io::dwg::dwg_stream_writers::object_writer::{are_same_items, paper_space_block_handle};
 use crate::io::dwg::dwg_stream_writers::object_writer::common::is_of_class;
 use crate::io::dwg::dwg_stream_writers::DwgObjectWriter;
+use crate::io::dwg::embedded_entity::FilledCurve;
 use crate::objects::{
     AssociativeData, BlockEvaluationEdge, BlockEvaluationGraph, BlockEvaluationNode,
     DataObjectData, DynamicBlockData, DynamicBlockObject, MaterialColor, MaterialTexture,
@@ -2443,6 +2444,9 @@ pub(crate) struct AsRead {
     /// The same of a record that held a wire or a silhouette, and of a surface
     /// that held a point as well.
     pub(crate) solid_lists: SeededMap<Handle, Arc<SolidLists>>,
+    /// The curves in a surface's record whose last byte a save would fill up
+    /// otherwise. A surface without one is not listed.
+    pub(crate) surface_curves: SeededMap<Handle, Arc<[FilledCurve]>>,
     /// The names of the layers by their handles.
     layer_names: SeededMap<Handle, String>,
     /// The records read whose form or extended data depends on the format: a
@@ -8075,6 +8079,9 @@ impl CadDocument {
         if self.as_read.solid_lists.contains_key(&handle) {
             Arc::make_mut(&mut self.as_read).solid_lists.remove(&handle);
         }
+        if self.as_read.surface_curves.contains_key(&handle) {
+            Arc::make_mut(&mut self.as_read).surface_curves.remove(&handle);
+        }
         if self.as_read.formed.contains_key(&handle) {
             Arc::make_mut(&mut self.as_read).formed.remove(&handle);
         }
@@ -8211,6 +8218,7 @@ impl CadDocument {
             image_reactors: _,
             solid_points: _,
             solid_lists: _,
+            surface_curves: _,
             formed: _,
             bodies: _,
             kept_reactors: _,

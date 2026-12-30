@@ -2,7 +2,7 @@
 
 use crate::entities::{
     AcisVersion, Arc, Circle, Ellipse, EmbeddedEntity, Line, LwPolyline, LwVertex, Point, Ray,
-    Region, Spline, XLine,
+    Region, Spline, SurfaceData, SurfaceKind, XLine,
 };
 use crate::io::dwg::dwg_stream_readers::bit_reader::DwgBitReader;
 use crate::io::dwg::dwg_stream_readers::merged_reader::DwgMergedReader;
@@ -28,6 +28,133 @@ pub(crate) struct EncodedEmbeddedEntity {
     pub type_code: i32,
     pub bit_length: usize,
     pub bytes: Vec<u8>,
+}
+
+impl EncodedEmbeddedEntity {
+    /// Take the last byte of a stored body where it is other in the bits behind
+    /// the last value alone, and say whether it was.
+    fn fill_as(&mut self, stored: u8) -> bool {
+        let unused = (self.bytes.len() * 8).checked_sub(self.bit_length);
+        let (Some(unused @ 0..=7), Some(last)) = (unused, self.bytes.last_mut()) else {
+            return false;
+        };
+        let other = *last ^ stored;
+        let is_filling = other != 0 && other >> unused == 0;
+        if is_filling {
+            *last = stored;
+        }
+        is_filling
+    }
+
+    /// The same for the curve read in this place, where this is still that one.
+    pub(crate) fn fill_as_read(&mut self, read: &FilledCurve) {
+        if let Some((last, others)) = read.body.split_last() {
+            let is_same_size = self.bit_length == read.bit_length && self.bytes.len() == read.body.len();
+            if self.type_code == read.type_code && is_same_size && self.bytes.starts_with(others) {
+                self.fill_as(*last);
+            }
+        }
+    }
+}
+
+/// A list of curves in a surface's record.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+enum CurveList {
+    Profiles,
+    Guides,
+    Path,
+}
+
+/// Where a surface keeps a curve: in which list, and as which of how many.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CurvePlace {
+    surface: SurfaceKind,
+    list: CurveList,
+    index: usize,
+    count: usize,
+}
+
+impl CurvePlace {
+    /// Where it stands in the order of the record.
+    fn order(&self) -> (CurveList, usize) {
+        (self.list, self.index)
+    }
+}
+
+/// A curve that the record of a surface before AC1018 kept, with other bits
+/// behind its last value than a save fills the last byte with.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FilledCurve {
+    place: CurvePlace,
+    type_code: i32,
+    bit_length: usize,
+    /// As a save makes it, but for these bits.
+    body: Box<[u8]>,
+}
+
+/// The curves that a surface keeps, in the order of its record.
+fn curves_of(data: &SurfaceData) -> impl Iterator<Item = (CurvePlace, &EmbeddedEntity)> {
+    const NONE: &[EmbeddedEntity] = &[];
+    let (surface, profiles, guides, path) = match data {
+        SurfaceData::Extruded { sweep_entity, .. } => (SurfaceKind::Extruded, sweep_entity.as_slice(), NONE, NONE),
+        SurfaceData::Revolved { revolve_entity, .. } => (SurfaceKind::Revolved, revolve_entity.as_slice(), NONE, NONE),
+        SurfaceData::Swept { sweep_entity, path_entity, .. } => {
+            (SurfaceKind::Swept, sweep_entity.as_slice(), NONE, path_entity.as_slice())
+        }
+        SurfaceData::Lofted { cross_section_entities, guide_entities, path_entity, .. } => {
+            (SurfaceKind::Lofted, cross_section_entities.as_slice(), guide_entities.as_slice(), path_entity.as_slice())
+        }
+        SurfaceData::Generic | SurfaceData::Plane { .. } | SurfaceData::Nurb { .. } => {
+            (SurfaceKind::Generic, NONE, NONE, NONE)
+        }
+    };
+    [(CurveList::Profiles, profiles), (CurveList::Guides, guides), (CurveList::Path, path)]
+        .into_iter()
+        .flat_map(move |(list, curves)| {
+            let count = curves.len();
+            let place = move |index| CurvePlace { surface, list, index, count };
+            curves.iter().enumerate().map(move |(index, curve)| (place(index), curve))
+        })
+}
+
+/// The curves of a surface that was read whose last byte a save would fill up
+/// otherwise. `ends` has the count of the bits and the last byte of each curve,
+/// as they are stored.
+pub(crate) fn filled_curves(
+    data: &SurfaceData,
+    ends: &[(usize, u8)],
+    version: DwgVersion,
+    dxf_version: DxfVersion,
+) -> Vec<FilledCurve> {
+    curves_of(data)
+        .zip(ends)
+        // A save fills up with zeros.
+        .filter(|(_, (_, last))| *last != 0)
+        .filter_map(|((place, curve), (bit_length, last))| {
+            let mut encoded = encode_embedded_entity(curve, version, dxf_version);
+            (encoded.bytes.len() * 8 == *bit_length && encoded.fill_as(*last)).then(|| FilledCurve {
+                place,
+                type_code: encoded.type_code,
+                bit_length: encoded.bit_length,
+                body: encoded.bytes.into(),
+            })
+        })
+        .collect()
+}
+
+/// For each curve that a surface keeps now, in the order of its record, the one
+/// of `read` that stood in its place. `read` has that order as well, so both are
+/// gone through once. One that is kept as bytes goes out as it is.
+pub(crate) fn curves_as_read<'a>(
+    data: &'a SurfaceData,
+    read: &'a [FilledCurve],
+) -> impl Iterator<Item = Option<&'a FilledCurve>> {
+    let mut read = read.iter().peekable();
+    curves_of(data).map(move |(place, curve)| {
+        while read.next_if(|read| read.place.order() < place.order()).is_some() {}
+        let is_made = !matches!(curve, EmbeddedEntity::Unknown { .. });
+        read.next_if(|read| is_made && read.place == place)
+    })
 }
 
 pub(crate) fn is_body_profile(type_code: i32) -> bool {

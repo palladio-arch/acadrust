@@ -5606,10 +5606,13 @@ impl<'a> DwgObjectWriter<'a> {
         }
     }
 
+    /// `read` is the curve noted for this place of the record that was read, in
+    /// a save in the format of that record.
     pub(super) fn write_surface_embedded_entity(
         &mut self,
         entity: &EmbeddedEntity,
         byte_aligned: bool,
+        read: Option<&crate::io::dwg::embedded_entity::FilledCurve>,
     ) {
         if let EmbeddedEntity::Body {
             type_code,
@@ -5631,11 +5634,14 @@ impl<'a> DwgObjectWriter<'a> {
             }
             return;
         }
-        let encoded = crate::io::dwg::embedded_entity::encode_embedded_entity(
+        let mut encoded = crate::io::dwg::embedded_entity::encode_embedded_entity(
             entity,
             self.version,
             self.dxf_version,
         );
+        if let Some(read) = read {
+            encoded.fill_as_read(read);
+        }
         let bit_length = if byte_aligned {
             encoded.bytes.len() * 8
         } else {
@@ -5715,6 +5721,11 @@ impl<'a> DwgObjectWriter<'a> {
         self.writer.write_bit_short(e.u_isolines);
         self.writer.write_bit_short(e.v_isolines);
 
+        let document = self.document;
+        let is_kept = self.version.r13_15_only() && self.is_format_read();
+        let read = document.as_read.surface_curves.get(&e.common.handle).filter(|_| is_kept);
+        let read = read.map_or(&[][..], |curves| &**curves);
+        let mut curves = crate::io::dwg::embedded_entity::curves_as_read(&e.surface_data, read);
         match &e.surface_data {
             _ if kind != e.kind => {}
             SurfaceData::Generic | SurfaceData::Plane { .. } => {}
@@ -5728,7 +5739,7 @@ impl<'a> DwgObjectWriter<'a> {
                 self.writer.write_3bit_double(*sweep_vector);
                 self.write_surface_matrix(sweep_transform);
                 if let Some(entity) = sweep_entity {
-                    self.write_surface_embedded_entity(entity, true);
+                    self.write_surface_embedded_entity(entity, true, curves.next().flatten());
                 } else {
                     self.writer.write_bit_long(0);
                     self.writer.write_bit_long(0);
@@ -5773,13 +5784,13 @@ impl<'a> DwgObjectWriter<'a> {
                 self.writer.write_bit(*virtual_guide);
                 self.writer.write_bit_long(*plane_normal_lofting_type);
                 for entity in cross_section_entities {
-                    self.write_surface_embedded_entity(entity, true);
+                    self.write_surface_embedded_entity(entity, true, curves.next().flatten());
                 }
                 for entity in guide_entities {
-                    self.write_surface_embedded_entity(entity, true);
+                    self.write_surface_embedded_entity(entity, true, curves.next().flatten());
                 }
                 if let Some(entity) = path_entity {
-                    self.write_surface_embedded_entity(entity, true);
+                    self.write_surface_embedded_entity(entity, true, curves.next().flatten());
                 }
             }
             SurfaceData::Revolved {
@@ -5809,7 +5820,7 @@ impl<'a> DwgObjectWriter<'a> {
                 self.writer.write_bit_double(*start_angle);
                 self.write_surface_matrix(entity_transform);
                 if let Some(entity) = revolve_entity {
-                    self.write_surface_embedded_entity(entity, true);
+                    self.write_surface_embedded_entity(entity, true, curves.next().flatten());
                 } else {
                     self.writer.write_bit_long(0);
                     self.writer.write_bit_long(0);
@@ -5827,13 +5838,13 @@ impl<'a> DwgObjectWriter<'a> {
                 self.write_surface_matrix(sweep_transform);
                 self.write_surface_matrix(path_transform);
                 if let Some(entity) = sweep_entity {
-                    self.write_surface_embedded_entity(entity, true);
+                    self.write_surface_embedded_entity(entity, true, curves.next().flatten());
                 } else {
                     self.writer.write_bit_long(0);
                     self.writer.write_bit_long(0);
                 }
                 if let Some(entity) = path_entity {
-                    self.write_surface_embedded_entity(entity, true);
+                    self.write_surface_embedded_entity(entity, true, curves.next().flatten());
                 } else {
                     self.writer.write_bit_long(0);
                     self.writer.write_bit_long(0);

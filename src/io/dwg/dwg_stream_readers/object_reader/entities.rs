@@ -6179,19 +6179,28 @@ fn read_surface_embedded_entity(
         } else {
             read_extra_acis_data(reader, None).unwrap_or_default()
         };
+        if version.r13_15_only() {
+            reader.curve_ends.push((0, 0));
+        }
         return Some(crate::entities::EmbeddedEntity::Body {
             type_code,
             acis_data,
         });
     }
     let bit_length = safe_count(reader.read_bit_long(), reader) as usize;
-    crate::io::dwg::embedded_entity::read_embedded_entity_bits(
+    let entity = crate::io::dwg::embedded_entity::read_embedded_entity_bits(
         reader,
         type_code,
         bit_length,
         version,
         dxf_version,
-    )
+    )?;
+    if version.r13_15_only() {
+        reader.set_position_in_bits(reader.position_in_bits() - 8);
+        let last = reader.read_byte();
+        reader.curve_ends.push((bit_length, last));
+    }
+    Some(entity)
 }
 
 /// The class data of a lofted surface after its isoline counts: the loft
