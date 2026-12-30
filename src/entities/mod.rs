@@ -1141,6 +1141,15 @@ impl EntityType {
     /// gives it, and what it owns, nothing of what the stored records state
     /// beside the fields.
     ///
+    /// The call also marks the text inside each attribute of several lines as
+    /// the one that was read. So a fresh text put in before the call takes, in
+    /// a save in the format of 2018, the line type and the material that the
+    /// file stated for the old one, each unless the caller sets it. No field
+    /// shows those two. To be rid of them, set the text's own
+    /// `common.linetype` to `ByLayer` and its own `common.material_handle` to
+    /// [`Handle::NULL`], not the attribute's, or put the text in after the
+    /// call: it takes nothing then.
+    ///
     /// The source and destination must have the same variant and identity;
     /// callers remain responsible for that check.
     pub fn preserve_storage_data_from(&mut self, source: &Self) {
