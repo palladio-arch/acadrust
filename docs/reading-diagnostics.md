@@ -242,11 +242,22 @@ The reader then adds no object, takes none out and gives none another handle or
 kind. Values may still be set right. A drawing that cannot be read so ends the
 read with an error that names what was found: a part that the file does not
 supply whole, a record that the document has no place for, a record that a save
-would write as another kind or leave out, one that it would add, or a part for
-which the ordinary read gives `part-not-written-back`. The one exception is
+would write as another kind or leave out, one that it would add, one with other
+own data than the file has, or a part for which the ordinary read gives
+`part-not-written-back`. The one exception is
 `AcDb:AuxHeader`: where the file supplies it and the reader cannot keep it, for
 what it holds or for its length, or where a save leaves it out before R2000, this
 read gives the diagnostic too and goes on.
+Own data are asked for before AC1018 alone, of every solid, region, body and
+surface, every step of a solid's history and every body that an associative action
+takes. They are what a record has beside the data of every record, such as layer,
+colour and extended data, and beside its references. A drawing that is refused for
+them can be read in the ordinary way to look at it. This check does not stand in
+an ordinary read: a save after one is not held by it and can write the record with
+other own data. The records that this library itself keeps beside a surface or a
+loft's step, under names that begin with `CADCODEC_`, are not asked. A save makes
+them anew from what the reading took from them and from the surface or the step,
+and leaves out what else they hold.
 A macro project, `AcDb:VBAProject`, ends this read also where the ordinary read
 tells nothing of it, since a save then writes the same bytes.
 The failsafe mode, `recover()` and the formats before AC1012 do not offer it.

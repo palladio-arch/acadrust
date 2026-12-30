@@ -145,6 +145,14 @@ pub struct NonEntityCommonData {
     pub has_ds_data: bool,
 }
 
+/// See [`DwgObjectReader::own_data_at`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnData {
+    /// The whole bytes, and behind them a byte for each bit that is left.
+    bits: Vec<u8>,
+    count: usize,
+}
+
 /// DWG Object Reader — iterates the object section by handle map.
 pub struct DwgObjectReader {
     /// Raw object section data, shared by readers over the same section
@@ -479,6 +487,22 @@ impl DwgObjectReader {
         let type_code = reader.read_object_type();
 
         Ok((type_code, reader))
+    }
+
+    /// The own data of the record at this offset, that of an entity or of an
+    /// object: all bits behind the common data, up to the references. `None`
+    /// where the record cannot be read so far.
+    pub(crate) fn own_data_at(&self, offset: usize, is_entity: bool) -> Option<OwnData> {
+        let (type_code, mut reader) = self.read_record_at(offset).ok()?;
+        if is_entity {
+            self.read_common_entity_data(&mut reader, type_code);
+        } else {
+            self.read_common_non_entity_data(&mut reader, type_code);
+        }
+        let count = reader.main_remaining_bits() as usize;
+        let mut bits = reader.read_bytes(count / 8);
+        bits.extend((0..count % 8).map(|_| u8::from(reader.read_bit())));
+        (!reader.has_error()).then_some(OwnData { bits, count })
     }
 
     /// What an entity's captured record names, whatever kind it is of: the

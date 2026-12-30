@@ -3612,6 +3612,12 @@ impl DwgDocumentBuilder {
         for diagnostic in preserved_diagnostics {
             push_read_diagnostic(&mut diagnostics, diagnostic);
         }
+        if self.stored_form && self.whole_drawing && source_version < crate::types::DxfVersion::AC1018 {
+            document.keep_body_data(|handle, is_entity| {
+                let offset = usize::try_from(self.obj_reader.offset_for(handle.value())?).ok()?;
+                self.obj_reader.own_data_at(offset, is_entity)
+            });
+        }
         // Every record is decoded; the post-pass reads no section bytes.
         self.obj_reader.release_section();
         drop(pass2_records);

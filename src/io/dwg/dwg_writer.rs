@@ -354,6 +354,10 @@ fn with_steps_of_save(document: &CadDocument) -> Result<std::borrow::Cow<'_, Cad
 /// every save leaves out by design is no difference: a record of a spatial or
 /// a layer index, the association of a dimension that is gone, and the record
 /// that a solid's history is folded out of.
+///
+/// Before AC1018 a record that can hold a body is also held against the file by
+/// its own data, bit for bit up to its references, where the read noted them
+/// ([`CadDocument::keep_body_data`]).
 pub(crate) fn records_changed_by_a_save(
     document: &CadDocument,
     mut stored: Vec<(u64, i16)>,
@@ -368,8 +372,17 @@ pub(crate) fn records_changed_by_a_save(
     let (output, places, ..) = DwgObjectWriter::new(&prepared)?.write_with_class_metadata()?;
     let output = DwgObjectReader::new(output, prepared.version, Default::default())?;
     let mut written = Vec::with_capacity(places.len());
+    let bodies = document.body_data();
+    let mut other_bodies = std::collections::HashSet::new();
     for (handle, place) in places {
         written.push((handle, output.type_code_at(place as usize)?));
+        if let Ok(at) = bodies.binary_search_by_key(&handle, |body| body.handle.value()) {
+            let body = &bodies[at];
+            let data = output.own_data_at(place as usize, body.is_entity);
+            if data.is_none() || data != body.data {
+                other_bodies.insert(handle);
+            }
+        }
     }
     written.sort_unstable();
     stored.sort_unstable();
@@ -407,6 +420,10 @@ pub(crate) fn records_changed_by_a_save(
             if kind != new_kind {
                 changes.push(format!(
                     "{handle:#X} is a record of the kind {kind} in the file and would be written as {new_kind}"
+                ));
+            } else if other_bodies.contains(&handle) {
+                changes.push(format!(
+                    "the {kind} record {handle:#X} can hold a body and would be written with other own data than the file has"
                 ));
             }
             continue;

@@ -2102,7 +2102,10 @@ impl<R: Read + Seek> DwgReader<R> {
     /// [`DwgReadOptions::max_decompressed_bytes`] leaves no room to see that;
     /// where the classes, the header, the object index or the objects do not
     /// decode; where the document has no place for a record; where a save would
-    /// write another record in the place of one, leave one out or add one; and
+    /// write another record in the place of one, leave one out or add one;
+    /// before AC1018, where a save would write a solid, a region, a body, a
+    /// surface, a step of a solid's history or a body that an associative
+    /// action takes with other own data than the file has; and
     /// where the file has a part that a save cannot give back (see
     /// [`CadDocument::dwg_unwritten_parts`](crate::CadDocument::dwg_unwritten_parts)),
     /// but for `AcDb:AuxHeader` from R2000 on: where the file supplies that
@@ -2111,6 +2114,16 @@ impl<R: Read + Seek> DwgReader<R> {
     /// also where the ordinary read has nothing to tell of it. Stop on every
     /// error: the text of one is for a reader's eyes, and says nothing that a
     /// program can go by.
+    ///
+    /// The own data of a record are those beside what every record has, such
+    /// as layer, colour and extended data, and beside its references. A
+    /// drawing that is refused for them can be read in the ordinary way to
+    /// look at it. This check does not stand in an ordinary read: a save after
+    /// one is not held by it and can write the record with other own data. The
+    /// records that this library itself keeps beside a surface or a loft's
+    /// step, under names that begin with `CADCODEC_`, are not asked. A save
+    /// makes them anew from what the reading took from them and from the
+    /// surface or the step, and leaves out what else they hold.
     ///
     /// [`CadDocument::is_read_as_stored`](crate::CadDocument::is_read_as_stored)
     /// tells such a document. A save as DWG in the format it was read in holds
@@ -2332,8 +2345,10 @@ impl<R: Read + Seek> DwgReader<R> {
     ///
     /// The handle map and the decompressed object section are read once and
     /// shared by every shard. A drawing whose model space fits in one shard,
-    /// and a drawing older than R2004, is read as one shard, exactly as
-    /// [`Self::read_with_stats`] reads it.
+    /// and a drawing older than R2004, is read as one shard, as
+    /// [`Self::read_with_stats`] reads it. With [`Self::with_stored_form`] that
+    /// read can still refuse a drawing that this one gives: only the read of
+    /// the whole drawing sees what a save would write.
     ///
     /// Returns the number of shards read. An error from `each` stops the read
     /// and is returned.

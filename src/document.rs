@@ -25,6 +25,7 @@ use crate::entities::{
 };
 use crate::io::dwg::dwg_document_builder::{viewport_override_base_layer, DECOMPOSITION_APP};
 use crate::io::dwg::dwg_reference_type::DwgReferenceType;
+use crate::io::dwg::dwg_stream_readers::object_reader::OwnData;
 use crate::io::dwg::dwg_stream_writers::object_writer::{are_same_items, paper_space_block_handle};
 use crate::io::dwg::dwg_stream_writers::object_writer::common::is_of_class;
 use crate::io::dwg::dwg_stream_writers::DwgObjectWriter;
@@ -2578,6 +2579,17 @@ struct RecordNotes {
     numbers: Option<Arc<gone_names::NumbersRead>>,
     /// See [`CadDocument::gone_names`].
     gone: Arc<HashSet<Handle>>,
+    /// See [`CadDocument::keep_body_data`]. By the handle in rising order.
+    body_data: Vec<BodyData>,
+}
+
+/// The own data that the file has for a record that can hold a body.
+#[derive(Debug, Clone)]
+pub(crate) struct BodyData {
+    pub(crate) handle: Handle,
+    pub(crate) is_entity: bool,
+    /// `None` where they cannot be read.
+    pub(crate) data: Option<OwnData>,
 }
 
 impl PartialEq for RecordNotes {
@@ -2808,6 +2820,21 @@ fn for_each_object_body(object: &mut ObjectType, visit: &mut dyn FnMut(&mut Acis
             }
         }
         _ => {}
+    }
+}
+
+/// Whether an object is of a kind whose record can hold a body: any step of a
+/// solid's history, and the two parameters of [`for_each_object_body`]. What
+/// this one holds is not asked: a profile can be kept as bytes, and a reading
+/// can put another one in its place.
+fn can_hold_body(object: &ObjectType) -> bool {
+    match object {
+        ObjectType::DynamicBlock(object) => matches!(object.data, DynamicBlockData::SolidHistoryNode(_)),
+        ObjectType::Associative(object) => matches!(
+            object.data,
+            AssociativeData::AsmBodyActionParam(_) | AssociativeData::TrimmingBodyActionParam(_)
+        ),
+        _ => false,
     }
 }
 
@@ -7858,9 +7885,39 @@ impl CadDocument {
     }
 
     /// Let go of the notes that [`Self::keep_as_read`] took of the drawn
-    /// entities: the read goes on, and what it fills in is no change.
+    /// entities: the read goes on, and what it fills in is no change. With them
+    /// go those of [`Self::keep_body_data`].
     pub(crate) fn release_drawn_notes(&mut self) {
-        Arc::make_mut(&mut self.as_read).records.drawn = None;
+        let records = &mut Arc::make_mut(&mut self.as_read).records;
+        records.drawn = None;
+        records.body_data = Vec::new();
+    }
+
+    /// Note the own data of every record that can hold a body, by its kind, for
+    /// the check that ends a read as stored. `own_data` gives those that the
+    /// file has for the record of an entity, or of an object.
+    pub(crate) fn keep_body_data(&mut self, own_data: impl Fn(Handle, bool) -> Option<OwnData>) {
+        let entities = self.entities.iter().filter(|entity| has_bodies(entity));
+        let mut holders: Vec<(Handle, bool)> = entities.map(|entity| (entity.common().handle, true)).collect();
+        #[expect(clippy::iter_over_hash_type, reason = "the handles are sorted behind it")]
+        for (handle, object) in &self.objects {
+            if can_hold_body(object) {
+                holders.push((*handle, false));
+            }
+        }
+        if holders.is_empty() {
+            return;
+        }
+        holders.sort_unstable();
+        Arc::make_mut(&mut self.as_read).records.body_data = holders
+            .into_iter()
+            .map(|(handle, is_entity)| BodyData { handle, is_entity, data: own_data(handle, is_entity) })
+            .collect();
+    }
+
+    /// See [`Self::keep_body_data`].
+    pub(crate) fn body_data(&self) -> &[BodyData] {
+        &self.as_read.records.body_data
     }
 
     /// Whether the record that `entity` carries still says what the entity
