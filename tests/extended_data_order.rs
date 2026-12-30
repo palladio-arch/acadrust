@@ -699,15 +699,15 @@ fn a_style_on_a_handle_with_an_empty_raw_entry_uses_decoded_order() {
 }
 
 #[test]
-fn a_typeface_and_a_raw_only_application_keep_the_existing_write_order() {
+fn a_read_text_style_keeps_its_order_beside_an_application_held_only_as_bytes() {
     for version in VERSIONS {
         let kind = RecordKind::TextStyle;
         let mut source = kind.source(version);
         let handle = kind.handle(&source);
         let before = records(&source, handle).to_vec();
-        // Reading the typeface already removed the raw ACAD block. Leave
-        // only the raw copy of the other application, as for an undecoded
-        // block, but use a payload the reread can expose for comparison.
+        // The style was read with its typeface first. Leave only the raw copy
+        // of the other application, as for an undecoded block, but use a
+        // payload the reread can expose for comparison.
         source
             .object_xdata
             .get_mut(&handle)
@@ -718,7 +718,7 @@ fn a_typeface_and_a_raw_only_application_keep_the_existing_write_order() {
         let saved = roundtrip(&source);
         let after = records(&saved, kind.handle(&saved));
         let case = format!("{version:?}: typeface beside a raw-only application");
-        assert_eq!(applications(after), [VENDOR, TYPEFACE], "{case}");
+        assert_eq!(applications(after), [TYPEFACE, VENDOR], "{case}");
         assert_same_values(&before, after, &case);
     }
 }
