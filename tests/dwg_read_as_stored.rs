@@ -4359,18 +4359,32 @@ mod added {
         assert!(compared > 0, "nowhere do the parts behind just fit where the project was compared");
     }
 
-    /// A part that no record waits for takes no room either.
+    /// A part that no record waits for takes no room either: all that the
+    /// drawing holds is read under the same limit as beside a part that no read
+    /// asks for. The part is smaller than the second header, which is read
+    /// behind it, so that no limit has room for the header and not for the part.
     #[test]
     fn a_macro_part_without_a_record_takes_no_room() {
+        const LENGTH: u64 = 60;
         for version in [AC1021, AC1024, AC1032] {
             let base = small_paged_source(version);
-            let made = repack(&base, version, &[Part::new(MACROS, 5213)], None);
-            let whole = read_ordinary(&base);
+            // The names are of one length, and so are the files' lists.
+            let [made, beside] = [MACROS, "Vendor:Projects"]
+                .map(|name| repack(&base, version, &[Part::new(name, LENGTH)], None));
+            let whole = read_ordinary(&beside);
+            assert_eq!(whole.summary_info.title, "Title", "{version:?}");
             let holds_all = |outcome: &acadrust::io::read::ReadOutcome| {
-                outcome.document.entities().eq(whole.entities()) && outcome.document.objects == whole.objects
+                let lacks = |found: &acadrust::io::read::ReadDiagnostic| {
+                    found.code.ends_with("-extract-failed") || found.section.as_deref() == Some(AUX_HEADER)
+                };
+                !outcome.stats.diagnostics.iter().any(lacks)
+                    && outcome.document.objects == whole.objects
+                    && outcome.document.entities().eq(whole.entities())
+                    && outcome.document.summary_info == whole.summary_info
             };
-            let (base, made) = (least_ordinary_room(&base, holds_all), least_ordinary_room(&made, holds_all));
-            assert!(made < base + 5213, "{version:?}: {made}, {base}");
+            assert!(ordinary_within(&beside, 1 << 26).is_ok_and(|outcome| holds_all(&outcome)), "{version:?}");
+            let (made, beside) = (least_ordinary_room(&made, holds_all), least_ordinary_room(&beside, holds_all));
+            assert_eq!(made, beside, "{version:?}");
         }
     }
 
