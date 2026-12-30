@@ -24,8 +24,11 @@ fn other(sequence: &Sequence, wanted: &Records, written: &Records) -> Vec<u64> {
     sequence.records().filter(|record| wanted.bytes(*record) != written.bytes(*record)).collect()
 }
 
-/// `act` leaves every row alone. The rows at `owners` are then written as a
-/// save writes them that knows no stored record, and all others by their bytes.
+/// `act` leaves every row alone and makes something again that the rows at
+/// `owners` name. Those are then made anew as a changed row is: with the data and
+/// the names that the drawing has now, and with the values that their records
+/// state (`Saved::wrong_row`). All others go back by their bytes. `says` asks the
+/// saved file whether the rows name what was made again.
 fn check_made_anew(what: &str, owners: &[u64], act: impl Fn(&mut CadDocument), says: impl Fn(&CadDocument) -> bool) {
     let mut wrong = Vec::new();
     for version in FORMATS {
@@ -37,13 +40,19 @@ fn check_made_anew(what: &str, owners: &[u64], act: impl Fn(&mut CadDocument), s
                 act(&mut doc);
                 write(&doc)
             });
-            let (written, anew) = (Records::of(&saved), Records::of(&anew));
+            let save = Saved { before: &before, anew: Records::of(&anew), written: Records::of(&saved) };
             for sequence in &SEQUENCES {
-                let is_named = owners.contains(&sequence.owner);
-                let other = other(sequence, if is_named { &anew } else { &before }, &written);
+                if owners.contains(&sequence.owner) {
+                    let what = format!("{what}: {}", sequence.what);
+                    wrong.extend(save.wrong_row(&what, sequence.owner, None));
+                    if other(sequence, &before, &save.written).is_empty() {
+                        wrong.push(format!("{what} goes back by its bytes"));
+                    }
+                    continue;
+                }
+                let other = other(sequence, &before, &save.written);
                 if !other.is_empty() {
-                    let way = if is_named { "by the drawing" } else { "by its bytes" };
-                    wrong.push(format!("{what}: {other:X?} of the {} is not written {way}", sequence.what));
+                    wrong.push(format!("{what}: {other:X?} of the {} is not written by its bytes", sequence.what));
                 }
             }
             if !says(&read(&saved, Reading::Ordinary)) {
