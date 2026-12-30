@@ -779,6 +779,28 @@ fn add_typeface(document: &mut CadDocument) {
     attach(document, handle, TYPEFACE, typeface_values());
 }
 
+#[test]
+fn a_new_text_style_in_a_read_drawing_writes_its_typeface_after_an_added_application() {
+    for version in VERSIONS {
+        let mut seed = CadDocument::with_version(version);
+        register(&mut seed, VENDOR);
+        let mut source = roundtrip(&seed);
+        let mut style = TextStyle::new(STYLE_NAME);
+        style.handle = source.allocate_handle();
+        let handle = style.handle;
+        source.text_styles.add(style).unwrap();
+        // The style says its typeface both in its fields and in its data.
+        add_typeface(&mut source);
+        attach_vendor(&mut source, handle, VENDOR, 17);
+
+        let saved = roundtrip(&source);
+        let after = records(&saved, RecordKind::TextStyle.handle(&saved));
+        let case = format!("{version:?}: new text style in a drawing read from DWG");
+        assert_same_values(records(&source, handle), after, &case);
+        assert_eq!(applications(after), [VENDOR, TYPEFACE], "{case}");
+    }
+}
+
 fn check_added_typeface_order(version: DxfVersion, raw_only_application: bool) {
     let kind = RecordKind::TextStyle;
     let order: &[&str] = if raw_only_application {
