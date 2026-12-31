@@ -17948,10 +17948,13 @@ mod untouched {
 
     // The data that AutoLISP keeps in a drawing.
 
-    /// A real number in the long form, which the library would write short.
     fn lisp_data(version: DxfVersion) -> Vec<u8> {
+        lisp_data_with_text(version, b"((&VLO-R . 0) \"own\")")
+    }
+
+    /// A real number in the long form, which the library would write short.
+    fn lisp_data_with_text(version: DxfVersion, text: &[u8]) -> Vec<u8> {
         with_record(CadDocument::with_version(version), ["VLO-VL", "vlo_VL"], &[], false, |w| {
-            let text = b"((&VLO-R . 0) \"own\")";
             w.write_bit_long(-64512);
             w.write_bit_long(text.len() as i32);
             w.write_bit_long(1);
@@ -17987,23 +17990,37 @@ mod untouched {
 
     // The order of a constraint group's nodes.
 
-    /// Bytes of the text that the drawing's code page has no letter for stay
-    /// where a caller changes another field of the record.
+    /// The stored escape for A stays where a caller changes another field.
     #[test]
     fn autolisp_datas_text_keeps_its_bytes_where_a_caller_changes_another_field() {
         use acadrust::objects::ClassObjectData;
+        const TEXT: &[u8] = b"\\U+0041";
         let mut lost = Vec::new();
         for version in [AC1015, AC1018, AC1032] {
-            let mut source = lisp_data(version);
-            put(&mut source, RAW_HANDLE, b"\"own\"", b"\"\x81\x8D\xB3\"");
+            let source = lisp_data_with_text(version, TEXT);
             for (way, read) in ALL_WAYS {
                 let mut doc = read(&source);
                 let Some(ObjectType::ClassObject(object)) = doc.objects.get_mut(&Handle::new(RAW_HANDLE)) else { panic!("the data") };
                 let ClassObjectData::VisualLispData(data) = &mut object.data else { panic!("the data") };
+                assert_eq!(data.text, "A", "{version:?}, read {way}: the decoded text");
                 data.flags = 77;
                 let written = write(&doc);
-                assert!(!places(&record_bytes(&written, RAW_HANDLE), &[77]).is_empty(), "{version:?}: the caller's change");
-                lost.extend(lacks(&written, RAW_HANDLE, b"\"\x81\x8D\xB3\"", "the text").map(|lost| format!("{version:?}, read {way}: {lost}")));
+                let raw = RawDrawing::read(&written);
+                let (code, mut record) = raw.record(RAW_HANDLE);
+                raw.objects.read_common_non_entity_data(&mut record, code);
+                assert_eq!(record.read_bit_long(), 77, "{version:?}, read {way}: the flags");
+                let length = record.read_bit_long();
+                if length != TEXT.len() as i32 {
+                    lost.push(format!("{version:?}, read {way}: the text's length is {length}, not {}", TEXT.len()));
+                    continue;
+                }
+                assert_eq!(record.read_bit_long(), 1, "{version:?}, read {way}: the value count");
+                assert_eq!(record.read_byte(), 2, "{version:?}, read {way}: the real's type");
+                record.read_bit_double();
+                let bytes = record.read_bytes(TEXT.len());
+                if bytes != TEXT {
+                    lost.push(format!("{version:?}, read {way}: the text's bytes are {bytes:02X?}, not {TEXT:02X?}"));
+                }
             }
         }
         assert_kept(lost);
