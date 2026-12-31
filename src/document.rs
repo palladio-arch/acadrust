@@ -3331,9 +3331,9 @@ pub struct CadDocument {
     /// Non-entity object reactors — populated during DWG read, consumed during DWG write.
     pub(crate) reactors_by_handle: SeededMap<Handle, Vec<Handle>>,
 
-    /// Original BLOCK_HEADER entity handles from the DWG binary — includes sub-entity handles
-    /// (vertices, faces, SEQENDs). Keyed by BlockRecord handle. Used by the writer to produce
-    /// correct owned_object_count without re-expanding from the document model.
+    /// The DWG file's entity list or chain for each block, kept in the order it was read.
+    /// The reader uses it to order the block's members.
+    /// The writer uses its presence to decide which unlisted entities to save.
     pub(crate) block_entity_handles: SeededMap<Handle, Vec<Handle>>,
 
     /// DWG version this document was read from (set by the DWG reader).

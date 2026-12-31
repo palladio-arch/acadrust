@@ -4839,9 +4839,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
 
     /// Down-save a plain 2D heavy polyline as LWPOLYLINE (R2000+ output).
     ///
-    /// Per-vertex widths are baked in: a VERTEX without codes 40/41 inherits
-    /// the POLYLINE default width, and LWPOLYLINE has no default-width slot —
-    /// the same baking the DXF reader applies when it reads a heavy polyline.
+    /// Write the vertex widths, including zero, when the polyline uses its
+    /// own vertex widths. Otherwise write the polyline's defaults at each vertex.
     fn write_polyline2d_as_lwpolyline(
         &mut self,
         polyline: &Polyline2D,

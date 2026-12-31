@@ -2739,28 +2739,7 @@ impl<'a> DwgObjectWriter<'a> {
 
         for br in &block_records {
             let live_handles = self.listed_entities(br);
-            let entity_handles_for_header = if live_handles.is_empty() {
-                Vec::new()
-            } else {
-                // Preserve the original order when it still matches the live set.
-                match self.document.block_entity_handles.get(&br.handle) {
-                    Some(orig) => {
-                        let valid: HashSet<u64> = live_handles.iter().map(|h| h.value()).collect();
-                        let filtered: Vec<Handle> = orig
-                            .iter()
-                            .copied()
-                            .filter(|h| valid.contains(&h.value()))
-                            .collect();
-                        if filtered.len() == live_handles.len() {
-                            filtered
-                        } else {
-                            live_handles.clone()
-                        }
-                    }
-                    None => live_handles.clone(),
-                }
-            };
-            self.write_block_header_with_handles(br, &entity_handles_for_header);
+            self.write_block_header_with_handles(br, &live_handles);
             self.write_block_begin(br);
 
             if !live_handles.is_empty() {

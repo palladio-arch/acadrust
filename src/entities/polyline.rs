@@ -135,9 +135,9 @@ pub struct Vertex2D {
     pub location: Vector3,
     /// Vertex flags
     pub flags: VertexFlags,
-    /// Start width (0 = use default)
+    /// Start width. Where the polyline uses vertex widths, zero means zero width.
     pub start_width: f64,
-    /// End width (0 = use default)
+    /// End width. Where the polyline uses vertex widths, zero means zero width.
     pub end_width: f64,
     /// Bulge (0 = straight segment, <0 = clockwise arc, >0 = counter-clockwise arc)
     pub bulge: f64,

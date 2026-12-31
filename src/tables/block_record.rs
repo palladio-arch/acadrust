@@ -63,7 +63,10 @@ pub struct BlockRecord {
     pub explodable: bool,
     /// Can scale uniformly
     pub scale_uniformly: bool,
-    /// Handles of entities owned by this block
+    /// Handles of entities owned by this block.
+    /// DWG saves from R2004 on list the live entities they write in the
+    /// caller's order. R13 through R2000 use that order for the block's
+    /// first and last handles and the links between its entities.
     pub entity_handles: Vec<Handle>,
     /// XRef file path (empty for normal blocks)
     pub xref_path: String,

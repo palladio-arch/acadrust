@@ -3040,7 +3040,7 @@ impl DwgDocumentBuilder {
         for entry in &parsed_entries {
             if let ParsedEntry::Block(h, data) = entry {
                 let br_handle = Handle::from(*h);
-                // Save original entity_handles from the DWG binary for the writer
+                // Keep the file's list before rebuilding block membership.
                 let orig_handles: Vec<Handle> = data
                     .entity_handles
                     .iter()
