@@ -4780,7 +4780,7 @@ impl<'doc> Compiler<'doc> {
         frame: &Frame,
         source: EntityRef,
     ) {
-        let WidePolyline { points, widths, breaks, segments, joins, normal, ocs, placement } = band;
+        let WidePolyline { points, widths, breaks, segments, joins, ocs, placement } = band;
         let world = |point| placement.apply(ocs * point);
         let points = points.as_slice();
         let steps = breaks.as_slice();
@@ -4870,23 +4870,24 @@ impl<'doc> Compiler<'doc> {
         };
         let continuous = runs.is_empty()
             || matches!(runs.as_slice(), [Run::Dash { start, end }] if *start <= 1e-9 && (*end - total).abs() <= 1e-9);
+        // On a sheet an arc stays within 0.01 mm of its edge. The size of a
+        // model plot is not known here.
+        let paper = self.scene.sheet_units_per_mm;
+        let size = [Vector3::UNIT_X, Vector3::UNIT_Y].map(|axis| placement.apply_rotation(ocs * axis).length());
+        let tolerance = (paper > 0.0).then(|| 0.01 * paper / size[0].max(size[1]).max(1e-12));
         let triangles = if continuous {
             let mut solid = Vec::new();
-            for segment in segments {
-                let [from, to] = segment.widths;
-                if !append_wide_triangles(&segment.samples, from, to, Vector3::UNIT_Z, |triangles| {
-                    if !charge(triangles.len()) {
-                        return false;
-                    }
-                    solid.extend(triangles.iter().copied().map(world));
-                    true
-                }) {
+            for band in segments.iter().filter(|segment| segment.has_band())
+                .flat_map(|segment| segment.band(0.0, 1.0, tolerance))
+            {
+                if !charge(6) {
                     self.exhaust_vertices(entity, &source);
                     return;
                 }
+                solid.extend(band.map(world));
             }
             for (_, a, b) in joins {
-                let (corner, len) = wide_corner(a, b, true);
+                let (corner, len) = wide_corner(a, b);
                 if !charge(len) {
                     self.exhaust_vertices(entity, &source);
                     return;
@@ -4907,25 +4908,35 @@ impl<'doc> Compiler<'doc> {
             let corner = |step| joins.binary_search_by_key(&step, |(step, _, _)| *step).ok()
                 .map_or(([Vector3::ZERO; 6], 0), |index| {
                     let (_, a, b) = joins[index];
-                    wide_corner(a, b, true)
+                    wide_corner(a, b)
                 });
+            // The segment each step of the path belongs to, and the fraction
+            // of that segment at a fraction of the step.
+            let owners: Vec<_> = segments.iter()
+                .flat_map(|segment| (1..segment.samples.len()).map(move |step| (segment, step - 1))).collect();
+            let place = |step: usize, along: f64| {
+                let (segment, first): (&WideSegment, usize) = owners[step];
+                (segment, (first as f64 + along) / (segment.samples.len() - 1) as f64)
+            };
             let mut triangles = Vec::new();
             let mut prior_tail = None;
             let mut head = false;
             let mut previous_dot = None;
             let plot = self.skip_non_plot_layers;
+            // A plotted dash that runs over a corner is joined there; two
+            // dashes that meet at one are not, nor is a pattern with dots.
+            let joined = !plot || (steps.is_empty() && !lengths.contains(&0.0));
             let mut edge_style = None;
-            let mut draw_edge = |compiler: &mut Self, point: Vector3, step: usize, along: f64| {
-                let (from, to) = widths[step];
-                let half = (from + (to - from) * along) * 0.5;
-                let side = normal.cross(&(points[step + 1] - points[step])).normalize() * half;
+            let mut draw_edge = |compiler: &mut Self, step: usize, along: f64| {
+                let (segment, at) = place(step, along);
+                let edge = segment.edge(at).map(world);
                 let style = edge_style.get_or_insert_with(|| {
                     let mut style = resolve_style(compiler.look(), entity.common(), frame, &compiler.visual,
                         compiler.sheet, compiler.plot_weight_scale);
                     style.lineweight_mm = 0.0;
                     compiler.styles.share(style)
                 });
-                compiler.emit_plain(&[point - side, point + side], &[], std::sync::Arc::clone(style), source.clone());
+                compiler.emit_plain(&edge, &[], std::sync::Arc::clone(style), source.clone());
             };
             if !visit_segment_pieces_at(points, &runs, |piece, step, offset| match piece {
                 SegmentPiece::Dot(point) => {
@@ -4939,7 +4950,7 @@ impl<'doc> Compiler<'doc> {
                     }
                     previous_dot = Some(point);
                     if transverse {
-                        draw_edge(self, point, step, offset);
+                        draw_edge(self, step, offset);
                     } else {
                         self.emit_dot(&[point], entity, frame, source.clone());
                     }
@@ -4949,7 +4960,7 @@ impl<'doc> Compiler<'doc> {
                     let (from, to) = widths[step];
                     let width = |t: f64| from + (to - from) * t;
                     let (w0, w1) = (width(along.0), width(along.1));
-                    if !plot && along.0 <= 1e-9 {
+                    if joined && along.0 <= 1e-9 {
                         if step == 0 {
                             head = true;
                         } else if prior_tail == Some(step - 1) {
@@ -4967,13 +4978,13 @@ impl<'doc> Compiler<'doc> {
                         }
                         thin(self, start, end);
                     } else {
-                        if !charge(6) {
-                            return false;
+                        let ((segment, from), (_, to)) = (place(step, along.0), place(step, along.1));
+                        for band in segment.band(from, to, tolerance) {
+                            if !charge(6) {
+                                return false;
+                            }
+                            triangles.extend(band.map(world));
                         }
-                        append_wide_triangles(&[start, end], w0, w1, normal, |band| {
-                            triangles.extend_from_slice(band);
-                            true
-                        });
                     }
                     true
                 }
@@ -4987,7 +4998,7 @@ impl<'doc> Compiler<'doc> {
                         self.exhaust_vertices(entity, &source);
                         return;
                     }
-                    draw_edge(self, points[step + 1], step, 1.0);
+                    draw_edge(self, step, 1.0);
                 }
             }
             if head && prior_tail == widths.len().checked_sub(1) {
@@ -9340,13 +9351,62 @@ impl WideSegment {
         let half_sweep = 2.0 * self.bulge.atan();
         let tangent = Matrix3::rotation_z(if last { half_sweep } else { -half_sweep })
             * chord.normalize();
-        let normal = Vector3::UNIT_Z.cross(&direction);
+        let normal = Vector3::UNIT_Z.cross(&tangent);
         Some(WideEnd {
             point: if last { b } else { a },
             offset: normal * (self.widths[usize::from(last)] * 0.5),
             taper: normal * ((self.widths[1] - self.widths[0]) * 0.5 / chord.length()),
             tangent,
             curved: self.bulge.abs() > 1e-10,
+        })
+    }
+
+    fn chord(&self) -> Vector3 {
+        self.samples[self.samples.len() - 1] - self.samples[0]
+    }
+
+    fn has_band(&self) -> bool {
+        self.widths.iter().any(|&width| width > 1e-9) && self.chord().length_squared() > 1e-18
+    }
+
+    /// Left and right edge at a fraction of the segment, square to the run
+    /// or the arc there.
+    fn edge(&self, at: f64) -> [Vector3; 2] {
+        let chord = self.chord();
+        let half_sweep = 2.0 * self.bulge.atan();
+        let (point, tangent) = if self.bulge.abs() > 1e-10 {
+            let turned = Matrix3::rotation_z(half_sweep * (at - 1.0)) * chord;
+            (turned * ((half_sweep * at).sin() / half_sweep.sin()),
+                Matrix3::rotation_z(half_sweep * (2.0 * at - 1.0)) * chord)
+        } else {
+            (chord * at, chord)
+        };
+        let [from, to] = self.widths;
+        let point = self.samples[0] + point;
+        let side = Vector3::UNIT_Z.cross(&tangent.normalize()) * ((from + (to - from) * at) * 0.5);
+        [point + side, point - side]
+    }
+
+    /// Triangle pairs between two fractions of the segment. The outer edge
+    /// of an arc stays within `tolerance`, or takes steps of two degrees.
+    fn band(&self, from: f64, to: f64, tolerance: Option<f64>) -> impl Iterator<Item = [Vector3; 6]> + '_ {
+        let sweep = 4.0 * self.bulge.atan().abs();
+        let steps = if sweep > 4e-10 {
+            let radius = self.chord().length() * 0.5 / (sweep * 0.5).sin().abs() + self.widths[0].max(self.widths[1]) * 0.5;
+            let step = tolerance.map_or(2.0_f64.to_radians(), |tolerance| {
+                (2.0 * (1.0 - tolerance / radius).clamp(-1.0, 1.0).acos())
+                    .clamp(0.25_f64.to_radians(), 10.0_f64.to_radians())
+            });
+            (sweep * (to - from) / step).ceil().max(1.0) as usize
+        } else {
+            1
+        };
+        let mut last = self.edge(from);
+        (1..=steps).map(move |step| {
+            let next = self.edge(from + (to - from) * step as f64 / steps as f64);
+            let [a_left, a_right] = std::mem::replace(&mut last, next);
+            let [b_left, b_right] = next;
+            [a_left, b_left, b_right, a_left, b_right, a_right]
         })
     }
 }
@@ -9360,14 +9420,19 @@ struct WideEnd {
     curved: bool,
 }
 
-fn wide_corner(last: WideEnd, next: WideEnd, miter: bool) -> ([Vector3; 6], usize) {
+/// The outer wedge where two pieces meet. Two straight runs are mitred. An
+/// arc ends on its radius, and a straight run goes on to that radius. Two
+/// arcs stay as they are.
+fn wide_corner(last: WideEnd, next: WideEnd) -> ([Vector3; 6], usize) {
     let mut triangles = [Vector3::ZERO; 6];
     if (last.point - next.point).length_squared() > 1e-18 {
         return (triangles, 0);
     }
     let dot = last.tangent.dot(&next.tangent);
-    // The ends remain square at non-tangent arcs and tight reversals.
-    if dot < -0.98 || ((last.curved || next.curved) && dot < 1.0 - 1e-9) {
+    // No wedge longer than about ten half widths: where AutoCAD gives up on
+    // a tight turn is not measured.
+    let arc = last.curved || next.curved;
+    if dot < if arc { 0.1 } else { -0.98 } || (last.curved && next.curved) {
         return (triangles, 0);
     }
     let turn = last.offset.cross(&next.offset).z;
@@ -9377,78 +9442,36 @@ fn wide_corner(last: WideEnd, next: WideEnd, miter: bool) -> ([Vector3; 6], usiz
     let side = -turn.signum();
     let a = last.point + last.offset * side;
     let b = next.point + next.offset * side;
+    if arc {
+        let (edge, along, radius) = if next.curved {
+            (a, last.tangent + last.taper * side, b - last.point)
+        } else {
+            (b, -(next.tangent + next.taper * side), a - last.point)
+        };
+        let cross = along.cross(&radius).z;
+        if cross.abs() <= 1e-12 {
+            return (triangles, 0);
+        }
+        let tip = edge + along * ((last.point - edge).cross(&radius).z / cross);
+        let [left, right] = if next.curved == (turn > 0.0) { [edge, tip] } else { [tip, edge] };
+        triangles[..3].copy_from_slice(&[last.point, left, right]);
+        return (triangles, 3);
+    }
     let [left, right] = if turn > 0.0 { [a, b] } else { [b, a] };
     triangles[..3].copy_from_slice(&[last.point, left, right]);
-    if miter && !last.curved && !next.curved {
-        // Join the two actual outside edges, not the segment centerlines.
-        let d = last.tangent + last.taper * side;
-        let e = next.tangent + next.taper * side;
-        let cross = d.cross(&e).z;
-        if cross.abs() > 1e-12 {
-            let distance = (b - a).cross(&e).z / cross;
-            let next_distance = (b - a).cross(&d).z / cross;
-            if distance > 0.0 && next_distance < 0.0 {
-                triangles[3..].copy_from_slice(&[left, a + d * distance, right]);
-                return (triangles, 6);
-            }
+    // Join the two actual outside edges, not the segment centerlines.
+    let d = last.tangent + last.taper * side;
+    let e = next.tangent + next.taper * side;
+    let cross = d.cross(&e).z;
+    if cross.abs() > 1e-12 {
+        let distance = (b - a).cross(&e).z / cross;
+        let next_distance = (b - a).cross(&d).z / cross;
+        if distance > 0.0 && next_distance < 0.0 {
+            triangles[3..].copy_from_slice(&[left, a + d * distance, right]);
+            return (triangles, 6);
         }
     }
     (triangles, 3)
-}
-
-fn append_wide_triangles(
-    samples: &[Vector3],
-    start_width: f64,
-    end_width: f64,
-    normal: Vector3,
-    mut append: impl FnMut(&[Vector3]) -> bool,
-) -> bool {
-    if samples.len() < 2 || (start_width <= 1e-9 && end_width <= 1e-9) {
-        return true;
-    }
-    let mut previous = None;
-    let steps = samples.len() - 1;
-    for index in 0..steps {
-        let t0 = index as f64 / steps as f64;
-        let t1 = (index + 1) as f64 / steps as f64;
-        let width0 = start_width + (end_width - start_width) * t0;
-        let width1 = start_width + (end_width - start_width) * t1;
-        let a = samples[index];
-        let b = samples[index + 1];
-        let direction = b - a;
-        let mut side = normal.cross(&direction);
-        if side.length_squared() <= 1e-18 {
-            side = Vector3::new(-direction.y, direction.x, 0.0);
-        }
-        if side.length_squared() <= 1e-18 {
-            continue;
-        }
-        side = side.normalize();
-        if steps > 1 {
-            let current = WideEnd {
-                point: a,
-                offset: side * width0 * 0.5,
-                taper: Vector3::ZERO,
-                tangent: direction.normalize(),
-                curved: false,
-            };
-            if let Some(previous) = previous {
-                let (corner, len) = wide_corner(previous, current, false);
-                if !append(&corner[..len]) {
-                    return false;
-                }
-            }
-            previous = Some(WideEnd { point: b, offset: side * width1 * 0.5, ..current });
-        }
-        let a_left = a + side * (width0 * 0.5);
-        let a_right = a - side * (width0 * 0.5);
-        let b_left = b + side * (width1 * 0.5);
-        let b_right = b - side * (width1 * 0.5);
-        if !append(&[a_left, b_left, b_right, a_left, b_right, a_right]) {
-            return false;
-        }
-    }
-    true
 }
 
 /// The sampled pieces of `poly` in the plane of the polyline.
@@ -9480,7 +9503,6 @@ struct WidePolyline {
     breaks: Vec<usize>,
     segments: Vec<WideSegment>,
     joins: Vec<(usize, WideEnd, WideEnd)>,
-    normal: Vector3,
     ocs: Matrix3,
     placement: Transform,
 }
@@ -9495,12 +9517,9 @@ fn wide_polyline(
 ) -> WidePolyline {
     let ocs = Matrix3::arbitrary_axis(normal);
     let world = |p: Vector3| transform.apply(ocs * p);
-    let x = transform.apply_rotation(ocs * Vector3::UNIT_X);
-    let y = transform.apply_rotation(ocs * Vector3::UNIT_Y);
-    let scale = x.length();
     let mut band = WidePolyline {
         points: Vec::new(), widths: Vec::new(), breaks: Vec::new(), segments: Vec::new(), joins: Vec::new(),
-        normal: x.cross(&y).normalize(), ocs, placement: *transform,
+        ocs, placement: *transform,
     };
     let mut first = None;
     let mut previous = None;
@@ -9512,7 +9531,7 @@ fn wide_polyline(
             band.breaks.push(steps);
         }
         let width = |index| {
-            (start_width + (end_width - start_width) * (index as f64 / steps as f64)) * scale
+            start_width + (end_width - start_width) * (index as f64 / steps as f64)
         };
         band.widths.extend((0..steps).map(|i| (width(i), width(i + 1))));
         let start = segment.end(false);
