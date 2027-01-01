@@ -17,7 +17,7 @@ use super::polygon_cut::{xy, Bounds, Cut, PolygonCut};
 use super::scene::{
     Curve, DrawPath, EntityRef, FallbackEntry, MissingGlyph, Scene, SkippedEntity, Stroke, StrokePattern,
 };
-use super::style::{layer_is_not_plotted, pattern_elements, resolve_style, Frame, StyleCache};
+use super::style::{pattern_elements, resolve_style, Frame, StyleCache};
 use super::visual_style;
 use super::xref::{BoundDrawings, BoundFailure, XrefLink};
 use super::{
@@ -385,6 +385,25 @@ impl<'a> SheetWalk<'a> {
             }).collect();
         }
         result
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayerOmission {
+    Off,
+    Frozen,
+    NoPlot,
+    ViewportFrozen,
+}
+
+impl LayerOmission {
+    fn report(self) -> (&'static str, DiagnosticKind) {
+        match self {
+            Self::Off => ("is off or frozen", DiagnosticKind::LayerOff),
+            Self::Frozen => ("is off or frozen", DiagnosticKind::LayerFrozen),
+            Self::ViewportFrozen => ("is frozen in this viewport", DiagnosticKind::ViewportLayerFrozen),
+            Self::NoPlot => ("is not plotted", DiagnosticKind::LayerNotPlotted),
+        }
     }
 }
 
@@ -1542,14 +1561,20 @@ impl<'doc> Compiler<'doc> {
             return;
         }
         let (layer, row) = self.layer(entity.common(), frame);
-        if !self.include_hidden_layers && row.is_some_and(|row| row.flags.off || row.flags.frozen) {
-            let kind = if row.is_some_and(|row| row.flags.frozen) {
-                DiagnosticKind::LayerFrozen
-            } else {
-                DiagnosticKind::LayerOff
-            };
-            self.omit_at(entity, path, kind, || format!("layer {layer} is off or frozen"));
-            return;
+        // A viewport's layer governs the boundary, not the model view.
+        if !matches!(entity, EntityType::Viewport(_)) {
+            if let Some(omission) = self.layer_omission(layer, row) {
+                // Off hides ink on the layer, not the differently layered
+                // objects held there. Frozen and no-plot suppress the holder.
+                let traverse = omission == LayerOmission::Off
+                    && matches!(entity, EntityType::Insert(_) | EntityType::Dimension(_));
+                if !traverse {
+                    let (reason, kind) = omission.report();
+                    let layer = layer.to_owned();
+                    self.omit_at(entity, path, kind, || format!("layer {layer} {reason}"));
+                    return;
+                }
+            }
         }
         // The drawing's dynamic dimensional constraints use this reserved
         // display layer. Annotational dimensions on normal layers still plot.
@@ -1559,20 +1584,6 @@ impl<'doc> Compiler<'doc> {
         {
             return;
         }
-        // A viewport on a layer that does not plot still plots what it shows;
-        // `draw_viewport` leaves out its frame.
-        if self.skip_non_plot_layers
-            && !matches!(entity, EntityType::Viewport(_))
-            && layer_is_not_plotted(layer, row)
-        {
-            self.omit_at(entity, path, DiagnosticKind::LayerNotPlotted, || format!("layer {layer} is not plotted"));
-            return;
-        }
-        if self.layer_frozen_in_viewport(row) {
-            self.omit_at(entity, path, DiagnosticKind::ViewportLayerFrozen, || format!("layer {layer} is frozen in this viewport"));
-            return;
-        }
-
         if let Some(window) = self.active_window {
             // Complex linetype letters and shapes can extend outside a line's
             // analytic bounds. Do not prune a line with an inherited pattern.
@@ -1965,7 +1976,12 @@ impl<'doc> Compiler<'doc> {
                 );
             }
             EntityType::AttributeDefinition(attribute) => {
-                if frame.in_insert || attribute.flags.invisible {
+                if if self.skip_non_plot_layers {
+                    frame.in_insert
+                        && (!attribute.flags.constant || !self.attribute_shows(attribute.flags.invisible))
+                } else {
+                    frame.in_insert || !self.attribute_shows(attribute.flags.invisible)
+                } {
                     return;
                 }
                 self.draw_label(
@@ -1999,7 +2015,7 @@ impl<'doc> Compiler<'doc> {
                 );
             }
             EntityType::AttributeEntity(attribute) => {
-                if attribute.flags.invisible {
+                if !self.attribute_shows(attribute.flags.invisible) {
                     return;
                 }
                 if self.defer_text() && attribute.is_multiline {
@@ -2229,13 +2245,30 @@ impl<'doc> Compiler<'doc> {
         }
     }
 
-    fn layer_frozen_in_viewport(&self, row: Option<&crate::tables::Layer>) -> bool {
-        if self.viewport_frozen.is_empty() {
-            return false;
+    fn attribute_shows(&self, invisible: bool) -> bool {
+        match self.look().header().attribute_visibility {
+            0 => false,
+            2 => true,
+            _ => !invisible,
         }
-        row.is_some_and(|layer| {
+    }
+
+    fn layer_omission(&self, name: &str, row: Option<&crate::tables::Layer>) -> Option<LayerOmission> {
+        if !self.include_hidden_layers && row.is_some_and(|layer| layer.flags.frozen) {
+            Some(LayerOmission::Frozen)
+        } else if self.skip_non_plot_layers
+            && (name.eq_ignore_ascii_case("Defpoints") || row.is_some_and(|layer| !layer.is_plottable))
+        {
+            Some(LayerOmission::NoPlot)
+        } else if !self.viewport_frozen.is_empty() && row.is_some_and(|layer| {
             !layer.handle.is_null() && self.viewport_frozen.contains(&layer.handle)
-        })
+        }) {
+            Some(LayerOmission::ViewportFrozen)
+        } else if !self.include_hidden_layers && row.is_some_and(|layer| layer.flags.off) {
+            Some(LayerOmission::Off)
+        } else {
+            None
+        }
     }
 
     fn draw_viewport(
@@ -2254,7 +2287,18 @@ impl<'doc> Compiler<'doc> {
             self.omit(source, "Viewport", DiagnosticKind::NotShown, || "template viewport of a drawing view".into());
             return;
         }
+        let (layer, row) = self.layer(&viewport.common, frame);
+        let border_visible = !viewport.common.invisible && self.layer_omission(layer, row).is_none();
         if !super::sheet::viewport_shows_model(viewport) {
+            if viewport.id != 1 && border_visible && self.skip_non_plot_layers
+                && viewport.width.abs() > 1e-9 && viewport.height.abs() > 1e-9
+                && self.boundary_polygon(viewport.clip_boundary_handle).is_none()
+            {
+                self.emit_viewport_border(
+                    super::sheet::viewport_rectangle(viewport), viewport.center.z, entity, frame, transform, source,
+                );
+                return;
+            }
             let reason = if viewport.id == 1 {
                 "paper-space viewport"
             } else {
@@ -2271,9 +2315,7 @@ impl<'doc> Compiler<'doc> {
         }
         let rect = super::sheet::viewport_rectangle(viewport);
         let clip = super::sheet::map_polygon(transform, custom.as_deref().unwrap_or(&rect));
-        let (layer, row) = self.layer(&viewport.common, frame);
-        let unplotted = self.skip_non_plot_layers && layer_is_not_plotted(layer, row);
-        let border = (custom.is_none() && !viewport.common.invisible && !unplotted).then_some(rect);
+        let border = (custom.is_none() && border_visible).then_some(rect);
         let center_z = viewport.center.z;
         let to_paper = super::sheet::model_to_paper(viewport).then(transform);
         let record = self.record_id(viewport.common.handle);
@@ -2409,21 +2451,28 @@ impl<'doc> Compiler<'doc> {
             }
         }
         if let Some(rect) = border {
-            let mut points: Vec<Vector3> = rect
-                .into_iter()
-                .map(|point| Vector3::new(point.x, point.y, center_z))
-                .collect();
-            if let Some(first) = points.first().copied() {
-                points.push(first);
-            }
-            let points = world(transform, points);
-            // The border is drawn after the content, so it ranks after it.
-            let from = self.order_mark();
-            self.emit_dedicated(&points, entity, frame, source);
-            if !self.measuring {
-                self.order += 1;
-                self.stamp_order(self.order, from, viewport.common.handle);
-            }
+            self.emit_viewport_border(rect, center_z, entity, frame, transform, source);
+        }
+    }
+
+    fn emit_viewport_border(
+        &mut self,
+        rect: Vec<Vector2>,
+        z: f64,
+        entity: &EntityType,
+        frame: &Frame,
+        transform: &Transform,
+        source: EntityRef,
+    ) {
+        let points: Vec<_> = rect.iter().chain(rect.first())
+            .map(|point| transform.apply(Vector3::new(point.x, point.y, z)))
+            .collect();
+        // The border ranks after whatever the viewport drew.
+        let from = self.order_mark();
+        self.emit_dedicated(&points, entity, frame, source);
+        if !self.measuring {
+            self.order += 1;
+            self.stamp_order(self.order, from, entity.common().handle);
         }
     }
 
@@ -2708,9 +2757,6 @@ impl<'doc> Compiler<'doc> {
         });
         let owner = self.replace_owner(Some(insert_id));
         for attribute in &insert.attributes {
-            if attribute.flags.invisible {
-                continue;
-            }
             let attribute = EntityType::AttributeEntity(Box::new(attribute.clone()));
             self.draw(&attribute, &child, transform, path);
         }
@@ -4036,7 +4082,8 @@ impl<'doc> Compiler<'doc> {
 
     fn ordered_handles(&self, record: &crate::tables::BlockRecord) -> Vec<Handle> {
         let handles = record.entity_handles.clone();
-        if self.look().header().sort_entities & (4 | 16) == 0 {
+        let operation = if self.skip_non_plot_layers { 32 } else { 4 | 16 };
+        if self.look().header().sort_entities & operation == 0 {
             return handles;
         }
         let Some(table) = sort_table(self.doc, record, &self.sort_tables) else {

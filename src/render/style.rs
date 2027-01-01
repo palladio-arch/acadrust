@@ -356,11 +356,6 @@ fn mark_draws(complex: &crate::tables::LineTypeComplexData) -> bool {
     }
 }
 
-/// The layer's plot flag is off, or it is `Defpoints`, which never plots.
-pub(crate) fn layer_is_not_plotted(layer_name: &str, layer: Option<&crate::tables::Layer>) -> bool {
-    layer_name.eq_ignore_ascii_case("Defpoints") || layer.is_some_and(|layer| !layer.is_plottable)
-}
-
 fn inherit_color(color: Color, frame: &Frame) -> Color {
     if color == Color::ByBlock {
         if frame.in_insert {

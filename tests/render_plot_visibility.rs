@@ -1,0 +1,333 @@
+#![cfg(feature = "render")]
+
+use acadrust::entities::{AttributeDefinition, AttributeEntity, Dimension, DimensionLinear, EntityType, Insert, Line, Solid, Viewport, Wipeout};
+use acadrust::objects::{ObjectType, SortEntitiesTable};
+use acadrust::render::{compile, CompileOptions, DisplaySpace, Scene};
+use acadrust::tables::{BlockRecord, Layer};
+use acadrust::types::{Color, Handle, LineWeight, Vector3};
+use acadrust::{CadDocument, DwgWriter};
+
+fn plot(doc: &CadDocument) -> Scene {
+    compile(doc, &CompileOptions {
+        space: DisplaySpace::Layout("Layout1".into()),
+        skip_non_plot_layers: true,
+        ..CompileOptions::default()
+    })
+}
+
+fn line(y: f64) -> Line {
+    Line::from_coords(-4.0, y, 0.0, 4.0, y, 0.0)
+}
+
+fn paper(doc: &mut CadDocument, entity: EntityType) -> Handle {
+    doc.add_entity_to_layout(entity, "Layout1").unwrap()
+}
+
+fn block(doc: &mut CadDocument, name: &str) -> Handle {
+    let mut record = BlockRecord::new(name);
+    record.handle = doc.allocate_handle();
+    let handle = record.handle;
+    doc.block_records.add(record).unwrap();
+    handle
+}
+
+fn holder_layer(doc: &mut CadDocument) {
+    doc.layers.add(Layer::new("Holder")).unwrap();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LayerMode { On, Off, Frozen, NoPlot }
+
+fn set_layer(doc: &mut CadDocument, mode: LayerMode) {
+    let layer = doc.layers.get_mut("Holder").unwrap();
+    layer.flags.off = matches!(mode, LayerMode::Off);
+    layer.flags.frozen = matches!(mode, LayerMode::Frozen);
+    layer.is_plottable = !matches!(mode, LayerMode::NoPlot);
+}
+
+#[test]
+fn a_viewports_own_layer_controls_only_its_border() {
+    let mut doc = CadDocument::new();
+    holder_layer(&mut doc);
+    let model = doc.add_entity(EntityType::Line(line(0.0))).unwrap();
+    let mut viewport = Viewport::new();
+    viewport.common.layer = "Holder".into();
+    viewport.id = 2;
+    viewport.width = 20.0;
+    viewport.height = 20.0;
+    viewport.view_height = 20.0;
+    viewport.view_direction = Vector3::UNIT_Z;
+    let border = paper(&mut doc, EntityType::Viewport(Box::new(viewport)));
+    let sees = |doc: &CadDocument| {
+        let scene = plot(doc);
+        let drawn = |handle| scene.strokes.iter().any(|s| s.source.handle == handle);
+        (drawn(border), drawn(model))
+    };
+    for (mode, frame) in [
+        (LayerMode::On, true), (LayerMode::Off, false),
+        (LayerMode::Frozen, false), (LayerMode::NoPlot, false),
+    ] {
+        set_layer(&mut doc, mode);
+        assert_eq!(sees(&doc), (frame, true), "viewport on {mode:?} layer");
+    }
+    set_layer(&mut doc, LayerMode::On);
+    let Some(EntityType::Viewport(window)) = doc.get_entity_mut(border) else {
+        panic!("missing viewport");
+    };
+    window.common.invisible = true;
+    assert_eq!(sees(&doc), (false, true), "invisible viewport");
+
+    let Some(EntityType::Viewport(window)) = doc.get_entity_mut(border) else {
+        panic!("missing viewport");
+    };
+    window.common.invisible = false;
+    window.status.is_off = true;
+    assert_eq!(sees(&doc), (true, false), "switched-off viewport");
+}
+
+#[test]
+fn an_off_insert_layer_hides_only_children_on_its_effective_layer() {
+    let mut doc = CadDocument::new();
+    holder_layer(&mut doc);
+    doc.layers.add(Layer::new("Marks")).unwrap();
+    let owner = block(&mut doc, "MARK");
+    let mut inherited = line(1.0);
+    inherited.common.owner_handle = owner;
+    let inherited = doc.add_entity(EntityType::Line(inherited)).unwrap();
+    let mut separate = line(2.0);
+    separate.common.owner_handle = owner;
+    separate.common.layer = "Marks".into();
+    let separate = doc.add_entity(EntityType::Line(separate)).unwrap();
+    let nested_owner = block(&mut doc, "NESTED");
+    let mut grandchild = line(3.0);
+    grandchild.common.owner_handle = nested_owner;
+    grandchild.common.layer = "Marks".into();
+    let grandchild = doc.add_entity(EntityType::Line(grandchild)).unwrap();
+    let mut nested = Insert::new("NESTED", Vector3::ZERO);
+    nested.common.owner_handle = owner;
+    doc.add_entity(EntityType::Insert(Box::new(nested))).unwrap();
+
+    let mut insert = Insert::new("MARK", Vector3::ZERO);
+    insert.common.layer = "Holder".into();
+    let mut attribute = AttributeEntity::new("LABEL".into(), "H".into());
+    attribute.common.layer = "Marks".into();
+    attribute.common.handle = doc.allocate_handle();
+    attribute.insertion_point.y = 4.0;
+    let attribute_handle = attribute.common.handle;
+    insert.attributes.push(attribute);
+    paper(&mut doc, EntityType::Insert(Box::new(insert)));
+
+    let handles = [inherited, separate, grandchild, attribute_handle];
+    for (mode, expected) in [
+        (LayerMode::On, [true; 4]),
+        (LayerMode::Off, [false, true, true, true]),
+        (LayerMode::Frozen, [false; 4]),
+        (LayerMode::NoPlot, [false; 4]),
+    ] {
+        set_layer(&mut doc, mode);
+        let scene = plot(&doc);
+        let observed = handles.map(|handle| scene.strokes.iter().any(|s| s.source.handle == handle));
+        assert_eq!(observed, expected, "layer-0 child, named child, grandchild and attribute of block on {mode:?} layer");
+    }
+}
+
+#[test]
+fn an_off_dimension_layer_keeps_cached_marks_on_other_layers() {
+    let mut doc = CadDocument::new();
+    holder_layer(&mut doc);
+    doc.layers.add(Layer::new("Marks")).unwrap();
+    let owner = block(&mut doc, "*D1");
+    let mut separate = line(2.0);
+    separate.common.owner_handle = owner;
+    separate.common.layer = "Marks".into();
+    let child = doc.add_entity(EntityType::Line(separate)).unwrap();
+    let mut dimension = DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(20.0, 0.0, 0.0));
+    dimension.base.block_name = "*D1".into();
+    dimension.base.common.layer = "Holder".into();
+    let host = paper(&mut doc, EntityType::Dimension(Box::new(Dimension::Linear(dimension))));
+    let drawn = |doc: &CadDocument| plot(doc).strokes.iter().any(|s| s.source.handle == child && s.source.insert_path.contains(&host));
+    for (mode, expected) in [
+        (LayerMode::On, true), (LayerMode::Off, true),
+        (LayerMode::Frozen, false), (LayerMode::NoPlot, false),
+    ] {
+        set_layer(&mut doc, mode);
+        assert_eq!(drawn(&doc), expected, "cached mark in dimension on {mode:?} layer");
+    }
+}
+
+#[test]
+fn an_off_xref_layer_keeps_marks_on_other_layers() {
+    let mut external = CadDocument::new();
+    external.layers.add(Layer::new("Marks")).unwrap();
+    let mut mark = line(2.0);
+    mark.common.layer = "Marks".into();
+    let child = external.add_entity(EntityType::Line(mark)).unwrap();
+
+    let mut doc = CadDocument::new();
+    holder_layer(&mut doc);
+    let mut reference = BlockRecord::new("REFERENCE");
+    reference.xref_path = "marks.dwg".into();
+    reference.flags.is_xref = true;
+    doc.block_records.add(reference).unwrap();
+    let mut insert = Insert::new("REFERENCE", Vector3::ZERO);
+    insert.common.layer = "Holder".into();
+    let host = paper(&mut doc, EntityType::Insert(Box::new(insert)));
+    let options = CompileOptions {
+        space: DisplaySpace::Layout("Layout1".into()),
+        skip_non_plot_layers: true,
+        xref_files: vec![("marks.dwg".into(), DwgWriter::write_to_vec(&external).unwrap())],
+        ..CompileOptions::default()
+    };
+    let drawn = |doc: &CadDocument| compile(doc, &options).strokes.iter().any(|s| s.source.handle == child && s.source.insert_path.contains(&host));
+    for (mode, expected) in [
+        (LayerMode::On, true), (LayerMode::Off, true),
+        (LayerMode::Frozen, false), (LayerMode::NoPlot, false),
+    ] {
+        set_layer(&mut doc, mode);
+        assert_eq!(drawn(&doc), expected, "xref mark through insertion on {mode:?} layer");
+    }
+}
+
+#[test]
+fn dimensions_on_the_reserved_constraint_layer_do_not_plot() {
+    let mut doc = CadDocument::new();
+    doc.layers.add(Layer::new("*ADSK_CONSTRAINTS")).unwrap();
+    let mut dimension = DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(20.0, 0.0, 0.0));
+    dimension.definition_point.y = 5.0;
+    let regular = paper(&mut doc, EntityType::Dimension(Box::new(Dimension::Linear(dimension.clone()))));
+    dimension.base.common.layer = "*ADSK_CONSTRAINTS".into();
+    let constraint = paper(&mut doc, EntityType::Dimension(Box::new(Dimension::Linear(dimension))));
+    let scene = plot(&doc);
+    assert!(scene.strokes.iter().any(|s| s.source.handle == regular));
+    assert!(!scene.strokes.iter().any(|s| s.source.handle == constraint)
+        && !scene.fills.iter().any(|s| s.source.handle == constraint)
+        && !scene.glyphs.iter().any(|s| s.source.handle == constraint), "constraint dimension left ink on the plot");
+}
+
+#[test]
+fn wipeout_frame_mode_controls_only_the_plot_outline() {
+    let mut doc = CadDocument::new();
+    let wipeout = Wipeout::from_corners(Vector3::ZERO, Vector3::new(10.0, 5.0, 0.0));
+    let handle = paper(&mut doc, EntityType::Wipeout(Box::new(wipeout)));
+    for (mode, border) in [(0, false), (2, false), (1, true)] {
+        doc.set_wipeout_frame(mode);
+        let scene = plot(&doc);
+        assert!(scene.fills.iter().any(|f| f.source.handle == handle), "mask missing at WIPEOUTFRAME={mode}");
+        assert_eq!(scene.strokes.iter().any(|s| s.source.handle == handle), border, "outline at WIPEOUTFRAME={mode}");
+    }
+}
+
+#[test]
+fn plotted_lineweight_does_not_follow_lwdisplay() {
+    let mut doc = CadDocument::new();
+    doc.header.lineweight_display = false;
+    let mut mark = line(0.0);
+    mark.common.line_weight = LineWeight::Value(70);
+    let handle = paper(&mut doc, EntityType::Line(mark));
+    for (screen, plotted, plot_styles, scale, expected) in [
+        (false, true, false, false, 0.7),
+        (true, false, false, false, 0.0),
+        (false, false, true, false, 0.7),
+        (false, true, false, true, 0.35),
+    ] {
+        doc.header.lineweight_display = screen;
+        for object in doc.objects.values_mut() {
+            if let ObjectType::Layout(layout) = object {
+                layout.plot_flags.print_lineweights = plotted;
+                layout.plot_flags.plot_plot_styles = plot_styles;
+                layout.plot_flags.scale_lineweights = scale;
+                layout.plot_flags.use_standard_scale = false;
+                layout.plot_scale_numerator = 1.0;
+                layout.plot_scale_denominator = 2.0;
+            }
+        }
+        let scene = plot(&doc);
+        let style = &scene.strokes.iter().find(|stroke| stroke.source.handle == handle).unwrap().style;
+        assert!((style.lineweight_mm - expected).abs() < 1e-9, "LWDISPLAY={screen}, plot lineweights={plotted}, plot styles={plot_styles}, scale weights={scale}: {} mm", style.lineweight_mm);
+    }
+}
+
+#[test]
+fn the_plot_uses_the_plot_bit_for_draw_order() {
+    let mut doc = CadDocument::new();
+    let triangle = |color| {
+        let mut solid = Solid::triangle(Vector3::ZERO, Vector3::UNIT_X, Vector3::UNIT_Y);
+        solid.common.color = color;
+        EntityType::Solid(Box::new(solid))
+    };
+    let first = paper(&mut doc, triangle(Color::RED));
+    let second = paper(&mut doc, triangle(Color::GREEN));
+    let owner = doc.get_entity(first).unwrap().common().owner_handle;
+    let mut table = SortEntitiesTable::for_block(owner);
+    table.handle = doc.allocate_handle();
+    table.add_entry(second, first);
+    table.add_entry(first, second);
+    doc.objects.insert(table.handle, ObjectType::SortEntitiesTable(table));
+    for (setting, expected_top) in [(32, first), (4 | 16, second), (0, second)] {
+        doc.header.sort_entities = setting;
+        let scene = plot(&doc);
+        let top = scene.fills.iter().filter(|f| [first, second].contains(&f.source.handle)).max_by_key(|f| f.order).unwrap();
+        assert_eq!(top.source.handle, expected_top, "topmost solid at SORTENTS={setting}");
+    }
+}
+
+#[test]
+fn plot_attributes_follow_attmode() {
+    let mut doc = CadDocument::new();
+    block(&mut doc, "MARK");
+    let mut insert = Insert::new("MARK", Vector3::ZERO);
+    let mut visible = AttributeEntity::new("VISIBLE".into(), "H".into());
+    visible.common.handle = doc.allocate_handle();
+    visible.insertion_point.y = 10.0;
+    let mut hidden = AttributeEntity::new("HIDDEN".into(), "H".into());
+    hidden.common.handle = doc.allocate_handle();
+    hidden.insertion_point.y = 20.0;
+    hidden.flags.invisible = true;
+    let (visible_handle, hidden_handle) = (visible.common.handle, hidden.common.handle);
+    insert.attributes.extend([visible, hidden]);
+    paper(&mut doc, EntityType::Insert(Box::new(insert)));
+    for (mode, expected) in [(1, (true, false)), (0, (false, false)), (2, (true, true))] {
+        doc.header.attribute_visibility = mode;
+        let scene = plot(&doc);
+        let shows = |handle| scene.strokes.iter().any(|s| s.source.handle == handle);
+        assert_eq!((shows(visible_handle), shows(hidden_handle)), expected, "attribute marks at ATTMODE={mode}");
+    }
+}
+
+#[test]
+fn attribute_definitions_and_object_invisibility_have_separate_plot_rules() {
+    let mut doc = CadDocument::new();
+    let owner = block(&mut doc, "MARK");
+    let mut visible = AttributeDefinition::constant("CONSTANT", "H");
+    visible.common.owner_handle = owner;
+    let visible = doc.add_entity(EntityType::AttributeDefinition(Box::new(visible))).unwrap();
+    let mut hidden = AttributeDefinition::constant("HIDDEN", "H");
+    hidden.common.owner_handle = owner;
+    hidden.insertion_point.y = 10.0;
+    hidden.flags.invisible = true;
+    let hidden = doc.add_entity(EntityType::AttributeDefinition(Box::new(hidden))).unwrap();
+
+    let mut standalone = AttributeDefinition::invisible("STANDALONE", "H");
+    standalone.insertion_point.y = 20.0;
+    let standalone = paper(&mut doc, EntityType::AttributeDefinition(Box::new(standalone)));
+    let mut insert = Insert::new("MARK", Vector3::ZERO);
+    let mut invisible = AttributeEntity::new("OBJECT".into(), "H".into());
+    invisible.common.handle = doc.allocate_handle();
+    invisible.common.invisible = true;
+    invisible.insertion_point.y = 30.0;
+    let invisible_handle = invisible.common.handle;
+    insert.attributes.push(invisible);
+    paper(&mut doc, EntityType::Insert(Box::new(insert)));
+
+    let handles = [visible, hidden, standalone, invisible_handle];
+    for (mode, expected) in [
+        (0, [false, false, true, false]),
+        (1, [true, false, true, false]),
+        (2, [true, true, true, false]),
+    ] {
+        doc.header.attribute_visibility = mode;
+        let scene = plot(&doc);
+        let observed = handles.map(|handle| scene.strokes.iter().any(|s| s.source.handle == handle));
+        assert_eq!(observed, expected, "constant, invisible constant, standalone definition, invisible object at ATTMODE={mode}");
+    }
+}
