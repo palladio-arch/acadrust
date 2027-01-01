@@ -550,6 +550,7 @@ fn a_viewport_freezes_an_xref_layer_through_the_hosts_row() {
 fn dashed(dash: f64) -> LineType {
     let mut linetype = LineType::new("DASHED");
     linetype.elements = vec![LineTypeElement::dash(dash), LineTypeElement::space(dash)];
+    linetype.pattern_length = 2.0 * dash;
     linetype
 }
 
