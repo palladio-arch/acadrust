@@ -15,6 +15,7 @@
 //! from the host, and when the host retains xref layer settings (`VISRETAIN`),
 //! the host's rows of the renamed layers override the xref's own.
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -250,7 +251,7 @@ fn read(bytes: &[u8]) -> Result<CadDocument, String> {
 }
 
 /// Layer names an xref shares with the drawing that attaches it.
-fn is_shared_layer(name: &str) -> bool {
+pub(super) fn is_shared_layer(name: &str) -> bool {
     name == "0" || name.eq_ignore_ascii_case("Defpoints")
 }
 
@@ -259,6 +260,42 @@ fn is_shared_linetype(name: &str) -> bool {
     ["ByLayer", "ByBlock", "Continuous"]
         .iter()
         .any(|shared| name.eq_ignore_ascii_case(shared))
+}
+
+/// A host layer belongs to the attachment naming it, not to the chain
+/// that leads to that attachment: the nested layer is `B|WALL`.
+pub(super) fn attachment_layer_name<'a>(attachment: &str, name: &'a str) -> Cow<'a, str> {
+    if let Some((owner, _)) = name.rsplit_once('|') {
+        Cow::Borrowed(owner.rfind('|').map_or(name, |prefix| name.split_at(prefix + 1).1))
+    } else {
+        let leaf = attachment.rsplit('|').next().unwrap_or(attachment);
+        Cow::Owned(format!("{leaf}|{name}"))
+    }
+}
+
+/// Copy the saved host row when it is retained. Its identity also carries
+/// the viewport freeze; neither the row nor its freeze survives a reload
+/// with VISRETAIN off.
+pub(super) fn retained_layer<'a>(host: &'a CadDocument, name: &str) -> Option<&'a Layer> {
+    if host.header.retain_xref_visibility {
+        host.layers.get(name).filter(|row| row.flags.xref_dependent)
+    } else {
+        None
+    }
+}
+
+pub(super) fn retain_layer_state(layer: &mut Layer, host: &CadDocument) {
+    let retained = retained_layer(host, &layer.name);
+    layer.handle = retained.map_or(Handle::NULL, |row| row.handle);
+    if let Some(row) = retained {
+        layer.flags.off = row.flags.off;
+        layer.flags.frozen = row.flags.frozen;
+        layer.color = row.color;
+        layer.line_weight = row.line_weight;
+        layer.line_type.clone_from(&row.line_type);
+        layer.transparency = row.transparency;
+        layer.is_plottable = row.is_plottable;
+    }
 }
 
 /// Make the drawing of attachment `block_name` look as it does inside the
@@ -274,14 +311,18 @@ fn prepare(
     // `<block name>|<name>`, the names the parent's tables give the rows.
     let linetypes = rename_rows(
         doc.line_types.iter().map(|row| row.name.clone()).collect(),
-        block_name,
-        is_shared_linetype,
+        |name| (!is_shared_linetype(name) && !name.contains('|')).then(|| format!("{block_name}|{name}")),
         |old, new| doc.line_types.rename(old, new).is_ok(),
     );
     let layers = rename_rows(
         doc.layers.iter().map(|row| row.name.clone()).collect(),
-        block_name,
-        is_shared_layer,
+        |name| {
+            if is_shared_layer(name) {
+                return None;
+            }
+            let projected = attachment_layer_name(block_name, name);
+            (projected != name).then(|| projected.into_owned())
+        },
         |old, new| doc.layers.rename(old, new).is_ok(),
     );
     let renamed = |names: &HashMap<String, String>, name: &mut String| {
@@ -306,20 +347,8 @@ fn prepare(
         }
     }
 
-    let retain = host.header.retain_xref_visibility;
     for layer in doc.layers.iter_mut() {
-        // Only retained layer rows can still be frozen by a host viewport.
-        let retained = host.layers.get(&layer.name).filter(|row| retain && row.flags.xref_dependent);
-        layer.handle = retained.map_or(Handle::NULL, |row| row.handle);
-        let Some(row) = retained else {
-            continue;
-        };
-        layer.flags.off = row.flags.off;
-        layer.flags.frozen = row.flags.frozen;
-        layer.color = row.color;
-        layer.line_weight = row.line_weight;
-        layer.transparency = row.transparency;
-        layer.is_plottable = row.is_plottable;
+        retain_layer_state(layer, host);
     }
 
     // Layer-0 content takes the insert's layer, which is a row of the parent,
@@ -336,20 +365,15 @@ fn prepare(
     }
 }
 
-/// Rename each of `names` but the shared ones to `<block name>|<name>`, unless
-/// it already holds a `|`. Returns the lower-case old names with the new.
+/// Rename the rows with a projected name and return their old and new keys.
 fn rename_rows(
     names: Vec<String>,
-    block_name: &str,
-    shared: fn(&str) -> bool,
+    project: impl Fn(&str) -> Option<String>,
     mut rename: impl FnMut(&str, String) -> bool,
 ) -> HashMap<String, String> {
     let mut renamed = HashMap::new();
     for name in names {
-        if shared(&name) || name.contains('|') {
-            continue;
-        }
-        let new_name = format!("{block_name}|{name}");
+        let Some(new_name) = project(&name) else { continue; };
         if rename(&name, new_name.clone()) {
             renamed.insert(name.to_ascii_lowercase(), new_name);
         }

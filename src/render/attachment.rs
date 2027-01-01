@@ -5,31 +5,21 @@ use std::sync::Arc;
 
 use crate::document::HeaderVariables;
 use crate::tables::{Layer, LineType};
-use crate::types::Handle;
 use crate::CadDocument;
+
+use super::xref::{attachment_layer_name, is_shared_layer, retain_layer_state, retained_layer};
 
 pub(super) struct AttachmentLayers(HashMap<String, Layer>);
 
 impl AttachmentLayers {
     pub(super) fn new(root: &CadDocument, doc: &CadDocument, block: &str) -> Self {
-        Self(doc.layers.iter().filter(|layer| !shared_layer(&layer.name)).map(|layer| {
+        Self(doc.layers.iter().filter(|layer| !is_shared_layer(&layer.name)).map(|layer| {
             let mut projected = layer.clone();
-            if !layer.name.contains('|') {
-                projected.name = format!("{block}|{}", layer.name);
+            let name = attachment_layer_name(block, &layer.name);
+            if name != layer.name {
+                projected.name = name.into_owned();
             }
-            let retained = root.layers.get(&projected.name)
-                .filter(|row| root.header.retain_xref_visibility && row.flags.xref_dependent);
-            // If the source replaces the host's layer, the host viewport's
-            // freeze of that row no longer applies either.
-            projected.handle = retained.map_or(Handle::NULL, |row| row.handle);
-            if let Some(row) = retained {
-                projected.flags.off = row.flags.off;
-                projected.flags.frozen = row.flags.frozen;
-                projected.color = row.color;
-                projected.line_weight = row.line_weight;
-                projected.transparency = row.transparency;
-                projected.is_plottable = row.is_plottable;
-            }
+            retain_layer_state(&mut projected, root);
             (layer.name.to_ascii_lowercase(), projected)
         }).collect())
     }
@@ -65,10 +55,20 @@ impl<'a> Look<'a> {
     }
 
     pub(super) fn layer(self, scope: usize, name: &str) -> Option<&'a Layer> {
-        if scope == 0 || shared_layer(name) {
+        if scope == 0 || is_shared_layer(name) {
             return self.root.layers.get(name);
         }
         self.scopes[scope - 1].layers.get(name).or_else(|| self.root.layers.get(name))
+    }
+
+    pub(super) fn layer_linetype(self, scope: usize, name: &str) -> (usize, &'a str) {
+        let Some(layer) = self.layer(scope, name) else { return (scope, "Continuous"); };
+        let scope = if is_shared_layer(name) || (scope != 0 && retained_layer(self.root, &layer.name).is_some()) {
+            0
+        } else {
+            scope
+        };
+        (scope, &layer.line_type)
     }
 
     pub(super) fn line_type(self, scope: usize, name: &str) -> Option<&'a LineType> {
@@ -79,6 +79,3 @@ impl<'a> Look<'a> {
     }
 }
 
-fn shared_layer(name: &str) -> bool {
-    name == "0" || name.eq_ignore_ascii_case("Defpoints")
-}

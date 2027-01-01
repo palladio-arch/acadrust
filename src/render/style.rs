@@ -66,7 +66,7 @@ impl Frame {
             transparency => transparency,
         };
         let (linetype_scope, linetype) = match inherit_linetype(&common.linetype, look.scope(), parent) {
-            (_, "ByLayer") => (layer_scope, row.map_or("Continuous", |row| row.line_type.as_str())),
+            (_, "ByLayer") => look.layer_linetype(layer_scope, layer),
             other => other,
         };
         Self {
@@ -241,7 +241,7 @@ pub(crate) fn patterned_linetype<'a>(
     let (scope, name) = inherit_linetype(&common.linetype, look.scope(), frame);
     let (scope, name) = if name.eq_ignore_ascii_case("bylayer") {
         let (layer_scope, layer_name) = frame.layer_of(look.scope(), &common.layer);
-        (layer_scope, look.layer(layer_scope, layer_name).map_or("Continuous", |layer| layer.line_type.as_str()))
+        look.layer_linetype(layer_scope, layer_name)
     } else {
         (scope, name)
     };

@@ -15,7 +15,7 @@ use acadrust::render::{
     DrawingId, DrawingInput, InstanceKind, PictureMode, RecordId, ResourceKind, SheetOptions,
     SheetResources, Showing, ViewportProjection, XrefLimits,
 };
-use acadrust::tables::TableEntry;
+use acadrust::tables::{LineType, LineTypeElement, TableEntry};
 use acadrust::types::{Color, Handle, Vector2, Vector3};
 use acadrust::{BlockRecord, CadDocument, DxfWriter, Layer};
 
@@ -262,6 +262,61 @@ fn bound_references_use_plot_layer_states_from_the_host_only_when_retained() {
         }).collect();
         seen.sort_unstable();
         assert_eq!(seen, expected, "VISRETAIN={retain}");
+    }
+}
+
+#[test]
+fn a_nested_reference_uses_the_hosts_row_for_its_own_attachment_name() {
+    let mut leaf = CadDocument::new();
+    leaf.layers.add(Layer::new("WALL")).unwrap();
+    leaf.layers.add(Layer::new("PAINT")).unwrap();
+    line(&mut leaf, "WALL", 1.0);
+    line(&mut leaf, "PAINT", 2.0);
+    let mut parent = CadDocument::new();
+    let nested = block(&mut parent, "A|B", true, false);
+    parent.block_records.get_mut("A|B").unwrap().xref_path = "leaf.dwg".into();
+    insert(&mut parent, "A|B", 0.0);
+    let mut host = CadDocument::new();
+    let parent_record = block(&mut host, "A", true, false);
+    insert(&mut host, "A", 0.0);
+    for (name, off) in [("B|WALL", true), ("A|B|WALL", false)] {
+        let mut row = Layer::new(name);
+        row.flags.xref_dependent = true;
+        row.flags.off = off;
+        host.layers.add(row).unwrap();
+    }
+    let mut dashed = LineType::new("ROOT-DASH");
+    dashed.elements = vec![LineTypeElement::dash(0.3), LineTypeElement::space(0.2)];
+    dashed.pattern_length = 0.5;
+    host.line_types.add(dashed).unwrap();
+    let mut paint = Layer::new("B|PAINT");
+    paint.flags.xref_dependent = true;
+    paint.line_type = "ROOT-DASH".into();
+    host.layers.add(paint).unwrap();
+    let files = Files {
+        xrefs: HashMap::from([(root(parent_record), DrawingId(3)), (id(DrawingId(3), nested), DrawingId(4))]),
+        drawings: HashMap::from([(DrawingId(3), DrawingInput::Document(&parent)), (DrawingId(4), DrawingInput::Document(&leaf))]),
+        ..Default::default()
+    };
+    let options = CompileOptions {
+        xref_files: vec![
+            ("parts/base.dwg".into(), DxfWriter::new(&parent).write_to_vec().unwrap()),
+            ("leaf.dwg".into(), DxfWriter::new(&leaf).write_to_vec().unwrap()),
+        ],
+        skip_non_plot_layers: true,
+        ..Default::default()
+    };
+    for (retain, expected) in [(true, &[][..]), (false, &["B|WALL"][..])] {
+        host.header.retain_xref_visibility = retain;
+        let legacy = compile(&host, &options);
+        let bound = compile_with(&host, &options, &settings(&files)).unwrap();
+        for (entrypoint, scene) in [("compile", &legacy), ("compile_with", &bound.scene)] {
+            let (wall, paint): (Vec<_>, Vec<_>) = scene.strokes.iter()
+                .map(|stroke| stroke.style.layer.as_str())
+                .partition(|layer| !layer.ends_with("|PAINT"));
+            assert_eq!(wall, expected, "{entrypoint}, VISRETAIN={retain}");
+            assert_eq!(paint, vec!["B|PAINT"; if retain { 3 } else { 1 }], "{entrypoint}, VISRETAIN={retain}");
+        }
     }
 }
 
