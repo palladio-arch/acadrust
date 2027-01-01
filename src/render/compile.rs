@@ -3233,6 +3233,8 @@ impl<'doc> Compiler<'doc> {
             None => None,
             Some(FaceFont::Shape { font, substituted }) => {
                 font_stand_in = *substituted;
+                let painted = super::text_draw::glyph_text(label.text, |ch| font.contains_number(ch as u16));
+                let label = super::text_draw::GlyphLabel { text: &painted, ..*label };
                 // A character the shape font has no shape for draws nothing
                 // (CJK text under the stroke font that stands in for a
                 // missing SHX/big font): reported below so a viewer can tell.
@@ -3244,7 +3246,7 @@ impl<'doc> Compiler<'doc> {
                     }));
                 }
                 Some(PreparedLabel::Strokes(super::text_draw::place_label(
-                    font, label,
+                    font, &label,
                 )))
             }
             Some(FaceFont::TrueType(font)) => Some(PreparedLabel::TrueType(font.clone())),
@@ -3279,21 +3281,29 @@ impl<'doc> Compiler<'doc> {
             PreparedLabel::TrueType(font) => {
                 self.note_memory_font(&font);
                 let mut fitted = *label;
-                if let Some((angle, _)) = super::text_draw::fit_baseline(label) {
+                let fit = super::text_draw::fit_baseline(label);
+                if let Some((angle, _)) = fit {
                     fitted.rotation = angle;
                 }
                 #[cfg(feature = "render")]
                 let report_characters = self.sheet_walk.is_some() && !self.measuring;
                 #[cfg(feature = "render")]
-                if let Some(face) = self.ttf_font(&font) {
-                    let missing = report_characters.then(|| label.text.chars()
+                let needs_face = fit.is_some() || report_characters || label.text.contains('\u{2205}');
+                #[cfg(feature = "render")]
+                let mut painted = std::borrow::Cow::Borrowed(label.text);
+                #[cfg(not(feature = "render"))]
+                let painted = std::borrow::Cow::Borrowed(label.text);
+                #[cfg(feature = "render")]
+                if let Some(face) = if needs_face { self.ttf_font(&font) } else { None } {
+                    painted = super::text_draw::glyph_text(label.text, |ch| face.lookup_glyph_index(ch) != 0);
+                    let missing = report_characters.then(|| painted.chars()
                         .filter(|&character| !character.is_whitespace() && face.lookup_glyph_index(character) == 0)
                         .collect());
-                    if let Some((_, length)) = super::text_draw::fit_baseline(label) {
+                    if let Some((_, length)) = fit {
                         let cap = face.metrics('H', 1000.0).height;
                         let cap = if cap == 0 { face.metrics('A', 1000.0).height } else { cap };
                         let cap = if cap == 0 { 1000.0 } else { cap as f64 };
-                        let advance = label.text.chars()
+                        let advance = painted.chars()
                             .map(|ch| f64::from(face.metrics(ch, 1000.0).advance_width))
                             .sum::<f64>();
                         if advance > 0.0 {
@@ -3315,9 +3325,7 @@ impl<'doc> Compiler<'doc> {
                     let advances: Vec<f64> = self
                         .ttf_font(&font)
                         .map(|face| {
-                            label
-                                .text
-                                .chars()
+                            painted.chars()
                                 .map(|ch| face.metrics(ch, 1.0).advance_width as f64)
                                 .collect()
                         })
@@ -3343,7 +3351,7 @@ impl<'doc> Compiler<'doc> {
                 let scale_x = axis_x.length().max(1e-9);
                 let scale_y = axis_y.length().max(1e-9);
                 self.scene.glyphs.push(super::scene::GlyphRun {
-                    text: label.text.to_string(),
+                    text: painted.into_owned(),
                     anchor,
                     rotation: 0.0,
                     height: label.height * scale_y,
@@ -3423,14 +3431,12 @@ impl<'doc> Compiler<'doc> {
     fn ttf_font(&mut self, font: &TtfRef) -> Option<&fontdue::Font> {
         let key = font.cache_key();
         if !self.ttf_fonts.contains_key(&key) {
-            let bytes = if font.path.as_os_str().is_empty() {
-                self.memory_ttf(&font.name).map(|(_, bytes)| bytes.to_vec())
+            let parse = |bytes: &[u8]| fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok();
+            let parsed = if font.path.as_os_str().is_empty() {
+                self.memory_ttf(&font.name).and_then(|(_, bytes)| parse(bytes))
             } else {
-                std::fs::read(&font.path).ok()
+                std::fs::read(&font.path).ok().and_then(|bytes| parse(&bytes))
             };
-            let parsed = bytes.and_then(|bytes| {
-                fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok()
-            });
             self.ttf_fonts.insert(key.clone(), parsed);
         }
         let font = self.ttf_fonts.get(&key)?;
@@ -3728,7 +3734,7 @@ impl<'doc> Compiler<'doc> {
                     .get(&base.style_name)
                     .map(|style| doc.dim_style_in_effect(style, &base.common.extended_data));
                 let mut parts =
-                    crate::entities::modification::explode::explode_dimension_for_display(
+                    crate::entities::modification::explode::explode_dimension_measured(
                         dimension,
                         style.as_ref(),
                         &mut |mtext| self.mtext_ink_size(mtext),
@@ -4061,7 +4067,7 @@ impl<'doc> Compiler<'doc> {
             };
             let y = height / font.above();
             let x = y * width_factor;
-            for ch in text.value.chars() {
+            for ch in super::text_draw::glyph_chars(&text.value, |ch| font.contains_number(ch as u16)) {
                 let (chains, advance) = font.glyph_for_char(ch);
                 for p in chains.iter().flatten() {
                     add((pen + p.x) * x, p.y * y, (pen + p.x) * x, p.y * y);
@@ -4076,7 +4082,7 @@ impl<'doc> Compiler<'doc> {
             let y = height / cap;
             let x = y * width_factor;
             let font = self.ttf_font(&font)?;
-            for ch in text.value.chars() {
+            for ch in super::text_draw::glyph_chars(&text.value, |ch| font.lookup_glyph_index(ch) != 0) {
                 let glyph = font.metrics(ch, 1000.0);
                 let b = glyph.bounds;
                 if b.width > 0.0 && b.height > 0.0 {
@@ -4246,8 +4252,7 @@ impl<'doc> Compiler<'doc> {
         };
         match face {
             FaceFont::Shape { font, .. } => {
-                text.value
-                    .chars()
+                super::text_draw::glyph_chars(&text.value, |ch| font.contains_number(ch as u16))
                     .map(|ch| font.glyph_for_char(ch).1)
                     .sum::<f64>()
                     * height
@@ -4261,8 +4266,7 @@ impl<'doc> Compiler<'doc> {
                     let Some(font) = self.ttf_font(&font) else {
                         return fallback;
                     };
-                    text.value
-                        .chars()
+                    super::text_draw::glyph_chars(&text.value, |ch| font.lookup_glyph_index(ch) != 0)
                         .map(|ch| font.metrics(ch, 1.0).advance_width as f64)
                         .sum::<f64>()
                         * height

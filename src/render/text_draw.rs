@@ -30,6 +30,26 @@ const UNDERLINE_Y: f64 = -0.2;
 /// Height of a `%%o` line, in cap heights above the baseline.
 const OVERLINE_Y: f64 = 1.2;
 
+/// Keep the actual diameter sign whenever the face has it. Some faces
+/// supply only the slashed O; use it for their ink without changing text
+/// stored in the drawing or passed to a deferred text consumer.
+pub(crate) fn glyph_text(text: &str, has_glyph: impl Fn(char) -> bool) -> std::borrow::Cow<'_, str> {
+    if use_diameter_alternate(text, has_glyph) {
+        std::borrow::Cow::Owned(text.replace('\u{2205}', "Ø"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+fn use_diameter_alternate(text: &str, has_glyph: impl Fn(char) -> bool) -> bool {
+    text.contains('\u{2205}') && !has_glyph('\u{2205}') && has_glyph('Ø')
+}
+
+pub(crate) fn glyph_chars(text: &str, has_glyph: impl Fn(char) -> bool) -> impl Iterator<Item = char> + '_ {
+    let alternate = use_diameter_alternate(text, has_glyph);
+    text.chars().map(move |ch| if alternate && ch == '\u{2205}' { 'Ø' } else { ch })
+}
+
 pub(crate) fn place_label(font: &ShapeFont, label: &GlyphLabel<'_>) -> Vec<Vec<Vector3>> {
     let width_factor = effective_width(label.width_factor);
     let above = font.above();

@@ -10,7 +10,7 @@ pub(crate) fn dimension_scale(style: &DimStyle) -> f64 {
     }
 }
 
-fn dimension_value_with_sign(dim: &Dimension, style: &DimStyle, diameter_sign: char) -> String {
+fn format_dimension_value(dim: &Dimension, style: &DimStyle) -> String {
     let is_angular = dim.base().is_angular();
     let mut value = dim.measurement();
     if !is_angular {
@@ -74,7 +74,7 @@ fn dimension_value_with_sign(dim: &Dimension, style: &DimStyle, diameter_sign: c
     if !postfix.contains("<>") {
         match dim {
             Dimension::Radius(_) | Dimension::LargeRadial(_) => text.insert(0, 'R'),
-            Dimension::Diameter(_) => text.insert(0, diameter_sign),
+            Dimension::Diameter(_) => text.insert(0, '\u{2205}'),
             _ => {}
         }
     }
@@ -89,15 +89,11 @@ fn dimension_value_with_sign(dim: &Dimension, style: &DimStyle, diameter_sign: c
 }
 
 pub(super) fn dimension_text_value(dim: &Dimension, style: Option<&DimStyle>) -> Option<String> {
-    dimension_text_with_sign(dim, style, '\u{2205}')
-}
-
-fn dimension_text_with_sign(dim: &Dimension, style: Option<&DimStyle>, diameter_sign: char) -> Option<String> {
     let base = dim.base();
     let Some(override_text) = base.text_override() else {
         return Some(
             style
-                .map(|style| dimension_value_with_sign(dim, style, diameter_sign))
+                .map(|style| format_dimension_value(dim, style))
                 .unwrap_or_else(|| format!("{:.4}", dim.measurement())),
         );
     };
@@ -106,7 +102,7 @@ fn dimension_text_with_sign(dim: &Dimension, style: Option<&DimStyle>, diameter_
         return None;
     }
     let formatted = style
-        .map(|style| dimension_value_with_sign(dim, style, diameter_sign))
+        .map(|style| format_dimension_value(dim, style))
         .unwrap_or_else(|| format!("{:.4}", dim.measurement()));
     // `\X` sends what follows below the dimension line: a second line of text
     // centred on the line.
@@ -278,25 +274,6 @@ pub(crate) fn explode_dimension_measured(
     style: Option<&DimStyle>,
     ink: TextInk<'_>,
 ) -> Vec<EntityType> {
-    explode_dimension_signed(dim, style, ink, '\u{2205}')
-}
-
-/// Lay out dimensions for display using the same diameter sign as `%%c`.
-#[cfg(feature = "render-compile")]
-pub(crate) fn explode_dimension_for_display(
-    dim: &Dimension,
-    style: Option<&DimStyle>,
-    ink: TextInk<'_>,
-) -> Vec<EntityType> {
-    explode_dimension_signed(dim, style, ink, 'Ø')
-}
-
-fn explode_dimension_signed(
-    dim: &Dimension,
-    style: Option<&DimStyle>,
-    ink: TextInk<'_>,
-    diameter_sign: char,
-) -> Vec<EntityType> {
     // Simplified decomposition: produce extension lines, dimension line,
     // and a text entity with the measurement value.
     let base = dim.base();
@@ -355,7 +332,7 @@ fn explode_dimension_signed(
     let line_common = line_part.as_ref().unwrap_or(common);
     let text_colour = coloured(|s| s.dimclrt, |s| s.dimclrt_true_color);
 
-    let text_value = dimension_text_with_sign(dim, style, diameter_sign);
+    let text_value = dimension_text_value(dim, style);
     let style_scale = style.map(dimension_scale).unwrap_or(1.0);
     let arrow_size = style
         .map(|style| (style.dimasz * style_scale).abs())

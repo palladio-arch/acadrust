@@ -34,6 +34,8 @@ fn fit(length: f64, elements: &[f64], closed: bool) -> Option<Fit> {
     if length <= 1e-9 || period <= 1e-12 || !length.is_finite() || !period.is_finite() {
         return None;
     }
+    // Without a leading dash, keep the periodic fit; whether plotting a
+    // zero-leading pattern also places a terminal dot is unverified.
     if closed || first <= 0.0 {
         let repeats = pattern_repeats(length, period)?;
         return Some(Fit { repeats: repeats as usize, stretch: length / (repeats * period), cap: None });

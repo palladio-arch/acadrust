@@ -1,7 +1,7 @@
 #![cfg(feature = "render")]
 
 use acadrust::entities::{AttributeDefinition, AttributeEntity, Dimension, DimensionDiameter, DimensionLinear, EntityType, Insert, Leader, Text, TextHorizontalAlignment};
-use acadrust::render::{compile, compile_with, CompileOptions, DiagnosticKind, DrawingId, RecordId, Scene, SheetOptions};
+use acadrust::render::{compile, compile_with, CompileOptions, DiagnosticKind, DrawingId, RecordId, Scene, SheetOptions, TextContent, TextMode};
 use acadrust::tables::{BlockRecord, DimStyle};
 use acadrust::types::{Handle, Vector3};
 use acadrust::xdata::{ExtendedDataRecord, XDataValue};
@@ -197,7 +197,7 @@ fn paragraph_runs_use_the_style_width_and_measure_it_for_placement() {
 }
 
 #[test]
-fn the_generated_diameter_sign_matches_the_explicit_diameter_code() {
+fn diameter_text_preserves_its_raw_sign_and_uses_the_selected_face_for_ink() {
     let mut doc = CadDocument::new();
     let options = use_font(&mut doc, "test.ttf", TTF);
     let d = DimensionDiameter::new(Vector3::ZERO, Vector3::new(20.0, 0.0, 0.0));
@@ -207,13 +207,39 @@ fn the_generated_diameter_sign_matches_the_explicit_diameter_code() {
     let scene = compile(&doc, &options);
     let value = |handle| scene.glyphs.iter().find(|g| g.source.handle == handle).unwrap().text.as_str();
     assert_eq!(value(code), "Ø");
-    assert_eq!(value(empty_set), "∅");
-    assert!(value(d).starts_with(value(code)), "generated diameter label: {:?}", value(d));
+    let face = fontdue::Font::from_bytes(TTF, fontdue::FontSettings::default()).unwrap();
+    let display = if face.lookup_glyph_index('∅') == 0 && face.lookup_glyph_index('Ø') != 0 {
+        "Ø"
+    } else {
+        "∅"
+    };
+    assert_eq!(value(empty_set), display);
+    assert!(value(d).starts_with(display), "generated diameter label: {:?}", value(d));
     let sheet = compile_with(&doc, &options, &SheetOptions::default()).unwrap();
     let d_text = sheet.scene.glyphs.iter().find(|glyph| glyph.source.handle == d).unwrap();
     let source = sheet.source(d_text.order).unwrap();
     assert_eq!(source.object.handle, d);
     assert_eq!(source.record, None);
+    let deferred = compile_with(&doc, &options, &SheetOptions { text: TextMode::Defer, ..Default::default() }).unwrap();
+    assert!(deferred.text.iter().any(|item| matches!(&item.content,
+        TextContent::Paragraph(paragraph) if (paragraph.value.contains('∅') || paragraph.value.contains("\\U+2205"))
+            && !paragraph.value.contains('Ø')
+    )));
+}
+
+#[test]
+fn a_shape_font_prefers_the_real_diameter_or_draws_its_alternate() {
+    const ALTERNATE: &str = "*0,4,TEST\n6,2,0,0\n*216,6,ALT\n1,8,(6,0),2,0\n";
+    const TRUE_SIGN: &str = "*8709,6,DIAMETER\n1,8,(3,0),2,0\n";
+    for (real, width) in [(false, 6.0), (true, 3.0)] {
+        let mut doc = CadDocument::new();
+        let bytes = if real { format!("{ALTERNATE}{TRUE_SIGN}") } else { ALTERNATE.to_owned() };
+        let options = use_font(&mut doc, "test.shp", bytes.as_bytes());
+        let text = Text::with_value("∅", Vector3::ZERO).with_height(6.0);
+        let handle = doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
+        let (lo, hi) = x_extent(&compile(&doc, &options), handle);
+        assert!((hi - lo - width).abs() < 1e-9, "real glyph present: {real}, ink: {lo}..{hi}");
+    }
 }
 
 #[test]

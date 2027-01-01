@@ -282,7 +282,7 @@ mod primitives;
 mod text;
 
 #[cfg(feature = "render-compile")]
-pub(crate) use dimensions::explode_dimension_for_display;
+pub(crate) use dimensions::explode_dimension_measured;
 pub(crate) use dimension_block::{dimension_block_entities, DimensionArrow};
 pub(crate) use dimensions::dimension_scale;
 pub(crate) use dimensions::explode_dimension_with_style;
