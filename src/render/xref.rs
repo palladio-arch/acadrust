@@ -61,9 +61,10 @@ impl<'a> BoundDrawings<'a> {
             let node = here.0.get_or_init(|| {
                 let doc = match resources.drawing(id) {
                     Some(DrawingInput::Document(doc)) => Ok(CachedDrawing::Borrowed(doc)),
-                    Some(DrawingInput::Bytes(bytes)) => read(bytes)
-                        .map(|doc| CachedDrawing::Owned(Box::new(doc)))
-                        .map_err(|_| BoundFailure::Unreadable),
+                    Some(DrawingInput::Bytes(bytes)) => match read(bytes) {
+                        Ok(doc) => Ok(CachedDrawing::Owned(Box::new(doc))),
+                        Err(_read_error) => Err(BoundFailure::Unreadable),
+                    },
                     None => Err(BoundFailure::Missing),
                 };
                 Box::new(BoundDrawing { id, doc, next: Default::default() })

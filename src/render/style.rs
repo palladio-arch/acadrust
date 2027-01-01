@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use crate::document::CadDocument;
 use crate::entities::EntityCommon;
-use crate::tables::LineType;
 use crate::types::{Color, LineWeight, Transparency};
 
+use super::attachment::Look;
 use super::scene::Style;
 use super::visual_style::ResolvedVisualStyle;
 
@@ -18,9 +18,11 @@ pub(crate) struct Frame {
     /// `true` while walking the contents of an insert.
     pub in_insert: bool,
     pub layer: String,
+    layer_scope: usize,
     pub color: Color,
     pub lineweight: LineWeight,
     pub linetype: String,
+    linetype_scope: usize,
     pub transparency: Transparency,
 }
 
@@ -29,9 +31,11 @@ impl Frame {
         Self {
             in_insert: false,
             layer: "0".to_string(),
+            layer_scope: 0,
             color: Color::ByLayer,
             lineweight: LineWeight::ByLayer,
             linetype: "ByLayer".to_string(),
+            linetype_scope: 0,
             transparency: Transparency::ByLayer,
         }
     }
@@ -42,12 +46,12 @@ impl Frame {
     /// effective layer: a ByBlock child may be on another layer, and a ByBlock
     /// insert inside this one on a third.
     pub(crate) fn from_insert(
-        doc: &CadDocument,
+        look: Look<'_>,
         parent: &Self,
         common: &EntityCommon,
     ) -> Self {
-        let layer = effective_layer(&common.layer, parent);
-        let row = doc.layers.get(&layer);
+        let (layer_scope, layer) = parent.layer_of(look.scope(), &common.layer);
+        let row = look.layer(layer_scope, layer);
         let color = match inherit_color(common.color, parent) {
             Color::ByLayer => row.map_or(Color::WHITE, |row| row.color),
             color => color,
@@ -60,31 +64,42 @@ impl Frame {
             Transparency::ByLayer => row.map_or(Transparency::OPAQUE, |row| row.transparency),
             transparency => transparency,
         };
-        let linetype = match inherit_linetype(&common.linetype, parent) {
-            "ByLayer" => row.map_or("Continuous", |row| row.line_type.as_str()),
-            linetype => linetype,
-        }
-        .to_string();
+        let (linetype_scope, linetype) = match inherit_linetype(&common.linetype, look.scope(), parent) {
+            (_, "ByLayer") => (layer_scope, row.map_or("Continuous", |row| row.line_type.as_str())),
+            other => other,
+        };
         Self {
             in_insert: true,
-            layer,
+            layer: layer.to_owned(),
+            layer_scope,
             color,
             lineweight,
-            linetype,
+            linetype: linetype.to_owned(),
+            linetype_scope,
             transparency,
+        }
+    }
+
+    pub(crate) fn layer_of<'a>(&'a self, scope: usize, name: &'a str) -> (usize, &'a str) {
+        if self.in_insert && name.eq_ignore_ascii_case("0") {
+            (self.layer_scope, &self.layer)
+        } else if name.is_empty() {
+            (scope, "0")
+        } else {
+            (scope, name)
         }
     }
 }
 
 pub(crate) fn resolve_style(
-    doc: &CadDocument,
+    look: Look<'_>,
     common: &EntityCommon,
     frame: &Frame,
     visual: &ResolvedVisualStyle,
     sheet: bool,
 ) -> Style {
-    let layer_name = effective_layer_ref(&common.layer, frame);
-    let layer = doc.layers.get(layer_name);
+    let (scope, layer_name) = frame.layer_of(look.scope(), &common.layer);
+    let layer = look.layer(scope, layer_name);
     let color = inherit_color(common.color, frame);
     let color = if matches!(color, Color::ByLayer) {
         layer.map(|layer| layer.color).unwrap_or(Color::WHITE)
@@ -119,7 +134,7 @@ pub(crate) fn resolve_style(
     } else {
         weight
     };
-    let cosmetic = !visual.lineweights || !doc.header.lineweight_display;
+    let cosmetic = !visual.lineweights || !look.header().lineweight_display;
     let lineweight_mm = if cosmetic {
         0.0
     } else {
@@ -132,7 +147,7 @@ pub(crate) fn resolve_style(
     };
 
     Style {
-        layer: layer_name.to_string(),
+        layer: layer.map_or(layer_name, |row| row.name.as_str()).to_owned(),
         aci7,
         rgb,
         opacity,
@@ -215,7 +230,7 @@ pub(crate) struct PatternMark {
 }
 
 pub(crate) fn pattern_elements(
-    doc: &CadDocument,
+    look: Look<'_>,
     common: &EntityCommon,
     frame: &Frame,
     visual: &ResolvedVisualStyle,
@@ -225,23 +240,20 @@ pub(crate) fn pattern_elements(
     if !visual.linetypes {
         return Vec::new();
     }
-    let name = inherit_linetype(&common.linetype, frame);
-    let linetype = if name.eq_ignore_ascii_case("bylayer") {
-        let layer_name = effective_layer_ref(&common.layer, frame);
-        doc.layers
-            .get(layer_name)
-            .map(|layer| layer.line_type.as_str())
-            .unwrap_or("Continuous")
+    let (scope, name) = inherit_linetype(&common.linetype, look.scope(), frame);
+    let (scope, name) = if name.eq_ignore_ascii_case("bylayer") {
+        let (layer_scope, layer_name) = frame.layer_of(look.scope(), &common.layer);
+        (layer_scope, look.layer(layer_scope, layer_name).map_or("Continuous", |layer| layer.line_type.as_str()))
     } else {
-        name
+        (scope, name)
     };
-    let Some(linetype) = lookup_linetype(doc, linetype) else {
+    let Some(linetype) = look.line_type(scope, name) else {
         return Vec::new();
     };
     if linetype.is_continuous() || is_inherited_name(&linetype.name) {
         return Vec::new();
     }
-    let scale = doc.header.linetype_scale * common.linetype_scale * pattern_scale.abs();
+    let scale = look.header().linetype_scale * common.linetype_scale * pattern_scale.abs();
     // Lengths along and across the curve, which is already in world units:
     // a block's linetype is generated in block space.
     let reach = scale * block_scale.abs();
@@ -262,7 +274,7 @@ pub(crate) fn pattern_elements(
                 offset_perp: 0.0,
             };
             if let Some(complex) = element.complex.as_ref().filter(|complex| mark_draws(complex)) {
-                mark.style_name = doc
+                mark.style_name = look.doc
                     .text_styles
                     .iter()
                     .find(|style| style.handle == complex.style_handle)
@@ -335,30 +347,9 @@ fn mark_draws(complex: &crate::tables::LineTypeComplexData) -> bool {
     }
 }
 
-pub(crate) fn layer_is_hidden(doc: &CadDocument, layer_name: &str) -> bool {
-    doc.layers
-        .get(layer_name)
-        .is_some_and(|layer| layer.flags.off || layer.flags.frozen)
-}
-
 /// The layer's plot flag is off, or it is `Defpoints`, which never plots.
-pub(crate) fn layer_is_not_plotted(doc: &CadDocument, layer_name: &str) -> bool {
-    layer_name.eq_ignore_ascii_case("Defpoints")
-        || doc.layers.get(layer_name).is_some_and(|layer| !layer.is_plottable)
-}
-
-fn effective_layer(layer: &str, frame: &Frame) -> String {
-    effective_layer_ref(layer, frame).to_string()
-}
-
-fn effective_layer_ref<'a>(layer: &'a str, frame: &'a Frame) -> &'a str {
-    if frame.in_insert && layer.eq_ignore_ascii_case("0") {
-        frame.layer.as_str()
-    } else if layer.is_empty() {
-        "0"
-    } else {
-        layer
-    }
+pub(crate) fn layer_is_not_plotted(layer_name: &str, layer: Option<&crate::tables::Layer>) -> bool {
+    layer_name.eq_ignore_ascii_case("Defpoints") || layer.is_some_and(|layer| !layer.is_plottable)
 }
 
 fn inherit_color(color: Color, frame: &Frame) -> Color {
@@ -397,17 +388,17 @@ fn inherit_transparency(transparency: Transparency, frame: &Frame) -> Transparen
     }
 }
 
-fn inherit_linetype<'a>(name: &'a str, frame: &'a Frame) -> &'a str {
+fn inherit_linetype<'a>(name: &'a str, scope: usize, frame: &'a Frame) -> (usize, &'a str) {
     if name.is_empty() || name.eq_ignore_ascii_case("bylayer") {
-        "ByLayer"
+        (scope, "ByLayer")
     } else if name.eq_ignore_ascii_case("byblock") {
         if frame.in_insert {
-            frame.linetype.as_str()
+            (frame.linetype_scope, frame.linetype.as_str())
         } else {
-            "ByLayer"
+            (scope, "ByLayer")
         }
     } else {
-        name
+        (scope, name)
     }
 }
 
@@ -415,6 +406,3 @@ fn is_inherited_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("bylayer") || name.eq_ignore_ascii_case("byblock")
 }
 
-fn lookup_linetype<'a>(doc: &'a CadDocument, name: &str) -> Option<&'a LineType> {
-    doc.line_types.get(name)
-}

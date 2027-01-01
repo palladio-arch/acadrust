@@ -19,18 +19,25 @@
 #![doc = include_str!("stroke_advances.md")]
 
 mod annotation;
+mod attachment;
 #[cfg(feature = "render")]
 mod bitmap;
 mod clip;
 mod compile;
 mod curves;
 mod dash;
+mod deferred_text;
 mod external;
 #[cfg(feature = "gpu")]
 mod gpu;
 mod hatch_fill;
+mod hatch_window;
 mod metafile;
+mod outline;
 mod pdf_page;
+mod polygon_cut;
+#[cfg(feature = "render")]
+mod raster_placement;
 mod scene;
 mod sheet;
 mod sheet_output;
@@ -39,6 +46,7 @@ mod stroke_font;
 mod style;
 mod tess;
 mod text_draw;
+mod view_bounds;
 #[cfg(feature = "gpu")]
 mod ttf_atlas;
 mod visual_style;

@@ -1,0 +1,341 @@
+//! Supplied resources are resolved by their owning drawing and record, and
+//! repeated placements remain separate showings.
+#![cfg(feature = "render")]
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use acadrust::entities::{AttributeEntity, EntityType, Insert, Line, RasterImage, Viewport};
+use acadrust::objects::{ImageDefinition, ObjectType};
+use acadrust::render::{
+    compile_with, ArrayCell, ClipSense, ClipSource, CompileLimit, CompileOptions, DiagnosticKind, DisplaySpace,
+    DrawingId, DrawingInput, InstanceKind, PictureMode, RecordId, ResourceKind, SheetOptions,
+    SheetResources, Showing, ViewportProjection, XrefLimits,
+};
+use acadrust::tables::TableEntry;
+use acadrust::types::{Color, Handle, Vector2, Vector3};
+use acadrust::{BlockRecord, CadDocument, DxfWriter, Layer};
+
+const ROOT: DrawingId = DrawingId(9);
+
+#[derive(Default)]
+struct Files<'a> {
+    xrefs: HashMap<RecordId, DrawingId>,
+    drawings: HashMap<DrawingId, DrawingInput<'a>>,
+    images: HashMap<RecordId, &'a [u8]>,
+    loads: RefCell<Vec<DrawingId>>,
+}
+
+impl SheetResources for Files<'_> {
+    fn xref(&self, record: RecordId) -> Option<DrawingId> {
+        self.xrefs.get(&record).copied()
+    }
+
+    fn drawing(&self, id: DrawingId) -> Option<DrawingInput<'_>> {
+        self.loads.borrow_mut().push(id);
+        self.drawings.get(&id).copied()
+    }
+
+    fn image(&self, record: RecordId) -> Option<&[u8]> {
+        self.images.get(&record).copied()
+    }
+}
+
+fn settings<'a>(files: &'a Files<'_>) -> SheetOptions<'a> {
+    SheetOptions { root: ROOT, resources: Some(files), ..Default::default() }
+}
+
+fn id(drawing: DrawingId, handle: Handle) -> RecordId {
+    RecordId { drawing, handle }
+}
+
+fn root(handle: Handle) -> RecordId {
+    id(ROOT, handle)
+}
+
+fn block(doc: &mut CadDocument, name: &str, xref: bool, unloaded: bool) -> Handle {
+    let mut record = BlockRecord::new(name);
+    let handle = doc.allocate_handle();
+    record.set_handle(handle);
+    if xref {
+        record.xref_path = "parts/base.dwg".into();
+        record.flags.is_xref = true;
+        record.flags.is_xref_unloaded = unloaded;
+    }
+    doc.block_records.add(record).unwrap();
+    handle
+}
+
+fn insert(doc: &mut CadDocument, name: &str, x: f64) -> Handle {
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new(name, Vector3::new(x, 0.0, 0.0)))))
+        .unwrap()
+}
+
+fn line(doc: &mut CadDocument, layer: &str, y: f64) -> Handle {
+    let mut line = Line::from_coords(0.0, y, 0.0, 1.0, y, 0.0);
+    line.common.layer = layer.into();
+    doc.add_entity(EntityType::Line(line)).unwrap()
+}
+
+fn image(doc: &mut CadDocument, path: &str, definition: Handle, x: f64) -> Handle {
+    let mut image = RasterImage::new(path, Vector3::new(x, 0.0, 0.0), 2.0, 2.0);
+    image.definition_handle = Some(definition);
+    doc.add_entity(EntityType::RasterImage(Box::new(image))).unwrap()
+}
+
+fn image_definition(doc: &mut CadDocument, path: &str) -> Handle {
+    let mut definition = ImageDefinition::with_dimensions(path, 2, 2);
+    definition.handle = doc.allocate_handle();
+    let handle = definition.handle;
+    doc.objects.insert(handle, ObjectType::ImageDefinition(definition));
+    handle
+}
+
+fn png(rgb: [u8; 3]) -> Vec<u8> {
+    let mut output = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2, 2, image::Rgb(rgb)))
+        .write_to(&mut output, image::ImageFormat::Png)
+        .unwrap();
+    output.into_inner()
+}
+
+struct SavedImage(PathBuf);
+impl Drop for SavedImage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn supplied_image_definitions_override_an_existing_path_without_using_it_on_a_miss() {
+    let temp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&temp).unwrap();
+    let path = SavedImage(temp.join(format!("record-resources-{}.png", std::process::id())));
+    std::fs::write(&path.0, png([0, 0, 255])).unwrap();
+    let saved = path.0.to_str().unwrap();
+    let mut doc = CadDocument::new();
+    let red = image_definition(&mut doc, saved);
+    let green = image_definition(&mut doc, saved);
+    let missing = image_definition(&mut doc, saved);
+    let first = image(&mut doc, saved, red, 0.0);
+    let repeat = image(&mut doc, saved, red, 4.0);
+    let Some(EntityType::RasterImage(repeated)) = doc.get_entity_mut(repeat) else { panic!("the repeated image"); };
+    repeated.set_clip_rect(Vector2::new(-0.5, -0.5), Vector2::new(0.5, 0.5));
+    let other = image(&mut doc, saved, green, 8.0);
+    let absent = image(&mut doc, saved, missing, 12.0);
+    let red_png = png([255, 0, 0]);
+    let green_png = png([0, 255, 0]);
+    let mut files = Files::default();
+    files.images.insert(root(red), &red_png);
+    files.images.insert(root(green), &green_png);
+    let result = compile_with(&doc, &CompileOptions::default(), &SheetOptions {
+        pictures: PictureMode::Placements,
+        ..settings(&files)
+    }).unwrap();
+    assert!(result.scene.pictures.is_empty());
+    assert_eq!(result.pictures.len(), 3);
+    let picture = |handle| result.pictures.iter().find(|p| result.source(p.order).unwrap().object == root(handle)).unwrap();
+    let a = picture(first);
+    let b = picture(repeat);
+    assert_eq!(a.definition, Some(root(red)));
+    assert!(Arc::ptr_eq(&a.pixels, &b.pixels));
+    assert_eq!(b.origin - a.origin, Vector3::new(4.0, 0.0, 0.0));
+    assert!(a.clips.is_empty());
+    assert_eq!(b.clips.len(), 1);
+    assert_eq!(b.clips[0].source, ClipSource::Entity(root(repeat)));
+    assert_eq!(b.clips[0].sense, ClipSense::KeepInside);
+    assert_eq!(a.pixel_x, Vector3::UNIT_X);
+    assert_eq!(a.pixel_y, -Vector3::UNIT_Y);
+    assert_eq!(&a.pixels.rgba[..4], &[255, 0, 0, 255]);
+    assert_eq!(&picture(other).pixels.rgba[..4], &[0, 255, 0, 255]);
+    assert!(result.diagnostics.iter().any(|d| d.source.object == root(absent) && d.kind == DiagnosticKind::MissingResource { kind: ResourceKind::Image, record: root(missing) }));
+}
+
+#[test]
+fn xref_records_can_share_a_file_or_resolve_differently_and_cycles_include_the_root() {
+    let mut shared = CadDocument::new();
+    shared.layers.add(Layer::new("INK")).unwrap();
+    line(&mut shared, "INK", 1.0);
+    let back = block(&mut shared, "BACK", true, false);
+    insert(&mut shared, "BACK", 0.0);
+    let mut other = CadDocument::new();
+    line(&mut other, "0", 2.0);
+    let shared_bytes = DxfWriter::new(&shared).write_to_vec().unwrap();
+    let mut host = CadDocument::new();
+    host.header.retain_xref_visibility = true;
+    let a = block(&mut host, "A", true, false);
+    let b = block(&mut host, "B", true, false);
+    let c = block(&mut host, "C", true, false);
+    let unloaded = block(&mut host, "UNLOADED", true, true);
+    let missing = block(&mut host, "MISSING", true, false);
+    for (i, name) in ["A", "B", "C", "UNLOADED", "MISSING"].into_iter().enumerate() {
+        insert(&mut host, name, i as f64 * 10.0);
+    }
+    for (name, color) in [("A|INK", 1), ("B|INK", 3)] {
+        let mut layer = Layer::with_color(name, Color::Index(color));
+        layer.flags.xref_dependent = true;
+        host.layers.add(layer).unwrap();
+    }
+    let shared_id = DrawingId(11);
+    let other_id = DrawingId(12);
+    let mut files = Files::default();
+    files.xrefs.extend([(root(a), shared_id), (root(b), shared_id), (root(c), other_id),
+        (root(unloaded), DrawingId(99)), (id(shared_id, back), ROOT)]);
+    files.drawings.extend([(shared_id, DrawingInput::Bytes(&shared_bytes)), (other_id, DrawingInput::Document(&other))]);
+    let result = compile_with(&host, &CompileOptions::default(), &settings(&files)).unwrap();
+    let mut seen: Vec<_> = result.scene.strokes.iter().map(|s| (s.points[0].x, s.points[0].y, s.style.rgb)).collect();
+    seen.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0], (0.0, 1.0, [255, 0, 0]));
+    assert_eq!(seen[1], (10.0, 1.0, [0, 255, 0]));
+    assert_eq!(seen[2].0, 20.0);
+    assert_eq!(seen[2].1, 2.0);
+    assert_eq!(files.loads.borrow().iter().filter(|&&id| id == shared_id).count(), 1);
+    assert!(!files.loads.borrow().iter().any(|&id| id == ROOT || id == DrawingId(99)));
+    assert_eq!(result.diagnostics.iter().filter(|d| d.kind == DiagnosticKind::XrefCycle).count(), 2);
+    assert!(result.diagnostics.iter().any(|d| d.kind == DiagnosticKind::XrefUnloaded));
+    let missing_resources: Vec<_> = result.diagnostics.iter()
+        .filter_map(|d| match d.kind { DiagnosticKind::MissingResource { record, .. } => Some(record), _ => None })
+        .collect();
+    assert_eq!(missing_resources, [root(missing)]);
+}
+
+#[test]
+fn reference_depth_and_distinct_drawing_limits_do_not_return_partial_sheets() {
+    let mut leaf = CadDocument::new();
+    line(&mut leaf, "0", 0.0);
+    let mut branch = CadDocument::new();
+    let nested = block(&mut branch, "NESTED", true, false);
+    insert(&mut branch, "NESTED", 0.0);
+    let mut doc = CadDocument::new();
+    let first = block(&mut doc, "FIRST", true, false);
+    insert(&mut doc, "FIRST", 0.0);
+    let branch_id = DrawingId(1);
+    let leaf_id = DrawingId(2);
+    let mut files = Files::default();
+    files.xrefs.extend([(root(first), branch_id), (id(branch_id, nested), leaf_id)]);
+    files.drawings.extend([(branch_id, DrawingInput::Document(&branch)), (leaf_id, DrawingInput::Document(&leaf))]);
+    let display = CompileOptions::default();
+    for (limits, depth) in [
+        (XrefLimits { max_drawings: 2, max_depth: 1 }, true),
+        (XrefLimits { max_drawings: 1, max_depth: 2 }, false),
+    ] {
+        let result = compile_with(&doc, &display, &SheetOptions { xref_limits: limits, ..settings(&files) });
+        match result {
+            Err(CompileLimit::XrefDepth { record, limit: 1 }) if depth => assert_eq!(record, id(branch_id, nested)),
+            Err(CompileLimit::XrefDrawings { record, limit: 1 }) if !depth => assert_eq!(record, id(branch_id, nested)),
+            _ => panic!("expected the reached reference to hit the configured limit"),
+        }
+    }
+}
+
+#[test]
+fn the_default_drawing_limit_accepts_256_and_refuses_the_next() {
+    let mut leaf = CadDocument::new();
+    line(&mut leaf, "0", 0.0);
+    let mut doc = CadDocument::new();
+    let mut files = Files::default();
+    let display = CompileOptions::default();
+    for i in 1..=257 {
+        let name = format!("PART-{i}");
+        let record = block(&mut doc, &name, true, false);
+        insert(&mut doc, &name, f64::from(i) * 2.0);
+        let drawing = DrawingId(1000 + i);
+        files.xrefs.insert(root(record), drawing);
+        files.drawings.insert(drawing, DrawingInput::Document(&leaf));
+        if i == 256 {
+            let result = compile_with(&doc, &display, &settings(&files)).unwrap();
+            assert_eq!(result.scene.strokes.len(), 256);
+        }
+        if i == 257 {
+            let result = compile_with(&doc, &display, &settings(&files));
+            assert!(matches!(result, Err(CompileLimit::XrefDrawings { record: rejected, limit: 256 })
+                if rejected == root(record)));
+        }
+    }
+}
+
+fn window(doc: &mut CadDocument, x: f64) -> Handle {
+    let mut window = Viewport::new();
+    window.id = 2;
+    window.center = Vector3::new(x, 0.0, 0.0);
+    window.width = 40.0;
+    window.height = 40.0;
+    window.view_height = 20.0;
+    window.view_direction = Vector3::UNIT_Z;
+    doc.add_entity_to_layout(EntityType::Viewport(Box::new(window)), "Layout1").unwrap()
+}
+
+#[test]
+fn a_referred_block_array_names_each_cell_and_window_and_stored_attribute() {
+    let mut part = CadDocument::new();
+    let inner = block(&mut part, "INNER", false, false);
+    let mut member = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+    member.common.owner_handle = inner;
+    let member = part.add_entity(EntityType::Line(member)).unwrap();
+    let mut array = Insert::new("INNER", Vector3::ZERO);
+    array.row_count = 2;
+    array.column_count = 2;
+    array.row_spacing = 3.0;
+    array.column_spacing = 4.0;
+    let mut attr = AttributeEntity::simple("TAG", "A");
+    let attribute = part.allocate_handle();
+    attr.common.handle = attribute;
+    attr.height = 1.0;
+    array.attributes.push(attr);
+    let array = part.add_entity(EntityType::Insert(Box::new(array))).unwrap();
+    let mut doc = CadDocument::new();
+    let external_record = block(&mut doc, "PART", true, false);
+    let external = insert(&mut doc, "PART", 0.0);
+    let first = window(&mut doc, 30.0);
+    let second = window(&mut doc, 90.0);
+    let paper = doc.add_entity_to_layout(EntityType::Line(Line::from_coords(0.0, 30.0, 0.0, 1.0, 30.0, 0.0)), "Layout1").unwrap();
+    let part_id = DrawingId(2);
+    let mut files = Files::default();
+    files.xrefs.insert(root(external_record), part_id);
+    files.drawings.insert(part_id, DrawingInput::Document(&part));
+    let options = CompileOptions { space: DisplaySpace::Layout("Layout1".into()), ..Default::default() };
+    let result = compile_with(&doc, &options, &settings(&files)).unwrap();
+    assert_eq!(result.viewports.iter().map(|v| v.record).collect::<Vec<_>>(), [root(first), root(second)]);
+    for (view, x) in result.viewports.iter().zip([30.0, 90.0]) {
+        let ViewportProjection::Plan { origin, axis_x, .. } = view.projection else { panic!("top view"); };
+        assert_eq!(origin.x, x);
+        assert_eq!(axis_x.x, 2.0);
+        assert_eq!(view.boundary.polygon.len(), 4);
+    }
+    let mut seen = Vec::new();
+    let mut attribute_shown = false;
+    for stroke in &result.scene.strokes {
+        let source = result.source(stroke.order).unwrap();
+        if source.record == Some(id(part_id, attribute)) {
+            assert_eq!(source.object, id(part_id, array));
+            attribute_shown = true;
+        }
+        if source.object == root(paper) {
+            assert_eq!(source.showing, Showing::Paper);
+        }
+        if source.object != id(part_id, member) { continue; }
+        assert_eq!(source.record, Some(id(part_id, member)));
+        let [xref, cell] = &*source.instances else { panic!("xref followed by the array"); };
+        assert_eq!(xref.insert, root(external));
+        assert_eq!(xref.block, root(external_record));
+        assert_eq!(xref.kind, InstanceKind::Xref { drawing: part_id });
+        assert_eq!(cell.kind, InstanceKind::Block);
+        assert_eq!(cell.insert, id(part_id, array));
+        assert_eq!(cell.block, id(part_id, inner));
+        let (viewport, center) = match source.showing {
+            Showing::Viewport(v) if v == root(first) => (0, 30.0),
+            Showing::Viewport(v) if v == root(second) => (1, 90.0),
+            _ => panic!("a model member seen through a window"),
+        };
+        let ArrayCell { row, column } = cell.cell;
+        assert_eq!(stroke.points[0], Vector3::new(center + 8.0 * f64::from(column), 6.0 * f64::from(row), 0.0));
+        seen.push((viewport, row, column));
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, [(0, 0, 0), (0, 0, 1), (0, 1, 0), (0, 1, 1), (1, 0, 0), (1, 0, 1), (1, 1, 0), (1, 1, 1)]);
+    assert!(attribute_shown);
+}

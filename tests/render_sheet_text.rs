@@ -1,0 +1,213 @@
+//! Stroke text is clipped, glyph runs carry the same clip, and a caller can
+//! instead receive the original text placements before font layout.
+#![cfg(feature = "render")]
+
+use acadrust::entities::{
+    Dimension, DimensionAligned, EntityType, Insert, Line, MText, MultiLeader, Table, Text,
+    TextHorizontalAlignment, Tolerance, Viewport,
+};
+use acadrust::objects::{Dictionary, ObjectType, SpatialFilter};
+use acadrust::render::{
+    compile_with, ClipSense, ClipSource, CompileOptions, DisplaySpace, RecordId,
+    SheetOptions, Showing, TextContent, TextMode,
+};
+use acadrust::tables::{BlockRecord, LineType, LineTypeComplexContent, LineTypeComplexData, LineTypeElement};
+use acadrust::types::{Color, Handle, LineWeight, Transparency, Vector2, Vector3};
+use acadrust::{CadDocument, Layer};
+
+const FONT: &[u8] = include_bytes!("data/acadrust-test.ttf");
+
+fn block(doc: &mut CadDocument, name: &str) -> Handle {
+    let mut record = BlockRecord::new(name);
+    record.handle = doc.allocate_handle();
+    let handle = record.handle;
+    doc.block_records.add(record).unwrap();
+    handle
+}
+
+fn window(doc: &mut CadDocument, paper_size: f64, model_size: f64) -> Handle {
+    let mut view = Viewport::new();
+    view.id = 2;
+    view.width = paper_size;
+    view.height = paper_size;
+    view.view_height = model_size;
+    view.view_direction = Vector3::UNIT_Z;
+    doc.add_entity_to_layout(EntityType::Viewport(Box::new(view)), "Layout1").unwrap()
+}
+
+fn layout() -> CompileOptions {
+    CompileOptions { space: DisplaySpace::Layout("Layout1".into()), ..Default::default() }
+}
+
+fn inverted_clip(doc: &mut CadDocument, insert: Handle) {
+    let extension = doc.ensure_extension_dictionary(insert);
+    let mut dictionary = Dictionary::new();
+    dictionary.handle = doc.allocate_handle();
+    dictionary.owner = extension;
+    let mut filter = SpatialFilter::new();
+    filter.handle = doc.allocate_handle();
+    filter.owner = dictionary.handle;
+    // Rectangle minus a central hole, stored as a ring with a narrow slit to
+    // the hole; the round-trip record keeps the hole's original corners.
+    filter.boundary_points = [(-2.0, -3.0), (2.0, -3.0), (2.0, 3.0), (-2.0, 3.0),
+        (-40.0, 3.0), (-40.0, 20.0), (40.0, 20.0), (40.0, -20.0),
+        (-40.0, -20.0), (-40.0, 2.99996), (-2.0, 2.99996)]
+        .into_iter().map(|(x, y)| Vector2::new(x, y)).collect();
+    dictionary.add_entry("SPATIAL", filter.handle);
+    let Some(ObjectType::Dictionary(extension)) = doc.objects.get_mut(&extension) else { panic!("insert extension"); };
+    extension.add_entry("ACAD_FILTER", dictionary.handle);
+    let handle = filter.handle;
+    doc.objects.insert(handle, ObjectType::SpatialFilter(Box::new(filter)));
+    doc.objects.insert(dictionary.handle, ObjectType::Dictionary(dictionary));
+    doc.set_inverted_clip(handle, &[Vector2::new(-2.0, -3.0), Vector2::new(2.0, 3.0)]).unwrap();
+}
+
+#[test]
+fn a_run_and_its_deferred_text_carry_a_window_and_an_inverted_insert_clip() {
+    let mut doc = CadDocument::new();
+    doc.text_styles.get_mut("Standard").unwrap().font_file = "test.ttf".into();
+    let owner = block(&mut doc, "LABEL");
+    let mut text = Text::with_value("AB".repeat(25), Vector3::new(-16.0, 0.0, 0.0)).with_height(2.0);
+    text.common.owner_handle = owner;
+    let record = doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
+    let insert = doc.add_entity(EntityType::Insert(Box::new(Insert::new("LABEL", Vector3::ZERO)))).unwrap();
+    inverted_clip(&mut doc, insert);
+    let view = window(&mut doc, 20.0, 20.0);
+    let display = CompileOptions { font_files: vec![("test.ttf".into(), FONT.to_vec())], ..layout() };
+    let options = SheetOptions::default();
+    let id = |handle| RecordId { drawing: options.root, handle };
+    let draws = compile_with(&doc, &display, &options).unwrap();
+    assert_eq!(draws.scene.glyphs.len(), 1);
+    let clips = draws.glyph_clips(0).unwrap();
+    assert_eq!(clips.len(), 2);
+    assert_eq!(clips[0].source, ClipSource::Viewport(id(view)));
+    assert_eq!(clips[0].sense, ClipSense::KeepInside);
+    assert_eq!(clips[1].source, ClipSource::Insert(id(insert)));
+    assert_eq!(clips[1].sense, ClipSense::KeepOutside);
+    assert_eq!(clips[1].polygon.len(), 4);
+    assert!(clips[1].polygon.contains(&Vector2::new(-2.0, -3.0)));
+    assert!(clips[1].polygon.contains(&Vector2::new(2.0, 3.0)));
+    let deferred = compile_with(&doc, &display, &SheetOptions { text: TextMode::Defer, ..Default::default() }).unwrap();
+    assert!(deferred.scene.glyphs.is_empty());
+    assert_eq!(deferred.text.len(), 1);
+    let item = &deferred.text[0];
+    assert_eq!(item.record, Some(id(record)));
+    assert_eq!(item.clips.len(), clips.len());
+    for (actual, expected) in item.clips.iter().zip(clips) {
+        assert_eq!((actual.source, actual.sense, &actual.polygon), (expected.source, expected.sense, &expected.polygon));
+    }
+    assert_eq!(deferred.source(item.order).unwrap().showing, Showing::Viewport(id(view)));
+}
+
+#[test]
+fn deferred_text_keeps_native_layout_values_and_resolved_style_in_draw_order() {
+    let mut doc = CadDocument::new();
+    doc.header.lineweight_display = true;
+    doc.layers.add(Layer::new("NOTES")).unwrap();
+    doc.text_styles.get_mut("Standard").unwrap().font_file = "unsupplied.ttf".into();
+    let owner = block(&mut doc, "ANNOTATION");
+    let mut text = Text::with_value("AB", Vector3::new(1.0, 2.0, 0.0)).with_height(2.0);
+    text.common.owner_handle = owner;
+    text.common.color = Color::Index(1);
+    text.common.layer = "NOTES".into();
+    text.common.line_weight = LineWeight::Value(35);
+    text.common.transparency = Transparency::T_50;
+    text.rotation = std::f64::consts::FRAC_PI_2;
+    text.width_factor = 0.8;
+    text.oblique_angle = 0.2;
+    text.horizontal_alignment = TextHorizontalAlignment::Fit;
+    text.alignment_point = Some(Vector3::new(1.0, 5.0, 0.0));
+    let text = doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
+    let mut paragraph = MText::new();
+    paragraph.common.owner_handle = owner;
+    paragraph.insertion_point = Vector3::new(2.0, 2.0, 0.0);
+    paragraph.value = r"{\H2x;AB}\Pnext".into();
+    paragraph.rectangle_width = 5.0;
+    paragraph.height = 1.0;
+    let paragraph = doc.add_entity(EntityType::MText(Box::new(paragraph))).unwrap();
+    let mut insert = Insert::new("ANNOTATION", Vector3::new(3.0, 0.0, 0.0));
+    insert.set_x_scale(2.0);
+    insert.set_y_scale(3.0);
+    doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
+    let line = doc.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0))).unwrap();
+    window(&mut doc, 60.0, 30.0);
+    let options = SheetOptions { text: TextMode::Defer, ..Default::default() };
+    let result = compile_with(&doc, &layout(), &options).unwrap();
+    assert_eq!(result.text.len(), 2);
+    let item = &result.text[0];
+    let line_order = result.scene.strokes.iter().find(|s| s.source.handle == line).unwrap().order;
+    assert!(item.order < result.text[1].order && result.text[1].order < line_order);
+    assert_eq!(item.record.unwrap().handle, text);
+    assert_eq!(item.style.rgb, [255, 0, 0]);
+    assert_eq!(item.style.layer, "NOTES");
+    assert!((item.style.lineweight_mm - 0.35).abs() < 1e-9);
+    assert!((item.style.opacity - 0.5).abs() < 0.01);
+    assert_eq!(item.font.primary, "unsupplied.ttf");
+    assert!((item.transform.origin - Vector3::new(10.0, 12.0, 0.0)).length() < 1e-8);
+    assert!((item.transform.axis_x - Vector3::new(0.0, 6.0, 0.0)).length() < 1e-8);
+    assert!((item.transform.axis_y - Vector3::new(-4.0, 0.0, 0.0)).length() < 1e-8);
+    let TextContent::SingleLine(single) = &item.content else { panic!("single-line input"); };
+    assert_eq!((&*single.value, single.height, single.width_factor, single.oblique), ("AB", 2.0, 0.8, 0.2));
+    assert_eq!(single.horizontal, TextHorizontalAlignment::Fit);
+    assert!((single.alignment_point - Vector3::new(3.0, 0.0, 0.0)).length() < 1e-8);
+    let item = &result.text[1];
+    assert_eq!(item.record.unwrap().handle, paragraph);
+    let TextContent::Paragraph(paragraph) = &item.content else { panic!("paragraph input"); };
+    assert_eq!((&*paragraph.value, paragraph.rectangle_width), (r"{\H2x;AB}\Pnext", 5.0));
+    assert!(result.scene.glyphs.is_empty());
+    assert!(!result.scene.strokes.iter().any(|s| s.source.handle == text || s.source.handle == item.record.unwrap().handle));
+}
+
+#[test]
+fn stored_picture_text_and_inline_text_keep_their_different_record_identities() {
+    let mut doc = CadDocument::new();
+    let dim_block = block(&mut doc, "*D1");
+    let table_block = block(&mut doc, "*T1");
+    let mut members = Vec::new();
+    for (owner, value) in [(dim_block, "DIM"), (table_block, "CELL")] {
+        let mut text = Text::with_value(value, Vector3::ZERO).with_height(1.0);
+        text.common.owner_handle = owner;
+        let text = doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
+        let mut line = Line::from_coords(0.0, 0.0, 0.0, 4.0, 0.0, 0.0);
+        line.common.owner_handle = owner;
+        let line = doc.add_entity(EntityType::Line(line)).unwrap();
+        members.push((text, line));
+    }
+    let mut dim = DimensionAligned::new(Vector3::ZERO, Vector3::new(4.0, 0.0, 0.0));
+    dim.base.block_name = "*D1".into();
+    let dimension = doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim)))).unwrap();
+    let mut table = Table::new(Vector3::new(0.0, 10.0, 0.0), 1, 1);
+    table.block_record_handle = Some(table_block);
+    let table = doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
+    let leader = MultiLeader::with_text("LEADER", Vector3::new(5.0, 20.0, 0.0), vec![Vector3::ZERO, Vector3::new(4.0, 20.0, 0.0)]);
+    let leader = doc.add_entity(EntityType::MultiLeader(Box::new(leader))).unwrap();
+    let tolerance = doc.add_entity(EntityType::Tolerance(Box::new(Tolerance::with_text(Vector3::new(0.0, 30.0, 0.0), r"{\Fgdt;j}%%v0.5")))).unwrap();
+    let mut gap = LineTypeElement::space(4.0);
+    gap.complex = Some(LineTypeComplexData { content: LineTypeComplexContent::Text { text: "LT".into() }, scale: 1.0, ..Default::default() });
+    let mut linetype = LineType::new("LABELS");
+    linetype.elements = vec![LineTypeElement::dash(6.0), gap];
+    linetype.pattern_length = 10.0;
+    doc.line_types.add(linetype).unwrap();
+    let mut dashed = Line::from_coords(0.0, 40.0, 0.0, 50.0, 40.0, 0.0);
+    dashed.common.linetype = "LABELS".into();
+    let dashed = doc.add_entity(EntityType::Line(dashed)).unwrap();
+    let options = SheetOptions { text: TextMode::Defer, ..Default::default() };
+    let result = compile_with(&doc, &CompileOptions::default(), &options).unwrap();
+    let belongs_to = |handle| {
+        let sheet = &result;
+        sheet.text.iter().filter(move |item| sheet.source(item.order).unwrap().object.handle == handle)
+    };
+    for (owner, (text, line)) in [dimension, table].into_iter().zip(members) {
+        assert!(belongs_to(owner).any(|item| item.record.unwrap().handle == text));
+        assert!(result.scene.strokes.iter().any(|s| {
+            let source = result.source(s.order).unwrap();
+            source.object.handle == owner && source.record.is_some_and(|r| r.handle == line)
+        }));
+    }
+    for owner in [leader, tolerance, dashed] {
+        let inline: Vec<_> = belongs_to(owner).collect();
+        assert!(!inline.is_empty(), "no text from {owner:?}");
+        assert!(inline.iter().all(|item| item.record.is_none()));
+    }
+    assert!(result.scene.glyphs.is_empty());
+}

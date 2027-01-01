@@ -6,22 +6,25 @@ use crate::document::CadDocument;
 use crate::entities::{EntityType, Insert, LwPolyline, Text};
 use crate::types::{Handle, Matrix3, Matrix4, Transform, Vector2, Vector3};
 
+use super::attachment::{AttachmentLayers, AttachmentScope, Look};
 use super::curves::{
     arc_curve, arc_points, boundary_curves, bulge_curve, circle_curve, circle_points, curve_ends,
     ellipse_curve, ellipse_points, extract_range, fan_triangles, map_curve, path_length,
     point_at_distance, point_chains, sample_curve, spline_curves, spline_points, transform_curve,
 };
 use super::dash::{fit_runs, fit_stretch, polyline_length, runs_on_segments, Run, SegmentPiece};
+use super::polygon_cut::{xy, Bounds, Cut, PolygonCut};
 use super::scene::{
     Curve, DrawPath, EntityRef, FallbackEntry, Scene, SkippedEntity, Stroke, StrokePattern,
 };
-use super::style::{layer_is_hidden, layer_is_not_plotted, pattern_elements, resolve_style, Frame, StyleCache};
+use super::style::{layer_is_not_plotted, pattern_elements, resolve_style, Frame, StyleCache};
 use super::visual_style;
 use super::xref::{BoundDrawings, BoundFailure, XrefLink};
 use super::{
     ArrayCell, ClipBoundary, ClipSense, ClipSource, CompileLimit, CompileOptions, CompiledSheet,
     Diagnostic, DiagnosticKind, DrawingId, InstanceKind, InstanceStep, Provenance, RecordId,
-    ResourceKind, SheetOptions, Showing, ViewportProjection, ViewportShowing,
+    OutlineFill, PicturePlacement, ResourceKind, SheetOptions, Showing, TextBackground,
+    TextContent, TextItem, TextMode, TextTransform, ViewportProjection, ViewportShowing,
 };
 
 pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
@@ -51,6 +54,20 @@ fn compile_scene<'a>(
     };
     let Some(block) = block else {
         let mut scene = blank_scene(doc, options, visual, false);
+        if let Some(sheet) = sheet_options {
+            let mut output = CompiledSheet::new(scene);
+            output.diagnostics.push(Diagnostic {
+                source: Provenance {
+                    showing: Showing::Paper,
+                    instances: std::sync::Arc::from([]),
+                    object: RecordId { drawing: sheet.root, handle: Handle::NULL },
+                    record: None,
+                },
+                entity_kind: "Layout",
+                kind: DiagnosticKind::NotShown,
+            });
+            return Ok(output);
+        }
         let name = match &options.space {
             super::DisplaySpace::Layout(name) => name.clone(),
             super::DisplaySpace::Model => "Model".to_string(),
@@ -80,6 +97,9 @@ fn compile_scene<'a>(
     let bound_drawings = BoundDrawings::default();
     let mut compiler = Compiler {
         doc,
+        root_doc: doc,
+        attachments: Vec::new(),
+        attachment_layers: HashMap::new(),
         doc_id: DocId::Legacy(0),
         xrefs: &xrefs,
         bound_drawings: &bound_drawings,
@@ -115,6 +135,7 @@ fn compile_scene<'a>(
         measuring: false,
         decorated_sources: Vec::new(),
         viewport_cull: None,
+        active_window: None,
         model_viewports: 0,
         current_viewport: None,
         template_viewports: if sheet { template_viewports(doc, &block) } else { HashSet::new() },
@@ -122,6 +143,7 @@ fn compile_scene<'a>(
         linetype_mode: options.linetype_mode,
         patterns: PatternTable::default(),
         order: 0,
+        cached_path: std::sync::Arc::from([]),
     };
     compiler.walk_block(&block, &Frame::model(), &Transform::identity(), &[]);
     let mut scene = compiler.scene;
@@ -307,10 +329,18 @@ struct SheetWalk<'a> {
     loaded: HashSet<DrawingId>,
     ancestors: Vec<DrawingId>,
     instances: std::sync::Arc<[InstanceStep]>,
+    clips: std::sync::Arc<[ClipBoundary]>,
     owner: Option<RecordId>,
+    generated: bool,
     sources: Vec<(u32, Provenance)>,
     diagnostics: Vec<Diagnostic>,
     viewports: Vec<ViewportShowing>,
+    text: Vec<TextItem>,
+    fills: Vec<OutlineFill>,
+    pictures: Vec<PicturePlacement>,
+    glyph_clips: HashMap<u32, std::sync::Arc<[ClipBoundary]>>,
+    #[cfg(feature = "render")]
+    raster_cache: super::raster_placement::RasterCache,
     limit: Option<CompileLimit>,
 }
 
@@ -321,10 +351,18 @@ impl<'a> SheetWalk<'a> {
             loaded: HashSet::new(),
             ancestors: vec![options.root],
             instances: std::sync::Arc::from([]),
+            clips: std::sync::Arc::from([]),
             owner: None,
+            generated: false,
             sources: Vec::new(),
             diagnostics: Vec::new(),
             viewports: Vec::new(),
+            text: Vec::new(),
+            fills: Vec::new(),
+            pictures: Vec::new(),
+            glyph_clips: HashMap::new(),
+            #[cfg(feature = "render")]
+            raster_cache: Default::default(),
             limit: None,
         }
     }
@@ -335,6 +373,14 @@ impl<'a> SheetWalk<'a> {
         result.diagnostics = self.diagnostics;
         result.viewports = self.viewports;
         result.sources = self.sources;
+        result.text = self.text;
+        result.fills = self.fills;
+        result.pictures = self.pictures;
+        if !self.glyph_clips.is_empty() {
+            result.glyph_clips = result.scene.glyphs.iter().map(|glyph| {
+                self.glyph_clips.get(&glyph.order).cloned().unwrap_or_default()
+            }).collect();
+        }
         result
     }
 }
@@ -342,6 +388,9 @@ impl<'a> SheetWalk<'a> {
 struct Compiler<'a> {
     /// Drawing being walked: the host, or a loaded xref while its insert is drawn.
     doc: &'a CadDocument,
+    root_doc: &'a CadDocument,
+    attachments: Vec<AttachmentScope<'a>>,
+    attachment_layers: HashMap<RecordId, std::sync::Arc<AttachmentLayers>>,
     doc_id: DocId,
     /// Drawings of [`CompileOptions::xref_files`](super::CompileOptions::xref_files).
     xrefs: &'a super::xref::XrefSet,
@@ -412,6 +461,7 @@ struct Compiler<'a> {
     /// outside its clip boundary are not drawn at all, instead of drawn then
     /// clipped.
     viewport_cull: Option<ViewportCull>,
+    active_window: Option<Bounds>,
     /// Model viewports drawn so far. The first one walks model space whole:
     /// measuring costs one walk, which only pays off from the second viewport.
     model_viewports: usize,
@@ -437,6 +487,8 @@ struct Compiler<'a> {
     /// scratch scene is thrown away, and ranks must not depend on how many
     /// viewports measured).
     order: u32,
+    /// Keep one copy of the current legacy handle chain for adjacent entities.
+    cached_path: std::sync::Arc<[Handle]>,
 }
 
 /// [`Scene::patterns`] being built, each element list stored once.
@@ -618,7 +670,7 @@ struct DocCaches<'a> {
 }
 
 enum FaceFont {
-    Shape(super::shx::ShapeFont),
+    Shape { font: super::shx::ShapeFont, substituted: bool },
     TrueType(TtfRef),
 }
 
@@ -693,6 +745,22 @@ impl<'a> Compiler<'a> {
 }
 
 impl<'doc> Compiler<'doc> {
+    fn look(&self) -> Look<'_> {
+        Look {
+            root: if self.sheet_walk.is_some() { self.root_doc } else { self.doc },
+            doc: self.doc,
+            scopes: &self.attachments,
+        }
+    }
+
+    fn layer<'a, 's>(&'s self, common: &'a crate::entities::EntityCommon, frame: &'a Frame)
+        -> (&'a str, Option<&'s crate::tables::Layer>)
+    {
+        let look = self.look();
+        let (scope, name) = frame.layer_of(look.scope(), &common.layer);
+        (name, look.layer(scope, name))
+    }
+
     fn record_id(&self, handle: Handle) -> RecordId {
         let drawing = match self.doc_id {
             DocId::Bound(drawing) => drawing,
@@ -713,21 +781,72 @@ impl<'doc> Compiler<'doc> {
             showing,
             instances: std::sync::Arc::clone(&state.instances),
             object: state.owner.unwrap_or(record),
-            record: (!handle.is_null()).then_some(record),
+            record: (!handle.is_null() && !state.generated).then_some(record),
         })
     }
 
     fn replace_owner(&mut self, owner: Option<RecordId>) -> Option<RecordId> {
-        self.sheet_walk.as_mut().and_then(|state| std::mem::replace(&mut state.owner, owner))
+        let state = self.sheet_walk.as_mut()?;
+        std::mem::replace(&mut state.owner, owner)
     }
 
     fn diagnostic(&mut self, handle: Handle, entity_kind: &'static str, kind: DiagnosticKind) {
-        if !self.measuring {
-            if let Some(source) = self.provenance(handle) {
-                if let Some(state) = &mut self.sheet_walk {
-                    state.diagnostics.push(Diagnostic { source, entity_kind, kind });
-                }
+        let Some(state) = &self.sheet_walk else { return; };
+        if self.measuring || (!state.options.list_hidden && matches!(kind,
+            DiagnosticKind::LayerOff | DiagnosticKind::LayerFrozen |
+            DiagnosticKind::LayerNotPlotted | DiagnosticKind::ViewportLayerFrozen
+        )) {
+            return;
+        }
+        if let Some(source) = self.provenance(handle) {
+            if let Some(state) = &mut self.sheet_walk {
+                state.diagnostics.push(Diagnostic { source, entity_kind, kind });
             }
+        }
+    }
+
+    fn source_at(&mut self, handle: Handle, path: &[Handle]) -> EntityRef {
+        if path != &*self.cached_path {
+            self.cached_path = path.into();
+        }
+        EntityRef { handle, insert_path: std::sync::Arc::clone(&self.cached_path) }
+    }
+
+    fn omit_at(
+        &mut self,
+        entity: &EntityType,
+        path: &[Handle],
+        kind: DiagnosticKind,
+        reason: impl FnOnce() -> String,
+    ) {
+        let handle = entity.common().handle;
+        if self.sheet_walk.is_some() {
+            self.diagnostic(handle, kind_of(entity), kind);
+        } else {
+            let source = self.source_at(handle, path);
+            self.omit(source, kind_of(entity), kind, reason);
+        }
+    }
+
+    fn omit(
+        &mut self,
+        source: EntityRef,
+        entity_kind: &'static str,
+        kind: DiagnosticKind,
+        reason: impl FnOnce() -> String,
+    ) {
+        if self.sheet_walk.is_some() {
+            self.diagnostic(source.handle, entity_kind, kind);
+        } else {
+            self.scene.skipped.push(SkippedEntity { kind: entity_kind.to_owned(), reason: reason(), source });
+        }
+    }
+
+    fn substitution(&mut self, source: EntityRef, entity_kind: &'static str, kind: DiagnosticKind) {
+        if self.sheet_walk.is_some() {
+            self.diagnostic(source.handle, entity_kind, kind);
+        } else {
+            self.scene.fallbacks.push(FallbackEntry { kind: entity_kind.to_owned(), source });
         }
     }
 
@@ -743,6 +862,144 @@ impl<'doc> Compiler<'doc> {
     fn restore_instances(&mut self, previous: Option<std::sync::Arc<[InstanceStep]>>) {
         if let (Some(previous), Some(state)) = (previous, &mut self.sheet_walk) {
             state.instances = previous;
+        }
+    }
+
+    fn defer_text(&self) -> bool {
+        !self.measuring && self.sheet_walk.as_ref().is_some_and(|state| state.options.text == TextMode::Defer)
+    }
+
+    fn push_text(
+        &mut self,
+        entity: &EntityType,
+        frame: &Frame,
+        style_name: &str,
+        content: TextContent,
+        transform: TextTransform,
+        stored: bool,
+    ) {
+        let Some(mut provenance) = self.provenance(entity.common().handle) else { return; };
+        if !stored {
+            provenance.record = None;
+        }
+        let font = super::deferred_text::requested_font(style_name, super::style::text_style(self.doc, style_name));
+        let style = resolve_style(self.look(), entity.common(), frame, &self.visual, self.sheet);
+        let style = self.styles.share(style);
+        let state = self.sheet_walk.as_mut().expect("deferred text has sheet state");
+        self.order += 1;
+        let order = self.order;
+        state.text.push(TextItem {
+            order,
+            record: provenance.record,
+            content,
+            transform,
+            font,
+            style,
+            clips: std::sync::Arc::clone(&state.clips),
+        });
+        state.sources.push((order, provenance));
+    }
+
+    fn defer_tolerance(
+        &mut self,
+        tolerance: &crate::entities::Tolerance,
+        entity: &EntityType,
+        frame: &Frame,
+        transform: &Transform,
+    ) {
+        if tolerance.text.trim().is_empty() {
+            self.diagnostic(entity.common().handle, "Tolerance", DiagnosticKind::Empty);
+            return;
+        }
+        let style = self.doc.dim_styles.get(&tolerance.dimension_style_name);
+        let overridden = style.and_then(|style| style.with_overrides(&tolerance.common.extended_data));
+        let style = overridden.as_ref().or(style);
+        let height = if tolerance.text_height > 0.0 {
+            tolerance.text_height
+        } else {
+            style.map_or(0.18, |style| style.dimtxt * style.dimscale)
+        };
+        let name = style.map_or("Standard", |style| style.dimtxsty.as_str());
+        let normal = tolerance.normal.normalize();
+        let axis_x = (tolerance.direction - normal * normal.dot(&tolerance.direction)).normalize();
+        let axis_y = normal.cross(&axis_x);
+        self.push_text(
+            entity,
+            frame,
+            name,
+            TextContent::SingleLine(super::SingleLineText {
+                value: tolerance.text.clone(),
+                height,
+                width_factor: 1.0,
+                oblique: 0.0,
+                horizontal: crate::entities::TextHorizontalAlignment::Left,
+                vertical: crate::entities::TextVerticalAlignment::Baseline,
+                alignment_point: Vector3::ZERO,
+                backward: false,
+                upside_down: false,
+            }),
+            TextTransform {
+                origin: transform.apply(tolerance.insertion_point),
+                axis_x: transform.apply_rotation(axis_x),
+                axis_y: transform.apply_rotation(axis_y),
+                axis_z: transform.apply_rotation(normal),
+            },
+            false,
+        );
+    }
+
+    fn push_paragraph(
+        &mut self,
+        mtext: &crate::entities::MText,
+        entity: &EntityType,
+        frame: &Frame,
+        transform: &Transform,
+    ) {
+        if mtext_is_blank(mtext) {
+            self.diagnostic(entity.common().handle, kind_of(entity), DiagnosticKind::Empty);
+            return;
+        }
+        let (x, y) = mtext_text_axes(mtext);
+        let flags = mtext.background_fill_flags;
+        let mut style = resolve_style(self.look(), &mtext.common, frame, &self.visual, self.sheet);
+        let background = if flags & (1 | 16) == 0 {
+            None
+        } else {
+            style.rgb = match mtext.background_color {
+                crate::types::Color::Rgb { r, g, b } => [r, g, b],
+                crate::types::Color::Index(i) => crate::types::aci_table::aci_to_rgb(i).map_or(style.rgb, Into::into),
+                _ => style.rgb,
+            };
+            Some(TextBackground {
+                use_sheet_background: flags & 2 != 0,
+                rgb: style.rgb,
+                opacity: style.opacity,
+                scale: mtext.background_scale,
+                frame: flags & 16 != 0,
+            })
+        };
+        self.push_text(
+            entity, frame, &mtext.style,
+            TextContent::Paragraph(super::deferred_text::paragraph(mtext, background)),
+            TextTransform {
+                origin: transform.apply(mtext.insertion_point),
+                axis_x: transform.apply_rotation(x),
+                axis_y: transform.apply_rotation(y),
+                axis_z: transform.apply_rotation(x.cross(&y)),
+            },
+            matches!(entity, EntityType::MText(_) | EntityType::AttributeEntity(_)),
+        );
+    }
+
+    fn push_clip(&mut self, boundary: ClipBoundary) -> Option<std::sync::Arc<[ClipBoundary]>> {
+        let state = self.sheet_walk.as_mut()?;
+        let clips = state.clips.iter().cloned().chain([boundary]).collect();
+        Some(std::mem::replace(&mut state.clips, clips))
+    }
+
+    fn restore_clips(&mut self, previous: Option<std::sync::Arc<[ClipBoundary]>>) {
+        if let (Some(previous), Some(state)) = (previous, &mut self.sheet_walk) {
+            state.clips = previous;
         }
     }
 
@@ -797,7 +1054,11 @@ impl<'doc> Compiler<'doc> {
         if !budget.spent(&self.scene) {
             return false;
         }
-        if !reported {
+        if let Some(state) = &mut self.sheet_walk {
+            if !self.measuring {
+                state.limit = Some(CompileLimit::Vertices { limit: budget.max });
+            }
+        } else if !reported {
             self.scene.skipped.push(SkippedEntity {
                 kind: kind_of(entity).to_string(),
                 reason: super::VERTEX_BUDGET_EXCEEDED.to_string(),
@@ -821,14 +1082,10 @@ impl<'doc> Compiler<'doc> {
             return true;
         }
         if !self.sheet {
-            self.scene.skipped.push(SkippedEntity {
-                kind: "Insert".to_string(),
-                reason: "drawing view shows only in its layout viewport".to_string(),
-                source: EntityRef {
-                    handle: insert.common.handle,
-                    insert_path: std::sync::Arc::from([]),
-                },
-            });
+            self.omit(
+                EntityRef { handle: insert.common.handle, insert_path: std::sync::Arc::from([]) },
+                "Insert", DiagnosticKind::NotShown, || "drawing view shows only in its layout viewport".into(),
+            );
         }
         false
     }
@@ -1091,7 +1348,9 @@ impl<'doc> Compiler<'doc> {
     ) -> Vec<super::style::PatternMark> {
         let mut dropped = false;
         for mark in &mut marks {
-            if !is_complex_mark(mark) || self.font_for(mark.style_name.as_ref()).is_some() {
+            if !is_complex_mark(mark) || (mark.text.is_some() && self.defer_text())
+                || self.font_for(mark.style_name.as_ref()).is_some()
+            {
                 continue;
             }
             self.note_missing_shape_file(mark.style_name.as_ref());
@@ -1198,14 +1457,8 @@ impl<'doc> Compiler<'doc> {
         };
         match shown {
             super::annotation::Shown::AsStored => self.draw_inner(entity, frame, transform, path),
-            super::annotation::Shown::Hidden(scale) => self.scene.skipped.push(SkippedEntity {
-                kind: kind_of(entity).to_string(),
-                reason: format!("annotative, with no representation at {scale}"),
-                source: EntityRef {
-                    handle: entity.common().handle,
-                    insert_path: path.into(),
-                },
-            }),
+            super::annotation::Shown::Hidden(scale) => self.omit_at(entity, path, DiagnosticKind::AnnotativeScale,
+                || format!("annotative, with no representation at {scale}")),
             super::annotation::Shown::As(drawn) => {
                 // Its parts are already at this scale.
                 let view = self.annotation.take();
@@ -1220,19 +1473,21 @@ impl<'doc> Compiler<'doc> {
     }
 
     /// Current length of the four primitive lists, for [`Self::stamp_order`].
-    fn order_mark(&self) -> (usize, usize, usize, usize) {
-        (
+    fn order_mark(&self) -> [usize; 6] {
+        [
             self.scene.strokes.len(),
             self.scene.fills.len(),
             self.scene.glyphs.len(),
             self.scene.pictures.len(),
-        )
+            self.sheet_walk.as_ref().map_or(0, |state| state.fills.len()),
+            self.sheet_walk.as_ref().map_or(0, |state| state.pictures.len()),
+        ]
     }
 
     /// Gives `rank` to the primitives pushed since `from` that have none yet.
     /// Entities drawn inside this one (the children of an INSERT, the model
     /// seen through a viewport) stamped theirs already and keep them.
-    fn stamp_order(&mut self, rank: u32, from: (usize, usize, usize, usize), handle: Handle) {
+    fn stamp_order(&mut self, rank: u32, from: [usize; 6], handle: Handle) {
         fn stamp<'a>(orders: impl Iterator<Item = &'a mut u32>, rank: u32) -> bool {
             let mut wrote = false;
             for order in orders.filter(|order| **order == 0) {
@@ -1242,11 +1497,19 @@ impl<'doc> Compiler<'doc> {
             wrote
         }
         let scene = &mut self.scene;
-        let (strokes, fills, glyphs, pictures) = from;
-        let wrote = stamp(scene.strokes.iter_mut().skip(strokes).map(|i| &mut i.order), rank)
+        let [strokes, fills, glyphs, pictures, outlines, rasters] = from;
+        let wrote_glyphs = stamp(scene.glyphs.iter_mut().skip(glyphs).map(|i| &mut i.order), rank);
+        let mut wrote = stamp(scene.strokes.iter_mut().skip(strokes).map(|i| &mut i.order), rank)
             | stamp(scene.fills.iter_mut().skip(fills).map(|i| &mut i.order), rank)
-            | stamp(scene.glyphs.iter_mut().skip(glyphs).map(|i| &mut i.order), rank)
-            | stamp(scene.pictures.iter_mut().skip(pictures).map(|i| &mut i.order), rank);
+            | stamp(scene.pictures.iter_mut().skip(pictures).map(|i| &mut i.order), rank)
+            | wrote_glyphs;
+        if let Some(state) = &mut self.sheet_walk {
+            wrote |= stamp(state.fills.iter_mut().skip(outlines).map(|i| &mut i.order), rank)
+                | stamp(state.pictures.iter_mut().skip(rasters).map(|i| &mut i.order), rank);
+            if wrote_glyphs && !state.clips.is_empty() {
+                state.glyph_clips.insert(rank, std::sync::Arc::clone(&state.clips));
+            }
+        }
         if wrote {
             if let Some(source) = self.provenance(handle) {
                 if let Some(state) = &mut self.sheet_walk {
@@ -1266,46 +1529,51 @@ impl<'doc> Compiler<'doc> {
         // An invisible viewport hides its frame only: a drawing view's
         // viewport is invisible and still shows its view.
         if entity.common().invisible && !(self.sheet && matches!(entity, EntityType::Viewport(_))) {
+            self.diagnostic(entity.common().handle, kind_of(entity), DiagnosticKind::Invisible);
             return;
         }
-        let source = EntityRef {
-            handle: entity.common().handle,
-            insert_path: path.into(),
-        };
-        if self.budget_spent(entity, &source) {
-            return;
-        }
-        let layer = effective_layer_of(entity.common(), frame);
-        if !self.include_hidden_layers && layer_is_hidden(self.doc, layer) {
-            self.scene.skipped.push(SkippedEntity {
-                kind: kind_of(entity).to_string(),
-                reason: format!("layer {layer} is off or frozen"),
-                source,
-            });
+        let (layer, row) = self.layer(entity.common(), frame);
+        if !self.include_hidden_layers && row.is_some_and(|row| row.flags.off || row.flags.frozen) {
+            let kind = if row.is_some_and(|row| row.flags.frozen) {
+                DiagnosticKind::LayerFrozen
+            } else {
+                DiagnosticKind::LayerOff
+            };
+            self.omit_at(entity, path, kind, || format!("layer {layer} is off or frozen"));
             return;
         }
         // A viewport on a layer that does not plot still plots what it shows;
         // `draw_viewport` leaves out its frame.
         if self.skip_non_plot_layers
             && !matches!(entity, EntityType::Viewport(_))
-            && layer_is_not_plotted(self.doc, layer)
+            && layer_is_not_plotted(layer, row)
         {
-            self.scene.skipped.push(SkippedEntity {
-                kind: kind_of(entity).to_string(),
-                reason: format!("layer {layer} is not plotted"),
-                source,
-            });
+            self.omit_at(entity, path, DiagnosticKind::LayerNotPlotted, || format!("layer {layer} is not plotted"));
             return;
         }
-        if self.layer_frozen_in_viewport(layer) {
-            self.scene.skipped.push(SkippedEntity {
-                kind: kind_of(entity).to_string(),
-                reason: format!("layer {layer} is frozen in this viewport"),
-                source,
-            });
+        if self.layer_frozen_in_viewport(row) {
+            self.omit_at(entity, path, DiagnosticKind::ViewportLayerFrozen, || format!("layer {layer} is frozen in this viewport"));
             return;
         }
 
+        if let Some(window) = self.active_window {
+            // Complex linetype letters and shapes can extend outside a line's
+            // analytic bounds. Do not prune a line with an inherited pattern.
+            let name = &entity.common().linetype;
+            let simple = !matches!(entity, EntityType::Line(_))
+                || name.eq_ignore_ascii_case("Continuous")
+                || ((name.is_empty() || name.eq_ignore_ascii_case("ByLayer"))
+                    && row.is_none_or(|row| row.line_type.eq_ignore_ascii_case("Continuous")));
+            if simple && super::view_bounds::cheap_bounds(entity, transform)
+                .is_some_and(|bounds| !window.overlaps(bounds))
+            {
+                return;
+            }
+        }
+        let source = self.source_at(entity.common().handle, path);
+        if self.budget_spent(entity, &source) {
+            return;
+        }
         match entity {
             EntityType::Line(line) => {
                 let points = world(transform, vec![line.start, line.end]);
@@ -1318,7 +1586,7 @@ impl<'doc> Compiler<'doc> {
             }
             EntityType::LwPolyline(poly) => {
                 if has_width(poly) {
-                    if self.doc.header.fill_mode {
+                    if self.look().header().fill_mode {
                         let points = world(transform, lwpolyline_points(poly));
                         let scale = wide_scale(transform, poly.normal);
                         let widths = step_widths(lwpolyline_wide_segments(poly), scale);
@@ -1350,7 +1618,7 @@ impl<'doc> Compiler<'doc> {
                 self.emit_analytic(&[curve], &points, entity, frame, source);
             }
             EntityType::Spline(spline) => {
-                if self.doc.header.spline_frame && spline.control_points.len() >= 2 {
+                if self.look().header().spline_frame && spline.control_points.len() >= 2 {
                     let frame_points = world(transform, spline.control_points.clone());
                     self.emit_dedicated(&frame_points, entity, frame, source.clone());
                 }
@@ -1391,11 +1659,11 @@ impl<'doc> Compiler<'doc> {
                 }
             }
             EntityType::Point(point) => {
-                let mut size = self.doc.header.point_display_size;
+                let mut size = self.look().header().point_display_size;
                 if size <= 1e-9 {
                     size = 1.0;
                 }
-                let mode = self.doc.header.point_display_mode;
+                let mode = self.look().header().point_display_mode;
                 for chain in point_chains(point, mode, size) {
                     let points = world(transform, chain);
                     if points.len() >= 2 && (points[1] - points[0]).length_squared() <= 1e-18 {
@@ -1427,7 +1695,7 @@ impl<'doc> Compiler<'doc> {
             }
             EntityType::Polyline2D(poly) => {
                 if polyline2d_has_width(poly) {
-                    if self.doc.header.fill_mode {
+                    if self.look().header().fill_mode {
                         let points = world(transform, polyline2d_points(poly));
                         let scale = wide_scale(transform, poly.normal);
                         let widths = step_widths(polyline2d_wide_segments(poly), scale);
@@ -1464,7 +1732,7 @@ impl<'doc> Compiler<'doc> {
                     .map(|corner| basis * corner)
                     .collect();
                 let corners = world(transform, corners);
-                if self.doc.header.fill_mode {
+                if self.look().header().fill_mode {
                     self.emit_fill(&fan_triangles(&corners), entity, frame, source, false);
                 } else if corners.len() >= 2 {
                     let mut outline = corners;
@@ -1529,7 +1797,7 @@ impl<'doc> Compiler<'doc> {
                 let hatch = &*close_open_chains(hatch);
                 if hatch.is_solid || hatch.gradient_color.is_enabled() {
                     let style = self.styles.share(resolve_style(
-                        self.doc,
+                        self.look(),
                         entity.common(),
                         frame,
                         &self.visual,
@@ -1547,7 +1815,7 @@ impl<'doc> Compiler<'doc> {
                         };
                     let (triangles, colors) = super::hatch_fill::solid_hatch(hatch, &color_of);
                     let triangles = world(transform, triangles);
-                    if self.doc.header.fill_mode {
+                    if self.look().header().fill_mode {
                         self.emit_fill_colors(&triangles, colors, entity, frame, source, false);
                     } else {
                         self.emit_hatch_boundary(hatch, entity, frame, transform, &source);
@@ -1556,8 +1824,11 @@ impl<'doc> Compiler<'doc> {
                 }
                 let limit = crate::entities::modification::explode::MAX_HATCH_PATTERN_LINES;
                 let cap = self.max_hatch_pattern_lines.map_or(limit, |cap| cap.min(limit));
+                let cropped = self.active_window.and_then(|bounds| {
+                    super::hatch_window::crop(hatch, transform, bounds, cap)
+                });
                 let Some(lines) =
-                    crate::entities::modification::explode::explode_hatch_bounded(hatch, cap)
+                    crate::entities::modification::explode::explode_hatch_bounded(cropped.as_ref().unwrap_or(hatch), cap)
                 else {
                     if cap < limit {
                         // Over the caller's density cap (#1081): a light fill
@@ -1565,24 +1836,24 @@ impl<'doc> Compiler<'doc> {
                         let (triangles, _) =
                             super::hatch_fill::solid_hatch(hatch, &|_| [0, 0, 0]);
                         if triangles.len() >= 3 {
+                            let from = self.order_mark();
                             self.emit_fill(&world(transform, triangles), entity, frame, source.clone(), false);
-                            if let Some(fill) = self.scene.fills.last_mut() {
+                            for fill in &mut self.scene.fills[from[1]..] {
                                 fill.style = self.styles.edit(&fill.style, |style| style.opacity *= 0.35);
                             }
-                            self.scene.fallbacks.push(FallbackEntry {
-                                kind: kind_of(entity).to_string(),
-                                source,
-                            });
+                            if let Some(state) = &mut self.sheet_walk {
+                                for fill in &mut state.fills[from[4]..] {
+                                    fill.style = self.styles.edit(&fill.style, |style| style.opacity *= 0.35);
+                                }
+                            }
+                            self.substitution(source, kind_of(entity), DiagnosticKind::HatchSolidStandIn);
                             return;
                         }
                     }
                     // Too dense to generate (see `MAX_HATCH_PATTERN_LINES`):
                     // draw the boundary and say the pattern is approximated.
                     self.emit_hatch_boundary(hatch, entity, frame, transform, &source);
-                    self.scene.fallbacks.push(FallbackEntry {
-                        kind: kind_of(entity).to_string(),
-                        source,
-                    });
+                    self.substitution(source, kind_of(entity), DiagnosticKind::GeometryStandIn);
                     return;
                 };
                 if lines.is_empty() {
@@ -1590,10 +1861,7 @@ impl<'doc> Compiler<'doc> {
                         // No usable definition line: the boundary stands in
                         // for the pattern, reported as approximated.
                         self.emit_hatch_boundary(hatch, entity, frame, transform, &source);
-                        self.scene.fallbacks.push(FallbackEntry {
-                            kind: kind_of(entity).to_string(),
-                            source,
-                        });
+                        self.substitution(source, kind_of(entity), DiagnosticKind::GeometryStandIn);
                     }
                     // Otherwise no pattern line crosses the boundary (a
                     // region smaller than the line spacing): AutoCAD draws
@@ -1688,6 +1956,20 @@ impl<'doc> Compiler<'doc> {
                 if attribute.flags.invisible {
                     return;
                 }
+                if self.defer_text() && attribute.is_multiline {
+                    let mut paragraph = attribute.embedded_mtext.as_deref().cloned().unwrap_or_default();
+                    if attribute.embedded_mtext.is_none() {
+                        paragraph.value.clone_from(&attribute.value);
+                        paragraph.style.clone_from(&attribute.text_style);
+                        paragraph.height = attribute.height;
+                        paragraph.rotation = attribute.rotation;
+                        paragraph.normal = attribute.normal;
+                    }
+                    paragraph.common.clone_from(&attribute.common);
+                    paragraph.insertion_point = Matrix3::arbitrary_axis(attribute.normal) * attribute.insertion_point;
+                    self.push_paragraph(&paragraph, entity, frame, transform);
+                    return;
+                }
                 let decoded;
                 let (text, lines) = if attribute.is_multiline {
                     let text = attribute
@@ -1750,6 +2032,9 @@ impl<'doc> Compiler<'doc> {
                 transform,
                 source,
             ),
+            EntityType::Tolerance(tolerance) if self.defer_text() => {
+                self.defer_tolerance(tolerance, entity, frame, transform);
+            }
             EntityType::MText(_)
             | EntityType::Dimension(_)
             | EntityType::Leader(_)
@@ -1774,11 +2059,7 @@ impl<'doc> Compiler<'doc> {
                 | crate::entities::ExtendedEntityData::Format(_)
                 | crate::entities::ExtendedEntityData::DynamicBlock(_) => {}
                 crate::entities::ExtendedEntityData::Legacy(_) => {
-                    self.scene.skipped.push(SkippedEntity {
-                        kind: "Legacy".to_string(),
-                        reason: "legacy command is not graphical".to_string(),
-                        source,
-                    });
+                    self.omit(source, "Legacy", DiagnosticKind::NotShown, || "legacy command is not graphical".into());
                 }
                 crate::entities::ExtendedEntityData::SectionObject(data) => {
                     self.draw_section_object(data, entity, frame, transform, source);
@@ -1902,11 +2183,11 @@ impl<'doc> Compiler<'doc> {
         }
     }
 
-    fn layer_frozen_in_viewport(&self, name: &str) -> bool {
+    fn layer_frozen_in_viewport(&self, row: Option<&crate::tables::Layer>) -> bool {
         if self.viewport_frozen.is_empty() {
             return false;
         }
-        self.doc.layers.get(name).is_some_and(|layer| {
+        row.is_some_and(|layer| {
             !layer.handle.is_null() && self.viewport_frozen.contains(&layer.handle)
         })
     }
@@ -1920,19 +2201,11 @@ impl<'doc> Compiler<'doc> {
         source: EntityRef,
     ) {
         if !self.sheet {
-            self.scene.skipped.push(SkippedEntity {
-                kind: "Viewport".to_string(),
-                reason: "viewport belongs to a layout".to_string(),
-                source,
-            });
+            self.omit(source, "Viewport", DiagnosticKind::NotShown, || "viewport belongs to a layout".into());
             return;
         }
         if self.template_viewports.contains(&viewport.common.handle) {
-            self.scene.skipped.push(SkippedEntity {
-                kind: "Viewport".to_string(),
-                reason: "template viewport of a drawing view".to_string(),
-                source,
-            });
+            self.omit(source, "Viewport", DiagnosticKind::NotShown, || "template viewport of a drawing view".into());
             return;
         }
         if !super::sheet::viewport_shows_model(viewport) {
@@ -1941,24 +2214,24 @@ impl<'doc> Compiler<'doc> {
             } else {
                 "viewport is off"
             };
-            self.scene.skipped.push(SkippedEntity {
-                kind: "Viewport".to_string(),
-                reason: reason.to_string(),
-                source,
-            });
+            self.omit(source, "Viewport", DiagnosticKind::NotShown, || reason.into());
             return;
         }
         let scale = super::sheet::viewport_scale(viewport);
         let frozen: HashSet<Handle> = viewport.frozen_layers.iter().copied().collect();
         let custom = self.boundary_polygon(viewport.clip_boundary_handle);
+        if !viewport.clip_boundary_handle.is_null() && custom.is_none() {
+            self.diagnostic(viewport.common.handle, "Viewport", DiagnosticKind::ClipStandIn);
+        }
         let rect = super::sheet::viewport_rectangle(viewport);
         let clip = super::sheet::map_polygon(transform, custom.as_deref().unwrap_or(&rect));
-        let unplotted = self.skip_non_plot_layers
-            && layer_is_not_plotted(self.doc, effective_layer_of(&viewport.common, frame));
+        let (layer, row) = self.layer(&viewport.common, frame);
+        let unplotted = self.skip_non_plot_layers && layer_is_not_plotted(layer, row);
         let border = (custom.is_none() && !viewport.common.invisible && !unplotted).then_some(rect);
         let center_z = viewport.center.z;
         let to_paper = super::sheet::model_to_paper(viewport).then(transform);
         let record = self.record_id(viewport.common.handle);
+        let mut sheet_boundary = None;
         if !self.measuring {
             if let Some(state) = &mut self.sheet_walk {
                 let direction = viewport.view_direction;
@@ -1979,15 +2252,13 @@ impl<'doc> Compiler<'doc> {
                 } else {
                     &clip[..]
                 };
-                state.viewports.push(ViewportShowing {
-                    record,
-                    boundary: ClipBoundary {
-                        source: ClipSource::Viewport(record),
-                        sense: ClipSense::KeepInside,
-                        polygon: std::sync::Arc::from(ring),
-                    },
-                    projection,
-                });
+                let boundary = ClipBoundary {
+                    source: ClipSource::Viewport(record),
+                    sense: ClipSense::KeepInside,
+                    polygon: std::sync::Arc::from(ring),
+                };
+                sheet_boundary = Some(boundary.clone());
+                state.viewports.push(ViewportShowing { record, boundary, projection });
             }
         }
         let saved_scale = self.pattern_scale;
@@ -2025,7 +2296,8 @@ impl<'doc> Compiler<'doc> {
             high = Vector2::new(high.x.max(point.x), high.y.max(point.y));
         }
         let saved_cull = self.viewport_cull.take();
-        if self.model_viewports > 0 && low.x <= high.x && low.y <= high.y {
+        let saved_window = self.active_window.take();
+        if self.sheet_walk.is_none() && self.model_viewports > 0 && low.x <= high.x && low.y <= high.y {
             if let Some(bounds) = self.measure_model_bounds() {
                 self.viewport_cull = Some(ViewportCull {
                     bounds,
@@ -2037,6 +2309,7 @@ impl<'doc> Compiler<'doc> {
                 });
             }
         }
+        self.active_window = Some(Bounds { low, high });
         let saved_annotation = std::mem::replace(
             &mut self.annotation,
             super::annotation::AnnotationView::of(self.doc, viewport),
@@ -2046,7 +2319,9 @@ impl<'doc> Compiler<'doc> {
         let saved_block_scale = std::mem::replace(&mut self.block_scale, 1.0);
         let owner = self.replace_owner(None);
         let instances = self.sheet_walk.as_mut().map(|state| std::mem::take(&mut state.instances));
+        let clips = sheet_boundary.and_then(|boundary| self.push_clip(boundary));
         self.walk_block("*Model_Space", &Frame::model(), &to_paper, &[]);
+        self.restore_clips(clips);
         self.restore_instances(instances);
         self.replace_owner(owner);
         self.block_scale = saved_block_scale;
@@ -2054,6 +2329,7 @@ impl<'doc> Compiler<'doc> {
         self.annotation = saved_annotation;
         self.model_viewports += 1;
         self.viewport_cull = saved_cull;
+        self.active_window = saved_window;
         self.pattern_scale = saved_scale;
         self.viewport_frozen = saved_frozen;
         self.visual = saved_visual;
@@ -2330,18 +2606,14 @@ impl<'doc> Compiler<'doc> {
     ) {
         let insert_doc = self.doc;
         let Some(record) = insert_doc.block_records.get(&insert.block_name) else {
-            self.scene.skipped.push(SkippedEntity {
-                kind: "Insert".to_string(),
-                reason: format!("block {} is missing", insert.block_name),
-                source: EntityRef {
-                    handle: insert.common.handle,
-                    insert_path: path.into(),
-                },
-            });
+            self.omit(
+                EntityRef { handle: insert.common.handle, insert_path: path.into() },
+                "Insert", DiagnosticKind::Empty, || format!("block {} is missing", insert.block_name),
+            );
             return;
         };
         // Found here, in the insert's own drawing: its layer is not one of an xref's.
-        let child = Frame::from_insert(insert_doc, frame, &insert.common);
+        let child = Frame::from_insert(self.look(), frame, &insert.common);
         if self.sheet_walk.is_some() && record.flags.is_xref_unloaded {
             self.diagnostic(insert.common.handle, "Insert", DiagnosticKind::XrefUnloaded);
             return;
@@ -2351,8 +2623,11 @@ impl<'doc> Compiler<'doc> {
                 self.draw_bound_xref(insert, record, &child, transform, path);
                 return;
             }
-            let DocId::Legacy(parent) = self.doc_id else { unreachable!("legacy xref walk") };
-            let reason = match self.xrefs.link(parent, &insert.block_name) {
+            let link = match self.doc_id {
+                DocId::Legacy(parent) => self.xrefs.link(parent, &insert.block_name),
+                DocId::Bound(_) => None,
+            };
+            let reason = match link {
                 Some(XrefLink::Loaded(id)) => {
                     self.draw_xref(insert, (DocId::Legacy(*id), self.xrefs.doc(*id)), None, &child, transform, path);
                     return;
@@ -2425,6 +2700,10 @@ impl<'doc> Compiler<'doc> {
         let depth_exceeded = state.ancestors.len() > limits.max_depth;
         let drawings_exceeded = state.loaded.len() >= limits.max_drawings && !state.loaded.contains(&id);
         if depth_exceeded || drawings_exceeded {
+            if !state.loaded.contains(&id) && resources.drawing(id).is_none() {
+                self.diagnostic(insert.common.handle, "Insert", missing);
+                return;
+            }
             if !self.measuring {
                 state.limit = Some(if depth_exceeded {
                     CompileLimit::XrefDepth { record, limit: limits.max_depth }
@@ -2448,7 +2727,12 @@ impl<'doc> Compiler<'doc> {
         let state = self.sheet_walk.as_mut().expect("record-bound compilation");
         state.loaded.insert(id);
         state.ancestors.push(id);
+        let layers = self.attachment_layers.entry(record).or_insert_with(|| {
+            std::sync::Arc::new(AttachmentLayers::new(self.root_doc, doc, &block.name))
+        });
+        self.attachments.push(AttachmentScope { doc, layers: std::sync::Arc::clone(layers) });
         self.draw_xref(insert, (DocId::Bound(id), doc), Some(record), child, transform, path);
+        self.attachments.pop();
         self.sheet_walk.as_mut().expect("record-bound compilation").ancestors.pop();
     }
 
@@ -2469,14 +2753,12 @@ impl<'doc> Compiler<'doc> {
             let base = Transform::from_translation(doc.header.model_space_insertion_base * -1.0);
             self.draw_block_cells(insert_doc, insert, record, binding, &base, child, transform, path);
         } else {
-            self.scene.skipped.push(SkippedEntity {
-                kind: "Insert".to_string(),
-                reason: "xref drawing has no model space".to_string(),
-                source: EntityRef {
-                    handle: insert.common.handle,
-                    insert_path: path.into(),
-                },
-            });
+            self.leave_doc(saved);
+            self.omit(
+                EntityRef { handle: insert.common.handle, insert_path: path.into() },
+                "Insert", DiagnosticKind::Empty, || "xref drawing has no model space".into(),
+            );
+            return;
         }
         self.leave_doc(saved);
     }
@@ -2500,26 +2782,18 @@ impl<'doc> Compiler<'doc> {
     ) -> bool {
         let key = record.name.to_ascii_lowercase();
         if self.stack.contains(&key) {
-            self.scene.skipped.push(SkippedEntity {
-                kind: "Insert".to_string(),
-                reason: "block cycle".to_string(),
-                source: EntityRef {
-                    handle: insert.common.handle,
-                    insert_path: path.into(),
-                },
-            });
+            self.omit(
+                EntityRef { handle: insert.common.handle, insert_path: path.into() },
+                "Insert", DiagnosticKind::NotShown, || "block cycle".into(),
+            );
             return false;
         }
         let cells = cell_transforms(insert);
         if cells.is_empty() {
-            self.scene.skipped.push(SkippedEntity {
-                kind: "Insert".to_string(),
-                reason: "insert array is too large".to_string(),
-                source: EntityRef {
-                    handle: insert.common.handle,
-                    insert_path: path.into(),
-                },
-            });
+            self.omit(
+                EntityRef { handle: insert.common.handle, insert_path: path.into() },
+                "Insert", DiagnosticKind::Unsupported, || "insert array is too large".into(),
+            );
             return false;
         }
         let mut child_path = path.to_vec();
@@ -2544,6 +2818,32 @@ impl<'doc> Compiler<'doc> {
                 cell: ArrayCell { row: index / columns, column: index % columns },
             });
             let to_world = base.then(&cell).then(transform);
+            let filter = spatial_filter(insert_doc, insert).filter(|filter| filter.display_enabled);
+            let polygon = filter.and_then(|filter| clip_polygon_world(filter, &filter.boundary_points, &to_world));
+            let mut logical = None;
+            if self.sheet_walk.is_some() && !self.measuring {
+                if let Some(filter) = filter {
+                    if let Some(inverted) = insert_doc.inverted_clip(filter.handle) {
+                        if let Some(hole) = clip_polygon_world(filter, &inverted.boundary, &to_world) {
+                            logical = Some((ClipSense::KeepOutside, hole));
+                        }
+                    }
+                    if polygon.is_none() {
+                        self.diagnostic(insert.common.handle, "Insert", DiagnosticKind::ClipStandIn);
+                    }
+                }
+            }
+            let terms = logical.as_ref().map(|(sense, ring)| (*sense, ring.as_slice()))
+                .or_else(|| polygon.as_deref().map(|ring| (ClipSense::KeepInside, ring)));
+            let clips = if self.sheet_walk.is_some() && !self.measuring {
+                terms.map(|(sense, ring)| ClipBoundary {
+                    source: ClipSource::Insert(insert_id),
+                    sense,
+                    polygon: std::sync::Arc::from(ring),
+                }).and_then(|boundary| self.push_clip(boundary))
+            } else {
+                None
+            };
             let stroke_from = self.scene.strokes.len();
             let fill_from = self.scene.fills.len();
             let glyph_from = self.scene.glyphs.len();
@@ -2557,7 +2857,8 @@ impl<'doc> Compiler<'doc> {
                 };
                 self.draw(entity, child, &to_world, &child_path);
             }
-            if let Some(polygon) = clip_polygon_world(insert_doc, insert, &to_world) {
+            self.restore_clips(clips);
+            if let Some(polygon) = polygon {
                 clip_recent_geometry(
                     &mut self.scene,
                     &self.patterns.elements,
@@ -2601,13 +2902,26 @@ impl<'doc> Compiler<'doc> {
         glyph_transform: &Transform,
         source: EntityRef,
     ) {
+        if label.shape_number.is_none() && self.defer_text() {
+            if !label.text.trim().is_empty() {
+                let (raw, stored) = match entity {
+                    EntityType::Text(text) => (text.value.as_str(), true),
+                    EntityType::AttributeEntity(attribute) => (attribute.value.as_str(), true),
+                    EntityType::AttributeDefinition(attribute) => (attribute.tag.as_str(), true),
+                    _ => (label.text, false),
+                };
+                let (content, placement) = super::deferred_text::single_line(raw, label, anchor_transform, glyph_transform);
+                self.push_text(entity, frame, style_name, TextContent::SingleLine(content), placement, stored);
+            }
+            return;
+        }
         let mut effective_label = self.effective_label(label, style_name);
         use_saved_baseline(&mut effective_label);
         let label = &effective_label;
-        if self.doc.header.quick_text_mode {
+        if self.look().header().quick_text_mode {
             let points = world(anchor_transform, super::text_draw::quick_box(label));
             let style = self.styles.share(resolve_style(
-                self.doc,
+                self.look(),
                 entity.common(),
                 frame,
                 &self.visual,
@@ -2617,9 +2931,11 @@ impl<'doc> Compiler<'doc> {
             return;
         }
         let mut lacks_glyphs = false;
+        let mut font_stand_in = false;
         let produced = match self.font_for(style_name) {
             None => None,
-            Some(FaceFont::Shape(font)) => {
+            Some(FaceFont::Shape { font, substituted }) => {
+                font_stand_in = *substituted;
                 // A character the shape font has no shape for draws nothing
                 // (CJK text under the stroke font that stands in for a
                 // missing SHX/big font): reported below so a viewer can tell.
@@ -2636,14 +2952,16 @@ impl<'doc> Compiler<'doc> {
             Some(FaceFont::TrueType(font)) => Some(PreparedLabel::TrueType(font.clone())),
         };
         let Some(produced) = produced else {
-            self.scene.skipped.push(SkippedEntity {
-                kind: kind_of(entity).to_string(),
-                reason: format!("font for style {style_name} was not found"),
-                source,
-            });
+            let record = self.record_id(super::style::text_style(self.doc, style_name).map_or(Handle::NULL, |style| style.handle));
+            self.omit(source, kind_of(entity), DiagnosticKind::MissingResource { kind: ResourceKind::Font, record },
+                || format!("font for style {style_name} was not found"));
             return;
         };
+        if font_stand_in {
+            self.diagnostic(source.handle, kind_of(entity), DiagnosticKind::FontStandIn);
+        }
         if lacks_glyphs
+            && self.sheet_walk.is_none()
             && !self
                 .scene
                 .fallbacks
@@ -2655,7 +2973,7 @@ impl<'doc> Compiler<'doc> {
                 source: source.clone(),
             });
         }
-        let mut style = resolve_style(self.doc, entity.common(), frame, &self.visual, self.sheet);
+        let mut style = resolve_style(self.look(), entity.common(), frame, &self.visual, self.sheet);
         apply_face_color(&mut style.rgb, self.visual.face_color);
         let style = self.styles.share(style);
         match produced {
@@ -2886,7 +3204,7 @@ impl<'doc> Compiler<'doc> {
         if shape_file || (style.is_none() && style_name.starts_with('\u{0}')) {
             None
         } else {
-            Some(FaceFont::Shape(super::stroke_font::font()))
+            Some(FaceFont::Shape { font: super::stroke_font::font(), substituted: true })
         }
     }
 
@@ -2906,12 +3224,12 @@ impl<'doc> Compiler<'doc> {
             for name in &names {
                 if let Some(bytes) = self.font_data(name) {
                     if let Some(font) = super::shx::ShapeFont::load_bytes(bytes) {
-                        return Some(FaceFont::Shape(font));
+                        return Some(FaceFont::Shape { font, substituted: false });
                     }
                 }
                 if let Some(path) = self.find_font_on_disk(name, &["shp", "shx", ""]) {
                     if let Some(font) = super::shx::ShapeFont::load(&path) {
-                        return Some(FaceFont::Shape(font));
+                        return Some(FaceFont::Shape { font, substituted: false });
                     }
                 }
             }
@@ -3090,6 +3408,12 @@ impl<'doc> Compiler<'doc> {
         path: &[Handle],
         source: EntityRef,
     ) {
+        if self.defer_text() {
+            if let EntityType::MText(mtext) = entity {
+                self.push_paragraph(mtext, entity, frame, transform);
+                return;
+            }
+        }
         if let EntityType::Dimension(dimension) = entity {
             if self.draw_dimension_block(dimension, frame, transform, path) {
                 return;
@@ -3157,11 +3481,7 @@ impl<'doc> Compiler<'doc> {
             self.draw_mtext_background(mtext, &parts, entity, frame, transform, &source);
             if parts.is_empty() && mtext_is_blank(mtext) {
                 // Nothing to draw, in AutoCAD either: no box in its place.
-                self.scene.skipped.push(SkippedEntity {
-                    kind: kind_of(entity).to_string(),
-                    reason: "MTEXT has no visible text".to_string(),
-                    source,
-                });
+                self.omit(source, kind_of(entity), DiagnosticKind::Empty, || "MTEXT has no visible text".into());
                 return;
             }
         }
@@ -3177,10 +3497,22 @@ impl<'doc> Compiler<'doc> {
                 part.common_mut().handle = handle;
             }
         }
-        // One entity, one rank: the parts go through `draw_inner`, which does
-        // not take a new one. `active_transform` already is `transform`.
-        for part in &parts {
-            self.draw_inner(part, frame, transform, path);
+        // Generated members belong to their parent but did not have their
+        // own records. The legacy picture keeps the parent's rank.
+        if self.sheet_walk.is_some() && !self.measuring {
+            let owner_id = self.provenance(handle).map(|source| source.object);
+            let owner = self.replace_owner(owner_id);
+            let state = self.sheet_walk.as_mut().expect("sheet output");
+            let generated = std::mem::replace(&mut state.generated, true);
+            for part in &parts {
+                self.draw(part, frame, transform, path);
+            }
+            self.sheet_walk.as_mut().expect("sheet output").generated = generated;
+            self.replace_owner(owner);
+        } else {
+            for part in &parts {
+                self.draw_inner(part, frame, transform, path);
+            }
         }
     }
 
@@ -3222,7 +3554,7 @@ impl<'doc> Compiler<'doc> {
             ],
         })
         .then(transform);
-        let child = Frame::from_insert(self.doc, frame, &table.common);
+        let child = Frame::from_insert(self.look(), frame, &table.common);
         let picture_owner = self.sheet_walk.as_ref().and_then(|state| state.owner)
             .unwrap_or_else(|| self.record_id(table.common.handle));
         let owner = self.replace_owner(Some(picture_owner));
@@ -3271,7 +3603,7 @@ impl<'doc> Compiler<'doc> {
         if self.stack.contains(&key) {
             return false;
         }
-        let child = Frame::from_insert(self.doc, frame, &base.common);
+        let child = Frame::from_insert(self.look(), frame, &base.common);
         let picture_owner = self.sheet_walk.as_ref().and_then(|state| state.owner)
             .unwrap_or_else(|| self.record_id(base.common.handle));
         let owner = self.replace_owner(Some(picture_owner));
@@ -3344,10 +3676,10 @@ impl<'doc> Compiler<'doc> {
         let cap = self.cap_ratio(&text.style);
         let ttf = match self.font_for(&text.style)? {
             FaceFont::TrueType(font) => Some(font.clone()),
-            FaceFont::Shape(_) => None,
+            FaceFont::Shape { .. } => None,
         };
         let Some(font) = ttf else {
-            let Some(FaceFont::Shape(font)) = self.font_for(&text.style) else {
+            let Some(FaceFont::Shape { font, .. }) = self.font_for(&text.style) else {
                 return None;
             };
             let y = height / font.above();
@@ -3558,7 +3890,7 @@ impl<'doc> Compiler<'doc> {
             return fallback;
         };
         match face {
-            FaceFont::Shape(font) => {
+            FaceFont::Shape { font, .. } => {
                 text.value
                     .chars()
                     .map(|ch| font.glyph_for_char(ch).1)
@@ -3592,7 +3924,7 @@ impl<'doc> Compiler<'doc> {
 
     fn ordered_handles(&self, record: &crate::tables::BlockRecord) -> Vec<Handle> {
         let handles = record.entity_handles.clone();
-        if self.doc.header.sort_entities & (4 | 16) == 0 {
+        if self.look().header().sort_entities & (4 | 16) == 0 {
             return handles;
         }
         let Some(table) = sort_table(self.doc, record, &self.sort_tables) else {
@@ -3629,14 +3961,14 @@ impl<'doc> Compiler<'doc> {
         path: DrawPath,
     ) {
         let style = self.styles.share(resolve_style(
-            self.doc,
+            self.look(),
             entity.common(),
             frame,
             &self.visual,
             self.sheet,
         ));
         let marks = pattern_elements(
-            self.doc,
+            self.look(),
             entity.common(),
             frame,
             &self.visual,
@@ -3743,9 +4075,10 @@ impl<'doc> Compiler<'doc> {
             .apply_rotation(Vector3::UNIT_X)
             .length()
             .max(1e-9);
-        let shape_scale = if matches!(
+        let deferred = mark.text.is_some() && self.defer_text();
+        let shape_scale = if !deferred && matches!(
             self.font_for(mark.style_name.as_ref()),
-            Some(FaceFont::Shape(_))
+            Some(FaceFont::Shape { .. })
         ) {
             glyph_scale
         } else {
@@ -3758,7 +4091,7 @@ impl<'doc> Compiler<'doc> {
             if angle.cos() < 0.0 && steep < 0.999 {
                 // Text turns about its own middle, so that it stays where it
                 // lay: its corner goes to the opposite one.
-                if let Some(text) = &mark.text {
+                if let Some(text) = mark.text.as_ref().filter(|_| !deferred) {
                     let style = mark.style_name.as_ref();
                     let mut measured = Text::new();
                     measured.value = text.clone();
@@ -3811,7 +4144,7 @@ impl<'doc> Compiler<'doc> {
         source: EntityRef,
     ) {
         let style = self.styles.share(resolve_style(
-            self.doc,
+            self.look(),
             entity.common(),
             frame,
             &self.visual,
@@ -3839,14 +4172,14 @@ impl<'doc> Compiler<'doc> {
         source: EntityRef,
     ) {
         let style = self.styles.share(resolve_style(
-            self.doc,
+            self.look(),
             entity.common(),
             frame,
             &self.visual,
             self.sheet,
         ));
         let marks = pattern_elements(
-            self.doc,
+            self.look(),
             entity.common(),
             frame,
             &self.visual,
@@ -3895,7 +4228,7 @@ impl<'doc> Compiler<'doc> {
         source: EntityRef,
     ) {
         let marks = pattern_elements(
-            self.doc,
+            self.look(),
             entity.common(),
             frame,
             &self.visual,
@@ -3997,7 +4330,7 @@ impl<'doc> Compiler<'doc> {
             self.fallback(entity, frame, source);
             return;
         }
-        let mut style = resolve_style(self.doc, entity.common(), frame, &self.visual, self.sheet);
+        let mut style = resolve_style(self.look(), entity.common(), frame, &self.visual, self.sheet);
         let background = background
             || self.visual.face_color == visual_style::FaceColorMode::Background
             || (self.visual.faces == visual_style::FaceShading::None
@@ -4006,6 +4339,30 @@ impl<'doc> Compiler<'doc> {
             apply_face_color(&mut style.rgb, self.visual.face_color);
         }
         let style = self.styles.share(style);
+        if let Some(state) = &mut self.sheet_walk {
+            let planar = matches!(entity, EntityType::Solid(_) | EntityType::Hatch(_)
+                | EntityType::LwPolyline(_) | EntityType::Polyline2D(_) | EntityType::Wipeout(_));
+            if !self.measuring && planar && vertex_rgb.is_empty() && state.options.fills == super::FillMode::Outlines {
+                let mut rings = super::outline::mesh_rings(triangles);
+                for boundary in state.clips.iter() {
+                    if rings.is_empty() {
+                        break;
+                    }
+                    let clip = PolygonCut::new(&boundary.polygon, boundary.sense);
+                    match clip.classify(Bounds::from_points(rings.iter().flatten().copied().map(xy))) {
+                        Cut::Keep => {}
+                        Cut::Drop => rings.clear(),
+                        Cut::Crosses => rings = super::outline::cut_rings(&rings, &clip),
+                    }
+                }
+                if !rings.is_empty() {
+                    state.fills.push(OutlineFill {
+                        order: 0, style, background, rule: super::FillRule::NonZero, rings,
+                    });
+                }
+                return;
+            }
+        }
         self.scene.fills.push(super::scene::Fill {
             triangles: triangles.to_vec(),
             style,
@@ -4350,11 +4707,7 @@ impl<'doc> Compiler<'doc> {
             .iter()
             .find(|view| view.handle == view_handle)
         else {
-            self.scene.skipped.push(SkippedEntity {
-                kind: "Camera".to_string(),
-                reason: "camera view was not found".to_string(),
-                source,
-            });
+            self.omit(source, "Camera", DiagnosticKind::Empty, || "camera view was not found".into());
             return;
         };
         let direction = if view.direction.length_squared() > 1e-12 {
@@ -4443,11 +4796,7 @@ impl<'doc> Compiler<'doc> {
         source: EntityRef,
     ) {
         if direction.length_squared() <= 1e-18 {
-            self.scene.skipped.push(SkippedEntity {
-                kind: kind_of(entity).to_string(),
-                reason: "direction is zero".to_string(),
-                source,
-            });
+            self.omit(source, kind_of(entity), DiagnosticKind::Empty, || "direction is zero".into());
             return;
         }
         let direction = direction.normalize();
@@ -4479,13 +4828,10 @@ impl<'doc> Compiler<'doc> {
         source: EntityRef,
     ) {
         if !extent_is_real(min, max) {
-            self.scene.skipped.push(SkippedEntity {
-                kind: kind_of(entity).to_string(),
-                reason: "point cloud extents were not stored".to_string(),
-                source,
-            });
+            self.omit(source, kind_of(entity), DiagnosticKind::Empty, || "point cloud extents were not stored".into());
             return;
         }
+        self.diagnostic(source.handle, kind_of(entity), DiagnosticKind::ExtentsStandIn);
         self.draw_extent_edges(min, max, entity, frame, transform, source.clone());
         for clip in clips {
             if clip.vertices.len() < 2 {
@@ -4523,19 +4869,11 @@ impl<'doc> Compiler<'doc> {
                 _ => None,
             });
         let Some(definition) = definition else {
-            self.scene.skipped.push(SkippedEntity {
-                kind: "CoordinationModel".to_string(),
-                reason: "coordination model extents were not stored".to_string(),
-                source,
-            });
+            self.omit(source, "CoordinationModel", DiagnosticKind::Empty, || "coordination model extents were not stored".into());
             return;
         };
         if !extent_is_real(definition.extents_min, definition.extents_max) {
-            self.scene.skipped.push(SkippedEntity {
-                kind: "CoordinationModel".to_string(),
-                reason: "coordination model extents were not stored".to_string(),
-                source,
-            });
+            self.omit(source, "CoordinationModel", DiagnosticKind::Empty, || "coordination model extents were not stored".into());
             return;
         }
         let scale = if data.unit_factor.is_finite() && data.unit_factor.abs() > 1e-12 {
@@ -4850,7 +5188,7 @@ impl<'doc> Compiler<'doc> {
         let final_transform = local.then(transform);
         let mut path = source.insert_path.to_vec();
         path.push(entity.common().handle);
-        let child_frame = Frame::from_insert(self.doc, frame, entity.common());
+        let child_frame = Frame::from_insert(self.look(), frame, entity.common());
         let saved_block_scale = self.block_scale;
         self.block_scale *= plane_block_scale(scale.x, scale.y);
         self.walk_block(name, &child_frame, &final_transform, &path);
@@ -4964,11 +5302,7 @@ impl<'doc> Compiler<'doc> {
             .flags
             .contains(crate::entities::UnderlayDisplayFlags::ON)
         {
-            self.scene.skipped.push(SkippedEntity {
-                kind: "Underlay".to_string(),
-                reason: "underlay is off".to_string(),
-                source,
-            });
+            self.omit(source, "Underlay", DiagnosticKind::Invisible, || "underlay is off".into());
             return;
         }
         let kind = if underlay.underlay_type == crate::entities::UnderlayType::Dgn {
@@ -4988,6 +5322,11 @@ impl<'doc> Compiler<'doc> {
                 .collect();
             points.push(points[0]);
             self.emit_dedicated(&world(transform, points), entity, frame, source.clone());
+        }
+        if self.sheet_walk.is_some() {
+            let record = self.record_id(underlay.definition_handle);
+            self.diagnostic(source.handle, "Underlay", DiagnosticKind::MissingResource { kind: ResourceKind::Underlay, record });
+            return;
         }
         let path = self.underlay_path(underlay);
         let Some(bytes) = self.read_resource(&path) else {
@@ -5092,15 +5431,15 @@ impl<'doc> Compiler<'doc> {
             .flags
             .contains(crate::entities::ImageDisplayFlags::SHOW_IMAGE)
         {
-            self.scene.skipped.push(SkippedEntity {
-                kind: "RasterImage".to_string(),
-                reason: "image display is off".to_string(),
-                source,
-            });
+            self.omit(source, "RasterImage", DiagnosticKind::Invisible, || "image display is off".into());
             return;
         }
         if self.image_frame_shows() {
             self.draw_image_frame(image.corners(), entity, frame, transform, source.clone());
+        }
+        if self.sheet_walk.is_some() {
+            self.draw_bound_raster(image, transform, source);
+            return;
         }
         let path = self.image_file_path(image);
         let Some(bytes) = self.read_resource(&path) else {
@@ -5128,7 +5467,7 @@ impl<'doc> Compiler<'doc> {
                         pixel[3] = 255;
                     }
                 }
-                self.push_raster(image, &decoded, opacity, transform, source);
+                self.push_raster(image, decoded, opacity, transform, source);
             }
             Err(reason) => {
                 self.scene.skipped.push(SkippedEntity {
@@ -5149,6 +5488,55 @@ impl<'doc> Compiler<'doc> {
         }
     }
 
+    fn draw_bound_raster(
+        &mut self,
+        image: &crate::entities::RasterImage,
+        transform: &Transform,
+        source: EntityRef,
+    ) {
+        let definition = self.record_id(image.definition_handle.unwrap_or(Handle::NULL));
+        #[cfg(feature = "render")]
+        {
+            use super::raster_placement::{entity_clip, placement, ImageFailure};
+            let record = self.record_id(source.handle);
+            let state = self.sheet_walk.as_mut().expect("record-bound compilation");
+            let pixels = state.raster_cache.pixels(definition, image, state.options.resources);
+            match pixels {
+                Ok(pixels) if state.options.pictures == super::PictureMode::Placements && !self.measuring => {
+                    let clips = match entity_clip(image, record, transform) {
+                        Some(boundary) => state.clips.iter().cloned().chain([boundary]).collect(),
+                        None => std::sync::Arc::clone(&state.clips),
+                    };
+                    state.pictures.push(placement(image, definition, pixels, transform, clips));
+                }
+                Ok(pixels) => {
+                    let opacity = 1.0 - (f32::from(image.fade) / 100.0).clamp(0.0, 1.0);
+                    let decoded = super::bitmap::RgbaImage {
+                        width: pixels.width,
+                        height: pixels.height,
+                        pixels: pixels.rgba.clone(),
+                    };
+                    self.push_raster(image, decoded, opacity, transform, source);
+                }
+                Err(reason) => {
+                    let kind = match reason {
+                        ImageFailure::Missing => DiagnosticKind::MissingResource { kind: ResourceKind::Image, record: definition },
+                        ImageFailure::Unreadable => DiagnosticKind::UnreadableResource { kind: ResourceKind::Image, record: definition },
+                    };
+                    self.diagnostic(source.handle, "RasterImage", kind);
+                }
+            }
+        }
+        #[cfg(not(feature = "render"))]
+        {
+            let _ = transform;
+            self.diagnostic(source.handle, "RasterImage", DiagnosticKind::UnreadableResource {
+                kind: ResourceKind::Image,
+                record: definition,
+            });
+        }
+    }
+
     fn draw_ole(
         &mut self,
         ole: &crate::entities::Ole2Frame,
@@ -5160,11 +5548,7 @@ impl<'doc> Compiler<'doc> {
         let corners = ole_corners(ole.upper_left_corner, ole.lower_right_corner);
         self.draw_image_frame(corners, entity, frame, transform, source.clone());
         let Some(presentation) = ole.presentation() else {
-            self.scene.skipped.push(SkippedEntity {
-                kind: "Ole2Frame".to_string(),
-                reason: "ole frame had no picture".to_string(),
-                source,
-            });
+            self.omit(source, "Ole2Frame", DiagnosticKind::Empty, || "ole frame had no picture".into());
             return;
         };
         match presentation {
@@ -5176,21 +5560,13 @@ impl<'doc> Compiler<'doc> {
                         self.push_picture(&decoded, corners, 1.0, transform, source);
                     }
                     Err(reason) => {
-                        self.scene.skipped.push(SkippedEntity {
-                            kind: "Ole2Frame".to_string(),
-                            reason: reason.to_string(),
-                            source,
-                        });
+                        self.omit(source, "Ole2Frame", DiagnosticKind::Unsupported, || reason.into());
                     }
                 }
                 #[cfg(not(feature = "render"))]
                 {
                     let _ = bytes;
-                    self.scene.skipped.push(SkippedEntity {
-                        kind: "Ole2Frame".to_string(),
-                        reason: "raster image decoding requires the render feature".to_string(),
-                        source,
-                    });
+                    self.omit(source, "Ole2Frame", DiagnosticKind::Unsupported, || "raster image decoding requires the render feature".into());
                 }
             }
             crate::entities::OlePresentation::Emf(bytes) => {
@@ -5232,11 +5608,12 @@ impl<'doc> Compiler<'doc> {
             .flags
             .contains(crate::entities::UnderlayDisplayFlags::ON)
         {
-            self.scene.skipped.push(SkippedEntity {
-                kind: "Underlay".to_string(),
-                reason: "pdf underlay is off".to_string(),
-                source,
-            });
+            self.omit(source, "Underlay", DiagnosticKind::Invisible, || "pdf underlay is off".into());
+            return;
+        }
+        if self.sheet_walk.is_some() {
+            let record = self.record_id(underlay.definition_handle);
+            self.diagnostic(source.handle, "Underlay", DiagnosticKind::MissingResource { kind: ResourceKind::Underlay, record });
             return;
         }
         let path = self.underlay_path(underlay);
@@ -5350,7 +5727,7 @@ impl<'doc> Compiler<'doc> {
                 return;
             };
             match face {
-                FaceFont::Shape(font) => (
+                FaceFont::Shape { font, .. } => (
                     data.text
                         .chars()
                         .map(|ch| font.glyph_for_char(ch).1)
@@ -5501,9 +5878,14 @@ impl<'doc> Compiler<'doc> {
         }
         if data.mtext_visible {
             if let Some(mtext) = &data.embedded_mtext {
-                let mtext = EntityType::MText(Box::new(mtext.clone()));
-                // The text belongs to the leader: same rank, see `draw_exploded`.
-                self.draw_inner(&mtext, frame, transform, &[]);
+                let mut mtext = mtext.clone();
+                if self.defer_text() {
+                    mtext.common.clone_from(entity.common());
+                    self.push_paragraph(&mtext, entity, frame, transform);
+                } else {
+                    let mtext = EntityType::MText(Box::new(mtext));
+                    self.draw_inner(&mtext, frame, transform, &source.insert_path);
+                }
             }
         }
     }
@@ -5518,19 +5900,11 @@ impl<'doc> Compiler<'doc> {
         source: EntityRef,
     ) {
         let Some(picture) = picture else {
-            self.scene.skipped.push(SkippedEntity {
-                kind: "Ole2Frame".to_string(),
-                reason: "metafile was not recognized".to_string(),
-                source,
-            });
+            self.omit(source, "Ole2Frame", DiagnosticKind::Unsupported, || "metafile was not recognized".into());
             return;
         };
         if picture.strokes.is_empty() && picture.fills.is_empty() {
-            self.scene.skipped.push(SkippedEntity {
-                kind: "Ole2Frame".to_string(),
-                reason: "metafile had no supported records".to_string(),
-                source,
-            });
+            self.omit(source, "Ole2Frame", DiagnosticKind::Unsupported, || "metafile had no supported records".into());
             return;
         }
         let map = |point: (f64, f64)| meta_point(picture.bounds, corners, point);
@@ -5581,7 +5955,7 @@ impl<'doc> Compiler<'doc> {
     fn push_raster(
         &mut self,
         image: &crate::entities::RasterImage,
-        decoded: &super::bitmap::RgbaImage,
+        decoded: super::bitmap::RgbaImage,
         opacity: f32,
         transform: &Transform,
         source: EntityRef,
@@ -5599,7 +5973,7 @@ impl<'doc> Compiler<'doc> {
         self.scene.pictures.push(super::scene::Picture {
             triangles: world(transform, triangles),
             uvs,
-            rgba: decoded.pixels.clone(),
+            rgba: decoded.pixels,
             width: decoded.width,
             height: decoded.height,
             opacity,
@@ -5798,13 +6172,12 @@ impl<'doc> Compiler<'doc> {
     }
 
     fn fallback(&mut self, entity: &EntityType, frame: &Frame, source: EntityRef) {
-        let kind = kind_of(entity).to_string();
         let bounds = entity.as_entity().bounding_box();
         let local_corners = box_corners(bounds.min, bounds.max);
         let corners =
             std::array::from_fn(|index| self.active_transform.apply(local_corners[index]));
         let style = self.styles.share(resolve_style(
-            self.doc,
+            self.look(),
             entity.common(),
             frame,
             &self.visual,
@@ -5823,7 +6196,7 @@ impl<'doc> Compiler<'doc> {
                 order: 0,
             });
         }
-        self.scene.fallbacks.push(FallbackEntry { kind, source });
+        self.substitution(source, kind_of(entity), DiagnosticKind::ExtentsStandIn);
     }
 }
 
@@ -7250,21 +7623,14 @@ fn point_along(points: &[Vector3], distance: f64) -> Option<(Vector3, Vector3)> 
 }
 
 fn clip_polygon_world(
-    doc: &CadDocument,
-    insert: &Insert,
+    filter: &crate::objects::SpatialFilter,
+    points: &[Vector2],
     parent: &Transform,
 ) -> Option<Vec<Vector2>> {
-    let filter = spatial_filter(doc, insert)?;
-    if !filter.display_enabled {
-        return None;
-    }
-    if filter.boundary_points.len() < 2 {
-        return None;
-    }
-    let local = if filter.boundary_points.len() == 2 {
-        super::clip::rectangle(filter.boundary_points[0], filter.boundary_points[1])
-    } else {
-        filter.boundary_points.clone()
+    let local = match points {
+        [] | [_] => return None,
+        [low, high] => super::clip::rectangle(*low, *high),
+        polygon => polygon.to_vec(),
     };
     let mut polygon: Vec<Vector2> = local
         .into_iter()
@@ -7276,7 +7642,11 @@ fn clip_polygon_world(
             Vector2::new(world.x, world.y)
         })
         .collect();
-    if polygon.len() >= 3 {
+    polygon.dedup();
+    if polygon.last() == polygon.first() {
+        polygon.pop();
+    }
+    if polygon.len() >= 3 && polygon.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
         let area: f64 = polygon
             .iter()
             .enumerate()
@@ -7287,10 +7657,12 @@ fn clip_polygon_world(
             .sum();
         if area < 0.0 {
             polygon.reverse();
+        }
+        if area != 0.0 {
             return Some(polygon);
         }
     }
-    Some(polygon)
+    None
 }
 
 fn spatial_filter<'a>(
@@ -7336,81 +7708,139 @@ fn clip_recent_geometry(
     polygon: &[Vector2],
     curve_samples: bool,
 ) {
-    let pieces = convex_pieces(polygon);
-    if pieces.len() == 1 {
-        return clip_recent_convex(
-            scene, patterns, stroke_from, fill_from, glyph_from, picture_from, polygon,
-            curve_samples,
-        );
+    if polygon.len() < 3 {
+        return;
     }
-    let strokes = scene.strokes.split_off(stroke_from.min(scene.strokes.len()));
-    let fills = scene.fills.split_off(fill_from.min(scene.fills.len()));
-    let glyphs = scene.glyphs.split_off(glyph_from.min(scene.glyphs.len()));
-    let pictures = scene.pictures.split_off(picture_from.min(scene.pictures.len()));
-    let mut kept: Vec<super::scene::GlyphRun> = Vec::new();
-    for piece in &pieces {
-        let at = (
-            scene.strokes.len(),
-            scene.fills.len(),
-            scene.glyphs.len(),
-            scene.pictures.len(),
-        );
-        // Only what reaches this piece is copied for it.
-        let window = extent_2d(piece.iter().map(|p| (p.x, p.y)));
-        scene.strokes.extend(
-            strokes
-                .iter()
-                .filter(|stroke| overlaps(stroke_extent(stroke), window))
-                .cloned(),
-        );
-        scene.fills.extend(
-            fills
-                .iter()
-                .filter(|fill| overlaps(extent_2d(fill.triangles.iter().map(|p| (p.x, p.y))), window))
-                .cloned(),
-        );
-        scene.glyphs.extend(glyphs.iter().cloned());
-        scene.pictures.extend(
-            pictures
-                .iter()
-                .filter(|picture| {
-                    overlaps(extent_2d(picture.triangles.iter().map(|p| (p.x, p.y))), window)
-                })
-                .cloned(),
-        );
-        clip_recent_convex(scene, patterns, at.0, at.1, at.2, at.3, piece, curve_samples);
-        // Text is kept whole, so one on a seam must not be drawn twice.
-        for glyph in scene.glyphs.split_off(at.2) {
-            if !kept.contains(&glyph) {
-                kept.push(glyph);
+    let clip = PolygonCut::new(polygon, ClipSense::KeepInside);
+    let pieces = std::cell::OnceCell::new();
+    let convex = || pieces.get_or_init(|| convex_pieces(polygon));
+    let mut stops = Vec::new();
+    for stroke in scene.strokes.split_off(stroke_from) {
+        match clip.classify(stroke_bounds(&stroke)) {
+            Cut::Keep => scene.strokes.push(stroke),
+            Cut::Drop => {}
+            Cut::Crosses if stroke.dot => {
+                if stroke.points.first().is_some_and(|p| clip.keeps(xy(*p))) {
+                    scene.strokes.push(stroke);
+                }
+            }
+            Cut::Crosses if stroke.curves.iter().all(|curve| matches!(curve, Curve::Line { .. })) => {
+                clip_linear_stroke(scene, &stroke, patterns, &clip, &mut stops);
+            }
+            Cut::Crosses => {
+                for piece in convex() {
+                    if let Some(pattern) = stroke.pattern.as_deref().copied() {
+                        clip_patterned_stroke(scene, &stroke, pattern, patterns, piece);
+                    } else {
+                        for curve in super::curves::clip_curves(&stroke.curves, piece) {
+                            let points = if curve_samples { sample_curve(&curve, 12) } else { curve_ends(std::slice::from_ref(&curve)) };
+                            scene.strokes.push(Stroke {
+                                points,
+                                closed: false,
+                                dot: false,
+                                style: std::sync::Arc::clone(&stroke.style),
+                                source: stroke.source.clone(),
+                                path: stroke.path,
+                                curves: vec![curve],
+                                pattern: None,
+                                order: stroke.order,
+                            });
+                        }
+                    }
+                }
             }
         }
     }
-    scene.glyphs.extend(kept);
-}
-
-/// `[min x, min y, max x, max y]` of the points; inside out when there are
-/// none, so that it overlaps nothing.
-fn extent_2d(points: impl Iterator<Item = (f64, f64)>) -> [f64; 4] {
-    let empty = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    points.fold(empty, |b, (x, y)| {
-        [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]
-    })
-}
-
-/// A stroke's chords and curves together: a curve reaches past its chords.
-fn stroke_extent(stroke: &Stroke) -> [f64; 4] {
-    let curves = stroke.curves.iter().flat_map(|curve| {
-        let (low, high) = curve_extent(curve);
-        [(low.x, low.y), (high.x, high.y)]
+    for fill in scene.fills.split_off(fill_from) {
+        match clip.classify(Bounds::from_points(fill.triangles.iter().copied().map(xy))) {
+            Cut::Keep => scene.fills.push(fill),
+            Cut::Drop => {}
+            Cut::Crosses => {
+                if let Some(fill) = clip_fill(fill, convex()) {
+                    scene.fills.push(fill);
+                }
+            }
+        }
+    }
+    for picture in scene.pictures.split_off(picture_from) {
+        match clip.classify(Bounds::from_points(picture.triangles.iter().copied().map(xy))) {
+            Cut::Keep => scene.pictures.push(picture),
+            Cut::Drop => {}
+            Cut::Crosses => {
+                if let Some(picture) = clip_picture(picture, convex()) {
+                    scene.pictures.push(picture);
+                }
+            }
+        }
+    }
+    let mut index = 0;
+    scene.glyphs.retain(|glyph| {
+        index += 1;
+        if index <= glyph_from {
+            return true;
+        }
+        let ink = glyph_box(glyph);
+        match clip.classify(Bounds::from_points(ink.iter().copied().map(xy))) {
+            Cut::Keep => true,
+            Cut::Drop => false,
+            Cut::Crosses => convex().iter().any(|piece| !super::clip::clip_polygon(&ink, piece).is_empty()),
+        }
     });
-    extent_2d(stroke.points.iter().map(|p| (p.x, p.y)).chain(curves))
 }
 
-/// Whether two extents meet, with the clipper's tolerance to spare.
-fn overlaps(a: [f64; 4], b: [f64; 4]) -> bool {
-    const SPARE: f64 = 1e-6;
-    a[2] >= b[0] - SPARE && a[0] <= b[2] + SPARE && a[3] >= b[1] - SPARE && a[1] <= b[3] + SPARE
+fn stroke_bounds(stroke: &Stroke) -> Bounds {
+    let curves = stroke.curves.iter().filter(|curve| !matches!(curve, Curve::Line { .. })).flat_map(|curve| {
+        let (low, high) = curve_extent(curve);
+        [xy(low), xy(high)]
+    });
+    Bounds::from_points(stroke.points.iter().copied().map(xy).chain(curves))
+}
+
+fn clip_linear_stroke(
+    scene: &mut Scene,
+    stroke: &Stroke,
+    patterns: &[Vec<f64>],
+    clip: &PolygonCut<'_>,
+    stops: &mut Vec<f64>,
+) {
+    let mut points = Vec::new();
+    let mut along = 0.0;
+    let mut run_start = 0.0;
+    let mut emit = |points: Vec<_>, offset: f64| {
+        if points.len() < 2 {
+            return;
+        }
+        let pattern = stroke.pattern.as_ref().map(|pattern| {
+            let period: f64 = patterns[pattern.pattern as usize].iter().map(|len| len.abs()).sum();
+            let length = period * pattern.stretch;
+            let phase = pattern.phase + offset;
+            let phase = if length > 0.0 && length.is_finite() { phase.rem_euclid(length) } else { phase };
+            Box::new(StrokePattern { phase, ..**pattern })
+        });
+        scene.strokes.push(Stroke {
+            points,
+            closed: false,
+            dot: false,
+            style: std::sync::Arc::clone(&stroke.style),
+            source: stroke.source.clone(),
+            path: stroke.path,
+            curves: Vec::new(),
+            pattern,
+            order: stroke.order,
+        });
+    };
+    for pair in stroke.points.windows(2).filter(|pair| pair[0] != pair[1]) {
+        clip.segments(pair[0], pair[1], stops, |start, end| {
+            if points.last() != Some(&start) {
+                emit(std::mem::take(&mut points), run_start);
+                run_start = along + (start - pair[0]).length();
+                points.push(start);
+            }
+            points.push(end);
+        });
+        along += (pair[1] - pair[0]).length();
+    }
+    emit(points, run_start);
 }
 
 /// Counter-clockwise convex pieces covering a simple polygon (ear clipping).
@@ -7471,93 +7901,20 @@ fn convex_pieces(polygon: &[Vector2]) -> Vec<Vec<Vector2>> {
     pieces
 }
 
-/// [`clip_recent_geometry`] for a convex `polygon`.
-/// Without `curve_samples`, a clipped piece of a curve keeps only its ends.
-#[expect(clippy::too_many_arguments, reason = "the scene and the marks where the clipped geometry starts in each of its lists, the polygon and the sampling setting")]
-fn clip_recent_convex(
-    scene: &mut Scene,
-    patterns: &[Vec<f64>],
-    stroke_from: usize,
-    fill_from: usize,
-    glyph_from: usize,
-    picture_from: usize,
-    polygon: &[Vector2],
-    curve_samples: bool,
-) {
-    let fresh = scene
-        .strokes
-        .split_off(stroke_from.min(scene.strokes.len()));
-    for stroke in fresh {
-        if let Some(pattern) = stroke.pattern.as_deref().copied() {
-            clip_patterned_stroke(scene, &stroke, pattern, patterns, polygon);
-            continue;
-        }
-        if !stroke.curves.is_empty() {
-            let pieces = super::curves::clip_curves(&stroke.curves, polygon);
-            for curve in pieces {
-                let points = if curve_samples {
-                    sample_curve(&curve, 12)
-                } else {
-                    curve_ends(std::slice::from_ref(&curve))
-                };
-                scene.strokes.push(Stroke {
-                    points,
-                    closed: false,
-                    dot: false,
-                    style: std::sync::Arc::clone(&stroke.style),
-                    source: stroke.source.clone(),
-                    path: stroke.path,
-                    curves: vec![curve],
-                    pattern: None,
-                    order: stroke.order,
-                });
-            }
-            continue;
-        }
-        if stroke.dot {
-            if stroke
-                .points
-                .first()
-                .is_some_and(|point| super::clip::point_inside(*point, polygon))
-            {
-                scene.strokes.push(stroke);
-            }
-            continue;
-        }
-        // Kept pieces that follow each other stay one polyline: a piece starts
-        // exactly where the previous one ended unless the boundary cut it.
-        // One two-point stroke per segment multiplied the strokes of a layout
-        // whose viewports show long polylines (contour lines: 12 times more
-        // strokes and twice the points of the model space).
-        let mut run: Vec<Vector3> = Vec::new();
-        for pair in stroke.points.windows(2) {
-            if pair[0] == pair[1] {
-                continue;
-            }
-            match super::clip::clip_segment(pair[0], pair[1], polygon) {
-                Some((start, end)) if run.last() == Some(&start) => run.push(end),
-                Some((start, end)) => {
-                    push_clipped_run(scene, &stroke, std::mem::take(&mut run));
-                    run.extend([start, end]);
-                }
-                None => push_clipped_run(scene, &stroke, std::mem::take(&mut run)),
-            }
-        }
-        push_clipped_run(scene, &stroke, run);
-    }
-    let fresh_fills = scene.fills.split_off(fill_from.min(scene.fills.len()));
-    for mut fill in fresh_fills {
+fn clip_fill(mut fill: super::Fill, pieces: &[Vec<Vector2>]) -> Option<super::Fill> {
         let mut triangles = Vec::new();
         let mut colours = Vec::new();
         let shaded = fill.vertex_rgb.len() == fill.triangles.len();
         for (number, corner) in fill.triangles.as_chunks::<3>().0.iter().enumerate() {
-            let clipped = super::clip::clip_polygon(corner, polygon);
-            for index in 1..clipped.len().saturating_sub(1) {
-                let part = [clipped[0], clipped[index], clipped[index + 1]];
-                triangles.extend(part);
-                if shaded {
-                    let rgb = &fill.vertex_rgb[number * 3..number * 3 + 3];
-                    colours.extend(part.map(|point| colour_at(point, corner, rgb)));
+            for polygon in pieces {
+                let clipped = super::clip::clip_polygon(corner, polygon);
+                for index in 1..clipped.len().saturating_sub(1) {
+                    let part = [clipped[0], clipped[index], clipped[index + 1]];
+                    triangles.extend(part);
+                    if shaded {
+                        let rgb = &fill.vertex_rgb[number * 3..number * 3 + 3];
+                        colours.extend(part.map(|point| colour_at(point, corner, rgb)));
+                    }
                 }
             }
         }
@@ -7576,14 +7933,10 @@ fn clip_recent_convex(
             normals.extend([normal; 3]);
         }
         fill.normals = normals;
-        if !fill.triangles.is_empty() {
-            scene.fills.push(fill);
-        }
-    }
-    let pictures = scene
-        .pictures
-        .split_off(picture_from.min(scene.pictures.len()));
-    for mut picture in pictures {
+        (!fill.triangles.is_empty()).then_some(fill)
+}
+
+fn clip_picture(mut picture: super::Picture, pieces: &[Vec<Vector2>]) -> Option<super::Picture> {
         let mut triangles = Vec::new();
         let mut uvs = Vec::new();
         for (triangle, uv) in picture
@@ -7591,41 +7944,16 @@ fn clip_recent_convex(
             .as_chunks::<3>().0.iter()
             .zip(picture.uvs.as_chunks::<3>().0.iter())
         {
-            let clipped = clip_picture_triangle(triangle, uv, polygon);
-            for (points, coords) in clipped {
-                triangles.extend(points);
-                uvs.extend(coords);
+            for polygon in pieces {
+                for (points, coords) in clip_picture_triangle(triangle, uv, polygon) {
+                    triangles.extend(points);
+                    uvs.extend(coords);
+                }
             }
         }
         picture.triangles = triangles;
         picture.uvs = uvs;
-        if !picture.triangles.is_empty() {
-            scene.pictures.push(picture);
-        }
-    }
-    let glyphs = scene.glyphs.split_off(glyph_from.min(scene.glyphs.len()));
-    scene.glyphs.extend(glyphs.into_iter().filter(|glyph| {
-        !super::clip::clip_polygon(&glyph_box(glyph), polygon).is_empty()
-    }));
-}
-
-/// Pushes one run of kept segments of `stroke` as an open solid stroke; runs of
-/// fewer than two points draw nothing.
-fn push_clipped_run(scene: &mut Scene, stroke: &Stroke, points: Vec<Vector3>) {
-    if points.len() < 2 {
-        return;
-    }
-    scene.strokes.push(Stroke {
-        points,
-        closed: false,
-        dot: stroke.dot,
-        style: std::sync::Arc::clone(&stroke.style),
-        source: stroke.source.clone(),
-        path: stroke.path,
-        curves: Vec::new(),
-        pattern: None,
-        order: stroke.order,
-    });
+        (!picture.triangles.is_empty()).then_some(picture)
 }
 
 /// Pieces of a stroke kept whole with its pattern that lie inside `polygon`.
@@ -8152,16 +8480,6 @@ pub(crate) fn tessellate_bulge_stepped(
             )
         })
         .collect()
-}
-
-fn effective_layer_of<'a>(common: &'a crate::entities::EntityCommon, frame: &'a Frame) -> &'a str {
-    if frame.in_insert && common.layer.eq_ignore_ascii_case("0") {
-        frame.layer.as_str()
-    } else if common.layer.is_empty() {
-        "0"
-    } else {
-        common.layer.as_str()
-    }
 }
 
 fn box_corners(min: Vector3, max: Vector3) -> [Vector3; 8] {
