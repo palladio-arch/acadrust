@@ -17,6 +17,9 @@ env:
   CARGO_BUILD_JOBS: 2
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
+  # Many tests read and write whole drawings: unoptimized, one feature set
+  # takes half an hour. Overflow checks and debug assertions stay on.
+  CARGO_PROFILE_TEST_OPT_LEVEL: 1
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
@@ -24,8 +27,9 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # The all-features build compiles wgpu; on Windows the job runs past 30 minutes.
-    timeout-minutes: 60
+    # The tests run under three feature sets, and the last one compiles wgpu;
+    # Windows takes the longest.
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
