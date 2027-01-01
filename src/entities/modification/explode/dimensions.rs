@@ -74,7 +74,7 @@ pub(super) fn format_dimension_value(dim: &Dimension, style: &DimStyle) -> Strin
     if !postfix.contains("<>") {
         match dim {
             Dimension::Radius(_) | Dimension::LargeRadial(_) => text.insert(0, 'R'),
-            Dimension::Diameter(_) => text.insert(0, '\u{2205}'),
+            Dimension::Diameter(_) => text.insert(0, 'Ø'),
             _ => {}
         }
     }

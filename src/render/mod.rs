@@ -72,7 +72,7 @@ pub use gpu::{
 };
 pub use dash::{pattern_runs, Run};
 pub use scene::{
-    Curve, CurvedSurface, DrawPath, EntityRef, FallbackEntry, Fill, GlyphRun, Picture, Scene, SkippedEntity, Stroke,
+    Curve, CurvedSurface, DrawPath, EntityRef, FallbackEntry, Fill, GlyphRun, MissingGlyph, Picture, Scene, SkippedEntity, Stroke,
     StrokePattern, Style,
 };
 pub use sheet_output::{

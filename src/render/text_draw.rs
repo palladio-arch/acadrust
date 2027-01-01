@@ -5,6 +5,7 @@ use crate::types::{Matrix3, Vector2, Vector3};
 
 use super::shx::ShapeFont;
 
+#[derive(Clone, Copy)]
 pub(crate) struct GlyphLabel<'a> {
     pub text: &'a str,
     pub shape_number: Option<u16>,
@@ -30,7 +31,7 @@ const UNDERLINE_Y: f64 = -0.2;
 const OVERLINE_Y: f64 = 1.2;
 
 pub(crate) fn place_label(font: &ShapeFont, label: &GlyphLabel<'_>) -> Vec<Vec<Vector3>> {
-    let width_factor = width_factor(label);
+    let width_factor = effective_width(label.width_factor);
     let above = font.above();
     let mut cursor = 0.0;
     let mut local = Vec::new();
@@ -63,7 +64,7 @@ pub(crate) fn place_label(font: &ShapeFont, label: &GlyphLabel<'_>) -> Vec<Vec<V
 /// The `%%u` and `%%o` lines of a TrueType label, placed like its glyphs.
 /// `advances` holds each character's advance at a height of 1.
 pub(crate) fn place_lines(label: &GlyphLabel<'_>, advances: &[f64]) -> Vec<Vec<Vector3>> {
-    let width_factor = width_factor(label);
+    let width_factor = effective_width(label.width_factor);
     let mut stops = Vec::with_capacity(advances.len() + 1);
     let mut cursor = 0.0;
     for advance in advances {
@@ -96,12 +97,22 @@ fn push_lines(out: &mut Vec<Vec<Vector2>>, lines: &[TextLine], stops: &[f64], ab
 
 /// The point a label is laid out from. Aligned and fit text (3 and 5) runs
 /// from its insertion point to the alignment point, so it starts at the former.
-fn anchor_of(label: &GlyphLabel<'_>) -> Vector3 {
+pub(crate) fn anchor_of(label: &GlyphLabel<'_>) -> Vector3 {
     if label.use_alignment && !matches!(label.horizontal, 3 | 5) {
         label.alignment
     } else {
         label.insertion
     }
+}
+
+/// The angle and length of a two-point baseline in the label's plane.
+pub(crate) fn fit_baseline(label: &GlyphLabel<'_>) -> Option<(f64, f64)> {
+    if !matches!(label.horizontal, 3 | 5) {
+        return None;
+    }
+    let delta = label.alignment - label.insertion;
+    let length = delta.x.hypot(delta.y);
+    (length > 1e-9).then(|| (delta.y.atan2(delta.x), length))
 }
 
 /// Justify `local`, strokes in font units on a run `cursor` long whose cap
@@ -136,7 +147,14 @@ fn place_local(
     }
     let anchor = anchor_of(label);
     let basis = Matrix3::arbitrary_axis(label.normal);
-    let rotation = Matrix3::rotation_z(label.rotation);
+    let (angle, x_unit, y_unit) = match fit_baseline(label) {
+        Some((angle, length)) if cursor.abs() > 1e-9 => {
+            let fit = length / cursor.abs();
+            (angle, fit, if label.horizontal == 3 { fit } else { unit })
+        }
+        _ => (label.rotation, unit, unit),
+    };
+    let rotation = Matrix3::rotation_z(angle);
     let oblique = label.oblique.tan();
     local
         .into_iter()
@@ -153,19 +171,16 @@ fn place_local(
                         y = -y;
                     }
                     x += y * oblique;
-                    anchor + basis * (rotation * Vector3::new(x * unit, y * unit, 0.0))
+                    anchor + basis * (rotation * Vector3::new(x * x_unit, y * y_unit, 0.0))
                 })
                 .collect()
         })
         .collect()
 }
 
-fn width_factor(label: &GlyphLabel<'_>) -> f64 {
-    if label.width_factor == 0.0 {
-        1.0
-    } else {
-        label.width_factor
-    }
+/// The width saved on a text object is already effective.
+pub(crate) fn effective_width(width: f64) -> f64 {
+    if width == 0.0 { 1.0 } else { width }
 }
 
 fn push_strokes(

@@ -82,7 +82,10 @@ impl ShapeFont {
     }
 
     pub(crate) fn glyph_for_char(&self, ch: char) -> (Vec<Vec<Vector2>>, f64) {
-        self.glyph(ch as u16)
+        u16::try_from(u32::from(ch)).map_or_else(
+            |_| (Vec::new(), self.above() * 0.6),
+            |number| self.glyph(number),
+        )
     }
 
     pub(crate) fn glyph_by_name(&self, name: &str) -> Option<(Vec<Vec<Vector2>>, f64)> {

@@ -15,7 +15,7 @@ use super::curves::{
 use super::dash::{fit_runs, fit_stretch, polyline_length, runs_on_segments, Run, SegmentPiece};
 use super::polygon_cut::{xy, Bounds, Cut, PolygonCut};
 use super::scene::{
-    Curve, DrawPath, EntityRef, FallbackEntry, Scene, SkippedEntity, Stroke, StrokePattern,
+    Curve, DrawPath, EntityRef, FallbackEntry, MissingGlyph, Scene, SkippedEntity, Stroke, StrokePattern,
 };
 use super::style::{layer_is_not_plotted, pattern_elements, resolve_style, Frame, StyleCache};
 use super::visual_style;
@@ -307,6 +307,7 @@ fn blank_scene(
         skipped: Vec::new(),
         fonts: Vec::new(),
         missing_fonts: Vec::new(),
+        missing_glyphs: Vec::new(),
         dash_vertices: 0,
         patterns: Vec::new(),
         visual_style: visual,
@@ -1227,6 +1228,7 @@ impl<'doc> Compiler<'doc> {
             skipped: Vec::new(),
             fonts: Vec::new(),
             missing_fonts: Vec::new(),
+            missing_glyphs: Vec::new(),
             dash_vertices: 0,
             patterns: Vec::new(),
             visual_style: self.scene.visual_style.clone(),
@@ -2950,7 +2952,7 @@ impl<'doc> Compiler<'doc> {
             self.emit_plain(&points, &[], style, source);
             return;
         }
-        let mut lacks_glyphs = false;
+        let mut missing = Vec::new();
         let mut font_stand_in = false;
         let produced = match self.font_for(style_name) {
             None => None,
@@ -2959,12 +2961,13 @@ impl<'doc> Compiler<'doc> {
                 // A character the shape font has no shape for draws nothing
                 // (CJK text under the stroke font that stands in for a
                 // missing SHX/big font): reported below so a viewer can tell.
-                lacks_glyphs = label.shape_number.is_none()
-                    && label.text.chars().any(|ch| {
+                if label.shape_number.is_none() {
+                    missing.extend(label.text.chars().filter(|ch| {
                         !ch.is_whitespace()
-                            && u16::try_from(u32::from(ch))
+                            && u16::try_from(u32::from(*ch))
                                 .map_or(true, |number| !font.contains_number(number))
-                    });
+                    }));
+                }
                 Some(PreparedLabel::Strokes(super::text_draw::place_label(
                     font, label,
                 )))
@@ -2980,7 +2983,7 @@ impl<'doc> Compiler<'doc> {
         if font_stand_in {
             self.diagnostic(source.handle, kind_of(entity), DiagnosticKind::FontStandIn);
         }
-        if lacks_glyphs
+        if !missing.is_empty()
             && self.sheet_walk.is_none()
             && !self
                 .scene
@@ -2993,6 +2996,10 @@ impl<'doc> Compiler<'doc> {
                 source: source.clone(),
             });
         }
+        self.scene.missing_glyphs.extend(missing.into_iter().map(|character| MissingGlyph {
+            source: source.clone(),
+            character,
+        }));
         let mut style = resolve_style(self.look(), entity.common(), frame, &self.visual, self.sheet);
         apply_face_color(&mut style.rgb, self.visual.face_color);
         let style = self.styles.share(style);
@@ -3012,6 +3019,36 @@ impl<'doc> Compiler<'doc> {
             PreparedLabel::TrueType(_) if label.text.is_empty() => {}
             PreparedLabel::TrueType(font) => {
                 self.note_memory_font(&font);
+                let mut fitted = *label;
+                if let Some((angle, _)) = super::text_draw::fit_baseline(label) {
+                    fitted.rotation = angle;
+                }
+                #[cfg(feature = "render")]
+                if let Some(face) = self.ttf_font(&font) {
+                    let missing: Vec<MissingGlyph> = label.text.chars()
+                        .filter(|&character| !character.is_whitespace() && face.lookup_glyph_index(character) == 0)
+                        .map(|character| MissingGlyph { source: source.clone(), character })
+                        .collect();
+                    if let Some((_, length)) = super::text_draw::fit_baseline(label) {
+                        let cap = face.metrics('H', 1000.0).height;
+                        let cap = if cap == 0 { face.metrics('A', 1000.0).height } else { cap };
+                        let cap = if cap == 0 { 1000.0 } else { cap as f64 };
+                        let advance = label.text.chars()
+                            .map(|ch| f64::from(face.metrics(ch, 1000.0).advance_width))
+                            .sum::<f64>();
+                        if advance > 0.0 {
+                            if label.horizontal == 3 {
+                                fitted.height = length * cap / (advance * label.width_factor.abs());
+                            } else if label.height > 0.0 {
+                                fitted.width_factor = length * cap / (advance * label.height);
+                            }
+                        }
+                    }
+                    if !missing.is_empty() && !self.scene.fallbacks.last().is_some_and(|entry| entry.source == source) {
+                        self.scene.fallbacks.push(FallbackEntry { kind: kind_of(entity).to_string(), source: source.clone() });
+                    }
+                    self.scene.missing_glyphs.extend(missing);
+                }
                 if !label.lines.is_empty() {
                     // The run's glyphs are rasterised later; its lines are
                     // strokes, measured with the advances the atlas uses.
@@ -3037,25 +3074,18 @@ impl<'doc> Compiler<'doc> {
                         );
                     }
                 }
-                let anchor = world(
-                    anchor_transform,
-                    vec![if label.use_alignment {
-                        label.alignment
-                    } else {
-                        label.insertion
-                    }],
-                );
-                let local_x = Matrix3::arbitrary_axis(label.normal)
-                    * (Matrix3::rotation_z(label.rotation) * Vector3::UNIT_X);
-                let local_y = Matrix3::arbitrary_axis(label.normal)
-                    * (Matrix3::rotation_z(label.rotation) * Vector3::UNIT_Y);
+                let label = &fitted;
+                let anchor = anchor_transform.apply(super::text_draw::anchor_of(label));
+                let basis = Matrix3::arbitrary_axis(label.normal) * Matrix3::rotation_z(label.rotation);
+                let local_x = basis * Vector3::UNIT_X;
+                let local_y = basis * Vector3::UNIT_Y;
                 let axis_x = glyph_transform.apply_rotation(local_x);
                 let axis_y = glyph_transform.apply_rotation(local_y);
                 let scale_x = axis_x.length().max(1e-9);
                 let scale_y = axis_y.length().max(1e-9);
                 self.scene.glyphs.push(super::scene::GlyphRun {
                     text: label.text.to_string(),
-                    anchor: anchor.first().copied().unwrap_or(label.insertion),
+                    anchor,
                     rotation: 0.0,
                     height: label.height * scale_y,
                     width_factor: label.width_factor * scale_x / scale_y,
@@ -3091,34 +3121,9 @@ impl<'doc> Compiler<'doc> {
         label: &super::text_draw::GlyphLabel<'a>,
         style_name: &str,
     ) -> super::text_draw::GlyphLabel<'a> {
+        let width_factor = super::text_draw::effective_width(label.width_factor);
         let Some(style) = super::style::text_style(self.doc, style_name) else {
-            return super::text_draw::GlyphLabel {
-                text: label.text,
-                shape_number: label.shape_number,
-                insertion: label.insertion,
-                alignment: label.alignment,
-                use_alignment: label.use_alignment,
-                height: label.height,
-                rotation: label.rotation,
-                width_factor: label.width_factor,
-                oblique: label.oblique,
-                horizontal: label.horizontal,
-                vertical: label.vertical,
-                normal: label.normal,
-                backward: label.backward,
-                upside_down: label.upside_down,
-                lines: label.lines,
-            };
-        };
-        let entity_width = if label.width_factor == 0.0 {
-            1.0
-        } else {
-            label.width_factor
-        };
-        let style_width = if style.width_factor == 0.0 {
-            1.0
-        } else {
-            style.width_factor
+            return super::text_draw::GlyphLabel { width_factor, ..*label };
         };
         super::text_draw::GlyphLabel {
             text: label.text,
@@ -3128,7 +3133,7 @@ impl<'doc> Compiler<'doc> {
             use_alignment: label.use_alignment,
             height: label.height,
             rotation: label.rotation,
-            width_factor: entity_width * style_width,
+            width_factor,
             oblique: label.oblique + style.oblique_angle,
             horizontal: label.horizontal,
             vertical: label.vertical,
@@ -3712,26 +3717,54 @@ impl<'doc> Compiler<'doc> {
         let tabs = crate::entities::modification::explode::mtext_tab_starts(mtext);
         let mut row_y: Option<f64> = None;
         let mut row_start = Vector3::ZERO;
+        let mut row_index = 0;
         let mut advance = 0.0;
-        for (index, part) in parts.iter_mut().enumerate() {
-            let EntityType::Text(text) = part else {
+        let align = match (mtext.attachment_point as i32 - 1).rem_euclid(3) {
+            1 => 0.5,
+            2 => 1.0,
+            _ => 0.0,
+        };
+        let shift_line = |line: &mut [EntityType], advance: f64| {
+            if align == 0.0 {
+                return;
+            }
+            for part in line {
+                if let EntityType::Text(text) = part {
+                    // A plain line is already aligned as one TEXT; formatted
+                    // spans are left-justified individually within the line.
+                    if text.alignment_point.is_none() {
+                        text.insertion_point = text.insertion_point - x_axis * (align * advance);
+                    }
+                }
+            }
+        };
+        for index in 0..parts.len() {
+            let EntityType::Text(text) = &parts[index] else {
                 continue;
             };
             let place = to_drawing * text.insertion_point;
             let y = (place - mtext.insertion_point).dot(&y_axis);
-            if row_y.is_none_or(|previous| (previous - y).abs() > 1e-7) {
+            let new_column = mtext.column_data.column_type != 0
+                && index > row_index
+                && (place - row_start).dot(&x_axis) >= mtext.rectangle_width + mtext.column_data.gutter;
+            if new_column || row_y.is_none_or(|previous| (previous - y).abs() > 1e-7) {
+                shift_line(&mut parts[row_index..index], advance);
+                row_index = index;
                 row_y = Some(y);
                 row_start = place;
                 advance = 0.0;
             } else if tabs.get(index).copied().unwrap_or(false) {
                 advance = f64::max(advance, (place - row_start).dot(&x_axis));
             }
-            text.insertion_point = row_start + x_axis * advance;
-            if text.alignment_point.is_some() {
-                text.alignment_point = Some(text.insertion_point);
+            if let EntityType::Text(text) = &mut parts[index] {
+                text.insertion_point = row_start + x_axis * advance;
+                if text.alignment_point.is_some() {
+                    text.alignment_point = Some(text.insertion_point);
+                }
+                advance += self.text_advance(text);
             }
-            advance += self.text_advance(text);
         }
+        shift_line(&mut parts[row_index..], advance);
     }
 
     /// The background mask (flag 1, in the drawing's background colour with
@@ -3743,7 +3776,7 @@ impl<'doc> Compiler<'doc> {
     /// has ink.
     fn ink_box(&mut self, text: &Text) -> Option<[f64; 4]> {
         let height = text.height.abs();
-        let width_factor = self.width_factor_of(text);
+        let width_factor = super::text_draw::effective_width(text.width_factor);
         let mut ink = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
         let mut add = |left: f64, bottom: f64, right: f64, top: f64| {
             ink = [ink[0].min(left), ink[1].min(bottom), ink[2].max(right), ink[3].max(top)];
@@ -3932,34 +3965,12 @@ impl<'doc> Compiler<'doc> {
         }
     }
 
-    /// The entity's width factor times its style's.
-    fn width_factor_of(&self, text: &Text) -> f64 {
-        let entity_width = if text.width_factor == 0.0 {
-            1.0
-        } else {
-            text.width_factor
-        };
-        let style_width = self
-            .doc
-            .text_styles
-            .get(&text.style)
-            .map(|style| {
-                if style.width_factor == 0.0 {
-                    1.0
-                } else {
-                    style.width_factor
-                }
-            })
-            .unwrap_or(1.0);
-        entity_width * style_width
-    }
-
     fn text_advance(&mut self, text: &Text) -> f64 {
         let height = text.height.abs();
         if height <= 1e-12 {
             return 0.0;
         }
-        let width_factor = self.width_factor_of(text);
+        let width_factor = super::text_draw::effective_width(text.width_factor);
         let fallback =
             crate::entities::text::estimated_width_in_heights(&text.value) * height * width_factor;
         let Some(face) = self.font_for(&text.style) else {
