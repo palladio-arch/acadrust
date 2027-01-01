@@ -38,7 +38,7 @@ fn a_spline_fit_polyline_does_not_plot_its_control_polygon() {
 }
 
 #[test]
-fn a_lightweight_segment_can_start_at_zero_width() {
+fn a_lightweight_taper_replaces_the_constant_width_even_at_zero() {
     let mut doc = CadDocument::new();
     let mut polyline = LwPolyline::from_points(vec![point(0.0, 0.0), point(12.0, 0.0)]);
     polyline.constant_width = 8.0;

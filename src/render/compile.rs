@@ -147,11 +147,20 @@ fn compile_scene<'a>(
         font_files: &options.font_files,
         resource_dirs: if sheet_options.is_some() { &[] } else { &options.resource_dirs },
         fonts: HashMap::new(),
+        foreign_mark_fonts: HashMap::new(),
+        mark_style_scope: None,
         #[cfg(feature = "render")]
         ttf_fonts: HashMap::new(),
         sheet,
         viewports_first,
         pattern_scale: 1.0,
+        paper_pattern_scale: match &options.space {
+            super::DisplaySpace::Layout(name) if sheet && options.skip_non_plot_layers => {
+                super::sheet::layout_psltscale(doc, name)
+                    .unwrap_or(doc.header.paper_space_linetype_scaling)
+            }
+            _ => doc.header.paper_space_linetype_scaling,
+        },
         annotation: None,
         annotation_resolved: false,
         annotative_blocks: HashMap::new(),
@@ -476,6 +485,9 @@ struct Compiler<'a> {
     font_files: &'a [(String, Vec<u8>)],
     resource_dirs: &'a [std::path::PathBuf],
     fonts: HashMap<String, Option<FaceFont>>,
+    /// A mark can use a style owned by a different drawing than its entity.
+    foreign_mark_fonts: HashMap<*const CadDocument, HashMap<String, Option<FaceFont>>>,
+    mark_style_scope: Option<super::attachment::LinetypeScope>,
     /// Parsed TrueType fonts, keyed by path. MText layout asks for advances
     /// repeatedly, so parsing the file per call would dominate compile time.
     #[cfg(feature = "render")]
@@ -487,7 +499,9 @@ struct Compiler<'a> {
     /// Extra multiplier for linetype lengths. Viewport contents use the
     /// viewport scale when `PSLTSCALE` is off, because the picture is already
     /// in paper units.
+    
     pattern_scale: f64,
+    paper_pattern_scale: bool,
     /// Annotation scale of the viewport being drawn.
     annotation: Option<super::annotation::AnnotationView>,
     annotation_resolved: bool,
@@ -835,8 +849,21 @@ impl<'doc> Compiler<'doc> {
         Look {
             root: if self.sheet_walk.is_some() { self.root_doc } else { self.doc },
             display: self.root_doc,
-            doc: self.doc,
             scopes: &self.attachments,
+            legacy: match self.doc_id {
+                DocId::Legacy(id) if self.sheet_walk.is_none() => Some((self.xrefs, id)),
+                _ => None,
+            },
+        }
+    }
+
+    fn style_owner(&self) -> &'doc CadDocument {
+        use super::attachment::LinetypeScope;
+        match self.mark_style_scope {
+            None => self.doc,
+            Some(LinetypeScope::Host) => self.root_doc,
+            Some(LinetypeScope::Attachment(index)) => self.attachments[index - 1].doc,
+            Some(LinetypeScope::Legacy(id)) => self.xrefs.doc(id),
         }
     }
 
@@ -983,7 +1010,7 @@ impl<'doc> Compiler<'doc> {
         if !stored {
             provenance.record = None;
         }
-        let font = super::deferred_text::requested_font(style_name, super::style::text_style(self.doc, style_name));
+        let font = super::deferred_text::requested_font(style_name, super::style::text_style(self.style_owner(), style_name));
         let style = resolve_style(self.look(), entity.common(), frame, &self.visual, self.sheet, self.plot_weight_scale);
         let style = self.styles.share(style);
         let state = self.sheet_walk.as_mut().expect("deferred text has sheet state");
@@ -1433,6 +1460,7 @@ impl<'doc> Compiler<'doc> {
         self.decorated_sources.clear();
         self.viewport_frozen = saved_frozen;
         self.fonts.retain(|name, _| known_fonts.contains(name));
+        self.foreign_mark_fonts.clear();
         // Each cache is trimmed on its own: the order reaches nothing.
         self.other_docs.iter_mut().for_each(|(id, caches)| match known_xref_fonts.get(id) {
             Some(known) => caches.fonts.retain(|name, _| known.contains(name)),
@@ -1471,10 +1499,9 @@ impl<'doc> Compiler<'doc> {
         Vec::new()
     }
 
-    /// `marks` without the shapes and texts whose shape file is missing. A
-    /// shape-file style has no stroke-font stand-in, so such a mark cannot be
-    /// drawn: its element keeps its length (the dashes stay where they were)
-    /// and the file goes to [`Scene::missing_fonts`]. When nothing visible is
+    /// `marks` without unavailable shapes and shape-file text. Their elements
+    /// keep their length (the dashes stay where they were); only a missing file
+    /// goes to [`Scene::missing_fonts`]. When nothing visible is
     /// left but dots and gaps, an empty pattern draws the curve continuous
     /// rather than as a sparse row of dots or nothing at all.
     fn drawable_marks(
@@ -1484,15 +1511,26 @@ impl<'doc> Compiler<'doc> {
     ) -> Vec<super::style::PatternMark> {
         let mut dropped = false;
         for mark in &mut marks {
-            if !is_complex_mark(mark) || (mark.text.is_some() && self.defer_text())
-                || self.font_for(mark.style_name.as_ref()).is_some()
-            {
+            if !is_complex_mark(mark) || (mark.text.is_some() && self.defer_text()) {
                 continue;
             }
-            self.note_missing_shape_file(mark.style_name.as_ref());
-            mark.text = None;
-            mark.shape_number = None;
-            dropped = true;
+            let saved = self.mark_style_scope.replace(mark.style_scope);
+            let style = mark.style_name.as_ref();
+            let available = match (self.font_for(style), mark.shape_number) {
+                (Some(FaceFont::Shape { font, .. }), Some(number)) => font.contains_number(number),
+                (Some(_), None) => true,
+                (Some(_), Some(_)) => false,
+                (None, _) => {
+                    self.note_missing_shape_file(style);
+                    false
+                }
+            };
+            self.mark_style_scope = saved;
+            if !available {
+                mark.text = None;
+                mark.shape_number = None;
+                dropped = true;
+            }
         }
         let visible = marks
             .iter()
@@ -1507,7 +1545,7 @@ impl<'doc> Compiler<'doc> {
     }
 
     fn note_missing_shape_file(&mut self, style_name: &str) {
-        let file = super::style::text_style(self.doc, style_name)
+        let file = super::style::text_style(self.style_owner(), style_name)
             .map(|style| style.font_file.as_str())
             .filter(|file| !file.is_empty())
             .unwrap_or(style_name);
@@ -1766,7 +1804,7 @@ impl<'doc> Compiler<'doc> {
             // geometry's box, including when the pattern is inherited.
             if outside && (!self.visual.linetypes
                 || super::style::patterned_linetype(self.look(), entity.common(), frame)
-                    .is_none_or(|pattern| pattern.elements.iter().all(|element| element.complex.is_none())))
+                    .is_none_or(|(_, pattern)| pattern.elements.iter().all(|element| element.complex.is_none())))
             {
                 return;
             }
@@ -2547,7 +2585,7 @@ impl<'doc> Compiler<'doc> {
             self.visual.linetypes = linetypes;
         }
         self.scene.visual_style = self.visual.clone();
-        self.pattern_scale = if self.look().header().paper_space_linetype_scaling {
+        self.pattern_scale = if self.paper_pattern_scale {
             1.0
         } else {
             scale.abs()
@@ -3507,7 +3545,7 @@ impl<'doc> Compiler<'doc> {
         style_name: &str,
     ) -> super::text_draw::GlyphLabel<'a> {
         let width_factor = super::text_draw::effective_width(label.width_factor);
-        let Some(style) = super::style::text_style(self.doc, style_name) else {
+        let Some(style) = super::style::text_style(self.style_owner(), style_name) else {
             return super::text_draw::GlyphLabel { width_factor, ..*label };
         };
         super::text_draw::GlyphLabel {
@@ -3581,16 +3619,23 @@ impl<'doc> Compiler<'doc> {
     }
 
     fn font_for(&mut self, style_name: &str) -> Option<&FaceFont> {
+        let doc = self.style_owner();
+        if !std::ptr::eq(doc, self.doc) {
+            let key = std::ptr::from_ref(doc);
+            if !self.foreign_mark_fonts.get(&key).is_some_and(|fonts| fonts.contains_key(style_name)) {
+                let font = self.load_font(doc, style_name);
+                self.foreign_mark_fonts.entry(key).or_default().insert(style_name.to_string(), font);
+            }
+            return self.foreign_mark_fonts.get(&key)?.get(style_name)?.as_ref();
+        }
         if !self.fonts.contains_key(style_name) {
-            let loaded = self.load_font(style_name);
+            let loaded = self.load_font(doc, style_name);
             self.fonts.insert(style_name.to_string(), loaded);
         }
-        let font = self.fonts.get(style_name)?;
-        font.as_ref()
+        self.fonts.get(style_name)?.as_ref()
     }
 
-    fn load_font(&mut self, style_name: &str) -> Option<FaceFont> {
-        let doc = self.doc;
+    fn load_font(&mut self, doc: &CadDocument, style_name: &str) -> Option<FaceFont> {
         let style = super::style::text_style(doc, style_name);
         let shape_file = style.is_some_and(|style| style.is_shape_file);
         if let Some(style) = style {
@@ -3744,7 +3789,7 @@ impl<'doc> Compiler<'doc> {
         if !leader.enable_dogleg {
             return Vec::new();
         }
-        let mut laid = EntityType::MText(mtext.clone()).explode();
+        let mut laid = crate::entities::modification::explode::explode_mtext_for_display(mtext);
         self.layout_mtext_parts(mtext, &mut laid);
         let (u, v) = mtext_text_axes(mtext);
         // Each run: how far up the text it sits, and where it starts and ends along it.
@@ -3846,6 +3891,7 @@ impl<'doc> Compiler<'doc> {
             }
             EntityType::MultiLeader(leader) => self.multileader_parts(leader),
             EntityType::Leader(leader) => self.leader_parts(leader),
+            EntityType::MText(mtext) => crate::entities::modification::explode::explode_mtext_for_display(mtext),
             _ => entity.explode(),
         };
         // A multileader's text is written in the style the multileader names, not the "Standard" explode leaves.
@@ -4217,7 +4263,7 @@ impl<'doc> Compiler<'doc> {
 
     /// The width and height of the ink of `mtext`, laid out as it is drawn.
     fn mtext_ink_size(&mut self, mtext: &crate::entities::MText) -> Option<(f64, f64)> {
-        let mut parts = EntityType::MText(Box::new(mtext.clone())).explode();
+        let mut parts = crate::entities::modification::explode::explode_mtext_for_display(mtext);
         self.layout_mtext_parts(mtext, &mut parts);
         let (x_axis, y_axis) = mtext_text_axes(mtext);
         let mut all = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
@@ -4550,6 +4596,7 @@ impl<'doc> Compiler<'doc> {
         frame: &Frame,
         source: EntityRef,
     ) {
+        let saved = self.mark_style_scope.replace(mark.style_scope);
         let mut angle = if mark.absolute {
             mark.rotation
         } else {
@@ -4561,6 +4608,11 @@ impl<'doc> Compiler<'doc> {
             .length()
             .max(1e-9);
         let deferred = mark.text.is_some() && self.defer_text();
+        let raw = mark.text.as_deref().unwrap_or_default();
+        let decoded = (!deferred && raw.contains("%%"))
+            .then(|| crate::entities::mtext_format::decode_single_line(raw));
+        let text = decoded.as_ref().map_or(raw, |value| value.text.as_str());
+        let lines = decoded.as_ref().map_or(&[][..], |value| value.lines.as_slice());
         let shape_scale = if !deferred && matches!(
             self.font_for(mark.style_name.as_ref()),
             Some(FaceFont::Shape { .. })
@@ -4570,7 +4622,7 @@ impl<'doc> Compiler<'doc> {
             1.0
         };
         let height = mark.scale.abs().max(1e-6) * shape_scale;
-        let width_factor = super::style::text_style(self.doc, mark.style_name.as_ref())
+        let width_factor = super::style::text_style(self.style_owner(), mark.style_name.as_ref())
             .map_or(1.0, |style| style.width_factor);
         let mut turned = Vector3::ZERO;
         if mark.upright {
@@ -4578,10 +4630,10 @@ impl<'doc> Compiler<'doc> {
             if angle.cos() < 0.0 && steep < 0.999 {
                 // Text turns about its own middle, so that it stays where it
                 // lay: its corner goes to the opposite one.
-                if let Some(text) = mark.text.as_ref().filter(|_| !deferred) {
+                if mark.text.is_some() && !deferred {
                     let style = mark.style_name.as_ref();
                     let mut measured = Text::new();
-                    measured.value = text.clone();
+                    measured.value = text.to_string();
                     measured.height = height;
                     measured.style = style.to_string();
                     measured.width_factor = width_factor;
@@ -4596,10 +4648,9 @@ impl<'doc> Compiler<'doc> {
         }
         let side = Vector3::new(-tangent.y, tangent.x, 0.0);
         let anchor = position + tangent * mark.offset_along + side * mark.offset_perp + turned;
-        let text = mark.text.clone().unwrap_or_default();
         self.draw_label_with_transforms(
             &super::text_draw::GlyphLabel {
-                text: &text,
+                text,
                 shape_number: mark.shape_number,
                 insertion: anchor,
                 alignment: anchor,
@@ -4613,7 +4664,7 @@ impl<'doc> Compiler<'doc> {
                 normal: Vector3::UNIT_Z,
                 backward: false,
                 upside_down: false,
-                lines: &[],
+                lines,
             },
             mark.style_name.as_ref(),
             entity,
@@ -4622,6 +4673,7 @@ impl<'doc> Compiler<'doc> {
             &glyph_transform,
             source,
         );
+        self.mark_style_scope = saved;
     }
 
     fn emit_dot(

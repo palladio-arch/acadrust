@@ -97,6 +97,7 @@ pub mod parser;
 pub mod types;
 
 pub use parser::parse_mtext;
+pub(crate) use parser::parse_mtext_for_storage;
 pub use parser::parse_plain_text;
 pub use parser::{decode_single_line, SingleLineText, TextLine, TextLineKind};
 pub use types::{

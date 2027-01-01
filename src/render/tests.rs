@@ -2482,19 +2482,27 @@ fn psltscale_keeps_paper_dash_lengths() {
 }
 
 #[test]
-fn psltscale_off_scales_dashes_with_the_viewport() {
+fn a_layout_plot_uses_its_own_psltscale() {
     let mut doc = doc();
     add_dashed(&mut doc);
     doc.header.linetype_scale = 1.0;
-    doc.header.paper_space_linetype_scaling = false;
+    doc.header.paper_space_linetype_scaling = true;
+    let handle = doc.add_layout("Scaled").unwrap();
+    let Some(ObjectType::Layout(sheet)) = doc.objects.get_mut(&handle) else {
+        panic!("the added layout");
+    };
+    sheet.flags &= !1;
     let mut line = Line::from_coords(0.0, 0.0, 0.0, 4.0, 0.0, 0.0);
     line.common.linetype = "DASHED".to_string();
     doc.add_entity(EntityType::Line(line)).unwrap();
     let mut viewport = model_window(Vector3::ZERO, 40.0, 20.0, 10.0);
     viewport.view_center = Vector3::new(2.0, 0.0, 0.0);
-    doc.add_entity_to_layout(EntityType::Viewport(Box::new(viewport)), "Layout1")
+    doc.add_entity_to_layout(EntityType::Viewport(Box::new(viewport)), "Scaled")
         .unwrap();
-    let scene = compile(&doc, &layout("Layout1"));
+    let scene = compile(
+        &doc,
+        &CompileOptions { skip_non_plot_layers: true, ..layout("Scaled") },
+    );
     let dashes: Vec<_> = scene
         .strokes
         .iter()

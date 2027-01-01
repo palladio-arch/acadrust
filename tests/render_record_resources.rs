@@ -15,7 +15,7 @@ use acadrust::render::{
     DrawingId, DrawingInput, InstanceKind, PictureMode, PicturePixels, RecordId, ResourceKind, SheetOptions,
     SheetResources, Showing, ViewportProjection, XrefLimits,
 };
-use acadrust::tables::{LineType, LineTypeElement, TableEntry};
+use acadrust::tables::{LineType, LineTypeComplexContent, LineTypeComplexData, LineTypeElement, TableEntry, TextStyle};
 use acadrust::types::{Color, Handle, Vector2, Vector3};
 use acadrust::{BlockRecord, CadDocument, DxfWriter, Layer};
 
@@ -379,6 +379,67 @@ fn a_nested_reference_uses_the_hosts_row_for_its_own_attachment_name() {
             assert_eq!(paint, vec!["B|PAINT"; if retain { 3 } else { 1 }], "{entrypoint}, VISRETAIN={retain}");
         }
     }
+}
+
+#[test]
+fn a_retained_linetype_uses_the_hosts_shape_and_text_styles() {
+    let mut part = CadDocument::new();
+    part.layers.add(Layer::new("INK")).unwrap();
+    let mark = line(&mut part, "INK", 1.0);
+    let mut host = CadDocument::new();
+    let reference = block(&mut host, "PART", true, false);
+    insert(&mut host, "PART", 0.0);
+    host.header.retain_xref_visibility = true;
+    let mut host_style = TextStyle::new("MARK");
+    host_style.handle = host.allocate_handle();
+    host_style.is_shape_file = true;
+    host_style.font_file = "host.shp".into();
+    let handle = host_style.handle;
+    host.text_styles.add(host_style).unwrap();
+    let complex = |content| LineTypeElement {
+        length: -0.25,
+        complex: Some(LineTypeComplexData { content, style_handle: handle, scale: 1.0, ..Default::default() }),
+    };
+    let mut pattern = LineType::new("HOST");
+    pattern.elements = vec![
+        complex(LineTypeComplexContent::Shape { shape_number: 132 }),
+        complex(LineTypeComplexContent::Text { text: "A".into() }),
+    ];
+    pattern.pattern_length = 0.5;
+    host.line_types.add(pattern).unwrap();
+    let mut retained = Layer::new("PART|INK");
+    retained.flags.xref_dependent = true;
+    retained.line_type = "HOST".into();
+    host.layers.add(retained).unwrap();
+    let mut control_layer = Layer::new("CONTROL");
+    control_layer.line_type = "HOST".into();
+    host.layers.add(control_layer).unwrap();
+    let control = line(&mut host, "CONTROL", 1.0);
+    let files = Files {
+        xrefs: HashMap::from([(root(reference), DrawingId(3))]),
+        drawings: HashMap::from([(DrawingId(3), DrawingInput::Document(&part))]),
+        ..Default::default()
+    };
+    let options = CompileOptions {
+        font_files: vec![("host.shp".into(), b"*0,4,TEST\n6,2,0,0\n*132,6,MARK\n1,8,(0,6),2,0\n*65,6,A\n1,8,(0,6),2,0\n".to_vec())],
+        xref_files: vec![("parts/base.dwg".into(), DxfWriter::new(&part).write_to_vec().unwrap())],
+        ..Default::default()
+    };
+    let legacy = compile(&host, &options);
+    let bound = compile_with(&host, &options, &settings(&files)).unwrap();
+    for (entrypoint, scene) in [("compile", &legacy), ("compile_with", &bound.scene)] {
+        let ink = |handle| scene.strokes.iter().filter(|stroke| stroke.source.handle == handle)
+            .map(|stroke| stroke.points.as_slice()).collect::<Vec<_>>();
+        let expected = ink(control);
+        assert!(expected.iter().flat_map(|points| points.iter()).any(|point| point.y > 1.5));
+        assert_eq!(ink(mark), expected, "{entrypoint}: attachment and host linetype ink");
+    }
+    let deferred = compile_with(&host, &options, &SheetOptions { text: acadrust::render::TextMode::Defer, ..settings(&files) }).unwrap();
+    let owned: Vec<_> = deferred.text.iter()
+        .filter(|item| deferred.source(item.order).unwrap().object == id(DrawingId(3), mark))
+        .collect();
+    assert!(!owned.is_empty());
+    assert!(owned.iter().all(|item| item.font.primary == "host.shp"));
 }
 
 #[test]

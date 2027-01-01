@@ -28,6 +28,13 @@ pub fn parse_mtext(input: &str, merge_spans: bool) -> MTextDocument {
     parser.parse_formatted(merge_spans)
 }
 
+/// Preserve the historical plain text used by drawing-format conversions.
+pub(crate) fn parse_mtext_for_storage(input: &str, merge_spans: bool) -> MTextDocument {
+    let mut parser = MTextParser::new(input);
+    parser.diameter = 'Ø';
+    parser.parse_formatted(merge_spans)
+}
+
 /// Parse a plain text string (e.g. TEXT entity) with minimal processing.
 ///
 /// Only `%%` special characters and `\P` paragraph breaks are handled.
@@ -191,6 +198,7 @@ struct MTextParser {
     document: MTextDocument,
     /// Current paragraph.
     current_paragraph: MTextParagraph,
+    diameter: char,
 }
 
 impl MTextParser {
@@ -202,6 +210,7 @@ impl MTextParser {
             text_buf: String::new(),
             document: MTextDocument::new(),
             current_paragraph: MTextParagraph::new(),
+            diameter: SpecialChar::Diameter.to_char(),
         }
     }
 
@@ -440,9 +449,8 @@ impl MTextParser {
                         SpecialChar::Percent => {
                             self.text_buf.push('%');
                         }
-                        SpecialChar::Degree | SpecialChar::PlusMinus | SpecialChar::Diameter => {
-                            self.text_buf.push(special.to_char());
-                        }
+                        SpecialChar::Diameter => self.text_buf.push(self.diameter),
+                        SpecialChar::Degree | SpecialChar::PlusMinus => self.text_buf.push(special.to_char()),
                     }
                 } else {
                     // Unknown %% code — emit literally and advance past the code char

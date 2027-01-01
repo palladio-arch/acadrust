@@ -75,13 +75,21 @@ pub(super) fn mtext_column_layout(
 }
 
 pub(super) fn explode_mtext(mtext: &MText) -> Vec<EntityType> {
-    let formatted = mtext_format::parse_mtext(&mtext.value, false);
-    if uses_formatted_layout(&formatted) {
-        return explode_formatted_mtext(mtext, &formatted);
+    explode_parsed_mtext(mtext, &mtext_format::parse_mtext_for_storage(&mtext.value, false))
+}
+
+#[cfg(feature = "render-compile")]
+pub(crate) fn explode_mtext_for_display(mtext: &MText) -> Vec<EntityType> {
+    explode_parsed_mtext(mtext, &mtext_format::parse_mtext(&mtext.value, false))
+}
+
+fn explode_parsed_mtext(mtext: &MText, formatted: &mtext_format::MTextDocument) -> Vec<EntityType> {
+    if uses_formatted_layout(formatted) {
+        return explode_formatted_mtext(mtext, formatted);
     }
     // One TEXT per line: formatting codes removed, paragraphs and (approximate)
     // word wrapping at the reference rectangle width, aligned by the attachment point.
-    let plain = mtext_format::parse_mtext(&mtext.value, true).to_plain_text();
+    let plain = formatted.to_plain_text();
     let height = if mtext.height > 0.0 {
         mtext.height
     } else {

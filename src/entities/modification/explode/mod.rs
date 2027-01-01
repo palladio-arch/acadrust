@@ -292,7 +292,7 @@ pub(crate) use leaders::{explode_leader_for_display, explode_leader_hooked, lead
 pub(crate) use leaders::{explode_multileader, explode_multileader_native, plane_normal};
 use dimensions::*;
 #[cfg(feature = "render-compile")]
-pub(crate) use text::mtext_tab_starts;
+pub(crate) use text::{explode_mtext_for_display, mtext_tab_starts};
 pub(crate) use hatch::hatch_area;
 #[cfg(feature = "render-compile")]
 pub(crate) use hatch::{explode_hatch_bounded, MAX_HATCH_PATTERN_LINES};

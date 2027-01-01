@@ -38,6 +38,16 @@ pub(crate) fn layout_block_name(doc: &CadDocument, name: &str) -> Option<String>
         .map(|record| record.name.clone())
 }
 
+/// The first AcDbLayout flag saves PSLTSCALE independently of the header.
+pub(super) fn layout_psltscale(doc: &CadDocument, name: &str) -> Option<bool> {
+    doc.objects.values().find_map(|object| match object {
+        ObjectType::Layout(layout) if layout.name.eq_ignore_ascii_case(name) => {
+            Some(layout.flags & 1 != 0)
+        }
+        _ => None,
+    })
+}
+
 /// The layout's "plot paper space last" box: viewports plot under the paper's
 /// own objects, whatever the draw order says.
 pub(crate) fn draws_viewports_first(doc: &CadDocument, name: &str) -> bool {

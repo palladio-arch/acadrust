@@ -7,7 +7,7 @@ use crate::document::HeaderVariables;
 use crate::tables::{Layer, LineType};
 use crate::CadDocument;
 
-use super::xref::{attachment_layer_name, is_shared_layer, retain_layer_state, retained_layer};
+use super::xref::{attachment_layer_name, is_shared_layer, retain_layer_state, retained_layer, XrefSet};
 
 pub(super) struct AttachmentLayers(HashMap<String, Layer>);
 
@@ -34,6 +34,14 @@ pub(super) struct AttachmentScope<'a> {
     pub layers: Arc<AttachmentLayers>,
 }
 
+/// The tables that own a line type and its complex marks.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum LinetypeScope {
+    Host,
+    Attachment(usize),
+    Legacy(usize),
+}
+
 /// The tables a graphical property is read from. Scope zero is the root (or
 /// the current prepared drawing for legacy compilation); a positive scope
 /// identifies the attachment in which an inherited name was resolved.
@@ -41,8 +49,8 @@ pub(super) struct AttachmentScope<'a> {
 pub(super) struct Look<'a> {
     pub root: &'a CadDocument,
     pub display: &'a CadDocument,
-    pub doc: &'a CadDocument,
     pub scopes: &'a [AttachmentScope<'a>],
+    pub legacy: Option<(&'a XrefSet, usize)>,
 }
 
 impl<'a> Look<'a> {
@@ -61,21 +69,35 @@ impl<'a> Look<'a> {
         self.scopes[scope - 1].layers.get(name).or_else(|| self.root.layers.get(name))
     }
 
-    pub(super) fn layer_linetype(self, scope: usize, name: &str) -> (usize, &'a str) {
-        let Some(layer) = self.layer(scope, name) else { return (scope, "Continuous"); };
-        let scope = if is_shared_layer(name) || (scope != 0 && retained_layer(self.root, &layer.name).is_some()) {
-            0
+    pub(super) fn linetype_scope(self, scope: usize) -> LinetypeScope {
+        match (self.legacy, scope) {
+            (Some((_, id)), _) if id != 0 => LinetypeScope::Legacy(id),
+            (_, 0) => LinetypeScope::Host,
+            (_, id) => LinetypeScope::Attachment(id),
+        }
+    }
+
+    pub(super) fn layer_linetype(self, scope: usize, name: &str) -> (LinetypeScope, &'a str) {
+        let Some(layer) = self.layer(scope, name) else { return (LinetypeScope::Host, "Continuous"); };
+        let scope = if is_shared_layer(name) || retained_layer(self.display, &layer.name).is_some() {
+            LinetypeScope::Host
         } else {
-            scope
+            self.linetype_scope(scope)
         };
         (scope, &layer.line_type)
     }
 
-    pub(super) fn line_type(self, scope: usize, name: &str) -> Option<&'a LineType> {
-        if scope == 0 || ["ByLayer", "ByBlock", "Continuous"].iter().any(|n| name.eq_ignore_ascii_case(n)) {
-            return self.root.line_types.get(name);
+    pub(super) fn linetype_doc(self, scope: LinetypeScope) -> &'a CadDocument {
+        match scope {
+            LinetypeScope::Host => self.display,
+            LinetypeScope::Attachment(id) => self.scopes[id - 1].doc,
+            LinetypeScope::Legacy(id) => self.legacy.expect("legacy linetype scope").0.doc(id),
         }
-        self.scopes[scope - 1].doc.line_types.get(name).or_else(|| self.root.line_types.get(name))
+    }
+
+    pub(super) fn line_type(self, scope: LinetypeScope, name: &str) -> Option<(LinetypeScope, &'a LineType)> {
+        self.linetype_doc(scope).line_types.get(name).map(|row| (scope, row))
+            .or_else(|| self.display.line_types.get(name).map(|row| (LinetypeScope::Host, row)))
     }
 }
 

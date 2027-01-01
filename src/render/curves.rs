@@ -1753,27 +1753,6 @@ fn insert_knot(degree: usize, knots: &mut Vec<f64>, control: &mut Vec<[f64; 4]>,
     *control = next;
 }
 
-fn bezier_to_cubics(points: &[[f64; 4]], depth: usize) -> Vec<Curve> {
-    match points.len() {
-        0 | 1 => Vec::new(),
-        2 => vec![Curve::Line {
-            start: cartesian(points[0]),
-            end: cartesian(points[1]),
-        }],
-        3 => bezier_to_cubics(&elevate_quadratic(points), depth),
-        4 => vec![cubic_from_hom(points)],
-        _ => {
-            if depth >= 12 || cubic_fit_error(points) < 1e-8 {
-                return vec![fitted_cubic(points)];
-            }
-            let (left, right) = split_hom(points, 0.5);
-            let mut curves = bezier_to_cubics(&left, depth + 1);
-            curves.extend(bezier_to_cubics(&right, depth + 1));
-            curves
-        }
-    }
-}
-
 fn bezier_to_cubics_ranged(
     points: &[[f64; 4]],
     start: f64,

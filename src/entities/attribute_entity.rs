@@ -347,7 +347,7 @@ pub(crate) fn single_line_text<'a>(
     }
     let contents = embedded.map_or(value, |mtext| mtext.value.as_str());
     let paragraphs = |text: &str| -> Vec<String> {
-        crate::entities::mtext_format::parse_mtext(text, true)
+        crate::entities::mtext_format::parse_mtext_for_storage(text, true)
             .paragraphs
             .iter()
             .map(|paragraph| paragraph.to_plain_text())

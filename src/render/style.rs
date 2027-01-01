@@ -8,7 +8,7 @@ use crate::entities::EntityCommon;
 use crate::tables::LineType;
 use crate::types::{Color, LineWeight, Transparency};
 
-use super::attachment::Look;
+use super::attachment::{LinetypeScope, Look};
 use super::scene::Style;
 use super::visual_style::ResolvedVisualStyle;
 
@@ -23,7 +23,7 @@ pub(crate) struct Frame {
     pub color: Color,
     pub lineweight: LineWeight,
     pub linetype: String,
-    linetype_scope: usize,
+    linetype_scope: LinetypeScope,
     pub transparency: Transparency,
 }
 
@@ -36,7 +36,7 @@ impl Frame {
             color: Color::ByLayer,
             lineweight: LineWeight::ByLayer,
             linetype: "ByLayer".to_string(),
-            linetype_scope: 0,
+            linetype_scope: LinetypeScope::Host,
             transparency: Transparency::ByLayer,
         }
     }
@@ -65,7 +65,7 @@ impl Frame {
             Transparency::ByLayer => row.map_or(Transparency::OPAQUE, |row| row.transparency),
             transparency => transparency,
         };
-        let (linetype_scope, linetype) = match inherit_linetype(&common.linetype, look.scope(), parent) {
+        let (linetype_scope, linetype) = match inherit_linetype(&common.linetype, look.linetype_scope(look.scope()), parent) {
             (_, "ByLayer") => look.layer_linetype(layer_scope, layer),
             other => other,
         };
@@ -224,6 +224,7 @@ pub(crate) struct PatternMark {
     pub text: Option<String>,
     pub shape_number: Option<u16>,
     pub style_name: std::borrow::Cow<'static, str>,
+    pub(super) style_scope: LinetypeScope,
     pub scale: f64,
     pub rotation: f64,
     pub absolute: bool,
@@ -233,19 +234,21 @@ pub(crate) struct PatternMark {
 }
 
 /// The named pattern after resolving ByLayer and ByBlock.
-pub(crate) fn patterned_linetype<'a>(
+pub(super) fn patterned_linetype<'a>(
     look: Look<'a>,
     common: &EntityCommon,
     frame: &Frame,
-) -> Option<&'a LineType> {
-    let (scope, name) = inherit_linetype(&common.linetype, look.scope(), frame);
+) -> Option<(LinetypeScope, &'a LineType)> {
+    let (scope, name) = inherit_linetype(&common.linetype, look.linetype_scope(look.scope()), frame);
     let (scope, name) = if name.eq_ignore_ascii_case("bylayer") {
         let (layer_scope, layer_name) = frame.layer_of(look.scope(), &common.layer);
         look.layer_linetype(layer_scope, layer_name)
     } else {
         (scope, name)
     };
-    look.line_type(scope, name).filter(|lt| !lt.is_continuous() && !is_inherited_name(&lt.name))
+    look.line_type(scope, name).filter(|(_, lt)| {
+        lt.pattern_length != 0.0 && !lt.is_continuous() && !is_inherited_name(&lt.name)
+    })
 }
 
 pub(crate) fn pattern_elements(
@@ -259,7 +262,7 @@ pub(crate) fn pattern_elements(
     if !visual.linetypes {
         return Vec::new();
     }
-    let Some(linetype) = patterned_linetype(look, common, frame) else {
+    let Some((scope, linetype)) = patterned_linetype(look, common, frame) else {
         return Vec::new();
     };
     let scale = look.header().linetype_scale * common.linetype_scale * pattern_scale.abs();
@@ -275,6 +278,7 @@ pub(crate) fn pattern_elements(
                 text: None,
                 shape_number: None,
                 style_name: std::borrow::Cow::Borrowed("Standard"),
+                style_scope: scope,
                 scale,
                 rotation: 0.0,
                 absolute: false,
@@ -283,7 +287,7 @@ pub(crate) fn pattern_elements(
                 offset_perp: 0.0,
             };
             if let Some(complex) = element.complex.as_ref().filter(|complex| mark_draws(complex)) {
-                mark.style_name = look.doc
+                mark.style_name = look.linetype_doc(scope)
                     .text_styles
                     .iter()
                     .find(|style| style.handle == complex.style_handle)
@@ -392,7 +396,7 @@ fn inherit_transparency(transparency: Transparency, frame: &Frame) -> Transparen
     }
 }
 
-fn inherit_linetype<'a>(name: &'a str, scope: usize, frame: &'a Frame) -> (usize, &'a str) {
+fn inherit_linetype<'a>(name: &'a str, scope: LinetypeScope, frame: &'a Frame) -> (LinetypeScope, &'a str) {
     if name.is_empty() || name.eq_ignore_ascii_case("bylayer") {
         (scope, "ByLayer")
     } else if name.eq_ignore_ascii_case("byblock") {

@@ -6,7 +6,7 @@
 #![cfg(feature = "render")]
 
 use acadrust::entities::{EntityType, Line, LwPolyline};
-use acadrust::render::{compile, CompileOptions};
+use acadrust::render::{compile, compile_with, CompileOptions, DiagnosticKind, SheetOptions};
 use acadrust::tables::{
     LineType, LineTypeComplexContent, LineTypeComplexData, LineTypeElement, TextStyle,
 };
@@ -59,6 +59,49 @@ fn font_skips(scene: &acadrust::render::Scene) -> Vec<String> {
         .filter(|entry| entry.reason.contains("font"))
         .map(|entry| format!("{}: {}", entry.kind, entry.reason))
         .collect()
+}
+
+#[test]
+fn an_unavailable_number_in_a_loaded_shape_font_keeps_the_line_and_is_reported() {
+    let mut doc = CadDocument::new();
+    let style = shape_style(&mut doc, "SHAPES", "shapes.shp");
+    let mut missing = shape_mark(-1.0, style);
+    missing.complex.as_mut().unwrap().content = LineTypeComplexContent::Shape { shape_number: 133 };
+    add_linetype(&mut doc, "MISSING", vec![missing.clone(), LineTypeElement::space(1.0)]);
+    add_linetype(&mut doc, "MIXED", vec![LineTypeElement::dash(2.0), missing, shape_mark(-1.0, style)]);
+    let handles = ["MISSING", "MIXED"].map(|name| {
+        let mut line = Line::from_coords(0.0, 0.0, 0.0, 8.0, 0.0, 0.0);
+        line.common.linetype = name.into();
+        doc.add_entity(EntityType::Line(line)).unwrap()
+    });
+    let options = CompileOptions {
+        font_files: vec![("shapes.shp".into(), b"*0,4,TEST\n6,2,0,0\n*132,6,MARK\n1,8,(0,6),2,0\n".to_vec())],
+        ..Default::default()
+    };
+    let result = compile_with(&doc, &options, &SheetOptions::default()).unwrap();
+    let strokes = |handle| result.scene.strokes.iter().filter(move |s| s.source.handle == handle);
+    let continuous: Vec<_> = strokes(handles[0]).collect();
+    assert_eq!(continuous.len(), 1);
+    assert!((continuous[0].points[1].x - 8.0).abs() < 1e-9);
+    assert!(strokes(handles[1]).any(|stroke| stroke.points.iter().all(|p| p.y.abs() < 1e-9)));
+    assert!(strokes(handles[1]).any(|stroke| stroke.points.iter().any(|p| p.y.abs() > 1e-9)));
+    for handle in handles {
+        assert!(result.diagnostics.iter().any(|entry| entry.source.object.handle == handle
+            && entry.kind == DiagnosticKind::FontStandIn));
+    }
+    assert!(result.scene.missing_fonts.is_empty(), "the file loaded successfully");
+}
+
+#[test]
+fn a_zero_declared_pattern_length_draws_continuous_even_with_dashes() {
+    let mut doc = CadDocument::new();
+    add_linetype(&mut doc, "ZERO", vec![LineTypeElement::dash(2.0), LineTypeElement::space(1.0)]);
+    doc.line_types.get_mut("ZERO").unwrap().pattern_length = 0.0;
+    line(&mut doc, "ZERO", 12.0);
+    let scene = compile(&doc, &CompileOptions::default());
+    let [stroke] = scene.strokes.as_slice() else { panic!("expected one unbroken stroke"); };
+    assert!(!stroke.dot && stroke.pattern.is_none());
+    assert!((stroke.points[1].x - 12.0).abs() < 1e-9);
 }
 
 #[test]
