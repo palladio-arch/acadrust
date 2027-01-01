@@ -13,7 +13,7 @@ use super::curves::{
     point_at_distance, point_chains, sample_curve, spline_curves, spline_points, transform_curve,
 };
 use super::dash::{fit_periodic, fit_runs, fitted_elements, fitted_work, polyline_length, runs_on_segments,
-    visit_segment_pieces, Run, SegmentPiece, MAX_PATTERN_REPEATS};
+    visit_segment_pieces_at, Run, SegmentPiece, MAX_PATTERN_REPEATS};
 use super::polygon_cut::{xy, Bounds, Cut, PolygonCut};
 use super::scene::{
     Curve, DrawPath, EntityRef, FallbackEntry, Scene, SkippedEntity, Stroke, StrokePattern,
@@ -1830,9 +1830,11 @@ impl<'doc> Compiler<'doc> {
             EntityType::LwPolyline(poly) => {
                 if has_width(poly) {
                     if self.look().header().fill_mode {
-                        let restart = self.restarts_pattern(entity, frame, lw_pattern_continues(poly));
+                        let continuous = lw_pattern_continues(poly, self.skip_non_plot_layers);
+                        let restart = self.restarts_pattern(entity, frame, continuous);
+                        let next = self.starts_closed_pattern_at_next_vertex(entity, frame, poly.is_closed && continuous);
                         let band = wide_polyline(
-                            lwpolyline_wide_segments(poly), poly.normal, poly.is_closed, restart, transform,
+                            lwpolyline_wide_segments(poly), poly.normal, poly.is_closed, restart, next, transform,
                         );
                         self.emit_wide_polyline(band, entity, frame, source);
                     } else {
@@ -1945,9 +1947,11 @@ impl<'doc> Compiler<'doc> {
                 }
                 if polyline2d_has_width(poly) {
                     if self.look().header().fill_mode {
-                        let restart = self.restarts_pattern(entity, frame, old_polyline_pattern_continues(poly));
+                        let continuous = old_polyline_pattern_continues(poly, self.skip_non_plot_layers);
+                        let restart = self.restarts_pattern(entity, frame, continuous);
+                        let next = self.starts_closed_pattern_at_next_vertex(entity, frame, poly.is_closed() && continuous);
                         let band = wide_polyline(
-                            polyline2d_wide_segments(poly), poly.normal, poly.is_closed(), restart, transform,
+                            polyline2d_wide_segments(poly), poly.normal, poly.is_closed(), restart, next, transform,
                         );
                         self.emit_wide_polyline(band, entity, frame, source);
                     } else {
@@ -4883,23 +4887,43 @@ impl<'doc> Compiler<'doc> {
             let mut prior_tail = None;
             let mut head = false;
             let mut previous_dot = None;
-            if !visit_segment_pieces(points, &runs, |piece| match piece {
+            let plot = self.skip_non_plot_layers;
+            let mut edge_style = None;
+            let mut draw_edge = |compiler: &mut Self, point: Vector3, step: usize, along: f64| {
+                let (from, to) = widths[step];
+                let half = (from + (to - from) * along) * 0.5;
+                let side = normal.cross(&(points[step + 1] - points[step])).normalize() * half;
+                let style = edge_style.get_or_insert_with(|| {
+                    let mut style = resolve_style(compiler.look(), entity.common(), frame, &compiler.visual,
+                        compiler.sheet, compiler.plot_weight_scale);
+                    style.lineweight_mm = 0.0;
+                    compiler.styles.share(style)
+                });
+                compiler.emit_plain(&[point - side, point + side], &[], std::sync::Arc::clone(style), source.clone());
+            };
+            if !visit_segment_pieces_at(points, &runs, |piece, step, offset| match piece {
                 SegmentPiece::Dot(point) => {
                     if previous_dot == Some(point) {
                         return true;
                     }
-                    if !charge(1) {
+                    let mark_width = widths[step].0 + (widths[step].1 - widths[step].0) * offset;
+                    let transverse = plot && mark_width > 1e-9;
+                    if !charge(if transverse { 2 } else { 1 }) {
                         return false;
                     }
                     previous_dot = Some(point);
-                    self.emit_dot(&[point], entity, frame, source.clone());
+                    if transverse {
+                        draw_edge(self, point, step, offset);
+                    } else {
+                        self.emit_dot(&[point], entity, frame, source.clone());
+                    }
                     true
                 }
                 SegmentPiece::Dash { start, end, step, along } => {
                     let (from, to) = widths[step];
                     let width = |t: f64| from + (to - from) * t;
                     let (w0, w1) = (width(along.0), width(along.1));
-                    if along.0 <= 1e-9 {
+                    if !plot && along.0 <= 1e-9 {
                         if step == 0 {
                             head = true;
                         } else if prior_tail == Some(step - 1) {
@@ -4930,6 +4954,15 @@ impl<'doc> Compiler<'doc> {
             }) {
                 self.exhaust_vertices(entity, &source);
                 return;
+            }
+            if plot && lengths.contains(&0.0) && !chain_is_closed(points) {
+                if let Some(step) = prior_tail.filter(|&step| step + 1 == widths.len() && widths[step].1 > 1e-9) {
+                    if !charge(2) {
+                        self.exhaust_vertices(entity, &source);
+                        return;
+                    }
+                    draw_edge(self, points[step + 1], step, 1.0);
+                }
             }
             if head && prior_tail == widths.len().checked_sub(1) {
                 let (corner, len) = corner(widths.len());
@@ -4974,6 +5007,12 @@ impl<'doc> Compiler<'doc> {
         }
         let style = self.styles.share(resolve_style(self.look(), entity.common(), frame, &self.visual, self.sheet, self.plot_weight_scale));
         self.emit_plain(&points, &[], style, source);
+    }
+
+    fn starts_closed_pattern_at_next_vertex(&self, entity: &EntityType, frame: &Frame, closed: bool) -> bool {
+        closed && self.skip_non_plot_layers && self.visual.linetypes && !self.measuring
+            && super::style::patterned_linetype(self.look(), entity.common(), frame)
+                .is_some_and(|(_, pattern)| pattern.elements.first().is_some_and(|mark| mark.length > 0.0))
     }
 
     fn restarts_pattern(&self, entity: &EntityType, frame: &Frame, continuous: bool) -> bool {
@@ -5047,18 +5086,27 @@ impl<'doc> Compiler<'doc> {
         frame: &Frame,
         source: EntityRef,
     ) {
-        let continuous = lw_pattern_continues(poly);
+        let continuous = lw_pattern_continues(poly, self.skip_non_plot_layers);
+        let next = self.starts_closed_pattern_at_next_vertex(entity, frame, poly.is_closed && continuous);
         if lw_has_bulge(poly) {
             if self.restarts_pattern(entity, frame, continuous) {
                 self.emit_vertex_curves(lwpolyline_wide_segments(poly), poly.normal, entity, frame, transform, source);
             } else {
-                let curves: Vec<_> = lwpolyline_curves(poly).into_iter()
+                let mut curves: Vec<_> = lwpolyline_curves(poly).into_iter()
                     .map(|curve| transform_curve(transform, curve)).collect();
-                let points = world(transform, lwpolyline_points(poly));
+                let points = if next && !curves.is_empty() {
+                    curves.rotate_left(1);
+                    Vec::new()
+                } else {
+                    world(transform, lwpolyline_points(poly))
+                };
                 self.emit_analytic(&curves, &points, entity, frame, source);
             }
         } else {
-            let points = world(transform, lwpolyline_points(poly));
+            let mut points = world(transform, lwpolyline_points(poly));
+            if next {
+                shift_closed_start(&mut points);
+            }
             self.emit_polyline_chain(&points, entity, frame, source, continuous);
         }
     }
@@ -5071,18 +5119,27 @@ impl<'doc> Compiler<'doc> {
         frame: &Frame,
         source: EntityRef,
     ) {
-        let continuous = old_polyline_pattern_continues(poly);
+        let continuous = old_polyline_pattern_continues(poly, self.skip_non_plot_layers);
+        let next = self.starts_closed_pattern_at_next_vertex(entity, frame, poly.is_closed() && continuous);
         if polyline2d_has_bulge(poly) {
             if self.restarts_pattern(entity, frame, continuous) {
                 self.emit_vertex_curves(polyline2d_wide_segments(poly), poly.normal, entity, frame, transform, source);
             } else {
-                let curves: Vec<_> = polyline2d_curves(poly).into_iter()
+                let mut curves: Vec<_> = polyline2d_curves(poly).into_iter()
                     .map(|curve| transform_curve(transform, curve)).collect();
-                let points = world(transform, polyline2d_points(poly));
+                let points = if next && !curves.is_empty() {
+                    curves.rotate_left(1);
+                    Vec::new()
+                } else {
+                    world(transform, polyline2d_points(poly))
+                };
                 self.emit_analytic(&curves, &points, entity, frame, source);
             }
         } else {
-            let points = world(transform, polyline2d_points(poly));
+            let mut points = world(transform, polyline2d_points(poly));
+            if next {
+                shift_closed_start(&mut points);
+            }
             self.emit_polyline_chain(&points, entity, frame, source, continuous);
         }
     }
@@ -9177,22 +9234,29 @@ fn section_curves(vertices: &[SymbolVertex]) -> Vec<Curve> {
         .collect()
 }
 
-fn pattern_continues(plinegen: bool, tapered: impl FnOnce() -> bool) -> bool {
-    // PLINEGEN does not govern tapered segments. Keeping their phase through
-    // a vertex is provisional until the tapered case is measured.
-    plinegen || tapered()
+fn pattern_continues(plinegen: bool, plot: bool, tapered: impl FnOnce() -> bool) -> bool {
+    // On a plot each taper fits separately, even when PLINEGEN is on.
+    if plot { plinegen && !tapered() } else { plinegen || tapered() }
 }
 
-fn lw_pattern_continues(poly: &LwPolyline) -> bool {
-    pattern_continues(poly.plinegen, || {
+fn shift_closed_start(points: &mut Vec<Vector3>) {
+    if points.len() > 2 {
+        points.pop();
+        points.rotate_left(1);
+        points.push(points[0]);
+    }
+}
+
+fn lw_pattern_continues(poly: &LwPolyline, plot: bool) -> bool {
+    pattern_continues(poly.plinegen, plot, || {
         let segments = poly.vertices.len().saturating_sub(usize::from(!poly.is_closed));
         poly.vertices.iter().take(segments).any(|v| (v.start_width.abs() - v.end_width.abs()).abs() > 1e-9)
     })
 }
 
-fn old_polyline_pattern_continues(poly: &crate::entities::Polyline2D) -> bool {
+fn old_polyline_pattern_continues(poly: &crate::entities::Polyline2D, plot: bool) -> bool {
     let plinegen = poly.flags.bits() & crate::entities::PolylineFlags::LINETYPE_CONTINUOUS.bits() != 0;
-    pattern_continues(plinegen, || {
+    pattern_continues(plinegen, plot, || {
         if poly.has_own_widths() {
             polyline2d_pairs(poly).any(|(from, _)| (from.start_width.abs() - from.end_width.abs()).abs() > 1e-9)
         } else {
@@ -9422,10 +9486,11 @@ struct WidePolyline {
 }
 
 fn wide_polyline(
-    segments: impl Iterator<Item = WideSegment>,
+    mut segments: impl Iterator<Item = WideSegment>,
     normal: Vector3,
     closed: bool,
     restart: bool,
+    next: bool,
     transform: &Transform,
 ) -> WidePolyline {
     let ocs = Matrix3::arbitrary_axis(normal);
@@ -9439,7 +9504,8 @@ fn wide_polyline(
     };
     let mut first = None;
     let mut previous = None;
-    for segment in segments {
+    let shifted = if next { segments.next() } else { None };
+    for segment in segments.chain(shifted) {
         let steps = segment.samples.len().saturating_sub(1);
         let [start_width, end_width] = segment.widths;
         if restart {

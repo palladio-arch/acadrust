@@ -157,6 +157,72 @@ fn a_wide_dotted_polyline_keeps_the_dot_positions() {
 }
 
 #[test]
+fn plotted_wide_pattern_dots_span_the_width_as_hairlines() {
+    let mut doc = CadDocument::new();
+    let mut pattern = LineType::new("DOTDASH");
+    pattern.elements = vec![LineTypeElement::dash(4.0), LineTypeElement::space(2.0),
+        LineTypeElement::dot(), LineTypeElement::space(2.0)];
+    pattern.pattern_length = 8.0;
+    doc.line_types.add(pattern).unwrap();
+    let mut line = LwPolyline::from_points(vec![point(0.0, 0.0), point(16.0, 0.0)]);
+    line.constant_width = 6.0;
+    line.common.linetype = "DOTDASH".into();
+    let handle = doc.add_entity(EntityType::LwPolyline(line)).unwrap();
+    let options = CompileOptions { skip_non_plot_layers: true, ..Default::default() };
+    let scene = compile(&doc, &options);
+    let marks: Vec<_> = scene.strokes.iter().filter(|stroke| stroke.source.handle == handle).collect();
+    for x in [4.0, 12.0] {
+        assert!(marks.iter().any(|stroke| !stroke.dot && stroke.style.lineweight_mm == 0.0
+            && stroke.points.len() == 2 && stroke.points.iter().all(|p| (p.x - x).abs() < 1e-9)
+            && ((stroke.points[1].y - stroke.points[0].y).abs() - 6.0).abs() < 1e-9),
+            "no hairline across the band at {x}");
+    }
+}
+
+#[test]
+fn a_plot_restarts_each_tapered_segment_despite_plinegen() {
+    let mut doc = dashed_drawing();
+    let mut taper = LwPolyline::from_points(vec![point(0.0, 0.0), point(6.0, 0.0), point(6.0, 9.0)]);
+    taper.common.linetype = "Dashes".into();
+    for vertex in &mut taper.vertices[..2] {
+        vertex.start_width = 1.0;
+        vertex.end_width = 2.0;
+    }
+    let options = CompileOptions { skip_non_plot_layers: true, ..Default::default() };
+    let handles = [true, false].map(|generation| {
+        taper.plinegen = generation;
+        doc.add_entity(EntityType::LwPolyline(taper.clone())).unwrap()
+    });
+    let scene = compile(&doc, &options);
+    assert_eq!((0..90).map(|i| {
+        let p = point(6.0, (f64::from(i) + 0.5) / 10.0);
+        handles.map(|handle| paint_covers(&scene, handle, p))
+    }).find(|[on, off]| on != off), None);
+    assert!(paint_covers(&scene, handles[0], point(6.0, 8.9)));
+    assert!(!paint_covers(&scene, handles[0], point(6.0, 4.5)));
+}
+
+#[test]
+fn a_generated_closed_plot_starts_its_pattern_at_the_next_vertex() {
+    let mut doc = dashed_drawing();
+    let mut polyline = LwPolyline::from_points(vec![point(0.0, 0.0), point(6.0, 0.0), point(6.0, 4.0), point(0.0, 4.0)]);
+    polyline.is_closed = true;
+    polyline.plinegen = true;
+    polyline.common.linetype = "Dashes".into();
+    let handle = doc.add_entity(EntityType::LwPolyline(polyline)).unwrap();
+    let options = CompileOptions { skip_non_plot_layers: true, ..Default::default() };
+    let scene = compile(&doc, &options);
+    let ink_on_start = |x| scene.strokes.iter().filter(|stroke| stroke.source.handle == handle)
+        .flat_map(|stroke| stroke.points.windows(2)).any(|edge| {
+            edge.iter().all(|p| p.y.abs() < 1e-9)
+                && edge[0].x.min(edge[1].x) <= x && edge[0].x.max(edge[1].x) >= x
+        });
+    assert!(!ink_on_start(0.5));
+    assert!(ink_on_start(3.5));
+    assert!(!ink_on_start(4.5));
+}
+
+#[test]
 fn restarted_wide_patterns_do_not_build_geometry_beyond_the_sheet_budget() {
     let mut doc = dashed_drawing();
     let mut polyline = LwPolyline::from_points(vec![point(0.0, 0.0), point(2_500.0, 0.0), point(2_500.0, 2_500.0),

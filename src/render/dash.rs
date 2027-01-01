@@ -214,6 +214,15 @@ pub(crate) fn runs_on_segments(points: &[Vector3], runs: &[Run]) -> Vec<SegmentP
 /// Visits fitted pieces in path order. A caller can stop before emitting any
 /// piece that would exceed its remaining vertex allowance.
 pub(crate) fn visit_segment_pieces(points: &[Vector3], runs: &[Run], mut visit: impl FnMut(SegmentPiece) -> bool) -> bool {
+    visit_segment_pieces_at(points, runs, |piece, _, _| visit(piece))
+}
+
+/// As `visit_segment_pieces`, with the step and fraction used to place a dot.
+pub(crate) fn visit_segment_pieces_at(
+    points: &[Vector3],
+    runs: &[Run],
+    mut visit: impl FnMut(SegmentPiece, usize, f64) -> bool,
+) -> bool {
     let mut origin = 0.0;
     let mut cursor = 0usize;
     for (step, pair) in points.windows(2).enumerate() {
@@ -255,16 +264,16 @@ pub(crate) fn visit_segment_pieces(points: &[Vector3], runs: &[Run], mut visit: 
                             end: point_at(start, delta, along.1),
                             step,
                             along,
-                        }) {
+                        }, step, along.0) {
                             return false;
                         }
                     }
                 }
                 Run::Dot { at } => {
                     if (at - origin) >= -1e-9 && at < seg_end + 1e-9 {
-                        let point =
-                            point_at(start, delta, ((at - origin) / length).clamp(0.0, 1.0));
-                        if !visit(SegmentPiece::Dot(point)) {
+                        let along = ((at - origin) / length).clamp(0.0, 1.0);
+                        let point = point_at(start, delta, along);
+                        if !visit(SegmentPiece::Dot(point), step, along) {
                             return false;
                         }
                     }
