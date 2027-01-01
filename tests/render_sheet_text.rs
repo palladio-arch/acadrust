@@ -182,6 +182,56 @@ fn the_outline_of_a_clip_plots_in_the_paint_of_its_insert_when_the_drawing_says_
 }
 
 #[test]
+fn each_clip_outline_lies_over_its_own_contents_and_inside_the_clip_around_it() {
+    struct Part<'a>(&'a CadDocument);
+    impl SheetResources for Part<'_> {
+        fn xref(&self, _: RecordId) -> Option<DrawingId> { Some(DrawingId(1)) }
+        fn drawing(&self, _: DrawingId) -> Option<DrawingInput<'_>> { Some(DrawingInput::Document(self.0)) }
+        fn image(&self, _: RecordId) -> Option<&[u8]> { None }
+    }
+
+    // Two cells of a clipped array, in a clipped reference whose hole runs
+    // over the left edge of the first outline.
+    let mut part = CadDocument::new();
+    let owner = block(&mut part, "PART");
+    let mut line = Line::from_coords(3.0, 0.0, 0.0, 8.0, 0.0, 0.0);
+    line.common.owner_handle = owner;
+    let line = part.add_entity(EntityType::Line(line)).unwrap();
+    let mut array = Insert::new("PART", Vector3::new(3.0, 0.0, 0.0));
+    array.column_count = 2;
+    array.column_spacing = 17.0;
+    let array = part.add_entity(EntityType::Insert(Box::new(array))).unwrap();
+    inverted_clip(&mut part, array);
+
+    let mut host = CadDocument::new();
+    let mut reference = BlockRecord::new("REFER");
+    reference.handle = host.allocate_handle();
+    reference.flags.is_xref = true;
+    host.block_records.add(reference).unwrap();
+    let outer = host.add_entity(EntityType::Insert(Box::new(Insert::new("REFER", Vector3::ZERO)))).unwrap();
+    inverted_clip(&mut host, outer);
+    host.header.xclip_frame = 1;
+
+    let options = CompileOptions { skip_non_plot_layers: true, ..Default::default() };
+    let result = compile_with(&host, &options, &SheetOptions { resources: Some(&Part(&part)), ..Default::default() }).unwrap();
+    let mut strokes: Vec<_> = result.scene.strokes.iter().collect();
+    strokes.sort_by_key(|stroke| stroke.order);
+    let mut drawn: Vec<_> = strokes.iter().map(|stroke| {
+        let source = result.source(stroke.order).unwrap();
+        assert_eq!(source.record, Some(source.object));
+        (stroke.order, source.object, source.instances.len())
+    }).collect();
+    drawn.dedup();
+    let inner = |handle| RecordId { drawing: DrawingId(1), handle };
+    let drawn: Vec<_> = drawn.into_iter().map(|(_, object, depth)| (object, depth)).collect();
+    assert_eq!(drawn, [(inner(line), 2), (inner(array), 1), (inner(line), 2), (inner(array), 1),
+        (RecordId { drawing: DrawingId(0), handle: outer }, 0)]);
+    for stroke in strokes.iter().filter(|stroke| stroke.source.handle == array) {
+        assert!(stroke.points.iter().all(|point| point.x > 2.0 - 1e-9), "the outline leaves the clip around it");
+    }
+}
+
+#[test]
 fn inverted_xclip_removes_only_its_hole_from_local_and_referred_strokes() {
     struct Part<'a>(&'a CadDocument, Handle);
     impl SheetResources for Part<'_> {

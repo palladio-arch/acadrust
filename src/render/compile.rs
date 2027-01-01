@@ -3352,6 +3352,7 @@ impl<'doc> Compiler<'doc> {
                 );
                 self.compact_cut_sources(cut_from);
             }
+            self.restore_instances(previous);
             // `compile` cuts an inverted clip by its stored ring, whose slit
             // is no outline.
             let outlined = self.skip_non_plot_layers && self.look().header().xclip_frame == 1
@@ -3368,9 +3369,18 @@ impl<'doc> Compiler<'doc> {
                 };
                 let style = self.styles.share(resolve_style(self.look(), &common, child, &self.visual, self.sheet, self.plot_weight_scale));
                 let source = EntityRef { handle: insert.common.handle, insert_path: path.into() };
+                // It lies over what the clip leaves, and the cuts around the
+                // insert cut it too. The insert is a record of its own drawing.
+                let from = self.order_mark();
                 self.emit_plain(&outline, &[], style, source);
+                if !self.measuring {
+                    self.cut_pending_strokes(from[0]);
+                    self.order += 1;
+                    let doc_id = std::mem::replace(&mut self.doc_id, insert_doc_id);
+                    self.stamp_order(self.order, from, insert.common.handle);
+                    self.doc_id = doc_id;
+                }
             }
-            self.restore_instances(previous);
         }
         self.block_scale = saved_block_scale;
         self.block_depth -= 1;
