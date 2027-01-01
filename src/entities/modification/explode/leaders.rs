@@ -62,7 +62,8 @@ pub(crate) fn explode_leader_for_display(
                 result.push(arrow);
             }
         } else {
-            let arrow = dimension_arrow(path[0], path[1], size, &leader.common, leader.normal);
+            let draw_arrow = if plot_gap.is_some() { dimension_style_arrow } else { dimension_arrow };
+            let arrow = draw_arrow(path[0], path[1], size, &leader.common, leader.normal);
             let direction = (path[1] - path[0]).normalize();
             if direction.length_squared() > 1e-20 {
                 path[0] = path[0] + direction * size;
