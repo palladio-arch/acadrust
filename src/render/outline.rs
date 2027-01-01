@@ -1,143 +1,87 @@
-//! Boundaries of planar meshes, with internal triangle edges removed.
+//! Union of planar mesh triangles, then intersection or subtraction of clips.
 
-use std::collections::HashMap;
+use i_overlay::core::{fill_rule::FillRule, overlay_rule::OverlayRule};
+use i_overlay::float::overlay::FloatOverlay;
 
 use crate::types::{Vector2, Vector3};
 
-use super::polygon_cut::{add_intersections, xy, PolygonCut};
-use super::ClipSense;
+use super::polygon_cut::{xy, Bounds, Cut, PolygonCut};
+use super::{ClipBoundary, ClipSense};
 
-type Key = [i64; 2];
+type Point = [f64; 2];
 
-struct Edges {
-    points: HashMap<Key, Vector3>,
-    edges: HashMap<(Key, Key), usize>,
-    unit: f64,
-}
+#[derive(Debug)]
+pub(super) struct CutFailure;
 
-impl Edges {
-    fn new(points: impl Iterator<Item = Vector3>) -> Self {
-        let coordinate = points.fold(1.0_f64, |max, p| max.max(p.x.abs()).max(p.y.abs()));
-        Self { points: HashMap::new(), edges: HashMap::new(), unit: coordinate * (16.0 * f64::EPSILON) }
-    }
+fn point(p: Vector2) -> Point { [p.x, p.y] }
 
-    fn key(&self, point: Vector3) -> Key {
-        [(point.x / self.unit).round() as i64, (point.y / self.unit).round() as i64]
-    }
-
-    fn add(&mut self, a: Vector3, b: Vector3) {
-        let (from, to) = (self.key(a), self.key(b));
-        if from == to {
-            return;
-        }
-        if let Some(reverse) = self.edges.get_mut(&(to, from)) {
-            *reverse -= 1;
-            if *reverse == 0 {
-                self.edges.remove(&(to, from));
-            }
-        } else {
-            self.points.entry(from).or_insert(a);
-            self.points.entry(to).or_insert(b);
-            *self.edges.entry((from, to)).or_default() += 1;
-        }
-    }
-
-    fn rings(self) -> Vec<Vec<Vector3>> {
-        let mut sorted: Vec<_> = self.edges.into_keys().collect();
-        sorted.sort_unstable_by(|a, b| b.cmp(a));
-        let mut next: HashMap<Key, Vec<Key>> = HashMap::new();
-        for &(from, to) in &sorted {
-            next.entry(from).or_default().push(to);
-        }
-        let mut rings = Vec::new();
-        for (first, _) in sorted.into_iter().rev() {
-            while let Some(second) = next.get_mut(&first).and_then(Vec::pop) {
-                let mut keys = vec![first];
-                let mut current = second;
-                while current != first {
-                    keys.push(current);
-                    let Some(following) = next.get_mut(&current).and_then(Vec::pop) else { break; };
-                    current = following;
-                }
-                if current == first && keys.len() >= 3 {
-                    rings.push(keys.into_iter().map(|key| self.points[&key]).collect());
-                }
-            }
-        }
-        rings
+fn check(points: impl Iterator<Item = Point>) -> Result<(), CutFailure> {
+    // The floating overlay contract admits finite coordinates up to 2^500.
+    const LIMIT: f64 = f64::from_bits((1023 + 500) << 52);
+    if points.flatten().all(|coordinate| coordinate.abs() <= LIMIT) {
+        Ok(())
+    } else {
+        Err(CutFailure)
     }
 }
 
-/// The primitive's source mesh must be an uncut planar tessellation.
-pub(super) fn mesh_rings(triangles: &[Vector3]) -> Vec<Vec<Vector3>> {
-    let mut edges = Edges::new(triangles.iter().copied());
+pub(super) fn cut_rings(
+    subject: &[Vec<Point>],
+    boundary: &[Vector2],
+    sense: ClipSense,
+    fill: FillRule,
+) -> Result<Vec<Vec<Point>>, CutFailure> {
+    check(subject.iter().flatten().copied().chain(boundary.iter().copied().map(point)))?;
+    let clip: Vec<_> = boundary.iter().copied().map(point).collect();
+    let rule = if sense == ClipSense::KeepInside { OverlayRule::Intersect } else { OverlayRule::Difference };
+    // A shared overlay resolves intersections once, with the multiplicity and
+    // winding of all source edges. Use the 64-bit engine for drawing units.
+    Ok(FloatOverlay::<Point, i64>::from_subj_and_clip(subject, &clip)
+        .overlay(rule, fill).into_iter().flatten().collect())
+}
+
+pub(super) fn mesh_rings(triangles: &[Vector3], clips: &[ClipBoundary]) -> Result<Vec<Vec<Vector3>>, CutFailure> {
+    check(triangles.iter().copied().map(xy).map(point))?;
+    if triangles.iter().any(|p| !p.z.is_finite()) {
+        return Err(CutFailure);
+    }
+    let mut plane = None;
+    let mut rings: Vec<Vec<Point>> = Vec::new();
     for &[a, b, c] in triangles.as_chunks::<3>().0 {
-        let orientation = (b - a).cross(&(c - a)).z;
-        if orientation > 0.0 {
-            for (start, end) in [(a, b), (b, c), (c, a)] {
-                edges.add(start, end);
-            }
-        } else if orientation < 0.0 {
-            for (start, end) in [(a, c), (c, b), (b, a)] {
-                edges.add(start, end);
-            }
+        let normal = (b - a).cross(&(c - a));
+        if normal.z == 0.0 {
+            continue;
         }
-    }
-    edges.rings()
-}
-
-fn ring_edges(ring: &[Vector3]) -> impl Iterator<Item = (Vector3, Vector3)> + '_ {
-    ring.iter().copied().zip(ring.iter().copied().cycle().skip(1))
-}
-
-fn winding(rings: &[Vec<Vector3>], point: Vector2) -> i32 {
-    let mut count = 0;
-    for (a, b) in rings.iter().flat_map(|ring| ring_edges(ring)) {
-        let cross = (b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x);
-        if a.y <= point.y && point.y < b.y && cross > 0.0 {
-            count += 1;
-        } else if b.y <= point.y && point.y < a.y && cross < 0.0 {
-            count -= 1;
+        if plane.is_none_or(|(_, best): (Vector3, Vector3)| best.z.abs() < normal.z.abs()) {
+            plane = Some((a, normal));
         }
+        let ring = if normal.z > 0.0 { [a, b, c] } else { [a, c, b] };
+        rings.push(ring.into_iter().map(xy).map(point).collect());
     }
-    count
-}
-
-/// Clip an oriented set of rings against one logical boundary. Retained
-/// subject edges and the exposed pieces of the clip ring form the output.
-pub(super) fn cut_rings(rings: &[Vec<Vector3>], clip: &PolygonCut) -> Vec<Vec<Vector3>> {
-    let Some(first) = rings.first().and_then(|ring| ring.first()) else { return Vec::new(); };
-    let mut normal = Vector3::ZERO;
-    for (a, b) in ring_edges(&rings[0]) {
-        normal = normal + (a - *first).cross(&(b - *first));
-    }
-    if normal.z == 0.0 {
-        return Vec::new();
-    }
-    let lift = |point: Vector2| Vector3::new(point.x, point.y, first.z
-        - ((point.x - first.x) * normal.x + (point.y - first.y) * normal.y) / normal.z);
-    let mut edges = Edges::new(rings.iter().flatten().copied().chain(clip.ring.iter().copied().map(lift)));
-    let mut stops = Vec::new();
-    for (a, b) in rings.iter().flat_map(|ring| ring_edges(ring)) {
-        clip.segments(a, b, &mut stops, |a, b| edges.add(a, b));
-    }
-    let boundary = clip.ring.iter().copied().zip(clip.ring.iter().copied().cycle().skip(1));
-    let area: f64 = boundary.clone().map(|(a, b)| a.x * b.y - b.x * a.y).sum();
-    let forward = (area > 0.0) == (clip.sense == ClipSense::KeepInside);
-    for (a, b) in boundary {
-        let (a, b) = if forward { (a, b) } else { (b, a) };
-        stops.clear();
-        stops.extend([0.0, 1.0]);
-        for (p, q) in rings.iter().flat_map(|ring| ring_edges(ring)) {
-            add_intersections(a, b, xy(p), xy(q), &mut stops);
+    let Some((origin, normal)) = plane else { return Ok(Vec::new()); };
+    let mut overlaid = false;
+    for boundary in clips {
+        if rings.is_empty() {
+            return Ok(Vec::new());
         }
-        stops.sort_unstable_by(f64::total_cmp);
-        stops.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
-        for t in stops.windows(2) {
-            if winding(rings, a + (b - a) * ((t[0] + t[1]) * 0.5)) != 0 {
-                edges.add(lift(a + (b - a) * t[0]), lift(a + (b - a) * t[1]));
+        let bounds = Bounds::from_points(rings.iter().flatten().map(|&[x, y]| Vector2::new(x, y)));
+        let clip = PolygonCut::new(&boundary.polygon, boundary.sense);
+        match clip.classify(bounds) {
+            Cut::Keep => {}
+            Cut::Drop => return Ok(Vec::new()),
+            Cut::Crosses => {
+                rings = cut_rings(&rings, &boundary.polygon, boundary.sense, FillRule::NonZero)?;
+                overlaid = true;
             }
         }
     }
-    edges.rings()
+    if !overlaid && rings.len() > 1 {
+        rings = FloatOverlay::<Point, i64>::from_subj(&rings)
+            .overlay(OverlayRule::Subject, FillRule::NonZero).into_iter().flatten().collect();
+    }
+    let lift = |[x, y]: Point| {
+        let z = origin.z - ((x - origin.x) * normal.x + (y - origin.y) * normal.y) / normal.z;
+        z.is_finite().then_some(Vector3::new(x, y, z)).ok_or(CutFailure)
+    };
+    rings.into_iter().map(|ring| ring.into_iter().map(lift).collect()).collect()
 }

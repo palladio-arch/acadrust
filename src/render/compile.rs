@@ -2095,9 +2095,16 @@ impl<'doc> Compiler<'doc> {
                 }
                 let limit = crate::entities::modification::explode::MAX_HATCH_PATTERN_LINES;
                 let cap = self.max_hatch_pattern_lines.map_or(limit, |cap| cap.min(limit));
-                let cropped = self.active_window.and_then(|bounds| {
-                    super::hatch_window::crop(hatch, transform, bounds, cap)
-                });
+                let cropped = match self.active_window {
+                    Some(bounds) => match super::hatch_window::crop(hatch, transform, bounds, cap) {
+                        Ok(cropped) => cropped,
+                        Err(_invalid_boundary) => {
+                            self.substitution(source.clone(), kind_of(entity), DiagnosticKind::ClipStandIn);
+                            None
+                        }
+                    },
+                    None => None,
+                };
                 let Some(lines) =
                     crate::entities::modification::explode::explode_hatch_bounded(cropped.as_ref().unwrap_or(hatch), cap)
                 else {
@@ -5128,24 +5135,21 @@ impl<'doc> Compiler<'doc> {
             let planar = matches!(entity, EntityType::Solid(_) | EntityType::Hatch(_)
                 | EntityType::LwPolyline(_) | EntityType::Polyline2D(_) | EntityType::Wipeout(_));
             if !self.measuring && planar && vertex_rgb.is_empty() && state.options.fills == super::FillMode::Outlines {
-                let mut rings = super::outline::mesh_rings(triangles);
-                for boundary in state.clips.iter() {
-                    if rings.is_empty() {
-                        break;
+                match super::outline::mesh_rings(triangles, &state.clips) {
+                    Ok(rings) => {
+                        if !rings.is_empty() {
+                            state.fills.push(OutlineFill {
+                                order: 0, style, background, rule: super::FillRule::NonZero, rings,
+                            });
+                        }
+                        return;
                     }
-                    let clip = PolygonCut::new(&boundary.polygon, boundary.sense);
-                    match clip.classify(Bounds::from_points(rings.iter().flatten().copied().map(xy))) {
-                        Cut::Keep => {}
-                        Cut::Drop => rings.clear(),
-                        Cut::Crosses => rings = super::outline::cut_rings(&rings, &clip),
+                    Err(_invalid_boundary) => {
+                        self.diagnostic(source.handle, kind_of(entity), DiagnosticKind::ClipStandIn);
+                        // Retain the triangle representation if an outline
+                        // cannot be made, rather than deleting the fill.
                     }
                 }
-                if !rings.is_empty() {
-                    state.fills.push(OutlineFill {
-                        order: 0, style, background, rule: super::FillRule::NonZero, rings,
-                    });
-                }
-                return;
             }
         }
         self.scene.fills.push(super::scene::Fill {

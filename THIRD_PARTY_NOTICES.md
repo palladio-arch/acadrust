@@ -37,3 +37,8 @@ ambiguous, implementation details are checked against native DWG files produced 
 applications. Source comments and regression tests identify the evidence used for each
 layout and behavior. ACadSharp remains the attributed origin of the existing reader and
 writer code described above.
+
+## iOverlay
+
+The optional render compiler uses [iOverlay](https://github.com/iShape-Rust/iOverlay)
+for polygon Boolean operations. It is available under the MIT or Apache-2.0 license.

@@ -1,8 +1,11 @@
 //! Restrict scanline work to the part of a straight-edged hatch a window can see.
 
-use crate::entities::{BoundaryEdge, BoundaryPath, Hatch, PolylineEdge};
+use i_overlay::core::fill_rule::FillRule;
+
+use crate::entities::{BoundaryEdge, BoundaryPath, Hatch, HatchStyleType, PolylineEdge};
 use crate::types::{Matrix3, Transform, Vector2, Vector3};
 
+use super::outline::{cut_rings, CutFailure};
 use super::polygon_cut::{xy, Bounds, Cut, PolygonCut};
 use super::ClipSense;
 
@@ -11,27 +14,30 @@ pub(super) fn crop(
     map: &Transform,
     window: Bounds,
     max_parts: usize,
-) -> Option<Hatch> {
-    let [path] = &hatch.paths[..] else { return None; };
-    let ring = straight_ring(path)?;
+) -> Result<Option<Hatch>, CutFailure> {
+    let [path] = &hatch.paths[..] else { return Ok(None); };
+    let Some(ring) = straight_ring(path) else { return Ok(None); };
+    if ring.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
+        return Err(CutFailure);
+    }
     let ocs = Matrix3::arbitrary_axis(hatch.normal);
     let origin = xy(map.apply(ocs * Vector3::new(0.0, 0.0, hatch.elevation)));
     let x = xy(map.apply_rotation(ocs * Vector3::UNIT_X));
     let y = xy(map.apply_rotation(ocs * Vector3::UNIT_Y));
     let det = cross(x, y);
     if !det.is_finite() || det.abs() <= 1e-10 * (x.length() * y.length()).max(f64::MIN_POSITIVE) {
-        return None;
+        return Ok(None);
     }
     let extent = Bounds::from_points(ring.iter().map(|p| origin + x * p.x + y * p.y));
     if extent.low.x >= window.low.x && extent.high.x <= window.high.x
         && extent.low.y >= window.low.y && extent.high.y <= window.high.y
     {
-        return None;
+        return Ok(None);
     }
-    // Keep the original decision about substituting an overly dense hatch.
-    // Each scan line crosses a simple polygon in at most n/2 intervals.
+    // Keep the original density cutoff. A scan line crosses an n-edge
+    // boundary in at most n/2 filled intervals, even if it crosses itself.
     if !under_limit(hatch, &ring, max_parts) {
-        return None;
+        return Ok(None);
     }
     let spare = 1e-7 * (window.high - window.low).length().max(1.0);
     let padding = Vector2::new(spare, spare);
@@ -42,20 +48,25 @@ pub(super) fn crop(
     }
     let cut = PolygonCut::new(&local_window, ClipSense::KeepInside);
     let rings = match cut.classify(Bounds::from_points(ring.iter().copied())) {
-        Cut::Keep => return None,
+        Cut::Keep => return Ok(None),
         Cut::Drop => Vec::new(),
-        Cut::Crosses => {
-            let ring = ring.into_iter().map(|p| Vector3::new(p.x, p.y, 0.0)).collect();
-            super::outline::cut_rings(&[ring], &cut)
-        }
+        // A single source path uses even-odd point containment, irrespective
+        // of the hatch's treatment of islands between multiple paths.
+        Cut::Crosses => cut_rings(
+            &[ring.into_iter().map(|p| [p.x, p.y]).collect()],
+            &local_window, ClipSense::KeepInside, FillRule::EvenOdd,
+        )?,
     };
     let mut cropped = hatch.clone();
+    cropped.style = HatchStyleType::Normal;
     cropped.paths = rings.into_iter().map(|ring| {
         let mut path = BoundaryPath::new();
-        path.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(ring.into_iter().map(xy).collect(), true)));
+        path.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(
+            ring.into_iter().map(|[x, y]| Vector2::new(x, y)).collect(), true,
+        )));
         path
     }).collect();
-    Some(cropped)
+    Ok(Some(cropped))
 }
 
 fn straight_ring(path: &BoundaryPath) -> Option<Vec<Vector2>> {
@@ -80,11 +91,7 @@ fn straight_ring(path: &BoundaryPath) -> Option<Vec<Vector2>> {
     };
     ring.dedup();
     if ring.first() == ring.last() { ring.pop(); }
-    if ring.len() < 3 || ring.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) { return None; }
-    let area: f64 = ring.iter().zip(ring.iter().cycle().skip(1)).map(|(a, b)| cross(*a, *b)).sum();
-    if area == 0.0 { return None; }
-    if area < 0.0 { ring.reverse(); }
-    Some(ring)
+    (ring.len() >= 3).then_some(ring)
 }
 
 fn under_limit(hatch: &Hatch, ring: &[Vector2], limit: usize) -> bool {
