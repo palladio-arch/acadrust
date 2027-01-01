@@ -1,7 +1,8 @@
 //! AutoCAD alignment-A linetype fitting.
 //!
-//! The pattern is stretched so a whole number of repeats covers the polyline
-//! and a dash lands on each end.
+//! On open paths the first dash straddles both ends: fit whole periods
+//! without changing the interior dash or gap lengths, then share the extra
+//! length between the endpoint dashes. Closed paths have no endpoint dashes.
 
 use crate::types::Vector3;
 
@@ -20,53 +21,86 @@ pub(crate) fn pattern_repeats(length: f64, period: f64) -> Option<f64> {
     (repeats <= MAX_PATTERN_REPEATS).then_some(repeats)
 }
 
-/// Signed pattern element. Positive is a dash, negative a gap, zero a dot.
-pub(crate) fn fit_runs(length: f64, elements: &[f64]) -> Vec<Run> {
-    if length <= 1e-9 {
-        return Vec::new();
-    }
+struct Fit {
+    repeats: usize,
+    stretch: f64,
+    /// Width of each endpoint dash, for the open, dash-first recipe.
+    cap: Option<f64>,
+}
+
+fn fit(length: f64, elements: &[f64], closed: bool) -> Option<Fit> {
+    let first = *elements.first()?;
     let period: f64 = elements.iter().map(|element| element.abs()).sum();
-    let repeats = match pattern_repeats(length, period) {
-        Some(repeats) if !elements.is_empty() && period > 1e-12 => repeats,
-        _ => {
-            return vec![Run::Dash {
-                start: 0.0,
-                end: length,
-            }]
-        }
+    if length <= 1e-9 || period <= 1e-12 || !length.is_finite() || !period.is_finite() {
+        return None;
+    }
+    if closed || first <= 0.0 {
+        let repeats = pattern_repeats(length, period)?;
+        return Some(Fit { repeats: repeats as usize, stretch: length / (repeats * period), cap: None });
+    }
+    let repeats = (length / period).floor();
+    if !(1.0..=MAX_PATTERN_REPEATS).contains(&repeats) {
+        return None;
+    }
+    Some(Fit {
+        repeats: repeats as usize,
+        stretch: 1.0,
+        cap: Some((first + length - repeats * period) * 0.5),
+    })
+}
+
+/// Visit the fitted intervals, with each original pattern element's index.
+pub(crate) fn fitted_elements(
+    length: f64,
+    elements: &[f64],
+    closed: bool,
+    mut visit: impl FnMut(usize, f64, f64),
+) -> bool {
+    let Some(fit) = fit(length, elements, closed) else {
+        return false;
     };
-    let stretch = length / (repeats * period);
-    let mut runs = Vec::new();
     let mut cursor = 0.0;
-    for _ in 0..repeats as usize {
-        for element in elements {
-            let span = element.abs() * stretch;
-            if *element > 0.0 {
-                runs.push(Run::Dash {
-                    start: cursor,
-                    end: cursor + span,
-                });
-            } else if *element == 0.0 {
-                runs.push(Run::Dot { at: cursor });
-            }
+    for repeat in 0..fit.repeats {
+        for (index, element) in elements.iter().enumerate() {
+            let span = if repeat == 0 && index == 0 {
+                fit.cap.unwrap_or_else(|| element.abs() * fit.stretch)
+            } else {
+                element.abs() * fit.stretch
+            };
+            visit(index, cursor, cursor + span);
             cursor += span;
         }
+    }
+    if fit.cap.is_some() {
+        visit(0, cursor.min(length), length);
+    }
+    true
+}
+
+/// The fitted dashes and dots along a path in drawing units.
+pub(crate) fn fit_runs(length: f64, elements: &[f64], closed: bool) -> Vec<Run> {
+    let mut runs = Vec::new();
+    if !fitted_elements(length, elements, closed, |index, start, end| {
+        if elements[index] > 0.0 {
+            runs.push(Run::Dash { start, end });
+        } else if elements[index] == 0.0 {
+            runs.push(Run::Dot { at: start });
+        }
+    }) && length > 1e-9 {
+        runs.push(Run::Dash { start: 0.0, end: length });
     }
     runs
 }
 
-/// Stretch [`fit_runs`] gives `elements` over `length`, or `None` when it
-/// draws the curve as one continuous run (or nothing, for a curve too short).
-pub(crate) fn fit_stretch(length: f64, elements: &[f64]) -> Option<f64> {
-    if length <= 1e-9 || elements.is_empty() {
-        return None;
+/// A periodic stroke can encode shortened endpoint dashes with phase alone.
+/// Long endpoint dashes need to be emitted separately from the periodic part.
+pub(crate) fn fit_periodic(length: f64, elements: &[f64], closed: bool) -> Option<(f64, f64)> {
+    let fit = fit(length, elements, closed)?;
+    match fit.cap {
+        Some(cap) if cap <= elements[0] => Some((1.0, elements[0] - cap)),
+        Some(_) => None,
+        None => Some((fit.stretch, 0.0)),
     }
-    let period: f64 = elements.iter().map(|element| element.abs()).sum();
-    if period <= 1e-12 {
-        return None;
-    }
-    let repeats = pattern_repeats(length, period)?;
-    Some(length / (repeats * period))
 }
 
 /// Runs of a linetype pattern along a stroke of `length`, for a stroke that

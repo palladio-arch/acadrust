@@ -178,41 +178,11 @@ fn linetype_scale_fits_alignment_a() {
 
     let scene = compile(&doc, &CompileOptions::default());
     let dashes: Vec<_> = scene.strokes.iter().filter(|stroke| !stroke.dot).collect();
-    assert_eq!(dashes.len(), 2);
-    assert!((dashes[0].points[0].x - 0.0).abs() < 1e-6);
-    assert!((dashes[0].points[1].x - 1.0).abs() < 1e-6);
-    assert!((dashes[1].points[0].x - 2.0).abs() < 1e-6);
-    assert!((dashes[1].points[1].x - 3.0).abs() < 1e-6);
-}
-
-#[test]
-fn plinegen_continues_the_pattern_across_vertices() {
-    let mut doc = doc();
-    add_dashed(&mut doc);
-    let mut restarted = LwPolyline::new();
-    restarted.common.linetype = "DASHED".to_string();
-    restarted.vertices = vec![
-        LwVertex::new(Vector2::new(0.0, 0.0)),
-        LwVertex::new(Vector2::new(2.0, 0.0)),
-        LwVertex::new(Vector2::new(4.0, 0.0)),
-    ];
-    let mut continuous = restarted.clone();
-    continuous.plinegen = true;
-    doc.add_entity(EntityType::LwPolyline(restarted)).unwrap();
-    doc.add_entity(EntityType::LwPolyline(continuous)).unwrap();
-
-    let scene = compile(&doc, &CompileOptions::default());
-    let dedicated: Vec<_> = scene
-        .strokes
-        .iter()
-        .filter(|stroke| stroke.path == DrawPath::Dedicated && !stroke.dot)
-        .collect();
-    // Each 2-unit segment, fitted on its own, contributes one dash. The
-    // generated polyline covers length 4 with the same pattern and also
-    // contributes two dashes. Four dashes in total, against two per segment
-    // when generation is off (two segments, one dash each, plus two more).
-    assert_eq!(dedicated.len(), 4);
-    assert!(scene.fallbacks.is_empty());
+    assert_eq!(dashes.len(), 3);
+    for (dash, (start, end)) in dashes.iter().zip([(0.0, 0.5), (1.5, 2.5), (3.5, 4.0)]) {
+        assert!((dash.points[0].x - start).abs() < 1e-6);
+        assert!((dash.points[1].x - end).abs() < 1e-6);
+    }
 }
 
 #[test]
@@ -2498,10 +2468,11 @@ fn psltscale_keeps_paper_dash_lengths() {
                 && stroke.points[1].x > stroke.points[0].x
         })
         .collect();
-    assert_eq!(dashes.len(), 4);
-    for dash in dashes {
+    let lengths = [0.5, 1.0, 1.0, 1.0, 0.5];
+    assert_eq!(dashes.len(), lengths.len());
+    for (dash, expected) in dashes.iter().zip(lengths) {
         let length = dash.points[1].x - dash.points[0].x;
-        assert!((length - 1.0).abs() < 1e-5, "paper dash was {length}");
+        assert!((length - expected).abs() < 1e-5, "paper dash was {length}");
     }
 }
 
@@ -2526,14 +2497,15 @@ fn psltscale_off_scales_dashes_with_the_viewport() {
             !stroke.dot
                 && stroke.points.len() == 2
                 && stroke.points.iter().all(|point| point.y.abs() < 1e-6)
-                && (stroke.points[1].x - stroke.points[0].x).abs() > 1.5
+                && stroke.points[1].x > stroke.points[0].x
         })
         .collect();
-    assert_eq!(dashes.len(), 2);
-    for dash in dashes {
-        let length = (dash.points[1].x - dash.points[0].x).abs();
+    let lengths = [1.0, 2.0, 1.0];
+    assert_eq!(dashes.len(), lengths.len());
+    for (dash, expected) in dashes.iter().zip(lengths) {
+        let length = dash.points[1].x - dash.points[0].x;
         assert!(
-            (length - 2.0).abs() < 1e-5,
+            (length - expected).abs() < 1e-5,
             "model dash was {length} paper units"
         );
     }
@@ -5064,9 +5036,8 @@ fn pattern_mode_keeps_a_dashed_line_whole() {
         assert!(!stroke.dot);
         let pattern = stroke.pattern.as_deref().expect("pattern");
         assert_eq!(pattern.pattern, 0);
-        assert_eq!(pattern.phase, 0.0);
-        // 40 / 0.75 rounds to 53 repeats.
-        assert!((pattern.stretch - 40.0 / (53.0 * 0.75)).abs() < 1e-12);
+        assert!((pattern.phase - 0.125).abs() < 1e-12);
+        assert_eq!(pattern.stretch, 1.0);
     }
     let cut = compile(&doc, &CompileOptions::default());
     assert!(cut.strokes.len() > 2);
@@ -5098,12 +5069,10 @@ fn pattern_runs_reproduce_fit_runs() {
         (10.0, &[0.0, -1.0]),
         (10.0, &[-1.0, 0.0]),
         (7.7, &[1.0]),
-        (3.0, &[2.0, -0.5, 0.0, -0.5, 1.0, -1.0]),
+        (10.0, &[2.0, -0.5, 0.0, -0.5, 1.0, -1.0]),
     ];
     for (length, elements) in cases {
-        let period: f64 = elements.iter().map(|element| element.abs()).sum();
-        let repeats = super::dash::pattern_repeats(length, period).unwrap();
-        let stretch = length / (repeats * period);
+        let (stretch, phase) = super::dash::fit_periodic(length, elements, false).unwrap();
         let spans = |runs: Vec<super::Run>| -> Vec<(f64, f64)> {
             runs.into_iter()
                 .map(|run| match run {
@@ -5113,8 +5082,8 @@ fn pattern_runs_reproduce_fit_runs() {
                 .collect()
         };
         assert_same_spans(
-            &spans(super::pattern_runs(length, elements, stretch, 0.0)),
-            &spans(super::dash::fit_runs(length, elements)),
+            &spans(super::pattern_runs(length, elements, stretch, phase)),
+            &spans(super::dash::fit_runs(length, elements, false)),
         );
     }
 }
@@ -5144,6 +5113,7 @@ fn closed_polyline_pattern_phase_is_continuous() {
     add_dash_dot(&mut doc);
     let mut poly = LwPolyline::new();
     poly.is_closed = true;
+    poly.plinegen = true;
     poly.vertices = [(0.0, 0.0), (10.3, 0.0), (10.3, 6.1), (0.0, 6.1)]
         .into_iter()
         .map(|(x, y)| LwVertex::new(Vector2::new(x, y)))
@@ -5293,7 +5263,8 @@ fn viewport_clip_keeps_each_piece_phase() {
     doc.line_types.add(LineType::dashed()).unwrap();
     // Crosses the 4 x 4 window twice, so each crossing starts at its own phase.
     let mut poly = LwPolyline::new();
-    poly.vertices = [(-5.0, -1.0), (5.0, -1.0), (5.0, 1.3), (-5.0, 1.3)]
+    poly.plinegen = true;
+    poly.vertices = [(-5.0, -1.0), (5.0, -1.0), (5.0, 1.2), (-5.0, 1.2)]
         .into_iter()
         .map(|(x, y)| LwVertex::new(Vector2::new(x, y)))
         .collect();
@@ -5597,9 +5568,9 @@ fn dashes_in_a_scaled_insert_scale_with_it() {
         let line = insert_patterned_line(&mut doc, "DASHES", "DASHED", 4.0, scale);
         let scene = compile(&doc, &CompileOptions::default());
         let dashes = dash_lengths(&scene, line, scale);
-        assert_eq!(dashes.len(), 2, "scale {scale}: {} dashes", dashes.len());
-        for dash in dashes {
-            assert!((dash - scale).abs() < 1e-6 * scale, "scale {scale}: dash {dash}");
+        assert_eq!(dashes.len(), 3, "scale {scale}: {} dashes", dashes.len());
+        for (dash, fraction) in dashes.iter().zip([0.5, 1.0, 0.5]) {
+            assert!((dash - fraction * scale).abs() < 1e-6 * scale, "scale {scale}: dash {dash}");
         }
     }
 }
@@ -5625,9 +5596,9 @@ fn dashes_in_nested_and_mirrored_inserts_scale_with_them() {
 
     let scene = compile(&doc, &CompileOptions::default());
     let dashes = dash_lengths(&scene, line, 1000.0);
-    assert_eq!(dashes.len(), 2, "{} dashes", dashes.len());
-    for dash in dashes {
-        assert!((dash - 1000.0).abs() < 1e-3, "dash {dash}");
+    assert_eq!(dashes.len(), 3, "{} dashes", dashes.len());
+    for (dash, expected) in dashes.iter().zip([500.0, 1000.0, 500.0]) {
+        assert!((dash - expected).abs() < 1e-3, "dash {dash}");
     }
 }
 
@@ -5650,9 +5621,9 @@ fn patterned_stroke_in_a_scaled_insert_carries_the_scaled_pattern() {
         assert!((elements[0] - scale).abs() < 1e-6 * scale, "{elements:?}");
         assert!((elements[1] + scale).abs() < 1e-6 * scale, "{elements:?}");
         let spans = pattern_spans(&scene, strokes[0]);
-        assert_eq!(spans.len(), 2, "scale {scale}: {spans:?}");
-        for (start, end) in spans {
-            assert!(((end - start) - scale).abs() < 1e-6 * scale, "{start}..{end}");
+        assert_eq!(spans.len(), 3, "scale {scale}: {spans:?}");
+        for ((start, end), fraction) in spans.into_iter().zip([0.5, 1.0, 0.5]) {
+            assert!(((end - start) - fraction * scale).abs() < 1e-6 * scale, "{start}..{end}");
         }
     }
 }

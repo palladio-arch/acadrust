@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::document::CadDocument;
 use crate::entities::EntityCommon;
+use crate::tables::LineType;
 use crate::types::{Color, LineWeight, Transparency};
 
 use super::attachment::Look;
@@ -231,6 +232,22 @@ pub(crate) struct PatternMark {
     pub offset_perp: f64,
 }
 
+/// The named pattern after resolving ByLayer and ByBlock.
+pub(crate) fn patterned_linetype<'a>(
+    look: Look<'a>,
+    common: &EntityCommon,
+    frame: &Frame,
+) -> Option<&'a LineType> {
+    let (scope, name) = inherit_linetype(&common.linetype, look.scope(), frame);
+    let (scope, name) = if name.eq_ignore_ascii_case("bylayer") {
+        let (layer_scope, layer_name) = frame.layer_of(look.scope(), &common.layer);
+        (layer_scope, look.layer(layer_scope, layer_name).map_or("Continuous", |layer| layer.line_type.as_str()))
+    } else {
+        (scope, name)
+    };
+    look.line_type(scope, name).filter(|lt| !lt.is_continuous() && !is_inherited_name(&lt.name))
+}
+
 pub(crate) fn pattern_elements(
     look: Look<'_>,
     common: &EntityCommon,
@@ -242,19 +259,9 @@ pub(crate) fn pattern_elements(
     if !visual.linetypes {
         return Vec::new();
     }
-    let (scope, name) = inherit_linetype(&common.linetype, look.scope(), frame);
-    let (scope, name) = if name.eq_ignore_ascii_case("bylayer") {
-        let (layer_scope, layer_name) = frame.layer_of(look.scope(), &common.layer);
-        (layer_scope, look.layer(layer_scope, layer_name).map_or("Continuous", |layer| layer.line_type.as_str()))
-    } else {
-        (scope, name)
-    };
-    let Some(linetype) = look.line_type(scope, name) else {
+    let Some(linetype) = patterned_linetype(look, common, frame) else {
         return Vec::new();
     };
-    if linetype.is_continuous() || is_inherited_name(&linetype.name) {
-        return Vec::new();
-    }
     let scale = look.header().linetype_scale * common.linetype_scale * pattern_scale.abs();
     // Lengths along and across the curve, which is already in world units:
     // a block's linetype is generated in block space.

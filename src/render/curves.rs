@@ -691,9 +691,14 @@ pub(crate) fn sample_curve(curve: &Curve, steps: usize) -> Vec<Vector3> {
     }
 }
 
-/// The start of each curve and the end of the last one: what a stroke keeps
-/// in its points when [`CompileOptions::curve_samples`](super::CompileOptions::curve_samples)
-/// is off.
+/// Whether an analytic path meets itself at its two ends.
+pub(crate) fn path_is_closed(curves: &[Curve]) -> bool {
+    curves.first().zip(curves.last()).is_some_and(|(first, last)| {
+        (point_at_fraction(first, 0.0) - point_at_fraction(last, 1.0)).length_squared() < 1e-18
+    })
+}
+
+/// The endpoints carried by a stroke when its curve samples are off.
 pub(crate) fn curve_ends(curves: &[Curve]) -> Vec<Vector3> {
     let ends = |curve: &Curve| match *curve {
         Curve::Line { start, end } => (start, end),

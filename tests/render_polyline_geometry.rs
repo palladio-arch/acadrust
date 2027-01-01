@@ -1,0 +1,152 @@
+#![cfg(feature = "render")]
+
+use acadrust::entities::{EntityType, Line, LwPolyline, Polyline2D, Polyline3D, PolylineFlags, Vertex2D, VertexFlags};
+use acadrust::render::{compile, CompileOptions, LinetypeMode, Scene};
+use acadrust::tables::{LineType, LineTypeElement};
+use acadrust::types::{Handle, Vector2, Vector3};
+use acadrust::CadDocument;
+
+fn point(x: f64, y: f64) -> Vector2 {
+    Vector2::new(x, y)
+}
+
+#[test]
+fn a_spline_fit_polyline_does_not_plot_its_control_polygon() {
+    let mut doc = CadDocument::new();
+    doc.header.spline_frame = false;
+    let mut flat = Polyline2D::new();
+    flat.flags = PolylineFlags::SPLINE_FIT;
+    for (x, y, flag) in [(0.0, 0.0, VertexFlags::SPLINE_VERTEX), (4.0, 1.0, VertexFlags::SPLINE_VERTEX),
+        (8.0, 0.0, VertexFlags::SPLINE_VERTEX), (4.0, 30.0, VertexFlags::SPLINE_CONTROL)] {
+        let mut vertex = Vertex2D::new(Vector3::new(x, y, 0.0));
+        vertex.flags = flag;
+        flat.vertices.push(vertex);
+    }
+    let mut spatial = Polyline3D::from_points(flat.vertices.iter().map(|v| v.location + Vector3::UNIT_Z).collect());
+    spatial.flags.spline_fit = true;
+    for (vertex, flat) in spatial.vertices.iter_mut().zip(&flat.vertices) {
+        vertex.flags = i32::from(flat.flags.bits()) | 32;
+    }
+    let flat = doc.add_entity(EntityType::Polyline2D(Box::new(flat))).unwrap();
+    let spatial = doc.add_entity(EntityType::Polyline3D(Box::new(spatial))).unwrap();
+    let scene = compile(&doc, &CompileOptions::default());
+    for handle in [flat, spatial] {
+        let points: Vec<_> = scene.strokes.iter().filter(|s| s.source.handle == handle).flat_map(|s| &s.points).collect();
+        assert!(points.iter().any(|p| (p.x - 4.0).abs() < 1e-9 && (p.y - 1.0).abs() < 1e-9), "missing stored spline vertex of {handle:?}");
+        assert!(points.iter().all(|p| p.y < 2.0), "control polygon leaked into spline {handle:?}: {points:?}");
+    }
+}
+
+#[test]
+fn a_lightweight_segment_can_start_at_zero_width() {
+    let mut doc = CadDocument::new();
+    let mut polyline = LwPolyline::from_points(vec![point(0.0, 0.0), point(12.0, 0.0)]);
+    polyline.constant_width = 8.0;
+    polyline.vertices[0].start_width = 0.0;
+    polyline.vertices[0].end_width = 4.0;
+    let handle = doc.add_entity(EntityType::LwPolyline(polyline)).unwrap();
+    let scene = compile(&doc, &CompileOptions::default());
+    assert_taper(&scene, handle);
+}
+
+#[test]
+fn an_old_style_segment_can_start_at_zero_width() {
+    let mut doc = CadDocument::new();
+    let mut polyline = Polyline2D::new();
+    polyline.start_width = 8.0;
+    polyline.end_width = 8.0;
+    let mut vertex = Vertex2D::new(Vector3::ZERO);
+    vertex.end_width = 4.0;
+    polyline.vertices.push(vertex);
+    polyline.vertices.push(Vertex2D::new(Vector3::UNIT_X * 12.0));
+    let handle = doc.add_entity(EntityType::Polyline2D(Box::new(polyline))).unwrap();
+    assert_taper(&compile(&doc, &CompileOptions::default()), handle);
+}
+
+fn assert_taper(scene: &Scene, handle: Handle) {
+    let width_at = |x: f64| scene.fills.iter().filter(|f| f.source.handle == handle)
+        .flat_map(|f| &f.triangles).filter(|p| (p.x - x).abs() < 1e-9)
+        .map(|p| 2.0 * p.y.abs()).reduce(f64::max).unwrap();
+    assert!((width_at(12.0) - 4.0).abs() < 1e-9);
+    assert!(width_at(0.0) < 1e-9, "taper starts {} units wide, not at a point", width_at(0.0));
+}
+
+fn paint_covers(scene: &Scene, handle: Handle, sample: Vector2) -> bool {
+    scene.fills.iter().filter(|f| f.source.handle == handle).flat_map(|f| f.triangles.chunks_exact(3)).any(|tri| {
+        let side = |a: Vector3, b: Vector3| (b.x - a.x) * (sample.y - a.y) - (b.y - a.y) * (sample.x - a.x);
+        let cross = [side(tri[0], tri[1]), side(tri[1], tri[2]), side(tri[2], tri[0])];
+        cross.iter().sum::<f64>().abs() > 1e-9
+            && (cross.iter().all(|s| *s >= 0.0) || cross.iter().all(|s| *s <= 0.0))
+    })
+}
+
+#[test]
+fn wide_polyline_ink_connects_across_outer_corners_and_the_closing_seam() {
+    let mut doc = CadDocument::new();
+    let mut polyline = LwPolyline::from_points(vec![point(0.0, 0.0), point(10.0, 0.0), point(10.0, 10.0), point(0.0, 10.0)]);
+    polyline.constant_width = 4.0;
+    polyline.is_closed = true;
+    let light = doc.add_entity(EntityType::LwPolyline(polyline)).unwrap();
+    let mut polyline = Polyline2D::new();
+    polyline.start_width = 4.0;
+    polyline.end_width = 4.0;
+    polyline.close();
+    for (x, y) in [(20.0, 0.0), (30.0, 0.0), (30.0, 10.0), (20.0, 10.0)] {
+        polyline.vertices.push(Vertex2D::new(Vector3::new(x, y, 0.0)));
+    }
+    let old = doc.add_entity(EntityType::Polyline2D(Box::new(polyline))).unwrap();
+    let scene = compile(&doc, &CompileOptions::default());
+    for (handle, x) in [(light, 0.0), (old, 20.0)] {
+        assert!(paint_covers(&scene, handle, point(x + 5.0, -0.5)), "straight segment did not fill");
+        assert!(paint_covers(&scene, handle, point(x + 10.5, -0.5)), "notch at outer corner of {handle:?}");
+        assert!(paint_covers(&scene, handle, point(x - 0.5, -0.5)), "notch at closing corner of {handle:?}");
+    }
+}
+
+fn dashed_drawing() -> CadDocument {
+    let mut doc = CadDocument::new();
+    let mut pattern = LineType::new("Dashes");
+    pattern.add_element(LineTypeElement::dash(3.0));
+    pattern.add_element(LineTypeElement::space(2.0));
+    pattern.pattern_length = 5.0;
+    doc.line_types.add(pattern).unwrap();
+    doc
+}
+
+#[test]
+fn aligned_dashes_land_at_both_ends_of_an_open_straight_segment() {
+    let mut doc = dashed_drawing();
+    let mut polyline = LwPolyline::from_points(vec![point(0.0, 0.0), point(9.0, 0.0)]);
+    polyline.common.linetype = "Dashes".into();
+    let handle = doc.add_entity(EntityType::LwPolyline(polyline)).unwrap();
+    let scene = compile(&doc, &CompileOptions { linetype_mode: LinetypeMode::Cut, ..CompileOptions::default() });
+    let strokes = || scene.strokes.iter().filter(|s| s.source.handle == handle);
+    assert!(strokes().any(|s| s.points.iter().any(|p| p.x.abs() < 1e-9)), "missing starting dash");
+    assert!(strokes().any(|s| s.points.iter().any(|p| (p.x - 9.0).abs() < 1e-9)), "last gap reaches the end; expected an ending dash");
+    assert!(!strokes().any(|s| s.points.iter().any(|p| p.x.abs() < 1e-9) && s.points.iter().any(|p| (p.x - 9.0).abs() < 1e-9)), "a continuous stroke is not an aligned dashed stroke");
+}
+
+#[test]
+fn segment_aligned_polyline_dashes_restart_at_each_vertex() {
+    let mut doc = dashed_drawing();
+    let mut continuous = LwPolyline::from_points(vec![point(0.0, 0.0), point(6.0, 0.0), point(6.0, 9.0)]);
+    continuous.common.linetype = "Dashes".into();
+    continuous.plinegen = true;
+    let mut restart = continuous.clone();
+    restart.plinegen = false;
+    let restart = doc.add_entity(EntityType::LwPolyline(restart)).unwrap();
+    let continuous = doc.add_entity(EntityType::LwPolyline(continuous)).unwrap();
+    let mut segment = Line::from_coords(6.0, 0.0, 0.0, 6.0, 9.0, 0.0);
+    segment.common.linetype = "Dashes".into();
+    let line = doc.add_entity(EntityType::Line(segment)).unwrap();
+    let scene = compile(&doc, &CompileOptions {
+        linetype_mode: LinetypeMode::Cut,
+        ..CompileOptions::default()
+    });
+    let ink_at = |handle, y| scene.strokes.iter().filter(|s| s.source.handle == handle)
+        .flat_map(|s| s.points.windows(2)).any(|pair| pair.iter().all(|p| (p.x - 6.0).abs() < 1e-9)
+            && pair[0].y.min(pair[1].y) <= y && pair[0].y.max(pair[1].y) >= y);
+    let samples = |handle| (0..90).map(|i| ink_at(handle, (f64::from(i) + 0.5) / 10.0)).collect::<Vec<_>>();
+    assert_eq!(samples(restart), samples(line), "second segment did not restart its dash pattern");
+    assert_ne!(samples(continuous), samples(line), "continuous pattern also restarted at the vertex");
+}

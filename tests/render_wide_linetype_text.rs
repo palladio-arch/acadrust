@@ -111,7 +111,13 @@ fn vertex_widths_keep_the_text() {
     let even = [(0.8, 0.8); 3];
     assert_same_marks(&scene(lw(0.0, 0.0, &even), true), &thin);
     let tapered = [(0.8, 1.5), (1.5, 0.4), (0.4, 0.4)];
-    assert_same_marks(&scene(lw(0.0, 0.0, &tapered), true), &thin);
+    let shape = lw(0.0, 0.0, &tapered);
+    let EntityType::LwPolyline(mut continuous) = lw(0.0, 0.0, &[]) else {
+        unreachable!()
+    };
+    continuous.plinegen = true;
+    assert_same_marks(&scene(shape.clone(), true), &scene(EntityType::LwPolyline(continuous), true));
+    assert_same_marks(&scene(shape.clone(), true), &scene(shape, false));
 }
 
 #[test]
@@ -191,10 +197,10 @@ fn a_dash_takes_the_width_at_its_place() {
     let arrow = [(2.0, 0.0), (0.0, 0.0), (0.0, 0.0)];
     let wide = scene(lw(0.0, 0.0, &arrow), true);
     assert!(covered(&wide, Vector3::new(1.0, 0.8, 0.0)), "the head");
-    assert!(covered(&wide, Vector3::new(23.0, 0.3, 0.0)), "a later dash");
-    assert!(!covered(&wide, Vector3::new(23.0, 0.8, 0.0)), "too wide");
+    assert!(covered(&wide, Vector3::new(22.0, 0.3, 0.0)), "a later dash");
+    assert!(!covered(&wide, Vector3::new(22.0, 0.8, 0.0)), "too wide");
     assert!(!covered(&wide, Vector3::new(47.5, 6.0, 0.0)), "no width");
-    assert!(!covered(&wide, Vector3::new(8.0, 0.3, 0.0)), "a gap");
+    assert!(!covered(&wide, Vector3::new(5.0, 0.3, 0.0)), "a gap");
 }
 
 /// The width goes on tapering inside one dash.
@@ -208,7 +214,7 @@ fn a_heavy_polyline_tapers_along_a_dash() {
     poly.vertices[0].end_width = 5.7;
     poly.common.linetype = "MAIN".to_string();
     let wide = scene(EntityType::Polyline2D(Box::new(poly)), true);
-    // Both on the dash from 40 to 46, 5.1 and 5.5 wide there.
-    assert!(covered(&wide, Vector3::new(45.0, 2.65, 0.0)));
-    assert!(!covered(&wide, Vector3::new(41.0, 2.65, 0.0)));
+    // Both on the dash from 37 to 43, 4.8 and 5.2 wide there.
+    assert!(covered(&wide, Vector3::new(42.0, 2.5, 0.0)));
+    assert!(!covered(&wide, Vector3::new(38.0, 2.5, 0.0)));
 }

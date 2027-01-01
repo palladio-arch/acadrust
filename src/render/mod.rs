@@ -132,8 +132,9 @@ pub enum LinetypeMode {
     /// dashed line costs two vertices instead of two per dash. The pattern is
     /// fitted as in `Cut` and [`pattern_runs`] gives the same runs.
     ///
-    /// Complex linetypes (text or shapes) and patterns too dense to draw are
-    /// emitted as in `Cut`. The `gpu` feature's renderer does not read the
+    /// Complex linetypes (text or shapes) and paths whose extended endpoint
+    /// dashes cannot be represented by a periodic stroke are emitted as in
+    /// `Cut`. The `gpu` feature's renderer does not read the
     /// pattern and draws such strokes solid.
     Pattern,
 }

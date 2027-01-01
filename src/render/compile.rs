@@ -12,7 +12,7 @@ use super::curves::{
     ellipse_curve, ellipse_points, extract_range, fan_triangles, map_curve, path_length,
     point_at_distance, point_chains, sample_curve, spline_curves, spline_points, transform_curve,
 };
-use super::dash::{fit_runs, fit_stretch, polyline_length, runs_on_segments, Run, SegmentPiece};
+use super::dash::{fit_periodic, fit_runs, fitted_elements, polyline_length, runs_on_segments, Run, SegmentPiece};
 use super::polygon_cut::{xy, Bounds, Cut, PolygonCut};
 use super::scene::{
     Curve, DrawPath, EntityRef, FallbackEntry, MissingGlyph, Scene, SkippedEntity, Stroke, StrokePattern,
@@ -1604,11 +1604,11 @@ impl<'doc> Compiler<'doc> {
             EntityType::LwPolyline(poly) => {
                 if has_width(poly) {
                     if self.look().header().fill_mode {
-                        let points = world(transform, lwpolyline_points(poly));
-                        let scale = wide_scale(transform, poly.normal);
-                        let widths = step_widths(lwpolyline_wide_segments(poly), scale);
-                        let solid = world(transform, lwpolyline_wide_triangles(poly));
-                        self.emit_wide_polyline(&points, &widths, solid, entity, frame, source);
+                        let restart = self.restarts_pattern(entity, frame, poly.plinegen);
+                        let band = wide_polyline(
+                            lwpolyline_wide_segments(poly), poly.normal, poly.is_closed, restart, transform,
+                        );
+                        self.emit_wide_polyline(band, entity, frame, source);
                     } else {
                         self.emit_lwpolyline(poly, transform, entity, frame, source);
                     }
@@ -1711,13 +1711,20 @@ impl<'doc> Compiler<'doc> {
                 }
             }
             EntityType::Polyline2D(poly) => {
+                if poly.flags.is_spline_fit() && self.look().header().spline_frame {
+                    let ocs = Matrix3::arbitrary_axis(poly.normal);
+                    let controls = poly.vertices.iter().filter(|v| spline_control(v.flags.bits()))
+                        .map(|v| ocs * Vector3::new(v.location.x, v.location.y, poly.elevation));
+                    self.emit_spline_frame(controls, poly.is_closed(), entity, frame, transform, source.clone());
+                }
                 if polyline2d_has_width(poly) {
                     if self.look().header().fill_mode {
-                        let points = world(transform, polyline2d_points(poly));
-                        let scale = wide_scale(transform, poly.normal);
-                        let widths = step_widths(polyline2d_wide_segments(poly), scale);
-                        let solid = world(transform, polyline2d_wide_triangles(poly));
-                        self.emit_wide_polyline(&points, &widths, solid, entity, frame, source);
+                        let continuous = poly.flags.bits() & crate::entities::PolylineFlags::LINETYPE_CONTINUOUS.bits() != 0;
+                        let restart = self.restarts_pattern(entity, frame, continuous);
+                        let band = wide_polyline(
+                            polyline2d_wide_segments(poly), poly.normal, poly.is_closed(), restart, transform,
+                        );
+                        self.emit_wide_polyline(band, entity, frame, source);
                     } else {
                         self.emit_polyline2d(poly, transform, entity, frame, source);
                     }
@@ -1726,20 +1733,33 @@ impl<'doc> Compiler<'doc> {
                 self.emit_polyline2d(poly, transform, entity, frame, source);
             }
             EntityType::Polyline(poly) => {
-                let mut points: Vec<Vector3> =
-                    poly.vertices.iter().map(|vertex| vertex.location).collect();
+                let fitted = poly.flags.is_spline_fit();
+                if fitted && self.look().header().spline_frame {
+                    let controls = poly.vertices.iter().filter(|v| spline_control(v.flags.bits())).map(|v| v.location);
+                    self.emit_spline_frame(controls, poly.flags.is_closed(), entity, frame, transform, source.clone());
+                }
+                let mut points: Vec<Vector3> = poly.vertices.iter()
+                    .filter(|v| !fitted || !spline_control(v.flags.bits()))
+                    .map(|v| v.location).collect();
                 if poly.flags.is_closed() && points.len() >= 2 {
                     points.push(points[0]);
                 }
-                self.emit_dedicated(&world(transform, points), entity, frame, source);
+                let continuous = poly.flags.bits() & crate::entities::PolylineFlags::LINETYPE_CONTINUOUS.bits() != 0;
+                self.emit_polyline_chain(&world(transform, points), entity, frame, source, continuous);
             }
             EntityType::Polyline3D(poly) => {
-                let mut points: Vec<Vector3> =
-                    poly.vertices.iter().map(|vertex| vertex.position).collect();
+                let fitted = poly.flags.spline_fit;
+                if fitted && self.look().header().spline_frame {
+                    let controls = poly.vertices.iter().filter(|v| spline_control(v.flags as u8)).map(|v| v.position);
+                    self.emit_spline_frame(controls, poly.flags.closed, entity, frame, transform, source.clone());
+                }
+                let mut points: Vec<Vector3> = poly.vertices.iter()
+                    .filter(|v| !fitted || !spline_control(v.flags as u8))
+                    .map(|v| v.position).collect();
                 if poly.flags.closed && points.len() >= 2 {
                     points.push(points[0]);
                 }
-                self.emit_dedicated(&world(transform, points), entity, frame, source);
+                self.emit_polyline_chain(&world(transform, points), entity, frame, source, poly.flags.linetype_continuous);
             }
             EntityType::Solid(solid) => {
                 let basis = Matrix3::arbitrary_axis(solid.normal);
@@ -4124,27 +4144,15 @@ impl<'doc> Compiler<'doc> {
             return;
         }
         let length = polyline_length(points);
-        let period: f64 = marks.iter().map(|mark| mark.length.abs()).sum();
-        if length <= 1e-9 || period <= 1e-12 {
-            return;
-        }
-        // Too dense: `emit_chain` draws the curve continuous, without marks.
-        let Some(repeats) = super::dash::pattern_repeats(length, period) else {
-            return;
-        };
-        let stretch = length / (repeats * period);
-        let mut cursor = 0.0;
-        for _ in 0..repeats as usize {
-            for mark in marks {
-                let span = mark.length.abs() * stretch;
-                if is_complex_mark(mark) {
-                    if let Some((position, tangent)) = point_along(points, cursor + span * 0.5) {
-                        self.place_mark(position, tangent, mark, entity, frame, source.clone());
-                    }
+        let lengths: Vec<_> = marks.iter().map(|mark| mark.length).collect();
+        fitted_elements(length, &lengths, chain_is_closed(points), |index, start, end| {
+            let mark = &marks[index];
+            if is_complex_mark(mark) {
+                if let Some((position, tangent)) = point_along(points, (start + end) * 0.5) {
+                    self.place_mark(position, tangent, mark, entity, frame, source.clone());
                 }
-                cursor += span;
             }
-        }
+        });
     }
 
     /// Draw the text or shape of one complex linetype mark for the curve
@@ -4308,20 +4316,18 @@ impl<'doc> Compiler<'doc> {
         }
     }
 
-    /// A wide polyline along `points`, drawn with its linetype: the band
-    /// `solid` cut to its dashes, each as wide as the polyline is at its place,
-    /// then the linetype's text and shapes, placed as along a thin polyline.
-    /// `widths` holds the start and end width of each step of `points`. A
-    /// continuous linetype, or no width anywhere, leaves the band whole.
+    /// Draw the band where the linetype has ink, interpolating the width at
+    /// either end of each dash.
     fn emit_wide_polyline(
         &mut self,
-        points: &[Vector3],
-        widths: &[(f64, f64)],
-        solid: Vec<Vector3>,
+        band: WidePolyline,
         entity: &EntityType,
         frame: &Frame,
         source: EntityRef,
     ) {
+        let WidePolyline { points, widths, breaks, solid, normal } = band;
+        let points = points.as_slice();
+        let steps = breaks.as_slice();
         let marks = pattern_elements(
             self.look(),
             entity.common(),
@@ -4334,31 +4340,138 @@ impl<'doc> Compiler<'doc> {
         let marks = self.measured_marks(marks, || points.to_vec(), entity, frame, &source);
         let lengths: Vec<f64> = marks.iter().map(|mark| mark.length).collect();
         let has_width = widths.iter().any(|&(from, to)| from > 1e-9 || to > 1e-9);
-        let triangles = if lengths.len() < 2 || !has_width {
+        let total = if lengths.len() < 2 || !has_width { 0.0 } else { polyline_length(points) };
+        let chains = || {
+            let mut index = 0;
+            steps.iter().map(move |&count| {
+                let first = index;
+                index += count;
+                &points[first..=index]
+            })
+        };
+        let runs = if lengths.len() < 2 || !has_width {
+            Vec::new()
+        } else if steps.is_empty() {
+            fit_runs(total, &lengths, chain_is_closed(points))
+        } else {
+            let mut offset = 0.0;
+            let mut result = Vec::new();
+            for chain in chains() {
+                let length = polyline_length(chain);
+                result.extend(fit_runs(length, &lengths, false).into_iter().map(|run| match run {
+                    Run::Dash { start, end } => Run::Dash { start: start + offset, end: end + offset },
+                    Run::Dot { at } => Run::Dot { at: at + offset },
+                }));
+                offset += length;
+            }
+            result
+        };
+        let mut thin_style = None;
+        let mut thin = |compiler: &mut Self, a, b| {
+            let style = thin_style.get_or_insert_with(|| compiler.styles.share(resolve_style(
+                compiler.look(), entity.common(), frame, &compiler.visual, compiler.sheet, compiler.plot_weight_scale,
+            )));
+            compiler.emit_plain(&[a, b], &[], std::sync::Arc::clone(style), source.clone());
+        };
+        let continuous = runs.is_empty()
+            || matches!(runs.as_slice(), [Run::Dash { start, end }] if *start == 0.0 && *end == total);
+        let triangles = if continuous {
+            for (pair, &(from, to)) in points.windows(2).zip(&widths) {
+                if from <= 1e-9 && to <= 1e-9 {
+                    thin(self, pair[0], pair[1]);
+                }
+            }
             solid
         } else {
-            let runs = fit_runs(polyline_length(points), &lengths);
-            runs_on_segments(points, &runs)
-                .into_iter()
-                .filter_map(|piece| match piece {
-                    SegmentPiece::Dash {
-                        start,
-                        end,
-                        step,
-                        along,
-                    } => {
-                        let &(from, to) = widths.get(step)?;
-                        let width = |t: f64| from + (to - from) * t;
-                        let (w0, w1) = (width(along.0), width(along.1));
-                        Some(wide_triangles(&[start, end], w0, w1, Vector3::UNIT_Z))
+            let mut triangles = Vec::new();
+            for piece in runs_on_segments(points, &runs) {
+                if let SegmentPiece::Dash { start, end, step, along } = piece {
+                    let (from, to) = widths[step];
+                    let width = |t: f64| from + (to - from) * t;
+                    let (w0, w1) = (width(along.0), width(along.1));
+                    if w0 <= 1e-9 && w1 <= 1e-9 {
+                        thin(self, start, end);
+                    } else {
+                        append_wide_triangles(&mut triangles, &[start, end], w0, w1, normal);
                     }
-                    SegmentPiece::Dot(_) => None,
-                })
-                .flatten()
-                .collect()
+                }
+            }
+            triangles
         };
-        self.emit_fill(&triangles, entity, frame, source.clone(), false);
-        self.place_complex(points, &marks, entity, frame, source);
+        if !triangles.is_empty() {
+            self.emit_fill(&triangles, entity, frame, source.clone(), false);
+        }
+        if steps.is_empty() {
+            self.place_complex(points, &marks, entity, frame, source);
+        } else if marks.iter().any(is_complex_mark) {
+            for chain in chains() {
+                self.place_complex(chain, &marks, entity, frame, source.clone());
+            }
+        }
+    }
+
+    fn emit_spline_frame(
+        &mut self,
+        controls: impl Iterator<Item = Vector3>,
+        closed: bool,
+        entity: &EntityType,
+        frame: &Frame,
+        transform: &Transform,
+        source: EntityRef,
+    ) {
+        let mut points: Vec<_> = controls.map(|p| transform.apply(p)).collect();
+        if points.len() < 2 {
+            return;
+        }
+        if closed {
+            points.push(points[0]);
+        }
+        let style = self.styles.share(resolve_style(self.look(), entity.common(), frame, &self.visual, self.sheet, self.plot_weight_scale));
+        self.emit_plain(&points, &[], style, source);
+    }
+
+    fn restarts_pattern(&self, entity: &EntityType, frame: &Frame, continuous: bool) -> bool {
+        !continuous
+            && self.visual.linetypes
+            && !self.measuring
+            && super::style::patterned_linetype(self.look(), entity.common(), frame).is_some()
+    }
+
+    fn emit_polyline_chain(
+        &mut self,
+        points: &[Vector3],
+        entity: &EntityType,
+        frame: &Frame,
+        source: EntityRef,
+        continuous: bool,
+    ) {
+        if self.restarts_pattern(entity, frame, continuous) {
+            for segment in points.windows(2) {
+                self.emit_dedicated(segment, entity, frame, source.clone());
+            }
+        } else {
+            self.emit_dedicated(points, entity, frame, source);
+        }
+    }
+
+    fn emit_vertex_curves(
+        &mut self,
+        segments: impl Iterator<Item = WideSegment>,
+        normal: Vector3,
+        entity: &EntityType,
+        frame: &Frame,
+        transform: &Transform,
+        source: EntityRef,
+    ) {
+        let ocs = Matrix3::arbitrary_axis(normal);
+        let to_world = |p| transform.apply(ocs * p);
+        for segment in segments {
+            if let Some((&start, &end)) = segment.samples.first().zip(segment.samples.last()) {
+                let curve = map_curve(bulge_curve(start, end, segment.bulge), &to_world);
+                let samples: Vec<_> = segment.samples.into_iter().map(to_world).collect();
+                self.emit_analytic(std::slice::from_ref(&curve), &samples, entity, frame, source.clone());
+            }
+        }
     }
 
     fn emit_lwpolyline(
@@ -4369,15 +4482,19 @@ impl<'doc> Compiler<'doc> {
         frame: &Frame,
         source: EntityRef,
     ) {
-        let points = world(transform, lwpolyline_points(poly));
+        let continuous = poly.plinegen || lw_tapers(poly);
         if lw_has_bulge(poly) {
-            let curves: Vec<Curve> = lwpolyline_curves(poly)
-                .into_iter()
-                .map(|curve| transform_curve(transform, curve))
-                .collect();
-            self.emit_analytic(&curves, &points, entity, frame, source);
+            if self.restarts_pattern(entity, frame, continuous) {
+                self.emit_vertex_curves(lwpolyline_wide_segments(poly), poly.normal, entity, frame, transform, source);
+            } else {
+                let curves: Vec<_> = lwpolyline_curves(poly).into_iter()
+                    .map(|curve| transform_curve(transform, curve)).collect();
+                let points = world(transform, lwpolyline_points(poly));
+                self.emit_analytic(&curves, &points, entity, frame, source);
+            }
         } else {
-            self.emit_dedicated(&points, entity, frame, source);
+            let points = world(transform, lwpolyline_points(poly));
+            self.emit_polyline_chain(&points, entity, frame, source, continuous);
         }
     }
 
@@ -4389,15 +4506,20 @@ impl<'doc> Compiler<'doc> {
         frame: &Frame,
         source: EntityRef,
     ) {
-        let points = world(transform, polyline2d_points(poly));
+        let continuous = poly.flags.bits() & crate::entities::PolylineFlags::LINETYPE_CONTINUOUS.bits() != 0
+            || polyline2d_tapers(poly);
         if polyline2d_has_bulge(poly) {
-            let curves: Vec<Curve> = polyline2d_curves(poly)
-                .into_iter()
-                .map(|curve| transform_curve(transform, curve))
-                .collect();
-            self.emit_analytic(&curves, &points, entity, frame, source);
+            if self.restarts_pattern(entity, frame, continuous) {
+                self.emit_vertex_curves(polyline2d_wide_segments(poly), poly.normal, entity, frame, transform, source);
+            } else {
+                let curves: Vec<_> = polyline2d_curves(poly).into_iter()
+                    .map(|curve| transform_curve(transform, curve)).collect();
+                let points = world(transform, polyline2d_points(poly));
+                self.emit_analytic(&curves, &points, entity, frame, source);
+            }
         } else {
-            self.emit_dedicated(&points, entity, frame, source);
+            let points = world(transform, polyline2d_points(poly));
+            self.emit_polyline_chain(&points, entity, frame, source, continuous);
         }
     }
 
@@ -6478,14 +6600,19 @@ fn whole_pattern(
     patterns: Option<&mut PatternTable>,
     length: f64,
     elements: &[f64],
+    closed: bool,
 ) -> Option<Box<StrokePattern>> {
     let patterns = patterns?;
-    let stretch = fit_stretch(length, elements)?;
+    let (stretch, phase) = fit_periodic(length, elements, closed)?;
     Some(Box::new(StrokePattern {
         pattern: patterns.intern(elements),
         stretch,
-        phase: 0.0,
+        phase,
     }))
+}
+
+fn chain_is_closed(points: &[Vector3]) -> bool {
+    points.first().zip(points.last()).is_some_and(|(first, last)| (*first - *last).length_squared() < 1e-18)
 }
 
 /// Returns the vertices of the dashes it emitted (0 for a continuous chain).
@@ -6509,11 +6636,8 @@ fn emit_chain(
         return 0;
     }
     let patterned = elements.iter().any(|element| element.abs() > 1e-12);
-    let pattern = if patterned {
-        whole_pattern(patterns, length, elements)
-    } else {
-        None
-    };
+    let closed = patterned && chain_is_closed(points);
+    let pattern = whole_pattern(patterns, length, elements, closed);
     if !patterned || pattern.is_some() {
         strokes.push(Stroke {
             points: points.to_vec(),
@@ -6529,7 +6653,7 @@ fn emit_chain(
         return 0;
     }
     let before = strokes.len();
-    let runs = fit_runs(length, elements);
+    let runs = fit_runs(length, elements, closed);
     for piece in runs_on_segments(points, &runs) {
         let (points, dot) = match piece {
             SegmentPiece::Dash { start, end, .. } => (vec![start, end], false),
@@ -6574,11 +6698,8 @@ fn emit_curve_chain(
         return 0;
     }
     let patterned = elements.iter().any(|element| element.abs() > 1e-12);
-    let pattern = if patterned {
-        whole_pattern(patterns, length, elements)
-    } else {
-        None
-    };
+    let closed = patterned && super::curves::path_is_closed(curves);
+    let pattern = whole_pattern(patterns, length, elements, closed);
     if !patterned || pattern.is_some() {
         let points = if !curve_samples {
             curve_ends(curves)
@@ -6604,7 +6725,7 @@ fn emit_curve_chain(
         return 0;
     }
     let before = strokes.len();
-    for run in &fit_runs(length, elements) {
+    for run in &fit_runs(length, elements, closed) {
         match *run {
             Run::Dash { start, end } => {
                 let pieces = extract_range(curves, start, end);
@@ -8250,27 +8371,29 @@ fn lwpolyline_curves(poly: &LwPolyline) -> Vec<Curve> {
         .collect()
 }
 
+fn spline_control(flags: u8) -> bool {
+    flags & crate::entities::VertexFlags::SPLINE_CONTROL.bits() != 0
+}
+
+fn polyline2d_pairs(
+    poly: &crate::entities::Polyline2D,
+) -> impl Iterator<Item = (&crate::entities::Vertex2D, &crate::entities::Vertex2D)> {
+    let vertices = poly.vertices.iter().filter(|v| {
+        !poly.flags.is_spline_fit() || !spline_control(v.flags.bits())
+    });
+    let first = vertices.clone().next().filter(|_| poly.is_closed());
+    vertices.clone().zip(vertices.skip(1).chain(first))
+        .filter(|(from, to)| !std::ptr::eq(*from, *to))
+}
+
 fn polyline2d_has_bulge(poly: &crate::entities::Polyline2D) -> bool {
-    poly.vertices
-        .iter()
-        .any(|vertex| vertex.bulge.abs() > 1e-10)
+    polyline2d_pairs(poly).any(|(vertex, _)| vertex.bulge.abs() > 1e-10)
 }
 
 fn polyline2d_curves(poly: &crate::entities::Polyline2D) -> Vec<Curve> {
-    let verts = &poly.vertices;
-    if verts.len() < 2 {
-        return Vec::new();
-    }
     let ocs = Matrix3::arbitrary_axis(poly.normal);
-    let segments = if poly.is_closed() && verts.len() >= 2 {
-        verts.len()
-    } else {
-        verts.len().saturating_sub(1)
-    };
-    (0..segments)
-        .map(|index| {
-            let from = &verts[index];
-            let to = &verts[(index + 1) % verts.len()];
+    polyline2d_pairs(poly)
+        .map(|(from, to)| {
             let curve = bulge_curve(
                 Vector3::new(from.location.x, from.location.y, poly.elevation),
                 Vector3::new(to.location.x, to.location.y, poly.elevation),
@@ -8291,6 +8414,19 @@ fn section_curves(vertices: &[SymbolVertex]) -> Vec<Curve> {
             )
         })
         .collect()
+}
+
+fn lw_tapers(poly: &LwPolyline) -> bool {
+    let segments = poly.vertices.len().saturating_sub(usize::from(!poly.is_closed));
+    poly.vertices.iter().take(segments).any(|v| (v.start_width.abs() - v.end_width.abs()).abs() > 1e-9)
+}
+
+fn polyline2d_tapers(poly: &crate::entities::Polyline2D) -> bool {
+    if poly.has_own_widths() {
+        polyline2d_pairs(poly).any(|(from, _)| (from.start_width.abs() - from.end_width.abs()).abs() > 1e-9)
+    } else {
+        (poly.start_width.abs() - poly.end_width.abs()).abs() > 1e-9
+    }
 }
 
 fn has_width(poly: &LwPolyline) -> bool {
@@ -8334,41 +8470,85 @@ fn lwpolyline_points(poly: &LwPolyline) -> Vec<Vector3> {
     raw.into_iter().map(|point| ocs * point).collect()
 }
 
-/// A segment's start and end width. A start width with an end width of 0
-/// tapers to a point; `constant` stands in for a segment with neither.
-fn segment_widths(start_width: f64, end_width: f64, constant: f64) -> (f64, f64) {
-    let start = if start_width.abs() > 1e-9 {
-        start_width
-    } else {
-        constant
-    };
-    let end = if end_width.abs() > 1e-9 {
-        end_width
-    } else if start_width.abs() > 1e-9 {
-        0.0
-    } else {
-        constant
-    };
-    (start.abs(), end.abs())
+/// One sampled segment with its own endpoint widths, which may be zero.
+struct WideSegment {
+    samples: Vec<Vector3>,
+    widths: [f64; 2],
+    bulge: f64,
 }
 
-/// How much `transform` scales a width in the plane of `normal`.
-fn wide_scale(transform: &Transform, normal: Vector3) -> f64 {
-    let ocs = Matrix3::arbitrary_axis(normal);
-    let origin = transform.apply(ocs * Vector3::ZERO);
-    (transform.apply(ocs * Vector3::UNIT_X) - origin).length()
+impl WideSegment {
+    fn new(start: Vector3, end: Vector3, bulge: f64, start_width: f64, end_width: f64) -> Self {
+        Self {
+            samples: tessellate_bulge(start, end, bulge),
+            widths: [start_width.abs(), end_width.abs()],
+            bulge,
+        }
+    }
+
+    fn end(&self, last: bool) -> Option<WideEnd> {
+        let len = self.samples.len();
+        if len < 2 {
+            return None;
+        }
+        let [a, b] = if last {
+            [self.samples[len - 2], self.samples[len - 1]]
+        } else {
+            [self.samples[0], self.samples[1]]
+        };
+        let direction = (b - a).normalize();
+        if direction.length_squared() < 1e-18 {
+            return None;
+        }
+        let chord = self.samples[len - 1] - self.samples[0];
+        let half_sweep = 2.0 * self.bulge.atan();
+        let tangent = Matrix3::rotation_z(if last { half_sweep } else { -half_sweep })
+            * chord.normalize();
+        Some(WideEnd {
+            point: if last { b } else { a },
+            offset: Vector3::UNIT_Z.cross(&direction) * (self.widths[usize::from(last)] * 0.5),
+            tangent,
+            curved: self.bulge.abs() > 1e-10,
+        })
+    }
 }
 
-fn wide_triangles(
+#[derive(Clone, Copy)]
+struct WideEnd {
+    point: Vector3,
+    offset: Vector3,
+    tangent: Vector3,
+    curved: bool,
+}
+
+fn bevel_between(triangles: &mut Vec<Vector3>, last: WideEnd, next: WideEnd) {
+    if (last.point - next.point).length_squared() > 1e-18 {
+        return;
+    }
+    let dot = last.tangent.dot(&next.tangent);
+    // Leave non-tangent curve joints and nearly reversed segments un-beveled.
+    if dot < -0.98 || ((last.curved || next.curved) && dot < 1.0 - 1e-9) {
+        return;
+    }
+    let turn = last.offset.cross(&next.offset).z;
+    if turn > 1e-12 {
+        triangles.extend([last.point, last.point - last.offset, next.point - next.offset]);
+    } else if turn < -1e-12 {
+        triangles.extend([last.point, next.point + next.offset, last.point + last.offset]);
+    }
+}
+
+fn append_wide_triangles(
+    triangles: &mut Vec<Vector3>,
     samples: &[Vector3],
     start_width: f64,
     end_width: f64,
     normal: Vector3,
-) -> Vec<Vector3> {
+) {
     if samples.len() < 2 || (start_width <= 1e-9 && end_width <= 1e-9) {
-        return Vec::new();
+        return;
     }
-    let mut triangles = Vec::new();
+    let mut previous = None;
     let steps = samples.len() - 1;
     for index in 0..steps {
         let t0 = index as f64 / steps as f64;
@@ -8386,63 +8566,111 @@ fn wide_triangles(
             continue;
         }
         side = side.normalize();
+        if steps > 1 {
+            let current = WideEnd {
+                point: a,
+                offset: side * width0 * 0.5,
+                tangent: direction.normalize(),
+                curved: false,
+            };
+            if let Some(previous) = previous {
+                bevel_between(triangles, previous, current);
+            }
+            previous = Some(WideEnd { point: b, offset: side * width1 * 0.5, ..current });
+        }
         let a_left = a + side * (width0 * 0.5);
         let a_right = a - side * (width0 * 0.5);
         let b_left = b + side * (width1 * 0.5);
         let b_right = b - side * (width1 * 0.5);
         triangles.extend([a_left, b_left, b_right, a_left, b_right, a_right]);
     }
-    triangles
 }
 
-/// Each segment of `poly`: its samples in the polyline's plane, then its start
-/// and end width.
-fn lwpolyline_wide_segments(
-    poly: &LwPolyline,
-) -> impl Iterator<Item = (Vec<Vector3>, f64, f64)> + '_ {
+/// The sampled pieces of `poly` in the plane of the polyline.
+fn lwpolyline_wide_segments(poly: &LwPolyline) -> impl Iterator<Item = WideSegment> + '_ {
     let verts = &poly.vertices;
     let segments = match verts.len() {
         0 | 1 => 0,
         count if poly.is_closed => count,
         count => count - 1,
     };
+    let own_widths = verts.iter().any(|v| v.start_width != 0.0 || v.end_width != 0.0);
     (0..segments).map(move |index| {
         let from = &verts[index];
         let to = &verts[(index + 1) % verts.len()];
-        let (start_width, end_width) =
-            segment_widths(from.start_width, from.end_width, poly.constant_width);
+        let (start_width, end_width) = if own_widths {
+            (from.start_width, from.end_width)
+        } else {
+            (poly.constant_width, poly.constant_width)
+        };
         let start = Vector3::new(from.location.x, from.location.y, poly.elevation);
         let end = Vector3::new(to.location.x, to.location.y, poly.elevation);
-        let samples = tessellate_bulge(start, end, from.bulge);
-        (samples, start_width, end_width)
+        WideSegment::new(start, end, from.bulge, start_width, end_width)
     })
 }
 
-/// The start and end width of each step of the polyline's sampled path, which
-/// takes a segment's width linearly over its samples as [`wide_triangles`] does.
-fn step_widths(
-    segments: impl Iterator<Item = (Vec<Vector3>, f64, f64)>,
-    scale: f64,
-) -> Vec<(f64, f64)> {
-    let mut widths = Vec::new();
-    for (samples, start_width, end_width) in segments {
-        let steps = samples.len().saturating_sub(1);
-        let at = |index: usize| {
-            (start_width + (end_width - start_width) * (index as f64 / steps as f64)) * scale
-        };
-        widths.extend((0..steps).map(|index| (at(index), at(index + 1))));
-    }
-    widths
+struct WidePolyline {
+    points: Vec<Vector3>,
+    widths: Vec<(f64, f64)>,
+    breaks: Vec<usize>,
+    solid: Vec<Vector3>,
+    normal: Vector3,
 }
 
-fn lwpolyline_wide_triangles(poly: &LwPolyline) -> Vec<Vector3> {
-    let ocs = Matrix3::arbitrary_axis(poly.normal);
-    let mut triangles = Vec::new();
-    for (samples, start_width, end_width) in lwpolyline_wide_segments(poly) {
-        let local = wide_triangles(&samples, start_width, end_width, Vector3::UNIT_Z);
-        triangles.extend(local.into_iter().map(|point| ocs * point));
+fn wide_polyline(
+    segments: impl Iterator<Item = WideSegment>,
+    normal: Vector3,
+    closed: bool,
+    mut restart: bool,
+    transform: &Transform,
+) -> WidePolyline {
+    let ocs = Matrix3::arbitrary_axis(normal);
+    let world = |p: Vector3| transform.apply(ocs * p);
+    let x = transform.apply_rotation(ocs * Vector3::UNIT_X);
+    let y = transform.apply_rotation(ocs * Vector3::UNIT_Y);
+    let scale = x.length();
+    let mut band = WidePolyline {
+        points: Vec::new(), widths: Vec::new(), breaks: Vec::new(), solid: Vec::new(),
+        normal: x.cross(&y).normalize(),
+    };
+    let mut first = None;
+    let mut previous = None;
+    for segment in segments {
+        let steps = segment.samples.len().saturating_sub(1);
+        let [start_width, end_width] = segment.widths;
+        // Linetype generation does not apply to a tapered polyline.
+        if restart && (start_width - end_width).abs() > 1e-9 {
+            restart = false;
+            band.breaks.clear();
+        }
+        if restart {
+            band.breaks.push(steps);
+        }
+        let width = |index| {
+            (start_width + (end_width - start_width) * (index as f64 / steps as f64)) * scale
+        };
+        band.widths.extend((0..steps).map(|i| (width(i), width(i + 1))));
+        let start = segment.end(false);
+        if first.is_none() {
+            first = start;
+        }
+        if let (Some(last), Some(next)) = (previous, start) {
+            bevel_between(&mut band.solid, last, next);
+        }
+        previous = segment.end(true);
+        append_wide_triangles(&mut band.solid, &segment.samples, start_width, end_width, Vector3::UNIT_Z);
+        let skip = usize::from(!band.points.is_empty());
+        band.points.extend(segment.samples.into_iter().skip(skip).map(world));
     }
-    triangles
+    if closed {
+        if let (Some(last), Some(next)) = (previous, first) {
+            bevel_between(&mut band.solid, last, next);
+        }
+    }
+    for point in &mut band.solid {
+        *point = world(*point);
+    }
+    band
 }
 
 fn polyline2d_has_width(poly: &crate::entities::Polyline2D) -> bool {
@@ -8457,54 +8685,24 @@ fn polyline2d_has_width(poly: &crate::entities::Polyline2D) -> bool {
 /// [`lwpolyline_wide_segments`] for a 2D polyline.
 fn polyline2d_wide_segments(
     poly: &crate::entities::Polyline2D,
-) -> impl Iterator<Item = (Vec<Vector3>, f64, f64)> + '_ {
-    let verts = &poly.vertices;
-    let segments = match verts.len() {
-        0 | 1 => 0,
-        count if poly.is_closed() => count,
-        count => count - 1,
-    };
+) -> impl Iterator<Item = WideSegment> + '_ {
     let own_widths = poly.has_own_widths();
-    (0..segments).map(move |index| {
-        let from = &verts[index];
-        let to = &verts[(index + 1) % verts.len()];
+    polyline2d_pairs(poly).map(move |(from, to)| {
         let (start_width, end_width) = if own_widths {
-            segment_widths(from.start_width, from.end_width, 0.0)
+            (from.start_width, from.end_width)
         } else {
             (poly.start_width, poly.end_width)
         };
         let start = Vector3::new(from.location.x, from.location.y, poly.elevation);
         let end = Vector3::new(to.location.x, to.location.y, poly.elevation);
-        let samples = tessellate_bulge(start, end, from.bulge);
-        (samples, start_width, end_width)
+        WideSegment::new(start, end, from.bulge, start_width, end_width)
     })
 }
 
-fn polyline2d_wide_triangles(poly: &crate::entities::Polyline2D) -> Vec<Vector3> {
-    let ocs = Matrix3::arbitrary_axis(poly.normal);
-    let mut triangles = Vec::new();
-    for (samples, start_width, end_width) in polyline2d_wide_segments(poly) {
-        let local = wide_triangles(&samples, start_width, end_width, Vector3::UNIT_Z);
-        triangles.extend(local.into_iter().map(|point| ocs * point));
-    }
-    triangles
-}
-
 fn polyline2d_points(poly: &crate::entities::Polyline2D) -> Vec<Vector3> {
-    let verts = &poly.vertices;
-    if verts.is_empty() {
-        return Vec::new();
-    }
     let ocs = Matrix3::arbitrary_axis(poly.normal);
-    let segments = if poly.is_closed() && verts.len() >= 2 {
-        verts.len()
-    } else {
-        verts.len().saturating_sub(1)
-    };
     let mut raw = Vec::new();
-    for index in 0..segments {
-        let from = &verts[index];
-        let to = &verts[(index + 1) % verts.len()];
+    for (index, (from, to)) in polyline2d_pairs(poly).enumerate() {
         let start = Vector3::new(from.location.x, from.location.y, poly.elevation);
         let end = Vector3::new(to.location.x, to.location.y, poly.elevation);
         let mut segment = tessellate_bulge(start, end, from.bulge);
