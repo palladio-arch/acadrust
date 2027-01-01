@@ -571,6 +571,12 @@ struct PatternTable {
     index: HashMap<Vec<u64>, u32>,
 }
 
+struct StrokePaint {
+    style: std::sync::Arc<super::scene::Style>,
+    marks: Vec<super::style::PatternMark>,
+    lengths: Vec<f64>,
+}
+
 /// A TEXT justified to its middle or bottom also saves where its baseline
 /// starts (the insertion point), as worked out from the font's own middle and
 /// descenders. Stand it there instead of measuring again, when what is saved
@@ -4393,6 +4399,18 @@ impl<'doc> Compiler<'doc> {
         source: EntityRef,
         path: DrawPath,
     ) {
+        let marks = self.resolve_stroke_marks(entity, frame);
+        let marks = self.measured_marks(marks, || points.to_vec(), entity, frame, &source);
+        let paint = self.stroke_paint(entity, frame, marks);
+        self.emit_path_painted(points, entity, frame, source, path, &paint);
+    }
+
+    fn stroke_paint(
+        &mut self,
+        entity: &EntityType,
+        frame: &Frame,
+        marks: Vec<super::style::PatternMark>,
+    ) -> StrokePaint {
         let style = self.styles.share(resolve_style(
             self.look(),
             entity.common(),
@@ -4401,6 +4419,11 @@ impl<'doc> Compiler<'doc> {
             self.sheet,
             self.plot_weight_scale,
         ));
+        let lengths = marks.iter().map(|mark| mark.length).collect();
+        StrokePaint { style, marks, lengths }
+    }
+
+    fn resolve_stroke_marks(&mut self, entity: &EntityType, frame: &Frame) -> Vec<super::style::PatternMark> {
         let marks = pattern_elements(
             self.look(),
             entity.common(),
@@ -4409,20 +4432,29 @@ impl<'doc> Compiler<'doc> {
             self.pattern_scale,
             self.block_scale,
         );
-        let marks = self.drawable_marks(marks, entity);
-        let marks = self.measured_marks(marks, || points.to_vec(), entity, frame, &source);
-        let lengths: Vec<f64> = marks.iter().map(|mark| mark.length).collect();
-        let whole = self.keeps_pattern(&marks);
+        self.drawable_marks(marks, entity)
+    }
+
+    fn emit_path_painted(
+        &mut self,
+        points: &[Vector3],
+        entity: &EntityType,
+        frame: &Frame,
+        source: EntityRef,
+        path: DrawPath,
+        paint: &StrokePaint,
+    ) {
+        let whole = self.keeps_pattern(&paint.marks);
         self.scene.dash_vertices += emit_chain(
             &mut self.scene.strokes,
             points,
-            &lengths,
-            style,
+            &paint.lengths,
+            std::sync::Arc::clone(&paint.style),
             source.clone(),
             path,
             whole.then_some(&mut self.patterns),
         );
-        self.place_complex(points, &marks, entity, frame, source);
+        self.place_complex(points, &paint.marks, &paint.lengths, entity, frame, source);
     }
 
     fn emit_plain(
@@ -4457,6 +4489,7 @@ impl<'doc> Compiler<'doc> {
         &mut self,
         points: &[Vector3],
         marks: &[super::style::PatternMark],
+        lengths: &[f64],
         entity: &EntityType,
         frame: &Frame,
         source: EntityRef,
@@ -4465,8 +4498,7 @@ impl<'doc> Compiler<'doc> {
             return;
         }
         let length = polyline_length(points);
-        let lengths: Vec<_> = marks.iter().map(|mark| mark.length).collect();
-        fitted_elements(length, &lengths, chain_is_closed(points), |index, start, end| {
+        fitted_elements(length, lengths, chain_is_closed(points), |index, start, end| {
             let mark = &marks[index];
             if is_complex_mark(mark) {
                 if let Some((position, tangent)) = point_along(points, (start + end) * 0.5) {
@@ -4597,23 +4629,7 @@ impl<'doc> Compiler<'doc> {
         frame: &Frame,
         source: EntityRef,
     ) {
-        let style = self.styles.share(resolve_style(
-            self.look(),
-            entity.common(),
-            frame,
-            &self.visual,
-            self.sheet,
-            self.plot_weight_scale,
-        ));
-        let marks = pattern_elements(
-            self.look(),
-            entity.common(),
-            frame,
-            &self.visual,
-            self.pattern_scale,
-            self.block_scale,
-        );
-        let marks = self.drawable_marks(marks, entity);
+        let marks = self.resolve_stroke_marks(entity, frame);
         let marks = self.measured_marks(
             marks,
             || curve_polyline(curves, samples),
@@ -4621,22 +4637,34 @@ impl<'doc> Compiler<'doc> {
             frame,
             &source,
         );
-        let lengths: Vec<f64> = marks.iter().map(|mark| mark.length).collect();
-        let whole = self.keeps_pattern(&marks);
+        let paint = self.stroke_paint(entity, frame, marks);
+        self.emit_analytic_painted(curves, samples, entity, frame, source, &paint);
+    }
+
+    fn emit_analytic_painted(
+        &mut self,
+        curves: &[Curve],
+        samples: &[Vector3],
+        entity: &EntityType,
+        frame: &Frame,
+        source: EntityRef,
+        paint: &StrokePaint,
+    ) {
+        let whole = self.keeps_pattern(&paint.marks);
         self.scene.dash_vertices += emit_curve_chain(
             &mut self.scene.strokes,
             curves,
             samples,
-            &lengths,
-            style,
+            &paint.lengths,
+            std::sync::Arc::clone(&paint.style),
             source.clone(),
             DrawPath::Dedicated,
             self.curve_samples,
             whole.then_some(&mut self.patterns),
         );
-        if marks.iter().any(is_complex_mark) {
+        if paint.marks.iter().any(is_complex_mark) {
             let along = curve_polyline(curves, samples);
-            self.place_complex(&along, &marks, entity, frame, source);
+            self.place_complex(&along, &paint.marks, &paint.lengths, entity, frame, source);
         }
     }
 
@@ -4847,10 +4875,10 @@ impl<'doc> Compiler<'doc> {
             return;
         }
         if steps.is_empty() {
-            self.place_complex(points, &marks, entity, frame, source);
+            self.place_complex(points, &marks, &lengths, entity, frame, source);
         } else if marks.iter().any(is_complex_mark) {
             for chain in chains() {
-                self.place_complex(chain, &marks, entity, frame, source.clone());
+                self.place_complex(chain, &marks, &lengths, entity, frame, source.clone());
             }
         }
     }
@@ -4890,12 +4918,18 @@ impl<'doc> Compiler<'doc> {
         source: EntityRef,
         continuous: bool,
     ) {
-        if self.restarts_pattern(entity, frame, continuous) {
-            for segment in points.windows(2) {
-                self.emit_dedicated(segment, entity, frame, source.clone());
-            }
-        } else {
+        if !self.restarts_pattern(entity, frame, continuous) {
             self.emit_dedicated(points, entity, frame, source);
+            return;
+        }
+        let marks = self.resolve_stroke_marks(entity, frame);
+        let paint = self.stroke_paint(entity, frame, marks);
+        if paint.marks.is_empty() {
+            self.emit_path_painted(points, entity, frame, source, DrawPath::Dedicated, &paint);
+        } else {
+            for segment in points.windows(2) {
+                self.emit_path_painted(segment, entity, frame, source.clone(), DrawPath::Dedicated, &paint);
+            }
         }
     }
 
@@ -4908,14 +4942,27 @@ impl<'doc> Compiler<'doc> {
         transform: &Transform,
         source: EntityRef,
     ) {
+        let marks = self.resolve_stroke_marks(entity, frame);
+        let paint = self.stroke_paint(entity, frame, marks);
         let ocs = Matrix3::arbitrary_axis(normal);
         let to_world = |p| transform.apply(ocs * p);
+        let mut joined_curves = Vec::new();
+        let mut joined_samples = Vec::new();
         for segment in segments {
             if let Some((&start, &end)) = segment.samples.first().zip(segment.samples.last()) {
                 let curve = map_curve(bulge_curve(start, end, segment.bulge), &to_world);
-                let samples: Vec<_> = segment.samples.into_iter().map(to_world).collect();
-                self.emit_analytic(std::slice::from_ref(&curve), &samples, entity, frame, source.clone());
+                if paint.marks.is_empty() {
+                    let skip = usize::from(!joined_samples.is_empty());
+                    joined_samples.extend(segment.samples.into_iter().skip(skip).map(to_world));
+                    joined_curves.push(curve);
+                } else {
+                    let samples: Vec<_> = segment.samples.into_iter().map(to_world).collect();
+                    self.emit_analytic_painted(std::slice::from_ref(&curve), &samples, entity, frame, source.clone(), &paint);
+                }
             }
+        }
+        if paint.marks.is_empty() {
+            self.emit_analytic_painted(&joined_curves, &joined_samples, entity, frame, source, &paint);
         }
     }
 

@@ -78,11 +78,14 @@ fn dashes_are_kept_when_the_shape_font_is_missing() {
     line(&mut doc, "FENCE", 20.0);
     let scene = compile(&doc, &CompileOptions::default());
     assert_eq!(font_skips(&scene), Vec::<String>::new());
-    assert_eq!(scene.strokes.len(), 5, "one stroke per dash");
-    for stroke in &scene.strokes {
+    // Alignment A shares the first dash between the two ends. Missing
+    // shapes must leave the four interior dashes and both end caps intact.
+    let spans = [(0.0, 1.0), (3.0, 5.0), (7.0, 9.0), (11.0, 13.0), (15.0, 17.0), (19.0, 20.0)];
+    assert_eq!(scene.strokes.len(), spans.len());
+    for (stroke, (start, end)) in scene.strokes.iter().zip(spans) {
         assert!(!stroke.dot);
-        let length = (stroke.points[1] - stroke.points[0]).length();
-        assert!((length - 2.0).abs() < 1e-9, "dash length {length}");
+        assert!((stroke.points[0].x - start).abs() < 1e-9);
+        assert!((stroke.points[1].x - end).abs() < 1e-9);
         assert!(stroke.points.iter().all(|point| point.y.abs() < 1e-9));
     }
     assert_eq!(scene.missing_fonts, vec!["missing_shapes.shx".to_string()]);
@@ -103,14 +106,23 @@ fn shapes_only_linetype_is_drawn_continuous_when_the_font_is_missing() {
         Vector2::new(10.0, 10.0),
     ]);
     poly.common.linetype = "MARKS".to_string();
-    doc.add_entity(EntityType::LwPolyline(poly)).unwrap();
-    let scene = compile(&doc, &CompileOptions::default());
-    assert_eq!(font_skips(&scene), Vec::<String>::new());
-    assert_eq!(scene.strokes.len(), 1, "one continuous stroke");
-    let points = &scene.strokes[0].points;
-    assert_eq!(points.len(), 3);
-    assert!((points[2].y - 10.0).abs() < 1e-9);
-    assert_eq!(scene.missing_fonts, vec!["missing_shapes.shx".to_string()]);
+    let handle = doc.add_entity(EntityType::LwPolyline(poly)).unwrap();
+    for bulge in [0.0, 0.5] {
+        let Some(EntityType::LwPolyline(poly)) = doc.get_entity_mut(handle) else {
+            panic!("the polyline fixture");
+        };
+        poly.vertices[0].bulge = bulge;
+        let scene = compile(&doc, &CompileOptions::default());
+        assert_eq!(font_skips(&scene), Vec::<String>::new());
+        assert_eq!(scene.strokes.len(), 1, "one continuous stroke at bulge {bulge}");
+        let stroke = &scene.strokes[0];
+        assert_eq!(stroke.points.first().map(|p| (p.x, p.y)), Some((0.0, 0.0)));
+        assert_eq!(stroke.points.last().map(|p| (p.x, p.y)), Some((10.0, 10.0)));
+        if bulge > 0.0 {
+            assert!(stroke.curves.iter().any(|curve| matches!(curve, acadrust::render::Curve::Elliptic { .. })));
+        }
+        assert_eq!(scene.missing_fonts, vec!["missing_shapes.shx".to_string()]);
+    }
 }
 
 #[test]
@@ -161,11 +173,18 @@ fn missing_font_is_reported_once() {
         "FENCE",
         vec![LineTypeElement::dash(2.0), shape_mark(-1.0, style)],
     );
-    for _ in 0..3 {
-        line(&mut doc, "FENCE", 30.0);
+    for y in [0.0, 1.0, 2.0] {
+        let mut line = Line::from_coords(0.0, y, 0.0, 30.0, y, 0.0);
+        line.common.linetype = "FENCE".into();
+        doc.add_entity(EntityType::Line(line)).unwrap();
     }
     let scene = compile(&doc, &CompileOptions::default());
     assert_eq!(font_skips(&scene), Vec::<String>::new());
-    assert_eq!(scene.strokes.len(), 30);
+    for y in [0.0, 1.0, 2.0] {
+        let ink = scene.strokes.iter().filter(|stroke| (stroke.points[0].y - y).abs() < 1e-9);
+        assert!(ink.clone().any(|stroke| stroke.points[0].x.abs() < 1e-9));
+        assert!(ink.clone().any(|stroke| (stroke.points[1].x - 30.0).abs() < 1e-9));
+        assert!(ink.clone().all(|stroke| !stroke.dot));
+    }
     assert_eq!(scene.missing_fonts, vec!["missing_shapes.shx".to_string()]);
 }
