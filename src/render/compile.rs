@@ -599,6 +599,10 @@ struct StrokePaint {
 /// can be a baseline: near the alignment point and not on it.
 fn use_saved_baseline(label: &mut super::text_draw::GlyphLabel<'_>) {
     const MIDDLE: u8 = 4;
+    if matches!(label.horizontal, 3 | 5) {
+        label.vertical = 0;
+        return;
+    }
     if !label.use_alignment
         || (label.vertical == 0 && label.horizontal != MIDDLE)
         || label.backward
@@ -3409,15 +3413,10 @@ impl<'doc> Compiler<'doc> {
             PreparedLabel::TrueType(_) if label.text.is_empty() => {}
             PreparedLabel::TrueType(font) => {
                 self.note_memory_font(&font);
-                let mut fitted = *label;
-                let fit = super::text_draw::fit_baseline(label);
-                if let Some((angle, _)) = fit {
-                    fitted.rotation = angle;
-                }
                 #[cfg(feature = "render")]
                 let report_characters = self.sheet_walk.is_some() && !self.measuring;
                 #[cfg(feature = "render")]
-                let needs_face = fit.is_some() || report_characters || label.text.contains('\u{2205}');
+                let needs_face = report_characters || label.text.contains('\u{2205}');
                 #[cfg(feature = "render")]
                 let mut painted = std::borrow::Cow::Borrowed(label.text);
                 #[cfg(not(feature = "render"))]
@@ -3428,21 +3427,6 @@ impl<'doc> Compiler<'doc> {
                     let missing = report_characters.then(|| painted.chars()
                         .filter(|&character| !character.is_whitespace() && face.lookup_glyph_index(character) == 0)
                         .collect());
-                    if let Some((_, length)) = fit {
-                        let cap = face.metrics('H', 1000.0).height;
-                        let cap = if cap == 0 { face.metrics('A', 1000.0).height } else { cap };
-                        let cap = if cap == 0 { 1000.0 } else { cap as f64 };
-                        let advance = painted.chars()
-                            .map(|ch| f64::from(face.metrics(ch, 1000.0).advance_width))
-                            .sum::<f64>();
-                        if advance > 0.0 {
-                            if label.horizontal == 3 {
-                                fitted.height = length * cap / (advance * label.width_factor.abs());
-                            } else if label.height > 0.0 {
-                                fitted.width_factor = length * cap / (advance * label.height);
-                            }
-                        }
-                    }
                     if let Some(missing) = missing {
                         self.report_missing_glyphs(entity, &source, missing);
                     }
@@ -3470,7 +3454,6 @@ impl<'doc> Compiler<'doc> {
                         );
                     }
                 }
-                let label = &fitted;
                 let anchor = anchor_transform.apply(super::text_draw::anchor_of(label));
                 let basis = Matrix3::arbitrary_axis(label.normal) * Matrix3::rotation_z(label.rotation);
                 let local_x = basis * Vector3::UNIT_X;

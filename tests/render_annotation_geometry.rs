@@ -87,7 +87,7 @@ fn plotted_constant_definitions_render_their_value_not_their_tag() {
     block.handle = doc.allocate_handle();
     let owner = block.handle;
     doc.block_records.add(block).unwrap();
-    let mut definition = AttributeDefinition::constant("FIELD", "DRAWN VALUE");
+    let mut definition = AttributeDefinition::constant("FIELD", "45%%d %%uAB%%u");
     definition.common.owner_handle = owner;
     let constant = doc.add_entity(EntityType::AttributeDefinition(Box::new(definition))).unwrap();
     let mut variable = AttributeDefinition::new("MISSING".into(), "Prompt".into(), "DO NOT DRAW".into());
@@ -98,27 +98,36 @@ fn plotted_constant_definitions_render_their_value_not_their_tag() {
     doc.add_entity(EntityType::Insert(Box::new(Insert::new("LABEL", Vector3::ZERO)))).unwrap();
     let scene = compile(&doc, &options);
     let value = |handle| scene.glyphs.iter().find(|g| g.source.handle == handle).map(|g| g.text.as_str());
-    assert_eq!(value(constant), Some("DRAWN VALUE"));
+    assert_eq!(value(constant), Some("45%%d %%uAB%%u"));
     assert_eq!(value(variable), None);
     assert_eq!(value(standalone), Some("VISIBLE TAG"));
 }
 
 #[test]
-fn a_fit_truetype_run_starts_at_its_first_point() {
+fn fit_and_aligned_truetype_use_the_saved_start_slope_and_size() {
     let mut doc = CadDocument::new();
     let options = use_font(&mut doc, "test.ttf", TTF);
-    let from = Vector3::new(3.0, 4.0, 0.0);
-    let to = Vector3::new(23.0, 14.0, 0.0);
-    let mut text = Text::with_value("AB", from).with_height(3.0);
-    text.horizontal_alignment = TextHorizontalAlignment::Fit;
-    text.alignment_point = Some(to);
-    doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
+    let start = Vector3::new(3.0, 4.0, 0.0);
+    for alignment in [TextHorizontalAlignment::Fit, TextHorizontalAlignment::Aligned] {
+        let mut text = Text::with_value("AB", start).with_height(3.0);
+        text.horizontal_alignment = alignment;
+        text.alignment_point = Some(Vector3::new(23.0, 14.0, 0.0));
+        text.rotation = std::f64::consts::FRAC_PI_2;
+        text.width_factor = 0.5;
+        doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
+    }
     let scene = compile(&doc, &options);
-    assert_eq!(scene.glyphs[0].anchor, from, "the second point is the end, not the start");
+    assert_eq!(scene.glyphs.len(), 2);
+    for run in &scene.glyphs {
+        assert_eq!(run.anchor, start);
+        assert!((run.axis_x - Vector3::UNIT_Y).length() < 1e-9);
+        assert!((run.height - 3.0).abs() < 1e-9);
+        assert!((run.width_factor - 0.5).abs() < 1e-9);
+    }
 }
 
 #[test]
-fn fitted_text_places_both_endpoints_in_its_object_plane() {
+fn fitted_text_uses_its_saved_start_in_the_object_plane() {
     for (font, bytes) in [("test.ttf", TTF), ("test.shp", SHP)] {
         let mut doc = CadDocument::new();
         let options = use_font(&mut doc, font, bytes);
@@ -133,12 +142,12 @@ fn fitted_text_places_both_endpoints_in_its_object_plane() {
             assert_eq!(run.axis_x, -Vector3::UNIT_X);
         }
         let (lo, hi) = x_extent(&scene, handle);
-        assert!((lo + 43.0).abs() < 1e-9 && (hi + 3.0).abs() < 1e-9, "{font} ink spans {lo}..{hi}");
+        assert!(lo > -43.0 && (hi + 3.0).abs() < 1e-9, "{font} ink spans {lo}..{hi}");
     }
 }
 
 #[test]
-fn fit_shape_text_fills_the_distance_between_its_points() {
+fn fit_shape_text_keeps_its_stored_width() {
     let mut doc = CadDocument::new();
     let options = use_font(&mut doc, "test.shp", SHP);
     let from = Vector3::new(5.0, 3.0, 0.0);
@@ -147,7 +156,7 @@ fn fit_shape_text_fills_the_distance_between_its_points() {
     text.alignment_point = Some(from + Vector3::UNIT_X * 40.0);
     let handle = doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
     let (lo, hi) = x_extent(&compile(&doc, &options), handle);
-    assert!((lo - 5.0).abs() < 1e-9 && (hi - 45.0).abs() < 1e-9, "fit ink spans {lo}..{hi}, expected 5..45");
+    assert!((lo - 5.0).abs() < 1e-9 && (hi - 21.0).abs() < 1e-9, "fit ink spans {lo}..{hi}, expected 5..21");
 }
 
 #[test]

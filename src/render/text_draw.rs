@@ -115,8 +115,8 @@ fn push_lines(out: &mut Vec<Vec<Vector2>>, lines: &[TextLine], stops: &[f64], ab
     }
 }
 
-/// The point a label is laid out from. Aligned and fit text (3 and 5) runs
-/// from its insertion point to the alignment point, so it starts at the former.
+/// The point a label is laid out from. Aligned and fit text (3 and 5) keeps
+/// the saved start in its object plane. The other point is for realignment.
 pub(crate) fn anchor_of(label: &GlyphLabel<'_>) -> Vector3 {
     if matches!(label.horizontal, 3 | 5) {
         Matrix3::arbitrary_axis(label.normal) * label.insertion
@@ -125,18 +125,6 @@ pub(crate) fn anchor_of(label: &GlyphLabel<'_>) -> Vector3 {
     } else {
         label.insertion
     }
-}
-
-/// The angle and length of a two-point baseline in the label's plane.
-/// Backward text still reflects about the start; its fitted plot behavior
-/// is unverified.
-pub(crate) fn fit_baseline(label: &GlyphLabel<'_>) -> Option<(f64, f64)> {
-    if !matches!(label.horizontal, 3 | 5) {
-        return None;
-    }
-    let delta = label.alignment - label.insertion;
-    let length = delta.x.hypot(delta.y);
-    (length > 1e-9).then(|| (delta.y.atan2(delta.x), length))
 }
 
 /// Justify `local`, strokes in font units on a run `cursor` long whose cap
@@ -171,14 +159,7 @@ fn place_local(
     }
     let anchor = anchor_of(label);
     let basis = Matrix3::arbitrary_axis(label.normal);
-    let (angle, x_unit, y_unit) = match fit_baseline(label) {
-        Some((angle, length)) if cursor.abs() > 1e-9 => {
-            let fit = length / cursor.abs();
-            (angle, fit, if label.horizontal == 3 { fit } else { unit })
-        }
-        _ => (label.rotation, unit, unit),
-    };
-    let rotation = Matrix3::rotation_z(angle);
+    let rotation = Matrix3::rotation_z(label.rotation);
     let oblique = label.oblique.tan();
     local
         .into_iter()
@@ -195,7 +176,7 @@ fn place_local(
                         y = -y;
                     }
                     x += y * oblique;
-                    anchor + basis * (rotation * Vector3::new(x * x_unit, y * y_unit, 0.0))
+                    anchor + basis * (rotation * Vector3::new(x * unit, y * unit, 0.0))
                 })
                 .collect()
         })
