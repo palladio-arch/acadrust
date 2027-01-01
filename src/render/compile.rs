@@ -5131,6 +5131,10 @@ impl<'doc> Compiler<'doc> {
         source: EntityRef,
         continuous: bool,
     ) {
+        if is_one_point(points) {
+            self.emit_dot(&points[..1], entity, frame, source);
+            return;
+        }
         if !self.restarts_pattern(entity, frame, continuous) {
             self.emit_dedicated(points, entity, frame, source);
             return;
@@ -9338,6 +9342,12 @@ fn old_polyline_pattern_continues(poly: &crate::entities::Polyline2D, plot: bool
             (poly.start_width.abs() - poly.end_width.abs()).abs() > 1e-9
         }
     })
+}
+
+/// Whether a path has ends but no length: AutoCAD sets a dot for it, as for
+/// such a LINE.
+fn is_one_point(points: &[Vector3]) -> bool {
+    points.len() >= 2 && points.iter().all(|point| (*point - points[0]).length_squared() <= 1e-18)
 }
 
 fn has_width(poly: &LwPolyline) -> bool {

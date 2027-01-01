@@ -28,3 +28,24 @@ fn an_ordinary_line_is_not_a_dot() {
     assert_eq!(scene.strokes.len(), 1);
     assert!(!scene.strokes[0].dot);
 }
+
+/// A polyline whose vertices are all one point is plotted as the same dot.
+#[test]
+fn a_polyline_of_one_point_draws_a_dot() {
+    use acadrust::entities::{LwPolyline, Polyline3D};
+    use acadrust::types::{LineWeight, Vector2, Vector3};
+    let mut flat = LwPolyline::from_points(vec![Vector2::new(3.0, 4.0); 2]);
+    flat.common.line_weight = LineWeight::from_value(100);
+    let mut spatial = Polyline3D::from_points(vec![Vector3::new(3.0, 4.0, 0.0); 3]);
+    spatial.common.line_weight = LineWeight::from_value(100);
+    for entity in [EntityType::LwPolyline(flat), EntityType::Polyline3D(Box::new(spatial))] {
+        let mut doc = CadDocument::new();
+        doc.add_entity(entity).unwrap();
+        for skip_non_plot_layers in [false, true] {
+            let scene = compile(&doc, &CompileOptions { skip_non_plot_layers, ..Default::default() });
+            let [stroke] = &scene.strokes[..] else { panic!("one dot, got {:?}", scene.strokes) };
+            assert!(stroke.dot);
+            assert_eq!(stroke.points, [Vector3::new(3.0, 4.0, 0.0)]);
+        }
+    }
+}
