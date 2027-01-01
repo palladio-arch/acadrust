@@ -3015,6 +3015,8 @@ pub(crate) struct DwgReadNotes {
     /// that other one: the word with 0x8000 left clear, which the reader sets
     /// where the viewport is not off, and with bits that have no field.
     pub viewport_status: HashMap<Handle, (i32, i32)>,
+    /// The layout of model space where it does not say that it is one.
+    pub unmarked_models: HashSet<Handle>,
 }
 
 /// What the record of a line type stated, and the elements that were read from
@@ -3693,6 +3695,9 @@ impl CadDocument {
             notes.note(record.handle, DwgList::BlockReferences, missing(&record.insert_handles));
         }
         self.objects.iter().for_each(|(record, object)| {
+            if matches!(object, ObjectType::Layout(layout) if layout.name == "Model" && !layout.plot_flags.model_type) {
+                notes.unmarked_models.insert(*record);
+            }
             if let ObjectType::SortEntitiesTable(table) = object {
                 let sorted = table.entries().map(|entry| entry.entity_handle);
                 notes.note(*record, DwgList::SortedEntities, sorted.filter(|entity| !is_in_file(*entity)).collect());

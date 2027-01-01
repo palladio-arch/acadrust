@@ -2001,7 +2001,8 @@ impl DwgObjectWriter<'_> {
         // ── PlotSettings preamble ──
         // ModelType flag (bit 0x400) must be set for model space layouts
         let mut plot_flags = layout.plot_flags.to_bits();
-        if layout.name == "Model" {
+        let is_unmarked = self.is_format_read() && self.document.dwg_read_notes.unmarked_models.contains(&layout.handle);
+        if layout.name == "Model" && !is_unmarked {
             plot_flags |= 0x400;
         }
         self.write_plot_settings_data(plot_flags, layout);

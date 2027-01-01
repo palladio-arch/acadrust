@@ -26,8 +26,6 @@
 # field-cmc-byblock: Only CMC words differ in the generated drawing: indexed zero
 # (C3000000) becomes ByBlock (C1000000), three words at 2B and four at 3C. The
 # library decoder gives ByBlock for both words; the separate reader sees the bits.
-# field-generated-model-layout: The generated drawing's plot flags change from 688
-# to 1712 (model type set); the separate reader found only that one changed own bit.
 # rest-own-data: The library could not decode all the own data. The separate reader
 # found the raw own/text regions and reference targets unchanged. This is not a
 # field-level conclusion for the undecoded remainder.
@@ -2950,7 +2948,7 @@ F 13:bdfa235983c6ade3 13:e6c0b2599a279bc9 both-fill
 3B 31:47e37fb807a780f3 31:911eeab79fe2ed3b both-fill
 3C 165:6edd7555081e823 165:17aa640aa1554ef5 field-cmc-byblock
 3D 176:55b7a1a595029dc5 176:51c6bea62404ebe5 both-fill
-3E 210:57ef1f054ebce1ce 210:6c99175d62f34dd8 field-generated-model-layout
+3E 210:57ef1f054ebce1ce 210:42a42a05d3e8e456 both-fill
 3F 65:fa6c8030aa13890c 65:1013301c82477c both-fill
 42 218:49a2dacd4399b97d 218:a5eb97cce71d729d both-fill
 43 54:9ab97d15f13d6442 54:a05d601563acaaa2 both-fill
