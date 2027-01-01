@@ -127,6 +127,7 @@ fn compile_scene<'a>(
         chord_tolerance: options.chord_tolerance,
         include_hidden_layers: options.include_hidden_layers,
         skip_non_plot_layers: options.skip_non_plot_layers,
+        plot_weight_scale: options.skip_non_plot_layers.then(|| super::sheet::plot_lineweight_scale(doc, &options.space)),
         linetypes: options.linetypes,
         curve_samples: options.curve_samples,
         active_transform: Transform::identity(),
@@ -442,6 +443,8 @@ struct Compiler<'a> {
     include_hidden_layers: bool,
     /// From [`CompileOptions::skip_non_plot_layers`](super::CompileOptions::skip_non_plot_layers).
     skip_non_plot_layers: bool,
+    /// `None` for display, zero for a plot without assigned lineweights.
+    plot_weight_scale: Option<f64>,
     /// Transform of the entity currently being emitted. This lets helpers
     /// that receive already-world-space points still inherit insert scale.
     active_transform: Transform,
@@ -886,7 +889,7 @@ impl<'doc> Compiler<'doc> {
             provenance.record = None;
         }
         let font = super::deferred_text::requested_font(style_name, super::style::text_style(self.doc, style_name));
-        let style = resolve_style(self.look(), entity.common(), frame, &self.visual, self.sheet);
+        let style = resolve_style(self.look(), entity.common(), frame, &self.visual, self.sheet, self.plot_weight_scale);
         let style = self.styles.share(style);
         let state = self.sheet_walk.as_mut().expect("deferred text has sheet state");
         self.order += 1;
@@ -964,7 +967,7 @@ impl<'doc> Compiler<'doc> {
         }
         let (x, y) = mtext_text_axes(mtext);
         let flags = mtext.background_fill_flags;
-        let mut style = resolve_style(self.look(), &mtext.common, frame, &self.visual, self.sheet);
+        let mut style = resolve_style(self.look(), &mtext.common, frame, &self.visual, self.sheet, self.plot_weight_scale);
         let background = if flags & (1 | 16) == 0 {
             None
         } else {
@@ -1824,6 +1827,7 @@ impl<'doc> Compiler<'doc> {
                         frame,
                         &self.visual,
                         self.sheet,
+                        self.plot_weight_scale,
                     ));
                     let color_of =
                         |color: crate::types::Color| match color {
@@ -2948,6 +2952,7 @@ impl<'doc> Compiler<'doc> {
                 frame,
                 &self.visual,
                 self.sheet,
+                self.plot_weight_scale,
             ));
             self.emit_plain(&points, &[], style, source);
             return;
@@ -3000,7 +3005,7 @@ impl<'doc> Compiler<'doc> {
             source: source.clone(),
             character,
         }));
-        let mut style = resolve_style(self.look(), entity.common(), frame, &self.visual, self.sheet);
+        let mut style = resolve_style(self.look(), entity.common(), frame, &self.visual, self.sheet, self.plot_weight_scale);
         apply_face_color(&mut style.rgb, self.visual.face_color);
         let style = self.styles.share(style);
         match produced {
@@ -4053,6 +4058,7 @@ impl<'doc> Compiler<'doc> {
             frame,
             &self.visual,
             self.sheet,
+            self.plot_weight_scale,
         ));
         let marks = pattern_elements(
             self.look(),
@@ -4236,6 +4242,7 @@ impl<'doc> Compiler<'doc> {
             frame,
             &self.visual,
             self.sheet,
+            self.plot_weight_scale,
         ));
         self.scene.strokes.push(Stroke {
             points: points.to_vec(),
@@ -4264,6 +4271,7 @@ impl<'doc> Compiler<'doc> {
             frame,
             &self.visual,
             self.sheet,
+            self.plot_weight_scale,
         ));
         let marks = pattern_elements(
             self.look(),
@@ -4417,7 +4425,7 @@ impl<'doc> Compiler<'doc> {
             self.fallback(entity, frame, source);
             return;
         }
-        let mut style = resolve_style(self.look(), entity.common(), frame, &self.visual, self.sheet);
+        let mut style = resolve_style(self.look(), entity.common(), frame, &self.visual, self.sheet, self.plot_weight_scale);
         let background = background
             || self.visual.face_color == visual_style::FaceColorMode::Background
             || (self.visual.faces == visual_style::FaceShading::None
@@ -6267,6 +6275,7 @@ impl<'doc> Compiler<'doc> {
             frame,
             &self.visual,
             self.sheet,
+            self.plot_weight_scale,
         ));
         for edge in box_edges(&corners) {
             self.scene.strokes.push(Stroke {

@@ -97,6 +97,7 @@ pub(crate) fn resolve_style(
     frame: &Frame,
     visual: &ResolvedVisualStyle,
     sheet: bool,
+    plot_weight_scale: Option<f64>,
 ) -> Style {
     let (scope, layer_name) = frame.layer_of(look.scope(), &common.layer);
     let layer = look.layer(scope, layer_name);
@@ -134,16 +135,17 @@ pub(crate) fn resolve_style(
     } else {
         weight
     };
-    let cosmetic = !visual.lineweights || !look.header().lineweight_display;
+    let cosmetic = plot_weight_scale.map_or(!visual.lineweights || !look.header().lineweight_display, |scale| scale == 0.0);
     let lineweight_mm = if cosmetic {
         0.0
     } else {
-        match weight {
-            LineWeight::Value(value) => value as f64 / 100.0,
+        let millimetres = match weight {
+            LineWeight::Value(value) => f64::from(value) / 100.0,
             LineWeight::Default | LineWeight::ByLayer | LineWeight::ByBlock => {
                 DEFAULT_LINEWEIGHT_MM
             }
-        }
+        };
+        millimetres * plot_weight_scale.unwrap_or(1.0)
     };
 
     Style {

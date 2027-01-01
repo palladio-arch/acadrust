@@ -47,6 +47,35 @@ pub(crate) fn draws_viewports_first(doc: &CadDocument, name: &str) -> bool {
     })
 }
 
+/// Assigned lineweights plot independently of their screen display. The
+/// plot scale changes their physical width only when the page setup asks.
+pub(crate) fn plot_lineweight_scale(doc: &CadDocument, space: &super::DisplaySpace) -> f64 {
+    let name = match space {
+        super::DisplaySpace::Model => "Model",
+        super::DisplaySpace::Layout(name) => name,
+    };
+    let layout = doc.objects.values().find_map(|object| match object {
+        ObjectType::Layout(layout) if layout.name.eq_ignore_ascii_case(name) => Some(layout),
+        _ => None,
+    });
+    let Some(layout) = layout else {
+        return 1.0;
+    };
+    let flags = layout.plot_flags;
+    if !(flags.print_lineweights || flags.plot_plot_styles) {
+        return 0.0;
+    }
+    if !flags.scale_lineweights || name.eq_ignore_ascii_case("Model") {
+        return 1.0;
+    }
+    let scale = if flags.use_standard_scale {
+        layout.plot_scale_factor
+    } else {
+        layout.plot_scale_numerator / layout.plot_scale_denominator
+    };
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
 /// Paper units per model unit. `view_height` wins. `custom_scale` is the fallback.
 pub(crate) fn viewport_scale(viewport: &Viewport) -> f64 {
     if viewport.view_height.abs() > 1e-10 {
