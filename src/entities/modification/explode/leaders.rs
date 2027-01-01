@@ -33,10 +33,17 @@ fn hooked_path(leader: &Leader, hook_size: f64) -> Vec<Vector3> {
 
 /// [`explode_leader`] with a hook line `hook_size` long.
 pub(crate) fn explode_leader_hooked(leader: &Leader, hook_size: f64) -> Vec<EntityType> {
-    explode_leader_for_display(leader, hook_size, None)
+    explode_leader_for_display(leader, hook_size, None, None)
 }
 
-pub(crate) fn explode_leader_for_display(leader: &Leader, hook_size: f64, arrow_block: Option<&str>) -> Vec<EntityType> {
+/// `plot_gap` supplies the effective DIMGAP for a plot; `None` keeps the
+/// detached explosion and screen representation.
+pub(crate) fn explode_leader_for_display(
+    leader: &Leader,
+    hook_size: f64,
+    arrow_block: Option<&str>,
+    plot_gap: Option<f64>,
+) -> Vec<EntityType> {
     let n = leader.vertices.len();
     if n < 2 {
         return Vec::new();
@@ -63,12 +70,21 @@ pub(crate) fn explode_leader_for_display(leader: &Leader, hook_size: f64, arrow_
             result.push(arrow);
         }
     }
-    if path.len() < 2 {
-        return result;
-    }
+    let gap = plot_gap.filter(|gap| *gap > 0.0 && gap.is_finite()
+        && leader.creation_type == crate::entities::LeaderCreationType::WithText);
+    let end = path[path.len() - 1];
+    let tail = end - path[path.len() - 2];
     match leader.path_type {
         LeaderPathType::Spline if path.len() >= 3 => {
-            let mut spline = Spline::from_control_points((path.len().min(4) - 1) as i32, path);
+            let mut spline = if plot_gap.is_some() {
+                let first = path[1] - path[0];
+                let mut spline = Spline::from_fit_points(path);
+                spline.begin_tangent = first;
+                spline.end_tangent = tail;
+                spline
+            } else {
+                Spline::from_control_points((path.len().min(4) - 1) as i32, path)
+            };
             spline.common = inherit_common(&leader.common);
             spline.normal = leader.normal;
             result.push(EntityType::Spline(Box::new(spline)));
@@ -82,6 +98,18 @@ pub(crate) fn explode_leader_for_display(leader: &Leader, hook_size: f64, arrow_
             }
             result.push(EntityType::LwPolyline(polyline));
         }
+    }
+    if let Some(gap) = gap {
+        let axes = Matrix3::arbitrary_axis(leader.normal);
+        let direction = if leader.horizontal_direction.length_squared() > 1e-20 {
+            leader.horizontal_direction.normalize()
+        } else {
+            axes * Vector3::UNIT_X
+        };
+        let side = tail.dot(&direction);
+        let sign = if side < -1e-9 || (side.abs() <= 1e-9
+            && leader.hookline_direction == crate::entities::HooklineDirection::Same) { -1.0 } else { 1.0 };
+        result.push(line_entity(end, end + direction * (sign * gap), 0.0, leader.normal, &leader.common));
     }
     result
 }

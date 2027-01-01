@@ -3999,10 +3999,10 @@ impl<'doc> Compiler<'doc> {
         } else {
             leader
         };
-        let mut parts = ex::explode_leader_for_display(leader, size, block.map(|record| record.name.as_str()));
-        let color = style.dimclrd_true_color.or_else(|| {
-            (style.dimclrd != 0).then(|| crate::types::Color::from_index(style.dimclrd))
-        });
+        let gap = self.skip_non_plot_layers.then(|| (style.dimgap * ex::dimension_scale(style)).abs());
+        let mut parts = ex::explode_leader_for_display(leader, size, block.map(|record| record.name.as_str()), gap);
+        let color = style.dimclrd_true_color
+            .or_else(|| (self.skip_non_plot_layers || style.dimclrd != 0).then(|| crate::types::Color::from_index(style.dimclrd)));
         let weight = crate::types::LineWeight::from_value(style.dimlwd);
         for part in &mut parts {
             let common = part.common_mut();

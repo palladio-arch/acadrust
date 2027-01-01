@@ -51,6 +51,49 @@ fn an_ordinary_leader_uses_its_own_arrow_size_and_scale_over_the_style() {
 }
 
 #[test]
+fn a_leader_with_text_extends_one_saved_gap_beyond_its_last_vertex() {
+    use acadrust::entities::{LeaderCreationType, LeaderPathType};
+    let mut doc = CadDocument::new();
+    let style = doc.dim_styles.get_mut("Standard").unwrap();
+    style.dimgap = 2.0;
+    style.dimscale = 1.5;
+    let mut handles = Vec::new();
+    for (path, annotation) in [
+        (LeaderPathType::StraightLine, LeaderCreationType::WithText),
+        (LeaderPathType::Spline, LeaderCreationType::WithText),
+        (LeaderPathType::StraightLine, LeaderCreationType::NoAnnotation),
+    ] {
+        let mut leader = Leader::new();
+        leader.arrow_enabled = false;
+        leader.path_type = path;
+        leader.creation_type = annotation;
+        leader.vertices = vec![Vector3::ZERO, Vector3::new(7.0, 4.0, 0.0), Vector3::new(12.0, 4.0, 0.0)];
+        if path == LeaderPathType::Spline {
+            let mut record = ExtendedDataRecord::new("ACAD");
+            for value in [XDataValue::String("DSTYLE".into()), XDataValue::ControlString("{".into()),
+                XDataValue::Integer16(147), XDataValue::Real(3.0), XDataValue::ControlString("}".into())] {
+                record.add_value(value);
+            }
+            leader.common.extended_data.add_record(record);
+        }
+        handles.push(doc.add_entity(EntityType::Leader(Box::new(leader))).unwrap());
+    }
+    let options = CompileOptions { skip_non_plot_layers: true, ..Default::default() };
+    let scene = compile(&doc, &options);
+    for (index, handle) in handles.into_iter().enumerate() {
+        let expected = Vector3::new([15.0, 16.5, 12.0][index], 4.0, 0.0);
+        assert!(scene.strokes.iter().filter(|stroke| stroke.source.handle == handle)
+            .flat_map(|stroke| &stroke.points).any(|point| (*point - expected).length() < 1e-9));
+        if index == 1 {
+            let middle = Vector3::new(7.0, 4.0, 0.0);
+            assert!(scene.strokes.iter().filter(|stroke| stroke.source.handle == handle)
+                .flat_map(|stroke| &stroke.curves).any(|curve| matches!(curve,
+                    acadrust::render::Curve::Cubic { p3, .. } if (*p3 - middle).length() < 1e-9)));
+        }
+    }
+}
+
+#[test]
 fn a_run_through_leader_arrow_keeps_the_shaft_at_its_tip() {
     let mut doc = CadDocument::new();
     let mut block = BlockRecord::new("_Oblique");
