@@ -110,9 +110,8 @@ pub(crate) fn explode_hatch_bounded(hatch: &Hatch, max_parts: usize) -> Option<V
     }
 
     let mut bounds = Bounds::empty();
-    let loops: Vec<LoopGeometry> = hatch
-        .paths
-        .iter()
+    let paths = hatch.fill_paths();
+    let loops: Vec<LoopGeometry> = paths.clone()
         .map(|path| {
             LoopGeometry::new(path_polygon(path, &mut bounds))
         })
@@ -132,7 +131,7 @@ pub(crate) fn explode_hatch_bounded(hatch: &Hatch, max_parts: usize) -> Option<V
     // Spline edges are flattened once here: every scan line crosses them, and
     // evaluating the NURBS again per scan line made a long spline boundary
     // cost (scan lines x spans) evaluations.
-    let splines = spline_polylines(hatch);
+    let splines = spline_polylines(paths.clone());
     let mut result = Vec::new();
     for line in &hatch.pattern.lines {
         let dash_lengths: Vec<f64> = line
@@ -158,7 +157,7 @@ pub(crate) fn explode_hatch_bounded(hatch: &Hatch, max_parts: usize) -> Option<V
         let line_count = line_indices(origin, offset, dir, &bounds, max_parts)?;
         for index in line_count {
             let p = origin + offset * index as f64;
-            let intersections = line_intersections(hatch, &splines, p, dir);
+            let intersections = line_intersections(paths.clone(), &splines, p, dir);
             if intersections.len() < 2 {
                 continue;
             }
@@ -578,10 +577,8 @@ impl SampledSpline {
 }
 
 /// Sampled spline edges, in boundary order (paths, then edges).
-fn spline_polylines(hatch: &Hatch) -> Vec<SampledSpline> {
-    hatch
-        .paths
-        .iter()
+fn spline_polylines<'a>(paths: impl Iterator<Item = &'a BoundaryPath>) -> Vec<SampledSpline> {
+    paths
         .flat_map(|path| path.edges.iter())
         .filter_map(|edge| match edge {
             BoundaryEdge::Spline(e) => Some(SampledSpline::new(spline_samples(e))),
@@ -591,15 +588,15 @@ fn spline_polylines(hatch: &Hatch) -> Vec<SampledSpline> {
 }
 
 /// `splines` holds [`spline_polylines`] of the same hatch.
-fn line_intersections(
-    hatch: &Hatch,
+fn line_intersections<'a>(
+    paths: impl Iterator<Item = &'a BoundaryPath>,
     splines: &[SampledSpline],
     p: Vector2,
     d: Vector2,
 ) -> Vec<f64> {
     let mut out = Vec::new();
     let mut splines = splines.iter();
-    for path in &hatch.paths {
+    for path in paths {
         for edge in &path.edges {
             match edge {
                 BoundaryEdge::Line(e) => intersect_line_segment(p, d, e, &mut out),

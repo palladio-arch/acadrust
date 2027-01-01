@@ -38,8 +38,7 @@ pub(crate) fn solid_hatch(
     // A text box path (flag 8) only keeps a label clear inside the area:
     // it never fills on its own, and it holds no boundary ring.
     let (rings, text_boxes): (Vec<Vec<V>>, Vec<bool>) = hatch
-        .paths
-        .iter()
+        .fill_paths()
         .map(|path| (path_ring(hatch, path), path.flags.bits() & BoundaryPathFlags::TEXTBOX.bits() != 0))
         .filter(|(ring, _)| ring.len() >= 3)
         .map(|(ring, text_box)| (ring.into_iter().map(V::from_point).collect(), text_box))

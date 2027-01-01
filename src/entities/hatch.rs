@@ -513,6 +513,16 @@ pub struct Hatch {
 }
 
 impl Hatch {
+    /// Paths used for the ink of the hatch. OUTER uses the saved exterior and
+    /// outermost loops. Without either mark, use geometric nesting.
+    pub(crate) fn fill_paths(&self) -> impl Iterator<Item = &BoundaryPath> + Clone {
+        let marked = |path: &BoundaryPath| path.flags.is_external() || path.flags.is_outermost();
+        let use_marks = self.style == HatchStyleType::Outer && self.paths.iter().any(marked);
+        self.paths.iter().filter(move |path| {
+            !use_marks || marked(path) || path.flags.bits() & BoundaryPathFlags::TEXTBOX.bits() != 0
+        })
+    }
+
     /// The filled area: each boundary loop's exact area, islands taken out
     /// as the hatch style says. `None` without a closed loop.
     pub fn area(&self) -> Option<f64> {

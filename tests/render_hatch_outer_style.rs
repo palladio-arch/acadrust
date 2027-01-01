@@ -5,7 +5,7 @@
 #![cfg(feature = "render")]
 
 use acadrust::entities::{
-    BoundaryEdge, BoundaryPath, EntityType, Hatch, HatchPattern, HatchPatternLine, HatchStyleType,
+    BoundaryEdge, BoundaryPath, BoundaryPathFlags, EntityType, Hatch, HatchPattern, HatchPatternLine, HatchStyleType,
     PolylineEdge,
 };
 use acadrust::render::{compile, CompileOptions};
@@ -73,6 +73,29 @@ fn outer_style_does_not_refill_an_island_inside_an_island() {
     ));
     assert!(mids.iter().any(|&p| inside(p, 0.0, 0.0, 10.0) && !inside(p, 2.0, 2.0, 6.0)));
     assert!(mids.iter().all(|&p| !inside(p, 2.0, 2.0, 6.0)), "nothing inside the first island");
+}
+
+#[test]
+fn an_outer_hatch_keeps_the_hole_only_when_it_is_marked_outermost() {
+    for hole_flag in [2, 18] {
+        let mut paths = vec![square(0.0, 0.0, 10.0), square(2.0, 2.0, 6.0), square(4.0, 4.0, 2.0)];
+        for (path, flags) in paths.iter_mut().zip([1, hole_flag, 0]) {
+            path.flags = BoundaryPathFlags::from_bits(flags);
+        }
+        let mut patterned = hatch(paths, HatchStyleType::Outer);
+        let mids = midpoints(patterned.clone());
+        assert_eq!(mids.iter().any(|&p| inside(p, 4.0, 4.0, 2.0)), hole_flag == 2);
+
+        patterned.is_solid = true;
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Hatch(Box::new(patterned))).unwrap();
+        let scene = compile(&doc, &CompileOptions::default());
+        let area: f64 = scene.fills.iter().flat_map(|fill| fill.triangles.as_chunks::<3>().0)
+            .map(|&[a, b, c]| (b - a).cross(&(c - a)).length() * 0.5)
+            .sum();
+        let expected = if hole_flag == 2 { 100.0 } else { 64.0 };
+        assert!((area - expected).abs() < 1e-9, "hole mark {hole_flag}: area {area}");
+    }
 }
 
 #[test]
