@@ -3008,23 +3008,7 @@ impl<'doc> Compiler<'doc> {
         if font_stand_in {
             self.diagnostic(source.handle, kind_of(entity), DiagnosticKind::FontStandIn);
         }
-        if !missing.is_empty()
-            && self.sheet_walk.is_none()
-            && !self
-                .scene
-                .fallbacks
-                .last()
-                .is_some_and(|entry| entry.source == source)
-        {
-            self.scene.fallbacks.push(FallbackEntry {
-                kind: kind_of(entity).to_string(),
-                source: source.clone(),
-            });
-        }
-        self.scene.missing_glyphs.extend(missing.into_iter().map(|character| MissingGlyph {
-            source: source.clone(),
-            character,
-        }));
+        self.report_missing_glyphs(entity, &source, missing);
         let mut style = resolve_style(self.look(), entity.common(), frame, &self.visual, self.sheet, self.plot_weight_scale);
         apply_face_color(&mut style.rgb, self.visual.face_color);
         let style = self.styles.share(style);
@@ -3050,9 +3034,8 @@ impl<'doc> Compiler<'doc> {
                 }
                 #[cfg(feature = "render")]
                 if let Some(face) = self.ttf_font(&font) {
-                    let missing: Vec<MissingGlyph> = label.text.chars()
+                    let missing = label.text.chars()
                         .filter(|&character| !character.is_whitespace() && face.lookup_glyph_index(character) == 0)
-                        .map(|character| MissingGlyph { source: source.clone(), character })
                         .collect();
                     if let Some((_, length)) = super::text_draw::fit_baseline(label) {
                         let cap = face.metrics('H', 1000.0).height;
@@ -3069,10 +3052,7 @@ impl<'doc> Compiler<'doc> {
                             }
                         }
                     }
-                    if !missing.is_empty() && !self.scene.fallbacks.last().is_some_and(|entry| entry.source == source) {
-                        self.scene.fallbacks.push(FallbackEntry { kind: kind_of(entity).to_string(), source: source.clone() });
-                    }
-                    self.scene.missing_glyphs.extend(missing);
+                    self.report_missing_glyphs(entity, &source, missing);
                 }
                 if !label.lines.is_empty() {
                     // The run's glyphs are rasterised later; its lines are
@@ -3138,6 +3118,26 @@ impl<'doc> Compiler<'doc> {
                     order: 0,
                 });
             }
+        }
+    }
+
+    fn report_missing_glyphs(&mut self, entity: &EntityType, source: &EntityRef, missing: Vec<char>) {
+        if missing.is_empty() {
+            return;
+        }
+        let kind = kind_of(entity);
+        if self.sheet_walk.is_some() {
+            for character in missing {
+                self.diagnostic(source.handle, kind, DiagnosticKind::MissingGlyph(character));
+            }
+        } else {
+            if !self.scene.fallbacks.last().is_some_and(|entry| entry.source == *source) {
+                self.scene.fallbacks.push(FallbackEntry { kind: kind.into(), source: source.clone() });
+            }
+            self.scene.missing_glyphs.extend(missing.into_iter().map(|character| MissingGlyph {
+                source: source.clone(),
+                character,
+            }));
         }
     }
 

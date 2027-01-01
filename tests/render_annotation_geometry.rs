@@ -1,7 +1,7 @@
 #![cfg(feature = "render")]
 
 use acadrust::entities::{AttributeDefinition, AttributeEntity, Dimension, DimensionDiameter, DimensionLinear, EntityType, Insert, Leader, Text, TextHorizontalAlignment};
-use acadrust::render::{compile, CompileOptions, Scene};
+use acadrust::render::{compile, compile_with, CompileOptions, DiagnosticKind, DrawingId, RecordId, Scene, SheetOptions};
 use acadrust::tables::{BlockRecord, DimStyle};
 use acadrust::types::{Handle, Vector3};
 use acadrust::xdata::{ExtendedDataRecord, XDataValue};
@@ -130,6 +130,13 @@ fn truetype_ink_missing_from_an_otherwise_drawn_label_is_reported() {
     assert!(scene.glyphs.iter().any(|g| g.source.handle == label && g.text.starts_with('A')));
     let reported: Vec<_> = scene.missing_glyphs.iter().map(|entry| (entry.source.handle, entry.character)).collect();
     assert_eq!(reported, [(label, missing), (label, other), (label, missing)]);
+    let sheet = compile_with(&doc, &options, &SheetOptions { root: DrawingId(7), ..SheetOptions::default() }).unwrap();
+    let typed: Vec<_> = sheet.diagnostics.iter().filter_map(|entry| match entry.kind {
+        DiagnosticKind::MissingGlyph(character) => Some((entry.source.object, character)),
+        _ => None,
+    }).collect();
+    let object = RecordId { drawing: DrawingId(7), handle: label };
+    assert_eq!(typed, [(object, missing), (object, other), (object, missing)]);
 }
 
 #[test]
