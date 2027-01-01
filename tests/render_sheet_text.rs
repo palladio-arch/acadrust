@@ -3,7 +3,7 @@
 #![cfg(feature = "render")]
 
 use acadrust::entities::{
-    AttributeEntity, Circle, Dimension, DimensionAligned, EntityType, Insert, Line, MText,
+    AttributeDefinition, AttributeEntity, Circle, Dimension, DimensionAligned, EntityType, Insert, Line, MText,
     MultiLeader, Solid, Table, Text, TextHorizontalAlignment, Tolerance, Viewport,
 };
 use acadrust::objects::{Dictionary, ObjectType, SpatialFilter};
@@ -121,6 +121,39 @@ fn a_moved_insert_composes_both_stored_clip_transforms() {
     let strokes: Vec<_> = result.scene.strokes.iter().filter(|stroke| stroke.source.handle == line)
         .map(|stroke| (stroke.points.first().unwrap().x, stroke.points.last().unwrap().x)).collect();
     assert_eq!(strokes, [(26.0, 28.0), (30.0, 34.0)]);
+}
+
+#[test]
+fn a_deferred_label_stands_in_its_own_plane_and_a_paragraph_in_the_world() {
+    // Seen from behind, x runs the other way in the plane of the object.
+    let at = Vector3::new(3.0, 4.0, 0.0);
+    let mut text = Text::with_value("text", at);
+    text.normal = -Vector3::UNIT_Z;
+    let mut definition = AttributeDefinition::constant("DEFINITION", "value");
+    definition.insertion_point = at;
+    definition.normal = -Vector3::UNIT_Z;
+    let mut attribute = AttributeEntity::simple("TAG", "attribute");
+    attribute.insertion_point = at;
+    attribute.normal = -Vector3::UNIT_Z;
+    let mut insert = Insert::new("PART", Vector3::ZERO);
+    insert.attributes.push(attribute);
+    let mut paragraph = MText::with_value("paragraph", at);
+    paragraph.normal = -Vector3::UNIT_Z;
+    for (entity, x) in [
+        (EntityType::Text(Box::new(text)), -3.0),
+        (EntityType::AttributeDefinition(Box::new(definition)), -3.0),
+        (EntityType::Insert(Box::new(insert)), -3.0),
+        (EntityType::MText(Box::new(paragraph)), 3.0),
+    ] {
+        let mut doc = CadDocument::new();
+        block(&mut doc, "PART");
+        doc.add_entity(entity).unwrap();
+        let result = compile_with(&doc, &CompileOptions::default(), &SheetOptions {
+            text: TextMode::Defer, ..Default::default()
+        }).unwrap();
+        let [item] = result.text.as_slice() else { panic!("one text"); };
+        assert!((item.transform.origin - Vector3::new(x, 4.0, 0.0)).length() < 1e-9, "{:?}", item.content);
+    }
 }
 
 #[test]
