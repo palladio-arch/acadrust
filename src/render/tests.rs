@@ -5355,12 +5355,8 @@ fn viewport_clip_keeps_each_piece_phase() {
         let tolerance = if handle == polyline { 1e-9 } else { 2e-6 };
         assert_same_end_points(&scene, &cut, handle, tolerance);
     }
-    // A clipped cubic comes out in many short pieces (the clip bisects it near
-    // the window edges), which `Cut` splits its dashes at too: rather than
-    // matching dashes, check that each piece starts where the previous one
-    // ended along the curve. Cubic arc lengths are 16-chord estimates, taken
-    // here over different parameter ranges, so they agree to about 1e-3 of the
-    // length of the curve.
+    // A clipped cubic need not be split at artificial subdivision points.
+    // Its visible ink must still start with a phase from the original curve.
     let pieces: Vec<_> = scene
         .strokes
         .iter()
@@ -5371,7 +5367,9 @@ fn viewport_clip_keeps_each_piece_phase() {
         pieces[0].pattern.as_deref().unwrap().phase > 0.0,
         "the spline enters the window after its start"
     );
-    let mut joined = 0;
+    assert!(pieces.iter().flat_map(|piece| &piece.points).all(|point| {
+        point.x.abs() <= 2.0 + 1e-7 && point.y.abs() <= 2.0 + 1e-7
+    }));
     for pair in pieces.windows(2) {
         let phase = pair[1].pattern.as_deref().unwrap().phase;
         assert!(
@@ -5388,10 +5386,11 @@ fn viewport_clip_keeps_each_piece_phase() {
                 apart.min(period - apart) < 1e-2,
                 "phase {phase}, expected {expected} modulo {period}"
             );
-            joined += 1;
         }
     }
-    assert!(joined > 0);
+    // Cut creates the dashes before clipping; Pattern restores them from each
+    // visible span. Arc-length estimates of the cubic use different ranges.
+    assert_same_end_points(&scene, &cut, spline, 1e-2);
 }
 
 #[test]

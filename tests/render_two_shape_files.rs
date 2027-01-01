@@ -54,6 +54,7 @@ fn each_linetype_draws_the_shape_of_its_own_file() {
         };
         linetype.add_element(mark);
         linetype.add_element(LineTypeElement::space(5.0));
+        linetype.pattern_length = 10.0;
         linetype.set_handle(doc.allocate_handle());
         doc.line_types.add(linetype).unwrap();
         let mut line = Line::from_points(Vector3::new(0.0, 0.0, 0.0), Vector3::new(40.0, 0.0, 0.0));
@@ -79,6 +80,7 @@ fn a_shape_whose_style_is_missing_is_reported() {
             ..LineTypeComplexData::default()
         }),
     });
+    linetype.pattern_length = 5.0;
     linetype.set_handle(doc.allocate_handle());
     doc.line_types.add(linetype).unwrap();
     let mut line = Line::from_points(Vector3::new(0.0, 0.0, 0.0), Vector3::new(40.0, 0.0, 0.0));

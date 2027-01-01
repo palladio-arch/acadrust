@@ -156,7 +156,8 @@ fn fit_shape_text_keeps_its_stored_width() {
     text.alignment_point = Some(from + Vector3::UNIT_X * 40.0);
     let handle = doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
     let (lo, hi) = x_extent(&compile(&doc, &options), handle);
-    assert!((lo - 5.0).abs() < 1e-9 && (hi - 21.0).abs() < 1e-9, "fit ink spans {lo}..{hi}, expected 5..21");
+    // The underline spans both 10-unit glyph advances, not the 40-unit alignment.
+    assert!((lo - 5.0).abs() < 1e-9 && (hi - 25.0).abs() < 1e-9, "fit ink spans {lo}..{hi}, expected 5..25");
 }
 
 #[test]
