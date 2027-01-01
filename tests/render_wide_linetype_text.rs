@@ -113,7 +113,7 @@ fn vertex_widths_keep_the_text() {
     let tapered = [(0.8, 1.5), (1.5, 0.4), (0.4, 0.4)];
     let shape = lw(0.0, 0.0, &tapered);
     let EntityType::LwPolyline(mut continuous) = lw(0.0, 0.0, &[]) else {
-        unreachable!()
+        panic!("expected the lightweight polyline fixture")
     };
     continuous.plinegen = true;
     assert_same_marks(&scene(shape.clone(), true), &scene(EntityType::LwPolyline(continuous), true));
