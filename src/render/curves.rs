@@ -1022,6 +1022,115 @@ pub(crate) fn clip_curves_along(curves: &[Curve], polygon: &[Vector2]) -> Vec<(C
     out
 }
 
+/// The complement of a clip polygon has no finite outside boundary. Split at
+/// crossings, keeping the original curve parameterization and dash distance.
+pub(super) fn clip_curves_outside(
+    curves: &[Curve],
+    clip: &super::polygon_cut::PolygonCut,
+    patterned: bool,
+    stops: &mut Vec<f64>,
+) -> Vec<(Curve, f64)> {
+    use super::polygon_cut::xy;
+
+    let mut out = Vec::new();
+    let mut origin = 0.0;
+    let mut ranges = Vec::new();
+    for curve in curves {
+        match curve {
+            Curve::Line { start, end } => {
+                clip.segments(*start, *end, stops, |from, to| {
+                    out.push((Curve::Line { start: from, end: to }, if patterned {
+                        origin + (from - *start).length()
+                    } else {
+                        0.0
+                    }));
+                });
+            }
+            Curve::Elliptic { center, u, v, start, sweep } => {
+                stops.clear();
+                stops.extend([0.0, 1.0]);
+                if *sweep != 0.0 {
+                    for (a, b) in clip.ring.iter().copied().zip(clip.ring.iter().copied().cycle().skip(1)) {
+                        for hit in elliptic_edge_hits(*center, *u, *v, a, b) {
+                            let distance = ((hit - start) * sweep.signum()).rem_euclid(TAU);
+                            if distance < sweep.abs() {
+                                stops.push(distance / sweep.abs());
+                            }
+                        }
+                    }
+                }
+                stops.sort_unstable_by(f64::total_cmp);
+                stops.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+                for interval in stops.windows(2) {
+                    let step = sweep * interval[0];
+                    let piece_start = start + step;
+                    let piece_sweep = sweep * (interval[1] - interval[0]);
+                    if clip.keeps(xy(elliptic_point(*center, *u, *v, piece_start + piece_sweep * 0.5))) {
+                        out.push((Curve::Elliptic {
+                            center: *center, u: *u, v: *v, start: piece_start, sweep: piece_sweep,
+                        }, if patterned { origin + elliptic_length(*u, *v, *start, step) } else { 0.0 }));
+                    }
+                }
+            }
+            Curve::Cubic { p0, p1, p2, p3, weights } => {
+                let points = [*p0, *p1, *p2, *p3];
+                let hom = cubic_hom(points, weights);
+                ranges.clear();
+                outside_cubic_ranges(&hom, clip, 0.0, 1.0, &mut ranges);
+                for &(a, b) in &ranges {
+                    let piece = if a == 0.0 && b == 1.0 {
+                        curve.clone()
+                    } else {
+                        cubic_from_hom(&split_range(&hom, a, b))
+                    };
+                    out.push((piece, if patterned {
+                        origin + cubic_length(&points, weights, 0.0, a)
+                    } else {
+                        0.0
+                    }));
+                }
+            }
+        }
+        if patterned {
+            origin += curve_length(curve);
+        }
+    }
+    out
+}
+
+fn outside_cubic_ranges(
+    points: &[[f64; 4]],
+    clip: &super::polygon_cut::PolygonCut,
+    start: f64,
+    end: f64,
+    ranges: &mut Vec<(f64, f64)>,
+) {
+    use super::polygon_cut::{xy, Bounds, Cut};
+
+    let bounds = Bounds::from_points(points.iter().copied().map(|point| xy(cartesian(point))));
+    let keep = match clip.classify(bounds) {
+        Cut::Keep => true,
+        Cut::Drop => false,
+        Cut::Crosses if end - start <= 1.0 / 1024.0 => {
+            clip.keeps(xy(cartesian(de_casteljau(points, 0.5))))
+        }
+        Cut::Crosses => {
+            let mid = (start + end) * 0.5;
+            let (left, right) = split_hom(points, 0.5);
+            outside_cubic_ranges(&left, clip, start, mid, ranges);
+            outside_cubic_ranges(&right, clip, mid, end, ranges);
+            return;
+        }
+    };
+    if keep {
+        if let Some(last) = ranges.last_mut().filter(|last| last.1 == start) {
+            last.1 = end;
+        } else {
+            ranges.push((start, end));
+        }
+    }
+}
+
 /// [`clip_cubic`] for the cubic `points` covering the parameters `[t0, t1]` of
 /// its source, with the source parameter at which each piece starts.
 fn clip_cubic_along(

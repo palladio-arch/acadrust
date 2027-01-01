@@ -3,13 +3,14 @@
 #![cfg(feature = "render")]
 
 use acadrust::entities::{
-    Dimension, DimensionAligned, EntityType, Insert, Line, MText, MultiLeader, Table, Text,
+    Circle, Dimension, DimensionAligned, EntityType, Insert, Line, MText, MultiLeader, Table, Text,
     TextHorizontalAlignment, Tolerance, Viewport,
 };
 use acadrust::objects::{Dictionary, ObjectType, SpatialFilter};
 use acadrust::render::{
     compile_with, compile_with_text, ClipSense, ClipSource, CompileOptions, CompileTextError,
-    DisplaySpace, RecordId, SheetOptions, Showing, TextContent, TextContentRef, TextMode,
+    DisplaySpace, DrawingId, DrawingInput, RecordId, SheetOptions, SheetResources, Showing,
+    TextContent, TextContentRef, TextMode,
 };
 use acadrust::tables::{BlockRecord, LineType, LineTypeComplexContent, LineTypeComplexData, LineTypeElement};
 use acadrust::types::{Color, Handle, LineWeight, Transparency, Vector2, Vector3};
@@ -101,6 +102,61 @@ fn inverted_clip(doc: &mut CadDocument, insert: Handle) {
     doc.objects.insert(handle, ObjectType::SpatialFilter(Box::new(filter)));
     doc.objects.insert(dictionary.handle, ObjectType::Dictionary(dictionary));
     doc.set_inverted_clip(handle, &[Vector2::new(-2.0, -3.0), Vector2::new(2.0, 3.0)]).unwrap();
+}
+
+#[test]
+fn inverted_xclip_removes_only_its_hole_from_local_and_referred_strokes() {
+    struct Part<'a>(&'a CadDocument, Handle);
+    impl SheetResources for Part<'_> {
+        fn xref(&self, record: RecordId) -> Option<DrawingId> {
+            (record == RecordId { drawing: DrawingId(0), handle: self.1 }).then_some(DrawingId(1))
+        }
+
+        fn drawing(&self, id: DrawingId) -> Option<DrawingInput<'_>> {
+            (id == DrawingId(1)).then_some(DrawingInput::Document(self.0))
+        }
+
+        fn image(&self, _: RecordId) -> Option<&[u8]> { None }
+    }
+
+    let mut part = CadDocument::new();
+    let owner = block(&mut part, "PART");
+    let mut line = Line::from_coords(45.0, 0.0, 0.0, 50.0, 0.0, 0.0);
+    line.common.owner_handle = owner;
+    let line = part.add_entity(EntityType::Line(line)).unwrap();
+    let mut circle = Circle::from_coords(0.0, 0.0, 0.0, 2.5);
+    circle.common.owner_handle = owner;
+    let circle = part.add_entity(EntityType::Circle(circle)).unwrap();
+    let insert = part.add_entity(EntityType::Insert(Box::new(Insert::new("PART", Vector3::ZERO)))).unwrap();
+    inverted_clip(&mut part, insert);
+    window(&mut part, 120.0, 120.0);
+
+    let mut host = CadDocument::new();
+    let mut reference = BlockRecord::new("REFER");
+    reference.handle = host.allocate_handle();
+    reference.flags.is_xref = true;
+    let definition = reference.handle;
+    host.block_records.add(reference).unwrap();
+    host.add_entity(EntityType::Insert(Box::new(Insert::new("REFER", Vector3::ZERO)))).unwrap();
+    window(&mut host, 120.0, 120.0);
+    let resources = Part(&part, definition);
+    for (doc, drawing, options) in [
+        (&part, DrawingId(0), SheetOptions::default()),
+        (&host, DrawingId(1), SheetOptions { resources: Some(&resources), ..SheetOptions::default() }),
+    ] {
+        let result = compile_with(doc, &layout(), &options).unwrap();
+        let sheet = &result;
+        let from = |handle| sheet.scene.strokes.iter().filter(move |stroke| {
+            sheet.source(stroke.order).is_some_and(|source| source.record == Some(RecordId { drawing, handle }))
+        });
+        assert!(from(line).any(|stroke| stroke.points.iter().any(|point| point.x > 49.0)),
+            "ink outside the storage rectangle must survive: {drawing:?}");
+        let arcs = from(circle).collect::<Vec<_>>();
+        assert!(arcs.iter().any(|arc| arc.points.iter().any(|point| point.x < -2.4)));
+        assert!(arcs.iter().any(|arc| arc.points.iter().any(|point| point.x > 2.4)));
+        assert!(arcs.iter().all(|arc| !arc.curves.is_empty()));
+        assert!(arcs.iter().flat_map(|arc| &arc.points).all(|point| point.x.abs() >= 2.0 - 1e-7));
+    }
 }
 
 #[test]
