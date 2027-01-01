@@ -468,7 +468,7 @@ impl<'a, W: DxfStreamWriter> R12Writer<'a, W> {
             let total: f64 = lt.elements.iter().take(12).map(|e| e.length.abs()).sum();
             w.write_double(
                 40,
-                if lt.pattern_length > 0.0 {
+                if lt.pattern_length > 0.0 || self.doc.line_types.note(lt.handle).has_no_length {
                     lt.pattern_length
                 } else {
                     total

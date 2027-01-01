@@ -1512,7 +1512,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_string(3, &ltype.description)?;
         self.writer.write_i16(72, 65)?; // Alignment code (always 65)
         self.writer.write_i16(73, ltype.elements.len() as i16)?;
-        self.writer.write_double(40, ltype.pattern_length)?;
+        self.writer.write_double(40, document.line_types.written_length(ltype))?;
 
         for element in &ltype.elements {
             self.writer.write_double(49, element.length)?;

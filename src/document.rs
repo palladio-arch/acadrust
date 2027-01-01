@@ -3992,7 +3992,8 @@ impl CadDocument {
     ///
     /// Add it before [`Self::add_xref_layer`]: a layer whose template names the
     /// linetype then lands on this row. Shapes and text of a complex linetype
-    /// must name a text style of this drawing.
+    /// must name a text style of this drawing. A pattern length of 0 stays, as
+    /// the xref's file states it.
     pub fn add_xref_linetype(
         &mut self,
         xref_name: &str,
@@ -4015,7 +4016,11 @@ impl CadDocument {
         row.xref_dependent = true;
         row.xref_block_record_handle = record_handle;
         let handle = row.handle;
+        let has_no_length = row.missing_length().is_some();
         self.line_types.add(row)?;
+        if has_no_length {
+            self.line_types.keep_length(handle);
+        }
         Ok(handle)
     }
 

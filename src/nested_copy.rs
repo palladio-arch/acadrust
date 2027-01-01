@@ -105,6 +105,13 @@ fn implicit_material(material: &crate::objects::Material, document: &CadDocument
     value == crate::objects::Material::default()
 }
 
+/// A line type that a copied entity brings, and whether its source was read
+/// without a length.
+struct BroughtLine {
+    line: LineType,
+    has_no_length: bool,
+}
+
 impl CadDocument {
     /// Normalize only source dictionary entries with default, document-independent semantics.
     /// Null retains the model's implicit default without carrying a source-document handle.
@@ -199,10 +206,10 @@ impl CadDocument {
                 retained += 1;
                 continue;
             }
-            let plan = (|| -> Option<(Option<Layer>, Vec<LineType>, String, String)> {
+            let plan = (|| -> Option<(Option<Layer>, Vec<BroughtLine>, String, String)> {
                 let common = entity.common();
                 let mut line_types = Vec::new();
-                let local_line = |source: &str, output: &mut Vec<LineType>| -> Option<String> {
+                let local_line = |source: &str, output: &mut Vec<BroughtLine>| -> Option<String> {
                     if !source.contains('|') {
                         return Some(source.to_owned());
                     }
@@ -218,15 +225,16 @@ impl CadDocument {
                     {
                         return None;
                     }
+                    let has_no_length = self.line_types.note(line.handle).has_no_length;
                     line.name = destination.clone();
                     line.handle = Handle::NULL;
                     line.xref_dependent = false;
                     line.xref_block_record_handle = Handle::NULL;
                     if !output
                         .iter()
-                        .any(|existing| existing.name.eq_ignore_ascii_case(&destination))
+                        .any(|existing| existing.line.name.eq_ignore_ascii_case(&destination))
                     {
-                        output.push(line);
+                        output.push(BroughtLine { line, has_no_length });
                     }
                     Some(destination)
                 };
@@ -270,10 +278,14 @@ impl CadDocument {
                 retained += 1;
                 continue;
             };
-            for mut line in line_types {
+            for BroughtLine { mut line, has_no_length } in line_types {
                 if self.line_types.get(&line.name).is_none() {
                     line.handle = self.allocate_handle();
+                    let handle = line.handle;
                     self.line_types.add_or_replace(line);
+                    if has_no_length {
+                        self.line_types.keep_length(handle);
+                    }
                 }
             }
             if let Some(mut layer) = layer {

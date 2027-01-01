@@ -66,7 +66,12 @@ pub struct LineType {
     pub description: String,
     /// Pattern elements
     pub elements: Vec<LineTypeElement>,
-    /// Total pattern length
+    /// Total pattern length, the sum of the elements' lengths without their
+    /// signs. 0 makes a CAD program draw the line unbroken. A line type that
+    /// was not read can leave it at 0: a save then writes the sum. Any other
+    /// value is written as it is, and so is the 0 of one that was read, or that
+    /// the library copied from one. One that is taken out of its table and added
+    /// again is not taken for read.
     pub pattern_length: f64,
     /// Alignment (always 'A' for ACAD)
     pub alignment: char,
@@ -166,6 +171,16 @@ impl LineType {
     /// Check if this is a continuous line type
     pub fn is_continuous(&self) -> bool {
         self.elements.is_empty()
+    }
+
+    /// The sum of the elements' lengths, where the pattern length is 0 and the
+    /// sum is not.
+    pub(crate) fn missing_length(&self) -> Option<f64> {
+        let sum = self
+            .elements
+            .iter()
+            .fold(0.0, |sum, element| sum + element.length.abs());
+        (self.pattern_length == 0.0 && sum > 0.0).then_some(sum)
     }
 
     /// Returns `true` if any element carries an embedded shape or text glyph.

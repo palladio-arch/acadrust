@@ -2,6 +2,7 @@
 
 ### Unreleased
 
+- **DWG/DXF: a built line type is saved with its pattern length** - `pattern_length` left at 0 beside dashes was written as 0, and AutoCAD drew the line unbroken. The save writes the sum of the dashes; a length that is set stays, and so does the 0 of a line type that was read and of the library's own copy of it, in a DXF R12 too.
 - **Render: layout plots follow the drawing's plot settings** - non-plotting layers hide their ink without hiding the view through a viewport on that layer; page ordering, frames, attribute visibility and plotted widths follow the plot rather than the display. Fitted text follows its baseline, and fitted linetypes put ink at both ends of open dash-first paths.
 - **Render: BYBLOCK outside an insert takes the default paint** - both screen and plot use ACI 7, the default lineweight and a continuous line, including when the object hands its paint down to block members.
 - **`build_dimension_block`: the arc point of an angular dimension stands where ACAD puts it** - a third of the arc from its start, or two thirds when the text was moved to the first half; it was the middle (#1496).

@@ -383,6 +383,7 @@ impl DxfReader {
         renumber_proxy_classes(&mut document, &file_classes);
         add_referenced_missing_layers(&mut document);
         document.resolve_references();
+        document.line_types.keep_missing_lengths();
         resolve_table_xrefs(&mut document);
         // Must follow `resolve_references`: handle-less legacy table records
         // (R12 STYLE entries) only receive their handles there, so running this

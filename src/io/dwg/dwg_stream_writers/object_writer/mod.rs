@@ -1872,7 +1872,7 @@ impl<'a> DwgObjectWriter<'a> {
         // Description
         self.writer.write_variable_text(&ltype.description);
         // Pattern length
-        self.writer.write_bit_double(ltype.pattern_length);
+        self.writer.write_bit_double(self.document.line_types.written_length(ltype));
         // Alignment
         self.writer.write_byte(b'A');
         // Num dashes

@@ -126,6 +126,8 @@ pub(crate) struct RecordNote {
     /// Of a layer, from AC1027 on, the visual style that its last reference
     /// leads to.
     pub(crate) visual_style: Handle,
+    /// Of a line type, a pattern length of 0 beside elements that have a length.
+    pub(crate) has_no_length: bool,
 }
 
 /// The notes of a table's entries, by their handles. A note stays with an entry
@@ -150,7 +152,7 @@ pub struct Table<T: TableEntry> {
     entries: IndexMap<String, T, SeededState>,
     /// Table handle
     handle: Handle,
-    /// Set by the DWG reader alone, and not serialized.
+    /// Set by the readers alone, and not serialized.
     #[cfg_attr(feature = "serde", serde(skip))]
     notes: RecordNotes,
 }
@@ -436,6 +438,31 @@ impl<T: TableEntry> Table<T> {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.notes.0.clear();
+    }
+}
+
+impl Table<LineType> {
+    /// Note the line types whose file states no length for elements that have
+    /// one. A reader calls it once their handles stand.
+    pub(crate) fn keep_missing_lengths(&mut self) {
+        for entry in self.entries.values().filter(|entry| entry.missing_length().is_some()) {
+            self.notes.0.entry(entry.handle).or_default().has_no_length = true;
+        }
+    }
+
+    /// Write the pattern length of the entry with this handle as it is, also
+    /// where it is 0: the entry is a copy of one that a drawing states so.
+    pub(crate) fn keep_length(&mut self, handle: Handle) {
+        self.notes.0.entry(handle).or_default().has_no_length = true;
+    }
+
+    /// The pattern length that a save states for an entry: where a program left
+    /// it out, the sum of the elements.
+    pub(crate) fn written_length(&self, entry: &LineType) -> f64 {
+        match entry.missing_length() {
+            Some(sum) if !self.note(entry.handle).has_no_length => sum,
+            _ => entry.pattern_length,
+        }
     }
 }
 

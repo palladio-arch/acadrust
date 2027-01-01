@@ -3002,6 +3002,8 @@ impl DwgDocumentBuilder {
             }
         }
 
+        document.line_types.keep_missing_lengths();
+
         // The handle-sorted decoding pass does not reflect LAYER_CONTROL
         // order. Keep unlisted layers in decode order after live members.
         if !layer_order.is_empty() {

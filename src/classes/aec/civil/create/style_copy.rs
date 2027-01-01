@@ -442,6 +442,9 @@ impl Export<'_> {
             lt.handle = target.allocate_handle();
             let t = lt.handle.value();
             target.line_types.add(lt)?;
+            if source.line_types.note(l.handle).has_no_length {
+                target.line_types.keep_length(Handle::new(t));
+            }
             return Ok(t);
         }
         if let Some(s) = source.text_styles.iter().find(|s| s.handle == h) {
@@ -659,6 +662,23 @@ mod tests {
         // It reads back.
         let doc = back(&doc);
         assert_eq!(name_in(&doc, record(&doc, copy).unwrap().owner, copy).unwrap().0, "Basic 2");
+    }
+
+    #[test]
+    fn a_line_type_brought_with_a_style_keeps_that_it_was_read_without_a_length() {
+        let mut source = civil_doc();
+        let mut unbroken = crate::tables::LineType::new("Unbroken");
+        unbroken.add_element(crate::tables::LineTypeElement::dash(2.0));
+        unbroken.handle = source.allocate_handle();
+        let handle = unbroken.handle;
+        source.line_types.add(unbroken).unwrap();
+        source.line_types.keep_length(handle);
+        let source = back(&source);
+        let mut target = civil_doc();
+        Export { source: &source, map: HashMap::new() }.bring(&mut target, handle.value()).unwrap();
+        let saved = back(&target);
+        let copy = saved.line_types.get("Unbroken").unwrap();
+        assert_eq!((copy.elements.len(), copy.pattern_length), (1, 0.0));
     }
 
     #[test]
