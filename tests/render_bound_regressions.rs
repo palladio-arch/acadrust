@@ -112,6 +112,33 @@ fn the_depth_slab_hides_flat_raster_placements_and_streamed_labels() {
 }
 
 #[test]
+fn a_small_viewport_scale_keeps_the_depth_slab() {
+    let mut doc = CadDocument::new();
+    let mut labels = Vec::new();
+    let mut rasters = Vec::new();
+    for z in [0.0, -5.0, 5.0] {
+        let at = Vector3::new(0.0, 0.0, z);
+        labels.push(doc.add_entity(EntityType::Text(Box::new(Text::with_value("label", at)))).unwrap());
+        rasters.push(doc.add_entity(EntityType::RasterImage(Box::new(RasterImage::new("plan.png", at, 2.0, 2.0)))).unwrap());
+    }
+    let mut view = window();
+    view.view_height = view.height * 10_000.0;
+    view.status.front_clipping = true;
+    view.status.back_clipping = true;
+    view.front_clip_z = 1.0;
+    view.back_clip_z = -1.0;
+    doc.add_entity_to_layout(EntityType::Viewport(Box::new(view)), "Layout1").unwrap();
+    let mut shown = Vec::new();
+    let result = compile_with_text(&doc, &layout(), &SheetOptions {
+        pictures: PictureMode::Placements, ..Default::default()
+    }, |_, source| { shown.push(source.object); Ok::<_, ()>(()) }).unwrap();
+    assert_eq!(shown, [id(labels[0])]);
+    let pictures: Vec<_> = result.pictures.iter().map(|p| result.source(p.order).unwrap().object).collect();
+    assert_eq!(pictures, [id(rasters[0])]);
+    assert!(!result.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ClipStandIn));
+}
+
+#[test]
 fn cached_dimension_blocks_spend_the_same_nesting_limit() {
     let mut doc = CadDocument::new();
     let mut parent = None;

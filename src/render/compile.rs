@@ -7207,12 +7207,14 @@ impl DepthSlab {
             return None;
         }
         let m = &to_paper.matrix.m;
-        let inverse = Matrix3::from_rows(
-            [m[0][0], m[0][1], m[0][2]],
-            [m[1][0], m[1][1], m[1][2]],
-            [m[2][0], m[2][1], m[2][2]],
-        ).inverse()?;
-        let axis = inverse.transpose() * direction;
+        // Invert the directions alone: no scale of a drawing is singular.
+        let size = m[..3].iter().flat_map(|row| &row[..3]).fold(0.0_f64, |size, value| size.max(value.abs()));
+        if !(size > 0.0 && size.is_finite()) {
+            return None;
+        }
+        let row = |i: usize| [m[i][0] / size, m[i][1] / size, m[i][2] / size];
+        let inverse = Matrix3::from_rows(row(0), row(1), row(2)).inverse()?;
+        let axis = inverse.transpose() * direction * (1.0 / size);
         Some(Self {
             origin: to_paper.apply(viewport.view_target),
             axis,
