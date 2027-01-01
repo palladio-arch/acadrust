@@ -1,7 +1,7 @@
 #![cfg(feature = "render")]
 
 use acadrust::entities::{EntityType, Line, LwPolyline, Polyline2D, Polyline3D, PolylineFlags, Spline, Vertex2D, VertexFlags};
-use acadrust::render::{compile, compile_with, CompileLimit, CompileOptions, LinetypeMode, Scene, SheetOptions};
+use acadrust::render::{compile, compile_with, CompileLimit, CompileOptions, Curve, LinetypeMode, Scene, SheetOptions};
 use acadrust::tables::{LineType, LineTypeElement};
 use acadrust::types::{Handle, Vector2, Vector3};
 use acadrust::CadDocument;
@@ -45,6 +45,21 @@ fn splframe_plots_only_the_spline_fit_3d_polyline_control_polygon() {
             assert_eq!(has_frame, enabled && handle == spatial, "control polygon for {handle:?}");
         }
     }
+}
+
+#[test]
+fn a_fit_point_spline_uses_the_cubic_between_the_points() {
+    let mut doc = CadDocument::new();
+    let fit = vec![Vector3::ZERO, Vector3::new(1.0, 1.0, 0.0), Vector3::new(2.0, 0.0, 0.0)];
+    let handle = doc.add_entity(EntityType::Spline(Box::new(Spline::from_fit_points(fit)))).unwrap();
+    let scene = compile(&doc, &CompileOptions::default());
+    let stroke = scene.strokes.iter().find(|s| s.source.handle == handle).unwrap();
+    let [Curve::Cubic { p0, p1, p2, p3, .. }, Curve::Cubic { .. }] = stroke.curves.as_slice() else {
+        panic!("expected one analytic cubic per fit interval");
+    };
+    let midpoint = (*p0 + *p1 * 3.0 + *p2 * 3.0 + *p3) / 8.0;
+    assert!((midpoint - Vector3::new(0.5, 0.6875, 0.0)).length() < 1e-9, "{midpoint:?}");
+    assert!(stroke.points.iter().any(|point| point.x > 0.25 && point.x < 0.75 && point.y > point.x + 0.1));
 }
 
 #[test]

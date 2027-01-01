@@ -63,6 +63,11 @@ pub(crate) fn ellipse_points(ellipse: &Ellipse) -> Vec<Vector3> {
 }
 
 pub(crate) fn spline_points(spline: &Spline) -> Vec<Vector3> {
+    if spline.control_points.len() < 2 && spline.fit_points.len() >= 2 {
+        // Sample the analytic interpolant in the emitter, not the polygon
+        // that joins the fit points.
+        return Vec::new();
+    }
     let lines = crate::entities::EntityType::Spline(Box::new(spline.clone())).flatten();
     let mut points = Vec::new();
     for entity in lines {
@@ -75,9 +80,6 @@ pub(crate) fn spline_points(spline: &Spline) -> Vec<Vector3> {
             }
             points.push(line.end);
         }
-    }
-    if points.len() < 2 && spline.fit_points.len() >= 2 {
-        return spline.fit_points.clone();
     }
     points
 }
@@ -561,7 +563,7 @@ pub(crate) fn spline_curves(spline: &Spline) -> Vec<Curve> {
             &spline.knots,
         )
     } else {
-        fit_cubics(&spline.fit_points, spline.flags.closed)
+        interpolate_fit_cubics(spline).unwrap_or_else(|| fit_cubics(&spline.fit_points, spline.flags.closed))
     };
     if spline.flags.closed {
         close_gap(&mut curves);
@@ -1914,6 +1916,112 @@ fn de_casteljau(points: &[[f64; 4]], t: f64) -> [f64; 4] {
         row = next;
     }
     row[0]
+}
+
+/// Second derivatives of an interpolating cubic spline form a tridiagonal
+/// system. A closed spline adds two corner terms; the cyclic correction solves
+/// them with one extra scalar right-hand side. Both memory and time are linear
+/// in the number of fit points.
+fn interpolate_fit_cubics(spline: &Spline) -> Option<Vec<Curve>> {
+    let mut points = spline.fit_points.as_slice();
+    if spline.degree != 3 || points.len() < 2 {
+        return None;
+    }
+    let closed = spline.flags.closed && spline.begin_tangent == Vector3::ZERO
+        && spline.end_tangent == Vector3::ZERO && points.len() >= 3;
+    if closed && (points[0] - points[points.len() - 1]).length_squared() < 1e-24 {
+        points = &points[..points.len() - 1];
+    }
+    let count = points.len();
+    let intervals = if closed { count } else { count - 1 };
+    let mut steps = Vec::with_capacity(intervals);
+    let mut chord = 0.0;
+    for i in 0..intervals {
+        let distance = (points[(i + 1) % count] - points[i]).length();
+        if !distance.is_finite() || distance < 1e-12 {
+            return None;
+        }
+        chord += distance;
+        steps.push(match spline.knot_parameterization {
+            1 => distance.sqrt(),
+            2 => 1.0,
+            _ => distance,
+        });
+    }
+    let speed = chord / steps.iter().sum::<f64>();
+    let slope = |i: usize| (points[(i + 1) % count] - points[i]) / steps[i];
+    let corner = if closed { steps[intervals - 1] } else { 0.0 };
+    let gamma = -2.0 * (corner + steps[0]);
+
+    // (upper diagonal, vector solution, cyclic correction solution).
+    let mut rows: Vec<(f64, Vector3, f64)> = Vec::with_capacity(count);
+    for i in 0..count {
+        let (lower, mut diag, upper, value) = if !closed && i == 0 {
+            if spline.begin_tangent == Vector3::ZERO {
+                (0.0, 1.0, 0.0, Vector3::ZERO)
+            } else {
+                let h = steps[0];
+                let value = (slope(0) - spline.begin_tangent.normalize() * speed) * 6.0;
+                (0.0, 2.0 * h, h, value)
+            }
+        } else if !closed && i == count - 1 {
+            if spline.end_tangent == Vector3::ZERO {
+                (0.0, 1.0, 0.0, Vector3::ZERO)
+            } else {
+                let h = steps[i - 1];
+                let value = (spline.end_tangent.normalize() * speed - slope(i - 1)) * 6.0;
+                (h, 2.0 * h, 0.0, value)
+            }
+        } else {
+            let previous = if i == 0 { intervals - 1 } else { i - 1 };
+            let (a, b) = (steps[previous], steps[i]);
+            let lower = if i == 0 { 0.0 } else { a };
+            let upper = if i == count - 1 { 0.0 } else { b };
+            (lower, 2.0 * (a + b), upper, (slope(i) - slope(previous)) * 6.0)
+        };
+        let mut correction = 0.0;
+        if closed {
+            if i == 0 {
+                diag -= gamma;
+                correction = gamma;
+            } else if i == count - 1 {
+                diag -= corner * corner / gamma;
+                correction = corner;
+            }
+        }
+        let (previous_upper, previous_value, previous_correction) = rows.last().copied().unwrap_or((0.0, Vector3::ZERO, 0.0));
+        let divisor = diag - lower * previous_upper;
+        rows.push((upper / divisor, (value - previous_value * lower) / divisor,
+            (correction - lower * previous_correction) / divisor));
+    }
+
+    for i in (0..count - 1).rev() {
+        let (_, next_value, next_correction) = rows[i + 1];
+        let (upper, value, correction) = &mut rows[i];
+        *value = *value - next_value * *upper;
+        *correction -= next_correction * *upper;
+    }
+    let multiplier = if closed {
+        let (first, last) = (rows[0], rows[count - 1]);
+        (first.1 + last.1 * (corner / gamma)) / (1.0 + first.2 + last.2 * (corner / gamma))
+    } else {
+        Vector3::ZERO
+    };
+    let second = |i: usize| rows[i].1 - multiplier * rows[i].2;
+    Some((0..intervals).map(|i| {
+        let j = (i + 1) % count;
+        let h = steps[i];
+        let (m0, m1) = (second(i), second(j));
+        let first = slope(i) - (m0 * 2.0 + m1) * (h / 6.0);
+        let last = slope(i) + (m0 + m1 * 2.0) * (h / 6.0);
+        Curve::Cubic {
+            p0: points[i],
+            p1: points[i] + first * (h / 3.0),
+            p2: points[j] - last * (h / 3.0),
+            p3: points[j],
+            weights: [1.0; 4],
+        }
+    }).collect())
 }
 
 fn fit_cubics(points: &[Vector3], closed: bool) -> Vec<Curve> {
