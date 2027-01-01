@@ -157,6 +157,31 @@ fn a_deferred_label_stands_in_its_own_plane_and_a_paragraph_in_the_world() {
 }
 
 #[test]
+fn the_outline_of_a_clip_plots_in_the_paint_of_its_insert_when_the_drawing_says_so() {
+    let mut doc = CadDocument::new();
+    doc.layers.add(Layer::with_color("PARTS", Color::Index(5))).unwrap();
+    block(&mut doc, "PART");
+    let mut insert = Insert::new("PART", Vector3::ZERO);
+    insert.common.layer = "PARTS".into();
+    let insert = doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
+    inverted_clip(&mut doc, insert);
+    for (mode, plot, shown) in [(0, true, false), (1, true, true), (2, true, false), (1, false, false)] {
+        doc.header.xclip_frame = mode;
+        let options = CompileOptions { skip_non_plot_layers: plot, ..Default::default() };
+        let result = compile_with(&doc, &options, &SheetOptions::default()).unwrap();
+        assert_eq!(result.scene.strokes.len(), usize::from(shown), "mode {mode}, plot {plot}");
+        for stroke in &result.scene.strokes {
+            let corners: Vec<_> = stroke.points.iter().map(|p| (p.x, p.y)).collect();
+            assert_eq!(corners, [(-2.0, -3.0), (2.0, -3.0), (2.0, 3.0), (-2.0, 3.0), (-2.0, -3.0)]);
+            assert_eq!(stroke.style.rgb, [0, 0, 255]);
+            let source = result.source(stroke.order).unwrap();
+            assert_eq!(source.record, Some(RecordId { drawing: DrawingId(0), handle: insert }));
+            assert!(source.instances.is_empty());
+        }
+    }
+}
+
+#[test]
 fn inverted_xclip_removes_only_its_hole_from_local_and_referred_strokes() {
     struct Part<'a>(&'a CadDocument, Handle);
     impl SheetResources for Part<'_> {

@@ -3353,6 +3353,24 @@ impl<'doc> Compiler<'doc> {
                 );
                 self.compact_cut_sources(cut_from);
             }
+            // `compile` cuts an inverted clip by its stored ring, whose slit
+            // is no outline.
+            let outlined = self.skip_non_plot_layers && self.look().header().xclip_frame == 1
+                && (self.sheet_walk.is_some() || filter.is_some_and(|filter| insert_doc.inverted_clip(filter.handle).is_none()));
+            if let Some((_, ring)) = terms.filter(|_| outlined) {
+                let height = to_world.apply(Vector3::ZERO).z;
+                let outline: Vec<_> = ring.iter().chain(ring.first())
+                    .map(|point| Vector3::new(point.x, point.y, height)).collect();
+                // The outline has the paint of the insert itself.
+                let common = crate::entities::EntityCommon {
+                    color: crate::types::Color::ByBlock,
+                    line_weight: crate::types::LineWeight::ByBlock,
+                    ..Default::default()
+                };
+                let style = self.styles.share(resolve_style(self.look(), &common, child, &self.visual, self.sheet, self.plot_weight_scale));
+                let source = EntityRef { handle: insert.common.handle, insert_path: path.into() };
+                self.emit_plain(&outline, &[], style, source);
+            }
             self.restore_instances(previous);
         }
         self.block_scale = saved_block_scale;
