@@ -105,7 +105,7 @@ fn png(rgb: [u8; 3]) -> Vec<u8> {
 struct SavedImage(PathBuf);
 impl Drop for SavedImage {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _remove_error = std::fs::remove_file(&self.0);
     }
 }
 

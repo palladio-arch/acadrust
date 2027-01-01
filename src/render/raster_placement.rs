@@ -40,7 +40,7 @@ impl RasterCache {
         };
         self.0.entry(key).or_insert_with(|| {
             let bytes = resources.and_then(|r| r.image(definition)).ok_or(ImageFailure::Missing)?;
-            let mut decoded = super::bitmap::decode(bytes).map_err(|_| ImageFailure::Unreadable)?;
+            let mut decoded = super::bitmap::decode(bytes).map_err(|_decode_error| ImageFailure::Unreadable)?;
             super::bitmap::adjust(&mut decoded, key.brightness, key.contrast, 0);
             if !key.transparency {
                 for pixel in decoded.pixels.as_chunks_mut::<4>().0 {

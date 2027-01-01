@@ -35,6 +35,7 @@ fn hatch_bounds(hatch: &Hatch, transform: &Transform) -> Option<Bounds> {
                 high = Vector2::new(high.x.max(point.x), high.y.max(point.y));
             };
             for edge in &path.edges {
+                #[expect(clippy::unreachable, reason = "the straight-edge check precedes this walk")]
                 match edge {
                     BoundaryEdge::Line(line) => {
                         include(line.start);
