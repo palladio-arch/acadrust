@@ -172,7 +172,11 @@ fn plotted_constant_definitions_render_their_value_not_their_tag() {
     doc.add_entity(EntityType::Insert(Box::new(Insert::new("LABEL", Vector3::ZERO)))).unwrap();
     let scene = compile(&doc, &options);
     let value = |handle| scene.glyphs.iter().find(|g| g.source.handle == handle).map(|g| g.text.as_str());
-    assert_eq!(value(constant), Some("45%%d %%uAB%%u"));
+    assert_eq!(value(constant), Some("45° AB"));
+    assert!(scene.strokes.iter().any(|stroke| stroke.source.handle == constant), "the underline is missing");
+    let deferred = compile_with(&doc, &options, &SheetOptions { text: TextMode::Defer, ..Default::default() }).unwrap();
+    assert!(deferred.text.iter().any(|item| matches!(&item.content,
+        TextContent::SingleLine(line) if line.value == "45%%d %%uAB%%u")));
     assert_eq!(value(variable), None);
     assert_eq!(value(standalone), Some("VISIBLE TAG"));
 }

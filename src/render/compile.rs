@@ -2238,9 +2238,18 @@ impl<'doc> Compiler<'doc> {
                 } {
                     return;
                 }
+                let decoded;
+                let (text, lines) = if !frame.in_insert {
+                    (attribute.tag.as_str(), &[][..])
+                } else if self.defer_text() {
+                    (attribute.default_value.as_str(), &[][..])
+                } else {
+                    decoded = crate::entities::mtext_format::decode_single_line(&attribute.default_value);
+                    (decoded.text.as_str(), decoded.lines.as_slice())
+                };
                 self.draw_label(
                     &super::text_draw::GlyphLabel {
-                        text: if frame.in_insert { &attribute.default_value } else { &attribute.tag },
+                        text,
                         shape_number: None,
                         insertion: attribute.insertion_point,
                         alignment: attribute.alignment_point,
@@ -2255,7 +2264,7 @@ impl<'doc> Compiler<'doc> {
                         normal: attribute.normal,
                         backward: attribute.text_generation_flags & 2 != 0,
                         upside_down: attribute.text_generation_flags & 4 != 0,
-                        lines: &[],
+                        lines,
                     },
                     &attribute.text_style,
                     entity,
