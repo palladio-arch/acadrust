@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::entities::{ClipMode, ImageDisplayFlags, RasterImage};
-use crate::types::{Transform, Vector2};
+use crate::types::{Transform, Vector2, Vector3};
 
 use super::{ClipBoundary, ClipSense, ClipSource, PictureAppearance, PicturePlacement, RecordId};
 #[cfg(feature = "render")]
@@ -79,6 +79,25 @@ pub(super) fn pixel_edges(image: &RasterImage) -> Vec<Vector2> {
         [a, b] => super::clip::rectangle(place(a), place(b)),
         others => others.iter().map(place).collect(),
     }
+}
+
+/// The corners of the part of the image that its boundary can leave.
+pub(super) fn shown_corners(image: &RasterImage) -> [Vector3; 4] {
+    if !rasters_clip(image) || image.clip_boundary.clip_mode == ClipMode::Inside {
+        return image.corners();
+    }
+    let Some(ring) = local_boundary(image) else { return image.corners(); };
+    let (mut low, mut high) = (image.size, Vector2::ZERO);
+    for point in ring {
+        low = Vector2::new(low.x.min(point.x), low.y.min(point.y));
+        high = Vector2::new(high.x.max(point.x), high.y.max(point.y));
+    }
+    let (low, high) = (
+        Vector2::new(low.x.max(0.0), low.y.max(0.0)),
+        Vector2::new(high.x.min(image.size.x), high.y.min(image.size.y)),
+    );
+    [(low.x, low.y), (high.x, low.y), (high.x, high.y), (low.x, high.y)]
+        .map(|(x, y)| image.insertion_point + image.u_vector * x + image.v_vector * y)
 }
 
 pub(super) fn local_boundary(image: &RasterImage) -> Option<Vec<Vector2>> {

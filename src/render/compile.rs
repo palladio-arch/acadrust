@@ -1001,13 +1001,12 @@ impl<'doc> Compiler<'doc> {
             return;
         }
         if let Some(slab) = self.depth_slab {
-            match slab.text_plane(transform.origin, transform.axis_x, transform.axis_y) {
+            let vertical = super::style::text_style(self.style_owner(), style_name).is_some_and(|style| style.is_vertical);
+            let reach = content.reach(vertical);
+            match slab.text_plane(transform.origin, [transform.axis_x, transform.axis_y], reach) {
                 Cut::Keep => {}
                 Cut::Drop => return,
-                Cut::Crosses => {
-                    self.diagnostic(entity.common().handle, kind_of(entity), DiagnosticKind::ClipStandIn);
-                    return;
-                }
+                Cut::Crosses => self.diagnostic(entity.common().handle, kind_of(entity), DiagnosticKind::ClipStandIn),
             }
         }
         let Some(mut provenance) = self.provenance(entity.common().handle) else { return; };
@@ -3498,14 +3497,11 @@ impl<'doc> Compiler<'doc> {
                 let scale_x = axis_x.length().max(1e-9);
                 let scale_y = axis_y.length().max(1e-9);
                 if let Some(slab) = self.depth_slab {
-                    match slab.text_plane(anchor, axis_x, axis_y) {
+                    let reach = super::sheet_text_ref::line_reach(&painted, label.height, label.width_factor, label.oblique, false);
+                    match slab.text_plane(anchor, [axis_x, axis_y], reach) {
                         Cut::Keep => {}
                         Cut::Drop => return,
-                        Cut::Crosses => {
-                            self.omit(source, kind_of(entity), DiagnosticKind::ClipStandIn,
-                                || "depth clipping requires the outline of a tilted glyph run".into());
-                            return;
-                        }
+                        Cut::Crosses => self.substitution(source.clone(), kind_of(entity), DiagnosticKind::ClipStandIn),
                     }
                 }
                 self.scene.glyphs.push(super::scene::GlyphRun {
@@ -5202,11 +5198,7 @@ impl<'doc> Compiler<'doc> {
             match slab.classify(triangles.iter().copied()) {
                 Cut::Keep => {}
                 Cut::Drop => return,
-                Cut::Crosses => {
-                    self.omit(source, kind_of(entity), DiagnosticKind::ClipStandIn,
-                        || "viewport depth crosses a filled surface".into());
-                    return;
-                }
+                Cut::Crosses => self.substitution(source.clone(), kind_of(entity), DiagnosticKind::ClipStandIn),
             }
         }
         let mut style = resolve_style(self.look(), entity.common(), frame, &self.visual, self.sheet, self.plot_weight_scale);
@@ -6314,14 +6306,10 @@ impl<'doc> Compiler<'doc> {
             self.draw_image_frame(image.corners(), entity, frame, transform, source.clone());
         }
         if let Some(slab) = self.depth_slab {
-            match slab.classify(image.corners().map(|point| transform.apply(point))) {
+            match slab.classify(super::raster_placement::shown_corners(image).map(|point| transform.apply(point))) {
                 Cut::Keep => {}
                 Cut::Drop => return,
-                Cut::Crosses => {
-                    self.omit(source, "RasterImage", DiagnosticKind::ClipStandIn,
-                        || "viewport depth crosses a raster image".into());
-                    return;
-                }
+                Cut::Crosses => self.substitution(source.clone(), "RasterImage", DiagnosticKind::ClipStandIn),
             }
         }
         if self.sheet_walk.is_some() {
@@ -6885,8 +6873,7 @@ impl<'doc> Compiler<'doc> {
                 Cut::Drop => return,
                 Cut::Crosses => {
                     let kind = self.doc.get_entity(source.handle).map_or("Picture", kind_of);
-                    self.omit(source, kind, DiagnosticKind::ClipStandIn, || "viewport depth crosses a picture".into());
-                    return;
+                    self.substitution(source.clone(), kind, DiagnosticKind::ClipStandIn);
                 }
             }
         }
@@ -7234,6 +7221,10 @@ impl DepthSlab {
             (f64::INFINITY, f64::NEG_INFINITY),
             |(min, max), value| (min.min(value), max.max(value)),
         );
+        self.classify_range(min, max)
+    }
+
+    fn classify_range(self, min: f64, max: f64) -> Cut {
         if max < self.bounds[0] || min > self.bounds[1] {
             Cut::Drop
         } else if min < self.bounds[0] || max > self.bounds[1] {
@@ -7243,13 +7234,15 @@ impl DepthSlab {
         }
     }
 
-    fn text_plane(self, origin: Vector3, x: Vector3, y: Vector3) -> Cut {
-        if [x, y].into_iter().any(|axis| self.axis.dot(&axis).abs() > 1e-12 * self.axis.length() * axis.length()) {
-            // An unlaid-out tilted run has no reliable ink bounds.
-            Cut::Crosses
-        } else {
-            self.classify([origin])
-        }
+    /// Where a text stands that reaches at most `reach` along its `axes`,
+    /// either way from `origin`. It is not laid out yet, so the reach is an
+    /// upper bound, and a tilted text near a plane counts as crossing it.
+    fn text_plane(self, origin: Vector3, axes: [Vector3; 2], reach: [f64; 2]) -> Cut {
+        let [x, y] = [0, 1].map(|i| {
+            let tilt = self.axis.dot(&axes[i]).abs();
+            if tilt > 1e-12 * self.axis.length() * axes[i].length() { tilt * reach[i] } else { 0.0 }
+        });
+        self.classify_range(self.depth(origin) - x - y, self.depth(origin) + x + y)
     }
 }
 

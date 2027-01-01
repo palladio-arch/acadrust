@@ -1,6 +1,6 @@
 #![cfg(feature = "render")]
 
-use acadrust::entities::{Circle, Dimension, DimensionAligned, EntityType, Insert, Line, LwPolyline, RasterImage, Solid, Spline, Text, Viewport};
+use acadrust::entities::{Circle, Dimension, DimensionAligned, EntityType, Insert, Line, LwPolyline, RasterImage, Solid, Spline, Text, TextHorizontalAlignment, Viewport};
 use acadrust::render::{
     compile, compile_with, compile_with_text, CompileLimit, CompileOptions, Curve, DiagnosticKind,
     DisplaySpace, DrawingId, DrawingInput, FillMode, PictureMode, RecordId,
@@ -99,16 +99,75 @@ fn the_depth_slab_hides_flat_raster_placements_and_streamed_labels() {
         let result = compile_with_text(&doc, &layout(), &SheetOptions {
             resources: Some(&pixels), pictures, ..Default::default()
         }, |_, source| { text.push(source.object); Ok::<_, ()>(()) }).unwrap();
-        assert_eq!(text, [id(visible)], "a depth-hidden label {hidden:?} cannot reach the callback");
+        assert_eq!(text, [id(visible), id(tilted_label)], "a depth-hidden label {hidden:?} cannot reach the callback");
         let showing: Vec<_> = result.pictures.iter().map(|p| p.order)
             .chain(result.scene.pictures.iter().map(|p| p.order))
             .map(|order| result.source(order).unwrap().object).collect();
-        assert_eq!(showing, [id(visible_raster)]);
+        assert_eq!(showing, [id(visible_raster), id(tilted_raster)]);
         for handle in [tilted_label, tilted_raster] {
             assert!(result.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ClipStandIn
                 && d.source.object == id(handle) && d.source.record == Some(id(handle))));
         }
     }
+}
+
+#[test]
+fn tilted_labels_and_rasters_are_judged_by_their_distance_to_the_depth_planes() {
+    const FONT: &[u8] = include_bytes!("data/acadrust-test.ttf");
+    // The label rises from its base line, the image from its lower edge.
+    for (z, shown, told) in [(0.0, true, false), (999.5, true, true), (5000.0, false, false), (-5000.0, false, false)] {
+        let mut doc = CadDocument::new();
+        doc.text_styles.get_mut("Standard").unwrap().font_file = "test.ttf".into();
+        let at = Vector3::new(0.0, 0.0, z);
+        // A fitted text keeps its points in the plane it stands in.
+        let mut label = Text::with_value("A", Vector3::new(0.0, z, 0.0)).with_height(2.0);
+        label.horizontal_alignment = TextHorizontalAlignment::Fit;
+        label.alignment_point = Some(Vector3::new(1.0, z, 0.0));
+        label.normal = -Vector3::UNIT_Y;
+        let label = doc.add_entity(EntityType::Text(Box::new(label))).unwrap();
+        let mut raster = RasterImage::new("plan.png", at, 2.0, 2.0);
+        raster.v_vector = Vector3::new(0.0, 1.0, 1.0);
+        let raster = doc.add_entity(EntityType::RasterImage(Box::new(raster))).unwrap();
+        let mut view = window();
+        view.status.front_clipping = true;
+        view.status.back_clipping = true;
+        view.front_clip_z = 1000.0;
+        view.back_clip_z = -1000.0;
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(view)), "Layout1").unwrap();
+        let options = CompileOptions { font_files: vec![("test.ttf".into(), FONT.to_vec())], ..layout() };
+        let legacy = compile(&doc, &options);
+        assert_eq!(legacy.glyphs.iter().any(|glyph| glyph.source.handle == label), shown, "label at {z}");
+        assert_eq!(legacy.fallbacks.iter().any(|entry| entry.source.handle == label), told, "label at {z}");
+        let mut texts = Vec::new();
+        let bound = compile_with_text(&doc, &options, &SheetOptions {
+            pictures: PictureMode::Placements, ..Default::default()
+        }, |_, source| { texts.push(source.object); Ok::<_, ()>(()) }).unwrap();
+        assert_eq!(texts == [id(label)], shown, "deferred label at {z}");
+        assert_eq!(bound.pictures.len(), usize::from(shown), "image at {z}");
+        for object in [label, raster] {
+            assert_eq!(bound.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ClipStandIn
+                && d.source.object == id(object)), told, "{object:?} at {z}");
+        }
+    }
+}
+
+#[test]
+fn a_tilted_raster_is_judged_by_the_part_its_own_boundary_leaves() {
+    let mut doc = CadDocument::new();
+    let mut raster = RasterImage::new("plan.png", Vector3::ZERO, 2.0, 2.0);
+    raster.v_vector = Vector3::new(0.0, 1.0, 1.0);
+    // The lower quarter: the boundary counts down the image.
+    raster.set_clip_rect(Vector2::new(-0.5, 1.0), Vector2::new(1.5, 1.5));
+    doc.add_entity(EntityType::RasterImage(Box::new(raster))).unwrap();
+    let mut view = window();
+    view.status.front_clipping = true;
+    view.front_clip_z = 1.0;
+    doc.add_entity_to_layout(EntityType::Viewport(Box::new(view)), "Layout1").unwrap();
+    let result = compile_with(&doc, &layout(), &SheetOptions {
+        pictures: PictureMode::Placements, ..Default::default()
+    }).unwrap();
+    assert_eq!(result.pictures.len(), 1);
+    assert!(result.diagnostics.is_empty());
 }
 
 #[test]
@@ -204,7 +263,7 @@ fn viewport_depth_keeps_the_intersection_and_hides_both_fill_forms() {
     let b = Vector3::new(-6.0, -4.0, 2.0);
     let c = Vector3::new(-4.0, -6.0, 2.0);
     let crossing = doc.add_entity(EntityType::Solid(Box::new(Solid::new(a, b, c, c)))).unwrap();
-    for (mode, expected) in [(FillMode::Triangles, (1, 0)), (FillMode::Outlines, (0, 1))] {
+    for (mode, expected) in [(FillMode::Triangles, (2, 0)), (FillMode::Outlines, (0, 2))] {
         let result = compile_with(&doc, &layout(), &SheetOptions { fills: mode, ..Default::default() }).unwrap();
         for (handle, start, end) in [(through, -1.0, 1.0), (one_end, 0.0, 1.0)] {
             let stroke = result.scene.strokes.iter().find(|s| s.source.handle == handle).expect("visible line interval");
@@ -214,11 +273,11 @@ fn viewport_depth_keeps_the_intersection_and_hides_both_fill_forms() {
         }
         assert!(!result.scene.fills.is_empty() || !result.fills.is_empty());
         assert!(result.scene.fills.iter().map(|fill| fill.order).chain(result.fills.iter().map(|fill| fill.order))
-            .all(|order| result.source(order).unwrap().object == id(visible)));
+            .all(|order| [id(visible), id(crossing)].contains(&result.source(order).unwrap().object)));
         assert_eq!((result.scene.fills.len(), result.fills.len()), expected);
         assert!(result.diagnostics.iter().any(|diagnostic| {
             diagnostic.source.object == id(crossing) && diagnostic.kind == DiagnosticKind::ClipStandIn
-        }), "a fill intersecting a depth plane is omitted and reported");
+        }), "a fill intersecting a depth plane is drawn whole and reported");
     }
 }
 
