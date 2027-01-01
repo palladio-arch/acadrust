@@ -72,7 +72,7 @@ fn assert_taper(scene: &Scene, handle: Handle) {
 }
 
 fn paint_covers(scene: &Scene, handle: Handle, sample: Vector2) -> bool {
-    scene.fills.iter().filter(|f| f.source.handle == handle).flat_map(|f| f.triangles.chunks_exact(3)).any(|tri| {
+    scene.fills.iter().filter(|f| f.source.handle == handle).flat_map(|f| f.triangles.as_chunks::<3>().0).any(|tri| {
         let side = |a: Vector3, b: Vector3| (b.x - a.x) * (sample.y - a.y) - (b.y - a.y) * (sample.x - a.x);
         let cross = [side(tri[0], tri[1]), side(tri[1], tri[2]), side(tri[2], tri[0])];
         cross.iter().sum::<f64>().abs() > 1e-9
