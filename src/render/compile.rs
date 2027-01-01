@@ -8504,9 +8504,11 @@ impl WideSegment {
         let half_sweep = 2.0 * self.bulge.atan();
         let tangent = Matrix3::rotation_z(if last { half_sweep } else { -half_sweep })
             * chord.normalize();
+        let normal = Vector3::UNIT_Z.cross(&direction);
         Some(WideEnd {
             point: if last { b } else { a },
-            offset: Vector3::UNIT_Z.cross(&direction) * (self.widths[usize::from(last)] * 0.5),
+            offset: normal * (self.widths[usize::from(last)] * 0.5),
+            taper: normal * ((self.widths[1] - self.widths[0]) * 0.5 / chord.length()),
             tangent,
             curved: self.bulge.abs() > 1e-10,
         })
@@ -8517,24 +8519,41 @@ impl WideSegment {
 struct WideEnd {
     point: Vector3,
     offset: Vector3,
+    taper: Vector3,
     tangent: Vector3,
     curved: bool,
 }
 
-fn bevel_between(triangles: &mut Vec<Vector3>, last: WideEnd, next: WideEnd) {
+fn join_wide_corner(triangles: &mut Vec<Vector3>, last: WideEnd, next: WideEnd, miter: bool) {
     if (last.point - next.point).length_squared() > 1e-18 {
         return;
     }
     let dot = last.tangent.dot(&next.tangent);
-    // Leave non-tangent curve joints and nearly reversed segments un-beveled.
+    // The ends remain square at non-tangent arcs and tight reversals.
     if dot < -0.98 || ((last.curved || next.curved) && dot < 1.0 - 1e-9) {
         return;
     }
     let turn = last.offset.cross(&next.offset).z;
-    if turn > 1e-12 {
-        triangles.extend([last.point, last.point - last.offset, next.point - next.offset]);
-    } else if turn < -1e-12 {
-        triangles.extend([last.point, next.point + next.offset, last.point + last.offset]);
+    if turn.abs() <= 1e-12 {
+        return;
+    }
+    let side = -turn.signum();
+    let a = last.point + last.offset * side;
+    let b = next.point + next.offset * side;
+    let [left, right] = if turn > 0.0 { [a, b] } else { [b, a] };
+    triangles.extend([last.point, left, right]);
+    if miter && !last.curved && !next.curved {
+        // Join the two actual outside edges, not the segment centerlines.
+        let d = last.tangent + last.taper * side;
+        let e = next.tangent + next.taper * side;
+        let cross = d.cross(&e).z;
+        if cross.abs() > 1e-12 {
+            let distance = (b - a).cross(&e).z / cross;
+            let next_distance = (b - a).cross(&d).z / cross;
+            if distance > 0.0 && next_distance < 0.0 {
+                triangles.extend([left, a + d * distance, right]);
+            }
+        }
     }
 }
 
@@ -8570,11 +8589,12 @@ fn append_wide_triangles(
             let current = WideEnd {
                 point: a,
                 offset: side * width0 * 0.5,
+                taper: Vector3::ZERO,
                 tangent: direction.normalize(),
                 curved: false,
             };
             if let Some(previous) = previous {
-                bevel_between(triangles, previous, current);
+                join_wide_corner(triangles, previous, current, false);
             }
             previous = Some(WideEnd { point: b, offset: side * width1 * 0.5, ..current });
         }
@@ -8655,7 +8675,7 @@ fn wide_polyline(
             first = start;
         }
         if let (Some(last), Some(next)) = (previous, start) {
-            bevel_between(&mut band.solid, last, next);
+            join_wide_corner(&mut band.solid, last, next, true);
         }
         previous = segment.end(true);
         append_wide_triangles(&mut band.solid, &segment.samples, start_width, end_width, Vector3::UNIT_Z);
@@ -8664,7 +8684,7 @@ fn wide_polyline(
     }
     if closed {
         if let (Some(last), Some(next)) = (previous, first) {
-            bevel_between(&mut band.solid, last, next);
+            join_wide_corner(&mut band.solid, last, next, true);
         }
     }
     for point in &mut band.solid {

@@ -98,8 +98,8 @@ fn wide_polyline_ink_connects_across_outer_corners_and_the_closing_seam() {
     let scene = compile(&doc, &CompileOptions::default());
     for (handle, x) in [(light, 0.0), (old, 20.0)] {
         assert!(paint_covers(&scene, handle, point(x + 5.0, -0.5)), "straight segment did not fill");
-        assert!(paint_covers(&scene, handle, point(x + 10.5, -0.5)), "notch at outer corner of {handle:?}");
-        assert!(paint_covers(&scene, handle, point(x - 0.5, -0.5)), "notch at closing corner of {handle:?}");
+        assert!(paint_covers(&scene, handle, point(x + 11.5, -1.5)), "outer edges do not meet at the corner of {handle:?}");
+        assert!(paint_covers(&scene, handle, point(x - 1.5, -1.5)), "outer edges do not meet at the closing corner of {handle:?}");
     }
 }
 
