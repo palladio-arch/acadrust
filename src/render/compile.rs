@@ -1046,10 +1046,12 @@ impl<'doc> Compiler<'doc> {
             return;
         }
         let mut handles = self.ordered_handles(record);
-        if self.viewports_first && path.is_empty() && key != "*model_space" {
-            // "Plot paper space last": every window goes down first, then the
-            // paper's own objects over them, each set keeping its draw order.
-            handles.sort_by_key(|h| !matches!(self.doc.get_entity(*h), Some(EntityType::Viewport(_))));
+        if (self.viewports_first || self.skip_non_plot_layers) && path.is_empty() && key != "*model_space" {
+            // The plot puts one group wholly above the other. Preserve
+            // painter order within each group, independent of the sheet flag.
+            handles.sort_by_key(|h| {
+                matches!(self.doc.get_entity(*h), Some(EntityType::Viewport(_))) != self.viewports_first
+            });
         }
         let cull = path.is_empty() && key == "*model_space";
         let top_model = path.is_empty() && key == "*model_space";
