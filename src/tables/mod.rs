@@ -128,6 +128,8 @@ pub(crate) struct RecordNote {
     pub(crate) visual_style: Handle,
     /// Of a line type, a pattern length of 0 beside elements that have a length.
     pub(crate) has_no_length: bool,
+    /// Of the application ACAD, that the DWG's own list gave it its place.
+    pub(crate) has_place: bool,
 }
 
 /// The notes of a table's entries, by their handles. A note stays with an entry
@@ -438,6 +440,15 @@ impl<T: TableEntry> Table<T> {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.notes.0.clear();
+    }
+}
+
+impl Table<AppId> {
+    /// Whether ACAD has to be put before the other applications, which CAD
+    /// programs count by their place in the list. Where a DWG listed it, it
+    /// stays where it was.
+    pub(crate) fn acad_goes_first(&self) -> bool {
+        self.get("ACAD").is_some_and(|acad| !self.note(acad.handle).has_place)
     }
 }
 

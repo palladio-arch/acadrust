@@ -974,11 +974,12 @@ impl<'a> DwgObjectWriter<'a> {
                 .map(|v| v.handle)
                 .collect::<Vec<_>>(),
         );
+        let acad_first = self.document.app_ids.acad_goes_first();
         let mut appid_handles: Vec<_> = self
             .document
             .app_ids
             .iter()
-            .map(|a| (a.name.eq_ignore_ascii_case("ACAD"), a.handle))
+            .map(|a| (acad_first && a.name.eq_ignore_ascii_case("ACAD"), a.handle))
             .collect();
         appid_handles.sort_by_key(|(is_acad, _)| !*is_acad);
         self.write_table_control(

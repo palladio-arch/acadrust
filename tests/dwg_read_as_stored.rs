@@ -7127,7 +7127,7 @@ mod added {
         ("fixtures/issue1583/annotative-single-2007.dwg", 84096, 0x3e8b9dfa3da675e1),
         ("fixtures/issue1583/annotative_2007.dwg", 86656, 0xba555139cb778f94),
         ("fixtures/issue177/annotative_2018.dwg", 31105, 0x17dd33fb9c63e98e),
-        ("fixtures/issue234/poly_self_intersection.dwg", 26220, 0xfbeedad0f6a5441b),
+        ("fixtures/issue234/poly_self_intersection.dwg", 26220, 0xb9ce71908a1cb174),
         ("fixtures/legacy_escapes/ac1015_ansi_936_cif.dwg", 5410, 0xd94e20515213a177),
         ("fixtures/legacy_escapes/ac1015_ansi_936_mif.dwg", 5400, 0x954cbb31d958d71c),
         ("fixtures/legacy_escapes/ac1015_held_0.dwg", 5403, 0x9759b92a9cdb5243),

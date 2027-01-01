@@ -1711,6 +1711,7 @@ impl DwgDocumentBuilder {
         // using the fully-populated handle→name maps.
         let mut block_control_entries = Vec::new();
         let mut layer_order = HashMap::default();
+        let mut appid_order = HashMap::default();
         let mut dimstyle_order = HashMap::default();
         enum ParsedEntry {
             Layer(u64, tables::LayerData),
@@ -1728,6 +1729,7 @@ impl DwgDocumentBuilder {
             /// the file header's block handles are unreliable on some versions.
             BlockControl(u64, u64, Vec<u64>),
             LayerControl(Vec<u64>),
+            AppIdControl(Vec<u64>),
             DimStyleControl(tables::DimStyleControlData),
             VxControl(Vec<u64>),
         }
@@ -2051,6 +2053,10 @@ impl DwgDocumentBuilder {
                             let data = tables::read_table_control(&mut reader);
                             Some(ParsedEntry::LayerControl(data.entry_handles))
                         }
+                        OBJ_APPID_CONTROL => {
+                            let data = tables::read_table_control(&mut reader);
+                            Some(ParsedEntry::AppIdControl(data.entry_handles))
+                        }
                         OBJ_DIMSTYLE_CONTROL => Some(ParsedEntry::DimStyleControl(
                             tables::read_dimstyle_control(&mut reader, self.obj_reader.version()),
                         )),
@@ -2170,6 +2176,13 @@ impl DwgDocumentBuilder {
                                     }
                                 }
                             }
+                            ParsedEntry::AppIdControl(handles) => {
+                                for (index, &handle) in handles.iter().enumerate() {
+                                    if handle != 0 {
+                                        appid_order.entry(handle).or_insert(index);
+                                    }
+                                }
+                            }
                             ParsedEntry::DimStyleControl(data) => {
                                 dimstyle_order = std::mem::take(&mut data.entry_order);
                                 document.header.dimstyle_control_pointers =
@@ -2185,6 +2198,7 @@ impl DwgDocumentBuilder {
                             entry,
                             ParsedEntry::BlockControl(..)
                                 | ParsedEntry::LayerControl(..)
+                                | ParsedEntry::AppIdControl(..)
                                 | ParsedEntry::DimStyleControl(..)
                                 | ParsedEntry::VxControl(..)
                         ) {
@@ -2502,6 +2516,9 @@ impl DwgDocumentBuilder {
             document.vports.clear();
             document.app_ids.clear();
         }
+        // Those of the library that the file has not come after the file's own.
+        let default_apps: Vec<_> = document.app_ids.iter().cloned().collect();
+        document.app_ids.clear();
         let read_note = |handle: u64| crate::tables::RecordNote {
             is_used: used_entries.contains(&handle),
             ..Default::default()
@@ -2997,6 +3014,7 @@ impl DwgDocumentBuilder {
                 // Control records are consumed during Pass 1.
                 ParsedEntry::BlockControl(..)
                 | ParsedEntry::LayerControl(..)
+                | ParsedEntry::AppIdControl(..)
                 | ParsedEntry::DimStyleControl(..)
                 | ParsedEntry::VxControl(..) => {}
             }
@@ -3010,6 +3028,23 @@ impl DwgDocumentBuilder {
             document.layers.sort_by_key(|layer| {
                 layer_order.get(&layer.handle.value()).copied().unwrap_or(usize::MAX)
             });
+        }
+
+        // So with the applications.
+        document.app_ids.sort_by_key(|app| {
+            appid_order.get(&app.handle.value()).copied().unwrap_or(usize::MAX)
+        });
+        let listed_acad = document
+            .app_ids
+            .get("ACAD")
+            .map(|acad| acad.handle)
+            .filter(|acad| appid_order.contains_key(&acad.value()));
+        for app in default_apps {
+            document.app_ids.add_missing(app);
+        }
+        if let Some(acad) = listed_acad {
+            let note = crate::tables::RecordNote { has_place: true, ..Default::default() };
+            document.app_ids.keep_note(acad, note);
         }
 
         // Order styles while their handles still match the control record.

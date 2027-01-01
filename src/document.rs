@@ -10250,13 +10250,13 @@ impl CadDocument {
         // --- 1a-bis. The ACAD RegApp record must be the first APPID entry ---
         // Applications map XDATA applications by table index and require the
         // ACAD record at index 0 (issue #51 BricsCAD audit: "RegApp ACAD has
-        // invalid index 1").
+        // invalid index 1"). A DWG that was read keeps the order of its list.
         if !self
             .app_ids
             .iter()
             .next()
             .is_some_and(|entry| entry.name().eq_ignore_ascii_case("ACAD"))
-            && self.app_ids.get("ACAD").is_some()
+            && self.app_ids.acad_goes_first()
         {
             let acad = self.app_ids.remove("ACAD").unwrap();
             let previous = std::mem::take(&mut self.app_ids);

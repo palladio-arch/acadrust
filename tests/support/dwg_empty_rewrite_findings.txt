@@ -5,6 +5,4 @@
 # APPID_ORDER rows give the control handle, the two lists of handles in order
 # as comma-separated hex, and the two fingerprints of the control record.
 # A corrected loss must be removed here and its fingerprints reconsidered.
-
-@ fixtures/issue234/poly_self_intersection.dwg
-APPID_ORDER 2D 12,18,31,32,33,2C,92 12,18,2C,31,32,33,92 26:ba7fb16aa6f22981 26:cf399698508d60a0
+# None is left.

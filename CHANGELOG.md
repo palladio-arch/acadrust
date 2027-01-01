@@ -6,6 +6,7 @@
 - **A new `Leader` has no annotation** - `creation_type` was `WithText`, which AutoCAD's audit reports where there is no text. A leader that is given an `annotation_handle` and no type is saved with the type of the text, tolerance or block reference it names.
 - **The text of an exploded dimension has a text style** - without a dimension style, or with one that names no text style, it took the name of the dimension style, and a DWG held an empty reference. It is `Standard` now.
 - **DWG: a class keeps that its program was not loaded** - a save cleared the flag of each class it wrote an object of.
+- **DWG: the list of applications keeps its order** - a save put them in the order of their handles, with ACAD first. New ones come last.
 - **Render: layout plots follow the drawing's plot settings** - non-plotting layers hide their ink without hiding the view through a viewport on that layer; page ordering, frames, attribute visibility and plotted widths follow the plot rather than the display. Fitted text follows its baseline, and fitted linetypes put ink at both ends of open dash-first paths.
 - **Render: BYBLOCK outside an insert takes the default paint** - both screen and plot use ACI 7, the default lineweight and a continuous line, including when the object hands its paint down to block members.
 - **`build_dimension_block`: the arc point of an angular dimension stands where ACAD puts it** - a third of the arc from its start, or two thirds when the text was moved to the first half; it was the middle (#1496).
