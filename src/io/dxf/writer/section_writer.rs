@@ -6073,11 +6073,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_i16(69, id)?;
 
         // Status
-        let grid_bits = if self.dxf_version >= DxfVersion::AC1021 {
-            i32::from(viewport.grid_flags.to_bits()) << 18
-        } else {
-            0
-        };
+        let grid_bits = i32::from(viewport.grid_flags.to_bits()) << 18;
 
         // View center
         self.writer.write_double(12, viewport.view_center.x)?;

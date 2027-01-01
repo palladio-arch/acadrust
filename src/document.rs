@@ -3063,6 +3063,10 @@ pub(crate) struct DwgReadNotes {
     pub remade: HashSet<Handle>,
     /// The line types by their handles.
     pub line_types: HashMap<Handle, LineTypeAsRead>,
+    /// The status word of each viewport of which the fields say another, and
+    /// that other one: the word with 0x8000 left clear, which the reader sets
+    /// where the viewport is not off, and with bits that have no field.
+    pub viewport_status: HashMap<Handle, (i32, i32)>,
 }
 
 /// What the record of a line type stated, and the elements that were read from

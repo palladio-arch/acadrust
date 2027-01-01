@@ -357,6 +357,15 @@ pub struct Viewport {
 }
 
 impl Viewport {
+    /// The word of flags as a DWG states it: the status and, above it, how the
+    /// grid shows. DWG has no group 68: an off viewport must carry 0x20000, the
+    /// bit AutoCAD (and the reader) take as "off". A viewport that is only
+    /// missing 0x8000 ("currently always enabled") reads back as on.
+    pub(crate) fn status_word(&self) -> i32 {
+        let off_bit = if self.status.is_on { 0 } else { 0x20000 };
+        self.status.to_bits() | off_bit | i32::from(self.grid_flags.to_bits()) << 18
+    }
+
     /// Create a new viewport with default settings
     pub fn new() -> Self {
         Self {

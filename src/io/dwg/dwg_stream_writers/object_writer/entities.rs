@@ -2558,17 +2558,15 @@ impl<'a> DwgObjectWriter<'a> {
         // Frozen layer count BL
         self.writer.write_bit_long(e.frozen_layers.len() as i32);
         // Status flags BL 90
-        let grid_bits = if self.version.r2007_plus() {
-            i32::from(e.grid_flags.to_bits()) << 18
-        } else {
-            0
-        };
-        // DWG has no group 68: an off viewport must carry 0x20000, the bit
-        // AutoCAD (and the reader) take as "off". A viewport that is only
-        // missing 0x8000 ("currently always enabled") reads back as on.
-        let off_bit = if e.status.is_on { 0 } else { 0x20000 };
-        self.writer
-            .write_bit_long(e.status.to_bits() | off_bit | grid_bits);
+        let mut status = e.status_word();
+        if self.is_format_read() && self.document.is_from_reading(&e.common) {
+            if let Some((read, by_fields)) = self.document.dwg_read_notes.viewport_status.get(&e.common.handle) {
+                // The bits that nobody has changed are as they were.
+                let changed = status ^ by_fields;
+                status = (status & changed) | (read & !changed);
+            }
+        }
+        self.writer.write_bit_long(status);
         // Style Sheet TV 1
         self.writer.write_variable_text(&e.style_sheet);
         // Render Mode RC 281

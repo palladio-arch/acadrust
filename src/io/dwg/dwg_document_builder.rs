@@ -3552,6 +3552,7 @@ impl DwgDocumentBuilder {
                 read_notes.doubled_keys.extend(chunk.output.read_notes.doubled_keys.drain());
                 read_notes.missing.extend(chunk.output.read_notes.missing.drain());
                 read_notes.empty_plot_styles.extend(chunk.output.read_notes.empty_plot_styles.drain());
+                read_notes.viewport_status.extend(chunk.output.read_notes.viewport_status.drain());
                 for view_rep in chunk.output.section_view_reps.drain(..) {
                     if !document.section_view_reps.contains(&view_rep) {
                         document.section_view_reps.push(view_rep);
@@ -6186,6 +6187,10 @@ impl DwgDocumentBuilder {
                     e.grid_flags = GridFlags::from_bits(
                         ((data.status_flags >> 18) & 0xf) as i16,
                     );
+                    let by_fields = e.status_word();
+                    if is_stored && by_fields != data.status_flags {
+                        document.read_notes.viewport_status.insert(e.common.handle, (data.status_flags, by_fields));
+                    }
                     e.style_sheet = data.style_sheet;
                     e.render_mode = ViewportRenderMode::from_value(data.render_mode as i16);
                     e.ucs_at_origin = data.ucs_at_origin;
