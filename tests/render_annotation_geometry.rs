@@ -158,10 +158,12 @@ fn effective_text_width_is_not_multiplied_by_the_style_width() {
     let mut text = Text::with_value("A", Vector3::ZERO).with_height(6.0);
     text.width_factor = 0.5;
     let text = doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
-    let mut definition = AttributeDefinition::default();
-    definition.tag = "A".into();
-    definition.height = 6.0;
-    definition.width_factor = 0.5;
+    let definition = AttributeDefinition {
+        tag: "A".into(),
+        height: 6.0,
+        width_factor: 0.5,
+        ..AttributeDefinition::default()
+    };
     let definition = doc.add_entity(EntityType::AttributeDefinition(Box::new(definition))).unwrap();
     doc.block_records.add(BlockRecord::new("HOLDER")).unwrap();
     let mut attribute = AttributeEntity::new("TAG".into(), "A".into());
