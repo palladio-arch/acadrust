@@ -2023,7 +2023,9 @@ fn validate_version(version: DxfVersion) -> Result<()> {
 /// A zero-version class with no emitted instances is an unloaded declaration,
 /// not a live runtime class. Describing it as live leaves class dictionary
 /// slots that a database audit has to replace with dummy entries. Fixed object
-/// classes remain registered even when their records use fixed type codes.
+/// classes remain registered even when their records use fixed type codes, and
+/// one that the drawing was read with and without an instance stays as it was
+/// in the format of the read.
 ///
 /// A class states how many records of it the file holds, encoded or copied. If
 /// none was encoded and there are as many as the drawing was read with, the
@@ -2074,6 +2076,7 @@ fn reconciled_classes(
                 }
                 if class.dwg_version == 0
                     && class.maintenance_version == 0
+                    && !(document.is_format_read(document.version) && document.was_unused(&class))
                     && !FIXED_CLASSES
                         .iter()
                         .any(|name| class.dxf_name.eq_ignore_ascii_case(name))

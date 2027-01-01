@@ -7138,7 +7138,7 @@ mod added {
         ("fixtures/legacy_escapes/ac1018_held_1.dwg", 7105, 0x4bbdfb789a60de0a),
         ("fixtures/legacy_escapes/ac1018_held_2.dwg", 7105, 0xfd5ec6ed111c7a63),
         ("fixtures/mtext-frame/frame-without-scale.dwg", 21321, 0x79c1203215a08fe2),
-        ("fixtures/proxy_r13_r14/oda_r13.dwg", 18119, 0x7c5da16fc92652d),
+        ("fixtures/proxy_r13_r14/oda_r13.dwg", 18119, 0xcc989b185d93b8fb),
         ("fixtures/proxy_r13_r14/oda_r14.dwg", 18042, 0x56b1d9747e99a224),
         ("fixtures/subentity-data/subentities-AC1015.dwg", 7885, 0x8f0925630f301446),
         ("fixtures/subentity-data/subentities-AC1032.dwg", 7995, 0xae97aad6a56447ba),

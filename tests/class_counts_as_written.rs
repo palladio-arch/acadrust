@@ -228,6 +228,33 @@ fn a_class_of_objects_keeps_that_its_program_was_not_loaded() {
     assert_none(&faults);
 }
 
+/// A drawing can list a class of which it has no object. What it states of that
+/// class's program is no less its own. In another format the class is marked as
+/// one whose program was not loaded.
+#[test]
+fn a_class_without_an_object_keeps_whether_its_program_was_loaded() {
+    const UNUSED: (&str, &str) = ("UNUSED", "AcDbUnused");
+    let mut faults = Vec::new();
+    for version in FORMATS {
+        for not_loaded in [false, true] {
+            let source = stating(&write(&CadDocument::with_version(version)), UNUSED, 0, not_loaded);
+            let expected = Class { stated: 0, held: 0, not_loaded };
+            for way in WAYS {
+                let now = class(&write(&read(&source, way)), UNUSED.1);
+                if now != expected {
+                    faults.push(format!("{version:?} {way:?}: {now:?}, not {expected:?}"));
+                }
+                let other = if version == AC1032 { AC1027 } else { AC1032 };
+                let elsewhere = class(&saved_as(&source, way, other), UNUSED.1);
+                if !elsewhere.not_loaded {
+                    faults.push(format!("{version:?} {way:?}, saved as {other:?}: {elsewhere:?}"));
+                }
+            }
+        }
+    }
+    assert_none(&faults);
+}
+
 /// Whether the program of a class was loaded is taken from the source for the
 /// two classes, whatever number is stated for them.
 #[test]

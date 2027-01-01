@@ -2564,6 +2564,9 @@ struct RecordNotes {
     /// How many records the file has of each type code that is of a class.
     /// `None` where its list of classes states no such numbers.
     classes: Option<HashMap<i16, i32>>,
+    /// The classes of the file's list of which it had no record, by their two
+    /// names.
+    unused_classes: HashSet<(String, String)>,
     /// The drawing was read in a format before AC1021 and stores a text there
     /// with a zero behind the last letter, which the text's length counts.
     closes_texts: bool,
@@ -7892,6 +7895,20 @@ impl CadDocument {
             *records.entry(code).or_default() += 1;
         }
         Arc::make_mut(&mut self.as_read).records.classes = Some(records);
+    }
+
+    /// Keep which classes of the file's list have none of its records.
+    pub(crate) fn keep_unused_classes(&mut self, type_codes: impl Iterator<Item = i16>) {
+        let used: HashSet<i16> = type_codes.collect();
+        let unused = self.classes.iter().filter(|class| !used.contains(&class.class_number));
+        let unused = unused.map(|class| (class.dxf_name.clone(), class.cpp_class_name.clone())).collect();
+        Arc::make_mut(&mut self.as_read).records.unused_classes = unused;
+    }
+
+    /// Whether the file's list had this class and the file no record of it.
+    pub(crate) fn was_unused(&self, class: &crate::classes::DxfClass) -> bool {
+        let unused = &self.as_read.records.unused_classes;
+        !unused.is_empty() && unused.contains(&(class.dxf_name.clone(), class.cpp_class_name.clone()))
     }
 
     /// How many records of each class the file had, by their type codes, where

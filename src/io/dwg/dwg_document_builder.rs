@@ -1842,6 +1842,7 @@ impl DwgDocumentBuilder {
                 }
             }
         }
+        document.keep_unused_classes(record_catalog.iter().map(|(_, _, raw_type_code, _)| *raw_type_code));
         if self.obj_reader.version().r2004_plus() {
             document.keep_class_records(record_catalog.iter().map(|(_, _, raw_type_code, _)| *raw_type_code));
         }
