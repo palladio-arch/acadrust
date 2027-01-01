@@ -219,13 +219,6 @@ pub struct FallbackEntry {
     pub source: EntityRef,
 }
 
-/// One character for which its selected font has no glyph.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MissingGlyph {
-    pub source: EntityRef,
-    pub character: char,
-}
-
 /// Something AutoCAD would also omit, with the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkippedEntity {
@@ -317,8 +310,6 @@ pub struct Scene {
     /// except for shape files: complex linetypes leave those shapes out and keep
     /// their dashes, or draw continuous when only dots and gaps would be left.
     pub missing_fonts: Vec<String>,
-    /// Missing characters in emitted text, in occurrence order.
-    pub missing_glyphs: Vec<MissingGlyph>,
     pub visual_style: ResolvedVisualStyle,
     /// Provisional model-space pixels per millimetre of lineweight.
     /// Replaced when the AutoCAD lineweight chart is calibrated.

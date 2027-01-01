@@ -98,7 +98,9 @@ fn push_lines(out: &mut Vec<Vec<Vector2>>, lines: &[TextLine], stops: &[f64], ab
 /// The point a label is laid out from. Aligned and fit text (3 and 5) runs
 /// from its insertion point to the alignment point, so it starts at the former.
 pub(crate) fn anchor_of(label: &GlyphLabel<'_>) -> Vector3 {
-    if label.use_alignment && !matches!(label.horizontal, 3 | 5) {
+    if matches!(label.horizontal, 3 | 5) {
+        Matrix3::arbitrary_axis(label.normal) * label.insertion
+    } else if label.use_alignment {
         label.alignment
     } else {
         label.insertion

@@ -282,13 +282,13 @@ mod primitives;
 mod text;
 
 #[cfg(feature = "render-compile")]
-pub(crate) use dimensions::explode_dimension_measured;
+pub(crate) use dimensions::explode_dimension_for_display;
 pub(crate) use dimension_block::{dimension_block_entities, DimensionArrow};
 pub(crate) use dimensions::dimension_scale;
 pub(crate) use dimensions::explode_dimension_with_style;
 #[cfg(feature = "render-compile")]
 pub(crate) use leaders::leader_common;
-pub(crate) use leaders::{explode_leader_hooked, leader_hook_size};
+pub(crate) use leaders::{explode_leader_for_display, explode_leader_hooked, leader_hook_size};
 pub(crate) use leaders::{explode_multileader, explode_multileader_native, plane_normal};
 use dimensions::*;
 #[cfg(feature = "render-compile")]

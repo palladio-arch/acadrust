@@ -33,6 +33,10 @@ fn hooked_path(leader: &Leader, hook_size: f64) -> Vec<Vector3> {
 
 /// [`explode_leader`] with a hook line `hook_size` long.
 pub(crate) fn explode_leader_hooked(leader: &Leader, hook_size: f64) -> Vec<EntityType> {
+    explode_leader_for_display(leader, hook_size, None)
+}
+
+pub(crate) fn explode_leader_for_display(leader: &Leader, hook_size: f64, arrow_block: Option<&str>) -> Vec<EntityType> {
     let n = leader.vertices.len();
     if n < 2 {
         return Vec::new();
@@ -45,12 +49,19 @@ pub(crate) fn explode_leader_hooked(leader: &Leader, hook_size: f64) -> Vec<Enti
     let mut path = hooked_path(leader, hook_size);
     let mut result = Vec::new();
     if leader.arrow_enabled {
-        let arrow = dimension_arrow(path[0], path[1], size, &leader.common, leader.normal);
-        let direction = (path[1] - path[0]).normalize();
-        if direction.length_squared() > 1e-20 {
-            path[0] = path[0] + direction * size;
+        if let Some(name) = arrow_block {
+            if let Some((arrow, shaft_start)) = block_arrowhead(&path, size, &leader.common, leader.normal, name.to_owned()) {
+                path[0] = shaft_start;
+                result.push(arrow);
+            }
+        } else {
+            let arrow = dimension_arrow(path[0], path[1], size, &leader.common, leader.normal);
+            let direction = (path[1] - path[0]).normalize();
+            if direction.length_squared() > 1e-20 {
+                path[0] = path[0] + direction * size;
+            }
+            result.push(arrow);
         }
-        result.push(arrow);
     }
     if path.len() < 2 {
         return result;

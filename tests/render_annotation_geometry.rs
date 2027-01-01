@@ -51,6 +51,59 @@ fn an_ordinary_leader_uses_its_own_arrow_size_and_scale_over_the_style() {
 }
 
 #[test]
+fn a_run_through_leader_arrow_keeps_the_shaft_at_its_tip() {
+    let mut doc = CadDocument::new();
+    let mut block = BlockRecord::new("_Oblique");
+    block.handle = doc.allocate_handle();
+    let block_handle = block.handle;
+    doc.block_records.add(block).unwrap();
+    let mut tick = acadrust::entities::Line::from_coords(-0.2, -0.2, 0.0, 0.2, 0.2, 0.0);
+    tick.common.owner_handle = block_handle;
+    let tick = doc.add_entity(EntityType::Line(tick)).unwrap();
+    let mut style = DimStyle::new("Tick");
+    style.dimasz = 5.0;
+    style.dimldrblk = block_handle;
+    doc.dim_styles.add(style).unwrap();
+    let mut leader = Leader::two_point(Vector3::ZERO, Vector3::new(40.0, 0.0, 0.0));
+    leader.dimension_style = "Tick".into();
+    leader.arrow_enabled = true;
+    let leader = doc.add_entity(EntityType::Leader(Box::new(leader))).unwrap();
+    let sheet = compile_with(&doc, &CompileOptions::default(), &SheetOptions::default()).unwrap();
+    let shaft = sheet.scene.strokes.iter().find(|s| s.source.handle == leader).unwrap();
+    assert_eq!(shaft.points[0], Vector3::ZERO);
+    let tick = sheet.scene.strokes.iter().find(|s| s.source.handle == tick).unwrap();
+    let source = sheet.source(tick.order).unwrap();
+    assert_eq!(source.object.handle, leader);
+    assert_eq!(source.record.map(|record| record.handle), Some(tick.source.handle));
+    assert!(source.instances.is_empty());
+}
+
+#[test]
+fn plotted_constant_definitions_render_their_value_not_their_tag() {
+    let mut doc = CadDocument::new();
+    let mut options = use_font(&mut doc, "test.ttf", TTF);
+    options.skip_non_plot_layers = true;
+    let mut block = BlockRecord::new("LABEL");
+    block.handle = doc.allocate_handle();
+    let owner = block.handle;
+    doc.block_records.add(block).unwrap();
+    let mut definition = AttributeDefinition::constant("FIELD", "DRAWN VALUE");
+    definition.common.owner_handle = owner;
+    let constant = doc.add_entity(EntityType::AttributeDefinition(Box::new(definition))).unwrap();
+    let mut variable = AttributeDefinition::new("MISSING".into(), "Prompt".into(), "DO NOT DRAW".into());
+    variable.common.owner_handle = owner;
+    let variable = doc.add_entity(EntityType::AttributeDefinition(Box::new(variable))).unwrap();
+    let standalone = AttributeDefinition::constant("VISIBLE TAG", "NOT THE TAG");
+    let standalone = doc.add_entity(EntityType::AttributeDefinition(Box::new(standalone))).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new("LABEL", Vector3::ZERO)))).unwrap();
+    let scene = compile(&doc, &options);
+    let value = |handle| scene.glyphs.iter().find(|g| g.source.handle == handle).map(|g| g.text.as_str());
+    assert_eq!(value(constant), Some("DRAWN VALUE"));
+    assert_eq!(value(variable), None);
+    assert_eq!(value(standalone), Some("VISIBLE TAG"));
+}
+
+#[test]
 fn a_fit_truetype_run_starts_at_its_first_point() {
     let mut doc = CadDocument::new();
     let options = use_font(&mut doc, "test.ttf", TTF);
@@ -62,6 +115,26 @@ fn a_fit_truetype_run_starts_at_its_first_point() {
     doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
     let scene = compile(&doc, &options);
     assert_eq!(scene.glyphs[0].anchor, from, "the second point is the end, not the start");
+}
+
+#[test]
+fn fitted_text_places_both_endpoints_in_its_object_plane() {
+    for (font, bytes) in [("test.ttf", TTF), ("test.shp", SHP)] {
+        let mut doc = CadDocument::new();
+        let options = use_font(&mut doc, font, bytes);
+        let mut text = Text::with_value("%%uAA%%u", Vector3::new(3.0, 4.0, 0.0)).with_height(6.0);
+        text.horizontal_alignment = TextHorizontalAlignment::Fit;
+        text.alignment_point = Some(Vector3::new(43.0, 4.0, 0.0));
+        text.normal = -Vector3::UNIT_Z;
+        let handle = doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
+        let scene = compile(&doc, &options);
+        if let Some(run) = scene.glyphs.first() {
+            assert_eq!(run.anchor, Vector3::new(-3.0, 4.0, 0.0));
+            assert_eq!(run.axis_x, -Vector3::UNIT_X);
+        }
+        let (lo, hi) = x_extent(&scene, handle);
+        assert!((lo + 43.0).abs() < 1e-9 && (hi + 3.0).abs() < 1e-9, "{font} ink spans {lo}..{hi}");
+    }
 }
 
 #[test]
@@ -117,6 +190,11 @@ fn the_generated_diameter_sign_matches_the_explicit_diameter_code() {
     assert_eq!(value(code), "Ø");
     assert_eq!(value(empty_set), "∅");
     assert!(value(d).starts_with(value(code)), "generated diameter label: {:?}", value(d));
+    let sheet = compile_with(&doc, &options, &SheetOptions::default()).unwrap();
+    let d_text = sheet.scene.glyphs.iter().find(|glyph| glyph.source.handle == d).unwrap();
+    let source = sheet.source(d_text.order).unwrap();
+    assert_eq!(source.object.handle, d);
+    assert_eq!(source.record, None);
 }
 
 #[test]
@@ -126,11 +204,8 @@ fn truetype_ink_missing_from_an_otherwise_drawn_label_is_reported() {
     let missing = '\u{10fffd}';
     let other = '\u{10fffc}';
     let label = doc.add_entity(EntityType::Text(Box::new(Text::with_value(format!("A{missing}{other}{missing}"), Vector3::ZERO)))).unwrap();
-    let scene = compile(&doc, &options);
-    assert!(scene.glyphs.iter().any(|g| g.source.handle == label && g.text.starts_with('A')));
-    let reported: Vec<_> = scene.missing_glyphs.iter().map(|entry| (entry.source.handle, entry.character)).collect();
-    assert_eq!(reported, [(label, missing), (label, other), (label, missing)]);
     let sheet = compile_with(&doc, &options, &SheetOptions { root: DrawingId(7), ..SheetOptions::default() }).unwrap();
+    assert!(sheet.scene.glyphs.iter().any(|g| g.source.handle == label && g.text.starts_with('A')));
     let typed: Vec<_> = sheet.diagnostics.iter().filter_map(|entry| match entry.kind {
         DiagnosticKind::MissingGlyph(character) => Some((entry.source.object, character)),
         _ => None,

@@ -15,7 +15,7 @@ use super::curves::{
 use super::dash::{fit_periodic, fit_runs, fitted_elements, polyline_length, runs_on_segments, Run, SegmentPiece};
 use super::polygon_cut::{xy, Bounds, Cut, PolygonCut};
 use super::scene::{
-    Curve, DrawPath, EntityRef, FallbackEntry, MissingGlyph, Scene, SkippedEntity, Stroke, StrokePattern,
+    Curve, DrawPath, EntityRef, FallbackEntry, Scene, SkippedEntity, Stroke, StrokePattern,
 };
 use super::style::{pattern_elements, resolve_style, Frame, StyleCache};
 use super::visual_style;
@@ -308,7 +308,6 @@ fn blank_scene(
         skipped: Vec::new(),
         fonts: Vec::new(),
         missing_fonts: Vec::new(),
-        missing_glyphs: Vec::new(),
         dash_vertices: 0,
         patterns: Vec::new(),
         visual_style: visual,
@@ -1253,7 +1252,6 @@ impl<'doc> Compiler<'doc> {
             skipped: Vec::new(),
             fonts: Vec::new(),
             missing_fonts: Vec::new(),
-            missing_glyphs: Vec::new(),
             dash_vertices: 0,
             patterns: Vec::new(),
             visual_style: self.scene.visual_style.clone(),
@@ -1515,6 +1513,40 @@ impl<'doc> Compiler<'doc> {
         ]
     }
 
+    fn cut_mark(&self) -> Option<([usize; 6], usize, usize)> {
+        let state = self.sheet_walk.as_ref()?;
+        Some((self.order_mark(), state.text.len(), state.sources.len()))
+    }
+
+    fn compact_cut_sources(&mut self, from: Option<([usize; 6], usize, usize)>) {
+        let Some(([strokes, fills, glyphs, pictures, outlines, rasters], text, first)) = from else {
+            return;
+        };
+        let Some(state) = &mut self.sheet_walk else { return; };
+        if first == state.sources.len() {
+            return;
+        }
+        let kept: HashSet<u32> = self.scene.strokes[strokes..].iter().map(|p| p.order)
+            .chain(self.scene.fills[fills..].iter().map(|p| p.order))
+            .chain(self.scene.glyphs[glyphs..].iter().map(|p| p.order))
+            .chain(self.scene.pictures[pictures..].iter().map(|p| p.order))
+            .chain(state.fills[outlines..].iter().map(|p| p.order))
+            .chain(state.pictures[rasters..].iter().map(|p| p.order))
+            .chain(state.text[text..].iter().map(|p| p.order))
+            .collect();
+        let mut next = first;
+        for old in first..state.sources.len() {
+            let rank = state.sources[old].0;
+            if kept.contains(&rank) {
+                state.sources.swap(next, old);
+                next += 1;
+            } else {
+                state.glyph_clips.remove(&rank);
+            }
+        }
+        state.sources.truncate(next);
+    }
+
     /// Gives `rank` to the primitives pushed since `from` that have none yet.
     /// Entities drawn inside this one (the children of an INSERT, the model
     /// seen through a viewport) stamped theirs already and keep them.
@@ -1587,7 +1619,7 @@ impl<'doc> Compiler<'doc> {
         // display layer. Annotational dimensions on normal layers still plot.
         if self.skip_non_plot_layers
             && matches!(entity, EntityType::Dimension(_))
-            && layer.eq_ignore_ascii_case("*ADSK_CONSTRAINTS")
+            && layer.rsplit('|').next().is_some_and(|name| name.eq_ignore_ascii_case("*ADSK_CONSTRAINTS"))
         {
             return;
         }
@@ -1993,11 +2025,7 @@ impl<'doc> Compiler<'doc> {
                 }
                 self.draw_label(
                     &super::text_draw::GlyphLabel {
-                        // Standalone ATTDEFs are labels for the attribute tag.
-                        // The default value is shown on an inserted ATTRIB,
-                        // while AutoCAD displays the tag while editing the
-                        // block definition itself.
-                        text: &attribute.tag,
+                        text: if frame.in_insert { &attribute.default_value } else { &attribute.tag },
                         shape_number: None,
                         insertion: attribute.insertion_point,
                         alignment: attribute.alignment_point,
@@ -2383,6 +2411,7 @@ impl<'doc> Compiler<'doc> {
         let fill_from = self.scene.fills.len();
         let glyph_from = self.scene.glyphs.len();
         let picture_from = self.scene.pictures.len();
+        let cut_from = self.cut_mark();
         let budget_before = self.budget.clone();
         let mut low = Vector2::new(f64::INFINITY, f64::INFINITY);
         let mut high = Vector2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -2449,6 +2478,7 @@ impl<'doc> Compiler<'doc> {
             &clip,
             self.curve_samples,
         );
+        self.compact_cut_sources(cut_from);
         // The walk was counted unclipped, which bounds it; the sheet keeps
         // only the clipped picture, so charge that instead.
         if let (Some(budget), Some(before)) = (self.budget.as_mut(), budget_before) {
@@ -2896,7 +2926,10 @@ impl<'doc> Compiler<'doc> {
             return false;
         }
         let mut child_path = path.to_vec();
-        child_path.push(insert.common.handle);
+        let generated_insert = self.sheet_walk.as_ref().is_some_and(|state| state.generated);
+        if !generated_insert {
+            child_path.push(insert.common.handle);
+        }
         self.stack.insert(key.clone());
         let handles = self.ordered_handles(record);
         let saved_block_scale = self.block_scale;
@@ -2910,14 +2943,22 @@ impl<'doc> Compiler<'doc> {
         let columns = u32::from(insert.column_count.max(1));
         for (index, cell) in cells.into_iter().enumerate() {
             let index = index as u32;
-            let previous = self.push_instance(InstanceStep {
-                insert: insert_id,
-                block,
-                kind,
-                cell: ArrayCell { row: index / columns, column: index % columns },
-            });
+            let previous = if generated_insert {
+                None
+            } else {
+                self.push_instance(InstanceStep {
+                    insert: insert_id,
+                    block,
+                    kind,
+                    cell: ArrayCell { row: index / columns, column: index % columns },
+                })
+            };
             let to_world = base.then(&cell).then(transform);
-            let filter = spatial_filter(insert_doc, insert).filter(|filter| filter.display_enabled);
+            let filter = if generated_insert {
+                None
+            } else {
+                spatial_filter(insert_doc, insert).filter(|filter| filter.display_enabled)
+            };
             let polygon = filter.and_then(|filter| clip_polygon_world(filter, &filter.boundary_points, &to_world));
             let mut logical = None;
             if self.sheet_walk.is_some() && !self.measuring {
@@ -2947,6 +2988,10 @@ impl<'doc> Compiler<'doc> {
             let fill_from = self.scene.fills.len();
             let glyph_from = self.scene.glyphs.len();
             let picture_from = self.scene.pictures.len();
+            let cut_from = self.cut_mark();
+            if generated_insert {
+                self.sheet_walk.as_mut().expect("generated insert has sheet state").generated = false;
+            }
             for handle in &handles {
                 if path.is_empty() && self.child_outside_viewport(insert.common.handle, *handle) && !(self.annotation.is_some() && self.holds_annotative(*handle)) {
                     continue;
@@ -2955,6 +3000,9 @@ impl<'doc> Compiler<'doc> {
                     continue;
                 };
                 self.draw(entity, child, &to_world, &child_path);
+            }
+            if generated_insert {
+                self.sheet_walk.as_mut().expect("generated insert has sheet state").generated = true;
             }
             self.restore_clips(clips);
             if let Some(polygon) = polygon {
@@ -2968,6 +3016,7 @@ impl<'doc> Compiler<'doc> {
                     &polygon,
                     self.curve_samples,
                 );
+                self.compact_cut_sources(cut_from);
             }
             self.restore_instances(previous);
         }
@@ -3006,7 +3055,7 @@ impl<'doc> Compiler<'doc> {
                 let (raw, stored) = match entity {
                     EntityType::Text(text) => (text.value.as_str(), true),
                     EntityType::AttributeEntity(attribute) => (attribute.value.as_str(), true),
-                    EntityType::AttributeDefinition(attribute) => (attribute.tag.as_str(), true),
+                    EntityType::AttributeDefinition(_) => (label.text, true),
                     _ => (label.text, false),
                 };
                 let (content, placement) = super::deferred_text::single_line(raw, label, anchor_transform, glyph_transform);
@@ -3086,10 +3135,12 @@ impl<'doc> Compiler<'doc> {
                     fitted.rotation = angle;
                 }
                 #[cfg(feature = "render")]
+                let report_characters = self.sheet_walk.is_some() && !self.measuring;
+                #[cfg(feature = "render")]
                 if let Some(face) = self.ttf_font(&font) {
-                    let missing = label.text.chars()
+                    let missing = report_characters.then(|| label.text.chars()
                         .filter(|&character| !character.is_whitespace() && face.lookup_glyph_index(character) == 0)
-                        .collect();
+                        .collect());
                     if let Some((_, length)) = super::text_draw::fit_baseline(label) {
                         let cap = face.metrics('H', 1000.0).height;
                         let cap = if cap == 0 { face.metrics('A', 1000.0).height } else { cap };
@@ -3105,7 +3156,9 @@ impl<'doc> Compiler<'doc> {
                             }
                         }
                     }
-                    self.report_missing_glyphs(entity, &source, missing);
+                    if let Some(missing) = missing {
+                        self.report_missing_glyphs(entity, &source, missing);
+                    }
                 }
                 if !label.lines.is_empty() {
                     // The run's glyphs are rasterised later; its lines are
@@ -3187,10 +3240,6 @@ impl<'doc> Compiler<'doc> {
             if !self.scene.fallbacks.last().is_some_and(|entry| entry.source == *source) {
                 self.scene.fallbacks.push(FallbackEntry { kind: kind.into(), source: source.clone() });
             }
-            self.scene.missing_glyphs.extend(missing.into_iter().map(|character| MissingGlyph {
-                source: source.clone(),
-                character,
-            }));
         }
     }
 
@@ -3531,7 +3580,7 @@ impl<'doc> Compiler<'doc> {
                     .get(&base.style_name)
                     .map(|style| doc.dim_style_in_effect(style, &base.common.extended_data));
                 let mut parts =
-                    crate::entities::modification::explode::explode_dimension_measured(
+                    crate::entities::modification::explode::explode_dimension_for_display(
                         dimension,
                         style.as_ref(),
                         &mut |mtext| self.mtext_ink_size(mtext),
@@ -3639,19 +3688,7 @@ impl<'doc> Compiler<'doc> {
         } else {
             leader
         };
-        let mut parts = ex::explode_leader_hooked(leader, size);
-        if let Some(record) = block.filter(|_| arrow_enabled) {
-            if let (Some(arrow), [tip, next, ..]) = (parts.first_mut(), leader.vertices.as_slice()) {
-                let basis = Matrix3::arbitrary_axis(leader.normal).transpose();
-                let axis = basis * (*tip - *next);
-                let mut insert = Insert::new(record.name.clone(), basis * *tip)
-                    .with_uniform_scale(arrow_size);
-                insert.rotation = axis.y.atan2(axis.x);
-                insert.normal = leader.normal;
-                insert.common = arrow.common().clone();
-                *arrow = EntityType::Insert(Box::new(insert));
-            }
-        }
+        let mut parts = ex::explode_leader_for_display(leader, size, block.map(|record| record.name.as_str()));
         let color = style.dimclrd_true_color.or_else(|| {
             (style.dimclrd != 0).then(|| crate::types::Color::from_index(style.dimclrd))
         });
@@ -4240,6 +4277,8 @@ impl<'doc> Compiler<'doc> {
             1.0
         };
         let height = mark.scale.abs().max(1e-6) * shape_scale;
+        let width_factor = super::style::text_style(self.doc, mark.style_name.as_ref())
+            .map_or(1.0, |style| style.width_factor);
         let mut turned = Vector3::ZERO;
         if mark.upright {
             let steep = angle.sin().abs();
@@ -4252,6 +4291,7 @@ impl<'doc> Compiler<'doc> {
                     measured.value = text.clone();
                     measured.height = height;
                     measured.style = style.to_string();
+                    measured.width_factor = width_factor;
                     let width = self.text_advance(&measured) / self.cap_ratio(style);
                     let (sin, cos) = angle.sin_cos();
                     turned = (Vector3::new(cos, sin, 0.0) * width
@@ -4273,7 +4313,7 @@ impl<'doc> Compiler<'doc> {
                 use_alignment: false,
                 height,
                 rotation: angle,
-                width_factor: 1.0,
+                width_factor,
                 oblique: 0.0,
                 horizontal: 0,
                 vertical: 0,

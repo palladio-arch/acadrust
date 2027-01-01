@@ -108,6 +108,20 @@ fn a_circular_window_exposes_its_cut_ring_and_marks_a_nonplan_projection() {
     assert!(!result.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ClipStandIn));
 }
 
+#[test]
+fn source_lookup_does_not_expose_an_entirely_clipped_rank() {
+    let mut doc = CadDocument::new();
+    // The bounding box overlaps the sheet window, but the ink passes
+    // diagonally outside its upper-right corner.
+    let clipped = doc.add_entity(EntityType::Line(Line::from_coords(5.0, 8.0, 0.0, 8.0, 5.0, 0.0))).unwrap();
+    let drawn = doc.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 2.0, 0.0, 0.0))).unwrap();
+    window(&mut doc, Handle::NULL);
+    let result = compile_with(&doc, &sheet(), &SheetOptions::default()).unwrap();
+    let kept = result.scene.strokes.iter().find(|stroke| stroke.source.handle == drawn).unwrap();
+    assert_eq!(result.source(kept.order).unwrap().object.handle, drawn);
+    assert!((1..kept.order).filter_map(|rank| result.source(rank)).all(|source| source.object.handle != clipped));
+}
+
 fn winding(ring: &[Vector3], p: Vector2) -> i32 {
     let mut winding = 0;
     for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
