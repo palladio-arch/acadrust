@@ -3,7 +3,7 @@
 use acadrust::entities::{Circle, Dimension, DimensionAligned, EntityType, Insert, Line, LwPolyline, RasterImage, Solid, Spline, Text, Viewport};
 use acadrust::render::{
     compile, compile_with, compile_with_text, CompileLimit, CompileOptions, Curve, DiagnosticKind,
-    DisplaySpace, DrawingId, DrawingInput, FillMode, PictureMode, PicturePixels, RecordId,
+    DisplaySpace, DrawingId, DrawingInput, FillMode, PictureMode, RecordId,
     SheetOptions, SheetResources, Showing,
 };
 use acadrust::tables::{BlockRecord, LineType, LineTypeComplexContent, LineTypeComplexData, LineTypeElement, TextStyle};
@@ -64,12 +64,11 @@ fn depth_uses_a_unit_direction_and_preserves_unaffected_analytic_strokes() {
     }
 }
 
-struct Raster(PicturePixels);
+struct Raster(Vec<u8>);
 impl SheetResources for Raster {
     fn xref(&self, _: RecordId) -> Option<DrawingId> { None }
     fn drawing(&self, _: DrawingId) -> Option<DrawingInput<'_>> { None }
-    fn image(&self, _: RecordId) -> Option<&[u8]> { None }
-    fn picture_pixels(&self, _: RecordId) -> Option<&PicturePixels> { Some(&self.0) }
+    fn image(&self, _: RecordId) -> Option<&[u8]> { Some(&self.0) }
 }
 
 #[test]
@@ -78,6 +77,7 @@ fn the_depth_slab_hides_flat_raster_placements_and_streamed_labels() {
     let hidden = doc.add_entity(EntityType::Text(Box::new(Text::with_value("hidden", Vector3::new(0.0, 0.0, -5.0))))).unwrap();
     let visible = doc.add_entity(EntityType::Text(Box::new(Text::with_value("shown", Vector3::ZERO)))).unwrap();
     doc.add_entity(EntityType::RasterImage(Box::new(RasterImage::new("provided.png", Vector3::new(0.0, 0.0, 5.0), 2.0, 2.0)))).unwrap();
+    let visible_raster = doc.add_entity(EntityType::RasterImage(Box::new(RasterImage::new("visible.png", Vector3::ZERO, 2.0, 2.0)))).unwrap();
     let mut tilted_label = Text::with_value("tilted", Vector3::ZERO);
     tilted_label.normal = Vector3::UNIT_Y;
     let tilted_label = doc.add_entity(EntityType::Text(Box::new(tilted_label))).unwrap();
@@ -90,15 +90,20 @@ fn the_depth_slab_hides_flat_raster_placements_and_streamed_labels() {
     view.front_clip_z = 1.0;
     view.back_clip_z = -1.0;
     doc.add_entity_to_layout(EntityType::Viewport(Box::new(view)), "Layout1").unwrap();
-    let pixels = Raster(PicturePixels { width: 1, height: 1, rgba: vec![0, 0, 0, 255] });
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255])))
+        .write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let pixels = Raster(png.into_inner());
     for pictures in [PictureMode::Triangles, PictureMode::Placements] {
         let mut text = Vec::new();
         let result = compile_with_text(&doc, &layout(), &SheetOptions {
             resources: Some(&pixels), pictures, ..Default::default()
         }, |_, source| { text.push(source.object); Ok::<_, ()>(()) }).unwrap();
         assert_eq!(text, [id(visible)], "a depth-hidden label {hidden:?} cannot reach the callback");
-        assert!(result.pictures.is_empty());
-        assert!(result.scene.pictures.is_empty());
+        let showing: Vec<_> = result.pictures.iter().map(|p| p.order)
+            .chain(result.scene.pictures.iter().map(|p| p.order))
+            .map(|order| result.source(order).unwrap().object).collect();
+        assert_eq!(showing, [id(visible_raster)]);
         for handle in [tilted_label, tilted_raster] {
             assert!(result.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ClipStandIn
                 && d.source.object == id(handle) && d.source.record == Some(id(handle))));

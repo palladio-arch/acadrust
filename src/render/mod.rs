@@ -36,7 +36,6 @@ mod metafile;
 mod outline;
 mod pdf_page;
 mod polygon_cut;
-#[cfg(feature = "render")]
 mod raster_placement;
 mod scene;
 mod sheet;
@@ -79,7 +78,7 @@ pub use scene::{
 pub use sheet_output::{
     ArrayCell, ClipBoundary, ClipSense, ClipSource, CompileLimit, CompiledSheet, Diagnostic,
     DiagnosticKind, DrawingId, DrawingInput, FillMode, FillRule, InstanceKind, InstanceStep,
-    OutlineFill, ParagraphText, PictureMode, PicturePixels, PicturePlacement, Provenance, RecordId,
+    OutlineFill, ParagraphText, PictureAppearance, PictureMode, PicturePlacement, Provenance, RecordId,
     ResourceKind, SheetOptions, SheetResources, Showing, SingleLineText, TextBackground,
     TextContent, TextFont, TextItem, TextMode, TextTransform, ViewportProjection, ViewportShowing,
     XrefLimits,

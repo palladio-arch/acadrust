@@ -6310,20 +6310,7 @@ impl<'doc> Compiler<'doc> {
         #[cfg(feature = "render")]
         match super::bitmap::decode(&bytes) {
             Ok(mut decoded) => {
-                let opacity = super::bitmap::adjust(
-                    &mut decoded,
-                    image.brightness,
-                    image.contrast,
-                    image.fade,
-                );
-                if !image
-                    .flags
-                    .contains(crate::entities::ImageDisplayFlags::TRANSPARENCY_ON)
-                {
-                    for pixel in decoded.pixels.as_chunks_mut::<4>().0 {
-                        pixel[3] = 255;
-                    }
-                }
+                let opacity = super::raster_placement::appearance(image).apply(decoded.pixels.as_chunks_mut::<4>().0);
                 self.push_raster(image, decoded, opacity, transform, source);
             }
             Err(reason) => {
@@ -6351,35 +6338,35 @@ impl<'doc> Compiler<'doc> {
         transform: &Transform,
         source: EntityRef,
     ) {
-        let definition = self.record_id(image.definition_handle.unwrap_or(Handle::NULL));
+        use super::raster_placement::{entity_clip, placement, rasters_clip};
+
+        let definition = image.definition_handle.filter(|handle| !handle.is_null()).map(|handle| self.record_id(handle));
+        let absent = self.record_id(Handle::NULL);
+        let record = self.record_id(source.handle);
+        let state = self.sheet_walk.as_mut().expect("record-bound compilation");
+        if state.options.pictures == super::PictureMode::Placements {
+            if !self.measuring {
+                let boundary = entity_clip(image, record, transform);
+                let stand_in = boundary.is_none() && rasters_clip(image);
+                let clips = match boundary {
+                    Some(boundary) => state.clips.iter().cloned().chain([boundary]).collect(),
+                    None => std::sync::Arc::clone(&state.clips),
+                };
+                state.pictures.push(placement(image, definition, transform, clips));
+                if stand_in {
+                    self.diagnostic(source.handle, "RasterImage", DiagnosticKind::ClipStandIn);
+                }
+            }
+            return;
+        }
+        let definition = definition.unwrap_or(absent);
         #[cfg(feature = "render")]
         {
-            use super::raster_placement::{entity_clip, placement, ImageFailure};
-            let record = self.record_id(source.handle);
-            let state = self.sheet_walk.as_mut().expect("record-bound compilation");
-            let pixels = state.raster_cache.pixels(definition, image, state.options.resources);
-            match pixels {
-                Ok(pixels) if state.options.pictures == super::PictureMode::Placements && !self.measuring => {
-                    let boundary = entity_clip(image, record, transform);
-                    let stand_in = boundary.is_none() && super::raster_placement::rasters_clip(image);
-                    let clips = match boundary {
-                        Some(boundary) => state.clips.iter().cloned().chain([boundary]).collect(),
-                        None => std::sync::Arc::clone(&state.clips),
-                    };
-                    state.pictures.push(placement(image, definition, pixels, transform, clips));
-                    if stand_in {
-                        self.diagnostic(source.handle, "RasterImage", DiagnosticKind::ClipStandIn);
-                    }
-                }
-                Ok(pixels) => {
-                    let opacity = 1.0 - (f32::from(image.fade) / 100.0).clamp(0.0, 1.0);
-                    let decoded = super::bitmap::RgbaImage {
-                        width: pixels.width,
-                        height: pixels.height,
-                        pixels: pixels.rgba.clone(),
-                    };
-                    self.push_raster(image, decoded, opacity, transform, source);
-                }
+            use super::raster_placement::{appearance, ImageFailure};
+
+            let look = appearance(image);
+            match state.raster_cache.pixels(definition, look, state.options.resources) {
+                Ok(decoded) => self.push_raster(image, decoded, look.opacity(), transform, source),
                 Err(reason) => {
                     let kind = match reason {
                         ImageFailure::Missing => DiagnosticKind::MissingResource { kind: ResourceKind::Image, record: definition },
@@ -6391,7 +6378,6 @@ impl<'doc> Compiler<'doc> {
         }
         #[cfg(not(feature = "render"))]
         {
-            let _ = transform;
             self.diagnostic(source.handle, "RasterImage", DiagnosticKind::UnreadableResource {
                 kind: ResourceKind::Image,
                 record: definition,

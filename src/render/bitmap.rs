@@ -145,19 +145,6 @@ fn decode_dib(dib: &[u8], pixel_at: Option<usize>) -> Option<RgbaImage> {
     })
 }
 
-pub(crate) fn adjust(image: &mut RgbaImage, brightness: u8, contrast: u8, fade: u8) -> f32 {
-    let shift = (brightness as f32 - 50.0) / 50.0;
-    let gain = contrast as f32 / 50.0;
-    for pixel in image.pixels.as_chunks_mut::<4>().0 {
-        for channel in &mut pixel[..3] {
-            let value = *channel as f32 / 255.0;
-            let adjusted = ((value - 0.5) * gain + 0.5 + shift * 0.5).clamp(0.0, 1.0);
-            *channel = (adjusted * 255.0).round() as u8;
-        }
-    }
-    (1.0 - (fade as f32 / 100.0).clamp(0.0, 1.0)).clamp(0.0, 1.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,7 +193,10 @@ mod tests {
     #[test]
     fn neutral_brightness_and_contrast_keep_the_color() {
         let mut image = decode(&bmp_24(1, 1, &[[0, 0, 128]])).unwrap();
-        let opacity = adjust(&mut image, 50, 50, 0);
+        let appearance = super::super::PictureAppearance {
+            brightness: 50, contrast: 50, fade: 0, transparency: false, background: [255; 3],
+        };
+        let opacity = appearance.apply(image.pixels.as_chunks_mut::<4>().0);
         assert_eq!(opacity, 1.0);
         assert_eq!(&image.pixels[0..3], &[128, 0, 0]);
     }

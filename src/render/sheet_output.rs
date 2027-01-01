@@ -35,14 +35,9 @@ pub trait SheetResources {
     fn xref(&self, record: RecordId) -> Option<DrawingId>;
     /// Supplies the drawing identified by `xref`. The root is not requested.
     fn drawing(&self, id: DrawingId) -> Option<DrawingInput<'_>>;
-    /// `record` is the image definition, not the raster placement.
+    /// Encoded bytes for an image definition, not a raster placement.
+    /// Called only when compiling textured triangles.
     fn image(&self, record: RecordId) -> Option<&[u8]>;
-    /// Optional decoded, unadjusted RGBA for an image definition. Takes
-    /// precedence over encoded bytes. Supply exactly `width * height * 4`
-    /// bytes with nonzero dimensions, in row-major order from the top row.
-    fn picture_pixels(&self, _record: RecordId) -> Option<&PicturePixels> {
-        None
-    }
 }
 
 /// Limits on distinct external drawings and external steps on one path.
@@ -165,29 +160,63 @@ pub struct OutlineFill {
 pub enum PictureMode {
     #[default]
     Triangles,
+    /// Output geometry and appearance without looking up or decoding images.
     Placements,
 }
 
-/// Row-major RGBA pixels, from the top row down. Resources supply unadjusted
-/// pixels; placements return the pixels after the entity's adjustments.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PicturePixels {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
+/// The image adjustments to apply before compositing a raster placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PictureAppearance {
+    pub brightness: u8,
+    pub contrast: u8,
+    pub fade: u8,
+    pub transparency: bool,
+    /// Paper colour for a caller flattening onto a blank sheet. It is not
+    /// baked into the RGBA buffer: drawing ink may be behind the image.
+    pub background: [u8; 3],
 }
 
-/// An uncut raster and its pixel-to-scene map. The origin is the top-left
-/// edge; the two axes are the vectors spanning one pixel.
+impl PictureAppearance {
+    /// Adjust decoded RGBA in place, returning the uniform fade opacity to
+    /// apply in addition to the resulting per-pixel alpha.
+    pub fn apply(self, rgba: &mut [[u8; 4]]) -> f32 {
+        let shift = (f32::from(self.brightness) - 50.0) / 50.0;
+        let gain = f32::from(self.contrast) / 50.0;
+        let adjust_rgb = shift != 0.0 || gain != 1.0;
+        if adjust_rgb || !self.transparency {
+            for pixel in rgba {
+                if adjust_rgb {
+                    for channel in &mut pixel[..3] {
+                        let value = f32::from(*channel) / 255.0;
+                        let adjusted = ((value - 0.5) * gain + 0.5 + shift * 0.5).clamp(0.0, 1.0);
+                        *channel = (adjusted * 255.0).round() as u8;
+                    }
+                }
+                if !self.transparency {
+                    pixel[3] = 255;
+                }
+            }
+        }
+        self.opacity()
+    }
+
+    pub(super) fn opacity(self) -> f32 {
+        1.0 - (f32::from(self.fade) / 100.0).clamp(0.0, 1.0)
+    }
+}
+
+/// An uncut raster placement without decoded pixels. The map starts at the
+/// top-left corner and the axes span the full width and height of the image.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PicturePlacement {
     pub order: u32,
     pub definition: Option<RecordId>,
-    pub pixels: Arc<PicturePixels>,
-    pub opacity: f32,
     pub origin: Vector3,
-    pub pixel_x: Vector3,
-    pub pixel_y: Vector3,
+    pub axis_x: Vector3,
+    pub axis_y: Vector3,
+    /// Width and height in pixels as stored in the drawing, not the file header.
+    pub size: Vector2,
+    pub appearance: PictureAppearance,
     pub clips: Arc<[ClipBoundary]>,
 }
 

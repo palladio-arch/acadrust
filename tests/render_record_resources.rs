@@ -6,13 +6,12 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use acadrust::entities::{AttributeEntity, EntityType, Insert, Line, RasterImage, Viewport, Wipeout};
 use acadrust::objects::{ImageDefinition, ObjectType, RasterVariables};
 use acadrust::render::{
     compile, compile_with, ArrayCell, ClipSense, ClipSource, CompileLimit, CompileOptions, DiagnosticKind, DisplaySpace,
-    DrawingId, DrawingInput, InstanceKind, PictureMode, PicturePixels, RecordId, ResourceKind, SheetOptions,
+    DrawingId, DrawingInput, InstanceKind, PictureMode, RecordId, ResourceKind, SheetOptions,
     SheetResources, Showing, ViewportProjection, XrefLimits,
 };
 use acadrust::tables::{LineType, LineTypeComplexContent, LineTypeComplexData, LineTypeElement, TableEntry, TextStyle};
@@ -26,7 +25,7 @@ struct Files<'a> {
     xrefs: HashMap<RecordId, DrawingId>,
     drawings: HashMap<DrawingId, DrawingInput<'a>>,
     images: HashMap<RecordId, &'a [u8]>,
-    pixels: HashMap<RecordId, PicturePixels>,
+    image_loads: RefCell<Vec<RecordId>>,
     loads: RefCell<Vec<DrawingId>>,
 }
 
@@ -41,11 +40,8 @@ impl SheetResources for Files<'_> {
     }
 
     fn image(&self, record: RecordId) -> Option<&[u8]> {
+        self.image_loads.borrow_mut().push(record);
         self.images.get(&record).copied()
-    }
-
-    fn picture_pixels(&self, record: RecordId) -> Option<&PicturePixels> {
-        self.pixels.get(&record)
     }
 }
 
@@ -141,34 +137,39 @@ fn supplied_image_definitions_override_an_existing_path_without_using_it_on_a_mi
         ..settings(&files)
     }).unwrap();
     assert!(result.scene.pictures.is_empty());
-    assert_eq!(result.pictures.len(), 3);
+    assert_eq!(result.pictures.len(), 4);
+    assert!(files.image_loads.borrow().is_empty(), "geometry-only placements never fetch encoded resources");
     let picture = |handle| result.pictures.iter().find(|p| result.source(p.order).unwrap().object == root(handle)).unwrap();
     let a = picture(first);
     let b = picture(repeat);
     assert_eq!(a.definition, Some(root(red)));
-    assert!(Arc::ptr_eq(&a.pixels, &b.pixels));
+    assert_eq!(a.appearance, b.appearance);
     assert_eq!(b.origin - a.origin, Vector3::new(4.0, 0.0, 0.0));
     assert!(a.clips.is_empty());
     assert_eq!(b.clips.len(), 1);
     assert_eq!(b.clips[0].source, ClipSource::Entity(root(repeat)));
     assert_eq!(b.clips[0].sense, ClipSense::KeepInside);
-    assert_eq!(a.pixel_x, Vector3::UNIT_X);
-    assert_eq!(a.pixel_y, -Vector3::UNIT_Y);
-    assert_eq!(&a.pixels.rgba[..4], &[255, 0, 0, 255]);
-    assert_eq!(&picture(other).pixels.rgba[..4], &[0, 255, 0, 255]);
-    assert!(result.diagnostics.iter().any(|d| d.source.object == root(absent) && d.kind == DiagnosticKind::MissingResource { kind: ResourceKind::Image, record: root(missing) }));
+    assert_eq!(a.axis_x, Vector3::UNIT_X * 2.0);
+    assert_eq!(a.axis_y, -Vector3::UNIT_Y * 2.0);
+    assert_eq!(a.size, Vector2::new(2.0, 2.0));
+    assert_eq!(picture(other).definition, Some(root(green)));
+    assert_eq!(picture(absent).definition, Some(root(missing)));
+
+    let triangles = compile_with(&doc, &CompileOptions::default(), &settings(&files)).unwrap();
+    let triangle = |handle| triangles.scene.pictures.iter().find(|p| triangles.source(p.order).unwrap().object == root(handle)).unwrap();
+    assert_eq!(&triangle(first).rgba[..4], &[255, 0, 0, 255]);
+    assert_eq!(&triangle(other).rgba[..4], &[0, 255, 0, 255]);
+    assert!(triangles.diagnostics.iter().any(|d| d.source.object == root(absent) && d.kind == DiagnosticKind::MissingResource { kind: ResourceKind::Image, record: root(missing) }));
 }
 
 #[test]
-fn decoded_image_resources_keep_their_alpha_and_are_adjusted_per_placement() {
+fn the_placement_appearance_matches_raster_triangles() {
     use acadrust::entities::ImageDisplayFlags;
 
     let mut doc = CadDocument::new();
     let valid = image_definition(&mut doc, "handed.png");
-    let invalid = image_definition(&mut doc, "incomplete.png");
     let original = image(&mut doc, "handed.png", valid, 0.0);
     let adjusted = image(&mut doc, "handed.png", valid, 4.0);
-    let truncated = image(&mut doc, "incomplete.png", invalid, 8.0);
     let Some(EntityType::RasterImage(placement)) = doc.get_entity_mut(original) else {
         panic!("original raster placement");
     };
@@ -178,24 +179,28 @@ fn decoded_image_resources_keep_their_alpha_and_are_adjusted_per_placement() {
     };
     placement.flags.remove(ImageDisplayFlags::TRANSPARENCY_ON);
     placement.brightness = 75;
+    placement.contrast = 65;
+    placement.fade = 25;
+    let mut bytes = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(1, 1, image::Rgba([60, 90, 120, 77])))
+        .write_to(&mut bytes, image::ImageFormat::Png).unwrap();
     let mut files = Files::default();
-    files.pixels.insert(root(valid), PicturePixels { width: 1, height: 1, rgba: vec![60, 90, 120, 77] });
-    files.pixels.insert(root(invalid), PicturePixels { width: 1, height: 1, rgba: vec![60, 90, 120] });
-    files.images.insert(root(valid), b"not a decodable image");
+    files.images.insert(root(valid), bytes.get_ref());
     let result = compile_with(&doc, &CompileOptions::default(), &SheetOptions {
         pictures: PictureMode::Placements,
         ..settings(&files)
     }).unwrap();
     assert_eq!(result.pictures.len(), 2);
     let picture = |handle| result.pictures.iter().find(|p| result.source(p.order).unwrap().object == root(handle)).unwrap();
-    assert_eq!(picture(original).pixels.rgba, [60, 90, 120, 77]);
-    assert_eq!(picture(original).pixel_x, Vector3::UNIT_X * 2.0);
-    let lighter = &picture(adjusted).pixels.rgba;
-    assert!(lighter[0] > 60 && lighter[1] > 90 && lighter[2] > 120);
-    assert_eq!(lighter[3], 255);
-    assert_eq!(files.pixels[&root(valid)].rgba, [60, 90, 120, 77]);
-    assert!(result.diagnostics.iter().any(|d| d.source.object == root(truncated)
-        && d.kind == DiagnosticKind::UnreadableResource { kind: ResourceKind::Image, record: root(invalid) }));
+    let triangles = compile_with(&doc, &CompileOptions::default(), &settings(&files)).unwrap();
+    for (placement, alpha, fade) in [(original, 77, 1.0), (adjusted, 255, 0.75)] {
+        let mut rgba = [[60, 90, 120, 77]];
+        let opacity = picture(placement).appearance.apply(&mut rgba);
+        let triangle = triangles.scene.pictures.iter().find(|p| triangles.source(p.order).unwrap().object == root(placement)).unwrap();
+        assert_eq!(triangle.rgba, rgba[0]);
+        assert_eq!((rgba[0][3], opacity), (alpha, fade));
+        assert_eq!(triangle.opacity, fade);
+    }
 }
 
 #[test]

@@ -1,68 +1,66 @@
-//! Shared adjusted pixels and pixel-edge coordinates of a raster placement.
+//! Raster placement geometry and the cache for the textured-triangle path.
 
+#[cfg(feature = "render")]
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::entities::{ClipMode, ImageDisplayFlags, RasterImage};
 use crate::types::{Transform, Vector2};
 
-use super::{ClipBoundary, ClipSense, ClipSource, PicturePixels, PicturePlacement, RecordId, SheetResources};
+use super::{ClipBoundary, ClipSense, ClipSource, PictureAppearance, PicturePlacement, RecordId};
+#[cfg(feature = "render")]
+use super::{bitmap::RgbaImage, SheetResources};
 
+#[cfg(feature = "render")]
 #[derive(Clone, Copy)]
 pub(super) enum ImageFailure {
     Missing,
     Unreadable,
 }
 
+#[cfg(feature = "render")]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct Appearance {
+struct AppearanceKey {
     definition: RecordId,
     brightness: u8,
     contrast: u8,
     transparency: bool,
 }
 
+#[cfg(feature = "render")]
 #[derive(Default)]
-pub(super) struct RasterCache(HashMap<Appearance, Result<Arc<PicturePixels>, ImageFailure>>);
+pub(super) struct RasterCache(HashMap<AppearanceKey, Result<RgbaImage, ImageFailure>>);
 
+#[cfg(feature = "render")]
 impl RasterCache {
     pub(super) fn pixels(
         &mut self,
         definition: RecordId,
-        image: &RasterImage,
+        appearance: PictureAppearance,
         resources: Option<&dyn SheetResources>,
-    ) -> Result<Arc<PicturePixels>, ImageFailure> {
-        let key = Appearance {
+    ) -> Result<RgbaImage, ImageFailure> {
+        let key = AppearanceKey {
             definition,
-            brightness: image.brightness,
-            contrast: image.contrast,
-            transparency: image.flags.contains(ImageDisplayFlags::TRANSPARENCY_ON),
+            brightness: appearance.brightness,
+            contrast: appearance.contrast,
+            transparency: appearance.transparency,
         };
         self.0.entry(key).or_insert_with(|| {
-            let resources = resources.ok_or(ImageFailure::Missing)?;
-            let mut decoded = if let Some(pixels) = resources.picture_pixels(definition) {
-                let length = usize::try_from(u64::from(pixels.width) * u64::from(pixels.height))
-                    .ok().and_then(|area| area.checked_mul(4));
-                if pixels.width == 0 || pixels.height == 0 || length != Some(pixels.rgba.len()) {
-                    return Err(ImageFailure::Unreadable);
-                }
-                super::bitmap::RgbaImage {
-                    width: pixels.width,
-                    height: pixels.height,
-                    pixels: pixels.rgba.clone(),
-                }
-            } else {
-                let bytes = resources.image(definition).ok_or(ImageFailure::Missing)?;
-                super::bitmap::decode(bytes).map_err(|_decode_error| ImageFailure::Unreadable)?
-            };
-            super::bitmap::adjust(&mut decoded, key.brightness, key.contrast, 0);
-            if !key.transparency {
-                for pixel in decoded.pixels.as_chunks_mut::<4>().0 {
-                    pixel[3] = 255;
-                }
-            }
-            Ok(Arc::new(PicturePixels { width: decoded.width, height: decoded.height, rgba: decoded.pixels }))
+            let bytes = resources.and_then(|resources| resources.image(definition)).ok_or(ImageFailure::Missing)?;
+            let mut decoded = super::bitmap::decode(bytes).map_err(|_| ImageFailure::Unreadable)?;
+            appearance.apply(decoded.pixels.as_chunks_mut::<4>().0);
+            Ok(decoded)
         }).clone()
+    }
+}
+
+pub(super) fn appearance(image: &RasterImage) -> PictureAppearance {
+    PictureAppearance {
+        brightness: image.brightness,
+        contrast: image.contrast,
+        fade: image.fade,
+        transparency: image.flags.contains(ImageDisplayFlags::TRANSPARENCY_ON),
+        background: [255; 3],
     }
 }
 
@@ -100,20 +98,19 @@ pub(super) fn entity_clip(image: &RasterImage, record: RecordId, transform: &Tra
 
 pub(super) fn placement(
     image: &RasterImage,
-    definition: RecordId,
-    pixels: Arc<PicturePixels>,
+    definition: Option<RecordId>,
     transform: &Transform,
     clips: Arc<[ClipBoundary]>,
 ) -> PicturePlacement {
     let origin = image.insertion_point + image.v_vector * image.size.y;
     PicturePlacement {
         order: 0,
-        definition: Some(definition),
+        definition,
         origin: transform.apply(origin),
-        pixel_x: transform.apply_rotation(image.u_vector) * (image.size.x / f64::from(pixels.width)),
-        pixel_y: transform.apply_rotation(image.v_vector) * (-image.size.y / f64::from(pixels.height)),
-        opacity: 1.0 - (f32::from(image.fade) / 100.0).clamp(0.0, 1.0),
-        pixels,
+        axis_x: transform.apply_rotation(image.u_vector * image.size.x),
+        axis_y: transform.apply_rotation(image.v_vector * -image.size.y),
+        size: image.size,
+        appearance: appearance(image),
         clips,
     }
 }
