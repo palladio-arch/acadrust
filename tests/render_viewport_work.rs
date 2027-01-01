@@ -3,7 +3,7 @@
 #![cfg(feature = "render")]
 
 use acadrust::entities::{Circle, EntityType, Line, LwPolyline, Text, Viewport};
-use acadrust::render::{compile, CompileOptions, DisplaySpace, VERTEX_BUDGET_EXCEEDED};
+use acadrust::render::{compile, compile_with, CompileOptions, DisplaySpace, SheetOptions, VERTEX_BUDGET_EXCEEDED};
 use acadrust::types::{Vector2, Vector3};
 use acadrust::{CadDocument, Handle};
 
@@ -82,6 +82,33 @@ fn a_concave_window_does_not_cut_at_internal_diagonals() {
     assert_eq!(cuts.len(), 1, "a continuous cut through the bottom arm became {} pieces", cuts.len());
     assert_eq!(cuts[0].points.first().unwrap().x, -10.0);
     assert_eq!(cuts[0].points.last().unwrap().x, 10.0);
+}
+
+#[test]
+fn a_record_bound_window_charges_only_the_kept_strokes() {
+    let mut doc = CadDocument::new();
+    let mut boundary = LwPolyline::from_points(vec![
+        Vector2::new(-10.0, -10.0), Vector2::new(10.0, -10.0),
+        Vector2::new(10.0, 0.0), Vector2::ZERO,
+        Vector2::new(0.0, 10.0), Vector2::new(-10.0, 10.0),
+    ]);
+    boundary.is_closed = true;
+    boundary.common.invisible = true;
+    let clip = doc.add_entity_to_layout(EntityType::LwPolyline(boundary), "Layout1").unwrap();
+    viewport(&mut doc, clip);
+    // These strokes are inside the window's box, but in the excluded notch.
+    for i in 1..32 {
+        let x = f64::from(i) / 4.0;
+        doc.add_entity(EntityType::Line(Line::from_coords(x, 2.0, 0.0, x, 3.0, 0.0))).unwrap();
+    }
+    let visible = doc.add_entity(EntityType::Line(Line::from_coords(-20.0, -5.0, 0.0, 20.0, -5.0, 0.0))).unwrap();
+    let result = compile_with(
+        &doc, &CompileOptions { max_vertices: Some(16), ..layout() }, &SheetOptions::default(),
+    ).unwrap();
+    let mut strokes = result.scene.strokes.iter().filter(|s| s.source.handle == visible);
+    let points = &strokes.next().expect("the line spans the visible arm").points;
+    assert_eq!(points, &[Vector3::new(-10.0, -5.0, 0.0), Vector3::new(10.0, -5.0, 0.0)]);
+    assert!(strokes.next().is_none());
 }
 
 #[test]

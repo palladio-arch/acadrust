@@ -183,6 +183,9 @@ fn compile_scene<'a>(
         patterns: PatternTable::default(),
         order: 0,
         cached_path: std::sync::Arc::from([]),
+        stroke_cuts: Vec::new(),
+        pending_strokes: Vec::new(),
+        segment_stops: Vec::new(),
     };
     compiler.walk_block(&block, &Frame::model(), &Transform::identity(), &[]);
     if compiler.text_halted {
@@ -556,6 +559,10 @@ struct Compiler<'a> {
     order: u32,
     /// Keep one copy of the current legacy handle chain for adjacent entities.
     cached_path: std::sync::Arc<[Handle]>,
+    /// Record-bound strokes are cut before they enter the retained picture.
+    stroke_cuts: Vec<StrokeCut>,
+    pending_strokes: Vec<Stroke>,
+    segment_stops: Vec<f64>,
 }
 
 /// [`Scene::patterns`] being built, each element list stored once.
@@ -1574,9 +1581,33 @@ impl<'doc> Compiler<'doc> {
             }
         }
         if let Some(rank) = rank {
-            self.stamp_order(rank, from, entity.common().handle);
+            if !self.text_halted {
+                self.cut_pending_strokes(from[0]);
+                self.stamp_order(rank, from, entity.common().handle);
+            }
         }
         self.active_transform = saved;
+    }
+
+    fn cut_pending_strokes(&mut self, from: usize) {
+        let strokes = &mut self.scene.strokes;
+        // Children stamped already have passed through these active cuts.
+        // Work inward-to-outward just as when clipping a finished insert.
+        for cut in self.stroke_cuts.iter().rev() {
+            if !strokes[from..].iter().any(|stroke| {
+                stroke.order == 0 && cut.polygon.classify(stroke_bounds(stroke)) != Cut::Keep
+            }) {
+                continue;
+            }
+            self.pending_strokes.extend(strokes.drain(from..));
+            for stroke in self.pending_strokes.drain(..) {
+                if stroke.order == 0 {
+                    cut.emit(strokes, stroke, &self.patterns.elements, self.curve_samples, &mut self.segment_stops);
+                } else {
+                    strokes.push(stroke);
+                }
+            }
+        }
     }
 
     /// Current length of the four primitive lists, for [`Self::stamp_order`].
@@ -2527,7 +2558,14 @@ impl<'doc> Compiler<'doc> {
         let owner = self.replace_owner(None);
         let instances = self.sheet_walk.as_mut().map(|state| std::mem::take(&mut state.instances));
         let clips = sheet_boundary.and_then(|boundary| self.push_clip(boundary));
+        let streamed_strokes = self.sheet_walk.is_some() && clip.len() >= 3;
+        if streamed_strokes {
+            self.stroke_cuts.push(StrokeCut::new(&clip));
+        }
         self.walk_block("*Model_Space", &Frame::model(), &to_paper, &[]);
+        if streamed_strokes {
+            self.stroke_cuts.pop();
+        }
         self.restore_clips(clips);
         self.restore_instances(instances);
         self.replace_owner(owner);
@@ -2551,10 +2589,11 @@ impl<'doc> Compiler<'doc> {
             &to_paper,
             self.curve_samples,
         );
+        let planar_stroke_from = if streamed_strokes { self.scene.strokes.len() } else { stroke_from };
         clip_recent_geometry(
             &mut self.scene,
             &self.patterns.elements,
-            stroke_from,
+            planar_stroke_from,
             fill_from,
             glyph_from,
             picture_from,
@@ -3084,6 +3123,12 @@ impl<'doc> Compiler<'doc> {
             let glyph_from = self.scene.glyphs.len();
             let picture_from = self.scene.pictures.len();
             let cut_from = self.cut_mark();
+            let streamed_strokes = if let Some(ring) = polygon.as_ref().filter(|_| self.sheet_walk.is_some() && !self.measuring) {
+                self.stroke_cuts.push(StrokeCut::new(ring));
+                true
+            } else {
+                false
+            };
             if generated_insert {
                 self.sheet_walk.as_mut().expect("generated insert has sheet state").generated = false;
             }
@@ -3104,11 +3149,15 @@ impl<'doc> Compiler<'doc> {
             }
             self.restore_clips(clips);
             self.active_window = previous_window;
+            if streamed_strokes {
+                self.stroke_cuts.pop();
+            }
             if let Some(polygon) = polygon {
+                let planar_stroke_from = if streamed_strokes { self.scene.strokes.len() } else { stroke_from };
                 clip_recent_geometry(
                     &mut self.scene,
                     &self.patterns.elements,
-                    stroke_from,
+                    planar_stroke_from,
                     fill_from,
                     glyph_from,
                     picture_from,
@@ -8236,45 +8285,12 @@ fn clip_recent_geometry(
     if polygon.len() < 3 {
         return;
     }
-    let clip = PolygonCut::new(polygon, ClipSense::KeepInside);
-    let pieces = std::cell::OnceCell::new();
-    let convex = || pieces.get_or_init(|| convex_pieces(polygon));
+    let cut = StrokeCut::new(polygon);
+    let clip = &cut.polygon;
+    let convex = || cut.convex();
     let mut stops = Vec::new();
     for stroke in scene.strokes.split_off(stroke_from) {
-        match clip.classify(stroke_bounds(&stroke)) {
-            Cut::Keep => scene.strokes.push(stroke),
-            Cut::Drop => {}
-            Cut::Crosses if stroke.dot => {
-                if stroke.points.first().is_some_and(|p| clip.keeps(xy(*p))) {
-                    scene.strokes.push(stroke);
-                }
-            }
-            Cut::Crosses if stroke.curves.iter().all(|curve| matches!(curve, Curve::Line { .. })) => {
-                clip_linear_stroke(scene, &stroke, patterns, &clip, &mut stops);
-            }
-            Cut::Crosses => {
-                for piece in convex() {
-                    if let Some(pattern) = stroke.pattern.as_deref().copied() {
-                        clip_patterned_stroke(scene, &stroke, pattern, patterns, piece);
-                    } else {
-                        for curve in super::curves::clip_curves(&stroke.curves, piece) {
-                            let points = if curve_samples { sample_curve(&curve, 12) } else { curve_ends(std::slice::from_ref(&curve)) };
-                            scene.strokes.push(Stroke {
-                                points,
-                                closed: false,
-                                dot: false,
-                                style: std::sync::Arc::clone(&stroke.style),
-                                source: stroke.source.clone(),
-                                path: stroke.path,
-                                curves: vec![curve],
-                                pattern: None,
-                                order: stroke.order,
-                            });
-                        }
-                    }
-                }
-            }
-        }
+        cut.emit(&mut scene.strokes, stroke, patterns, curve_samples, &mut stops);
     }
     for fill in scene.fills.split_off(fill_from) {
         match clip.classify(Bounds::from_points(fill.triangles.iter().copied().map(xy))) {
@@ -8313,6 +8329,72 @@ fn clip_recent_geometry(
     });
 }
 
+struct StrokeCut {
+    polygon: PolygonCut,
+    pieces: std::cell::OnceCell<Vec<Vec<Vector2>>>,
+}
+
+impl StrokeCut {
+    fn new(ring: &[Vector2]) -> Self {
+        Self {
+            polygon: PolygonCut::new(ring, ClipSense::KeepInside),
+            pieces: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn convex(&self) -> &[Vec<Vector2>] {
+        self.pieces.get_or_init(|| convex_pieces(&self.polygon.ring))
+    }
+
+    fn emit(
+        &self,
+        strokes: &mut Vec<Stroke>,
+        stroke: Stroke,
+        patterns: &[Vec<f64>],
+        curve_samples: bool,
+        stops: &mut Vec<f64>,
+    ) {
+        match self.polygon.classify(stroke_bounds(&stroke)) {
+            Cut::Keep => strokes.push(stroke),
+            Cut::Drop => {}
+            Cut::Crosses if stroke.dot => {
+                if stroke.points.first().is_some_and(|p| self.polygon.keeps(xy(*p))) {
+                    strokes.push(stroke);
+                }
+            }
+            Cut::Crosses if stroke.curves.iter().all(|curve| matches!(curve, Curve::Line { .. })) => {
+                clip_linear_stroke(strokes, &stroke, patterns, &self.polygon, stops);
+            }
+            Cut::Crosses => {
+                for piece in self.convex() {
+                    if let Some(pattern) = stroke.pattern.as_deref().copied() {
+                        clip_patterned_stroke(strokes, &stroke, pattern, patterns, piece);
+                    } else {
+                        for curve in super::curves::clip_curves(&stroke.curves, piece) {
+                            let points = if curve_samples {
+                                sample_curve(&curve, 12)
+                            } else {
+                                curve_ends(std::slice::from_ref(&curve))
+                            };
+                            strokes.push(Stroke {
+                                points,
+                                closed: false,
+                                dot: false,
+                                style: std::sync::Arc::clone(&stroke.style),
+                                source: stroke.source.clone(),
+                                path: stroke.path,
+                                curves: vec![curve],
+                                pattern: None,
+                                order: stroke.order,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn stroke_bounds(stroke: &Stroke) -> Bounds {
     let curves = stroke.curves.iter().filter(|curve| !matches!(curve, Curve::Line { .. })).flat_map(|curve| {
         let (low, high) = curve_extent(curve);
@@ -8322,10 +8404,10 @@ fn stroke_bounds(stroke: &Stroke) -> Bounds {
 }
 
 fn clip_linear_stroke(
-    scene: &mut Scene,
+    strokes: &mut Vec<Stroke>,
     stroke: &Stroke,
     patterns: &[Vec<f64>],
-    clip: &PolygonCut<'_>,
+    clip: &PolygonCut,
     stops: &mut Vec<f64>,
 ) {
     let mut points = Vec::new();
@@ -8342,7 +8424,7 @@ fn clip_linear_stroke(
             let phase = if length > 0.0 && length.is_finite() { phase.rem_euclid(length) } else { phase };
             Box::new(StrokePattern { phase, ..**pattern })
         });
-        scene.strokes.push(Stroke {
+        strokes.push(Stroke {
             points,
             closed: false,
             dot: false,
@@ -8487,7 +8569,7 @@ fn clip_picture(mut picture: super::Picture, pieces: &[Vec<Vector2>]) -> Option<
 /// The phase is reduced to one period, which keeps it small for consumers
 /// that work in `f32`.
 fn clip_patterned_stroke(
-    scene: &mut Scene,
+    strokes: &mut Vec<Stroke>,
     stroke: &Stroke,
     pattern: StrokePattern,
     patterns: &[Vec<f64>],
@@ -8521,23 +8603,8 @@ fn clip_patterned_stroke(
         })),
         order: stroke.order,
     };
-    if !stroke.curves.is_empty() {
-        for (curve, offset) in super::curves::clip_curves_along(&stroke.curves, polygon) {
-            scene
-                .strokes
-                .push(piece(sample_curve(&curve, 12), vec![curve], offset));
-        }
-        return;
-    }
-    let mut origin = 0.0;
-    for pair in stroke.points.windows(2) {
-        if let Some((start, end)) = super::clip::clip_segment(pair[0], pair[1], polygon) {
-            let offset = origin + (start - pair[0]).length();
-            scene
-                .strokes
-                .push(piece(vec![start, end], Vec::new(), offset));
-        }
-        origin += (pair[1] - pair[0]).length();
+    for (curve, offset) in super::curves::clip_curves_along(&stroke.curves, polygon) {
+        strokes.push(piece(sample_curve(&curve, 12), vec![curve], offset));
     }
 }
 

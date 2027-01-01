@@ -45,17 +45,17 @@ pub(super) enum Cut {
     Crosses,
 }
 
-pub(super) struct PolygonCut<'a> {
-    pub ring: &'a [Vector2],
+pub(super) struct PolygonCut {
+    pub ring: Vec<Vector2>,
     pub sense: ClipSense,
     bounds: Bounds,
     edges: Vec<(Vector2, Vector2, Bounds)>,
 }
 
-impl<'a> PolygonCut<'a> {
-    pub(super) fn new(ring: &'a [Vector2], sense: ClipSense) -> Self {
+impl PolygonCut {
+    pub(super) fn new(ring: &[Vector2], sense: ClipSense) -> Self {
         Self {
-            ring,
+            ring: ring.to_vec(),
             sense,
             bounds: Bounds::from_points(ring.iter().copied()),
             edges: ring.iter().copied().zip(ring.iter().copied().cycle().skip(1))

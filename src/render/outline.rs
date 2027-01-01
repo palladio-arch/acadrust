@@ -105,7 +105,7 @@ fn winding(rings: &[Vec<Vector3>], point: Vector2) -> i32 {
 
 /// Clip an oriented set of rings against one logical boundary. Retained
 /// subject edges and the exposed pieces of the clip ring form the output.
-pub(super) fn cut_rings(rings: &[Vec<Vector3>], clip: &PolygonCut<'_>) -> Vec<Vec<Vector3>> {
+pub(super) fn cut_rings(rings: &[Vec<Vector3>], clip: &PolygonCut) -> Vec<Vec<Vector3>> {
     let Some(first) = rings.first().and_then(|ring| ring.first()) else { return Vec::new(); };
     let mut normal = Vector3::ZERO;
     for (a, b) in ring_edges(&rings[0]) {
