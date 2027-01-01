@@ -70,13 +70,22 @@ pub(super) fn rasters_clip(image: &RasterImage) -> bool {
         && image.clip_boundary.vertices.len() >= 2
 }
 
-pub(super) fn local_boundary(image: &RasterImage) -> Option<std::borrow::Cow<'_, [Vector2]>> {
-    let boundary = &image.clip_boundary;
-    let ring = match boundary.vertices.as_slice() {
-        [min, max] => std::borrow::Cow::Owned(super::clip::rectangle(*min, *max)),
-        [first, .., last] if first == last => std::borrow::Cow::Borrowed(&boundary.vertices[..boundary.vertices.len() - 1]),
-        others => std::borrow::Cow::Borrowed(others),
-    };
+/// The saved boundary counts from the center of the top left pixel, down the
+/// image as in a wipeout: the whole image runs from -0.5 to its size less
+/// 0.5. This is the ring counted up from the insertion point.
+pub(super) fn pixel_edges(image: &RasterImage) -> Vec<Vector2> {
+    let place = |point: &Vector2| Vector2::new(point.x + 0.5, image.size.y - (point.y + 0.5));
+    match image.clip_boundary.vertices.as_slice() {
+        [a, b] => super::clip::rectangle(place(a), place(b)),
+        others => others.iter().map(place).collect(),
+    }
+}
+
+pub(super) fn local_boundary(image: &RasterImage) -> Option<Vec<Vector2>> {
+    let mut ring = pixel_edges(image);
+    if ring.len() > 1 && ring.first() == ring.last() {
+        ring.pop();
+    }
     let area: f64 = ring.iter().zip(ring.iter().cycle().skip(1)).map(|(a, b)| a.x * b.y - a.y * b.x).sum();
     (ring.len() >= 3 && area.is_finite() && area.abs() > 1e-12).then_some(ring)
 }

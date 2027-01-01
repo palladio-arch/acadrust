@@ -7758,18 +7758,7 @@ fn bound_raster_triangles(image: &crate::entities::RasterImage, ring: &[Vector2]
 #[cfg(feature = "render")]
 fn clip_triangles(image: &crate::entities::RasterImage) -> (Vec<Vector3>, Vec<[f32; 2]>) {
     let boundary = &image.clip_boundary;
-    let polygon = if boundary.vertices.len() == 2 {
-        let min = boundary.vertices[0];
-        let max = boundary.vertices[1];
-        vec![
-            Vector2::new(min.x.min(max.x), min.y.min(max.y)),
-            Vector2::new(max.x.max(min.x), min.y.min(max.y)),
-            Vector2::new(max.x.max(min.x), max.y.max(min.y)),
-            Vector2::new(min.x.min(max.x), max.y.max(min.y)),
-        ]
-    } else {
-        boundary.vertices.clone()
-    };
+    let polygon = super::raster_placement::pixel_edges(image);
     let map = |point: Vector2| {
         (
             image.insertion_point + image.u_vector * point.x + image.v_vector * point.y,

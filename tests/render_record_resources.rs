@@ -204,13 +204,47 @@ fn the_placement_appearance_matches_raster_triangles() {
 }
 
 #[test]
+fn a_raster_boundary_through_pixel_centers_keeps_whole_pixels() {
+    let temp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&temp).unwrap();
+    let path = SavedImage(temp.join(format!("whole-pixels-{}.png", std::process::id())));
+    let pixels = png([100, 20, 10]);
+    std::fs::write(&path.0, &pixels).unwrap();
+    let saved = path.0.to_str().unwrap();
+    // The default boundary shows the whole image; the other one is the pixel
+    // at the top left.
+    for (corner, side) in [(1.5, 2.0), (0.5, 1.0)] {
+        let mut doc = CadDocument::new();
+        let definition = image_definition(&mut doc, saved);
+        let handle = image(&mut doc, saved, definition, 0.0);
+        let Some(EntityType::RasterImage(raster)) = doc.get_entity_mut(handle) else { panic!("raster"); };
+        raster.set_clip_rect(Vector2::new(-0.5, -0.5), Vector2::new(corner, corner));
+        let mut files = Files::default();
+        files.images.insert(root(definition), &pixels);
+        let bound = compile_with(&doc, &CompileOptions::default(), &settings(&files)).unwrap().scene;
+        let low = 2.0 - side;
+        for scene in [compile(&doc, &CompileOptions::default()), bound] {
+            assert!(scene.pictures[0].triangles.iter().all(|p| p.x <= side + 1e-9 && p.y >= low - 1e-9));
+            let area: f64 = scene.pictures[0].triangles.as_chunks::<3>().0.iter()
+                .map(|&[a, b, c]| (b - a).cross(&(c - a)).length() * 0.5).sum();
+            assert!((area - side * side).abs() < 1e-9, "textured area {area}");
+        }
+        let placed = compile_with(&doc, &CompileOptions::default(), &SheetOptions {
+            pictures: PictureMode::Placements, ..settings(&Files::default())
+        }).unwrap();
+        assert_eq!(*placed.pictures[0].clips[0].polygon, [Vector2::new(0.0, low), Vector2::new(side, low),
+            Vector2::new(side, 2.0), Vector2::new(0.0, 2.0)]);
+    }
+}
+
+#[test]
 fn a_raster_inverted_around_its_entire_extent_has_no_ink() {
     use acadrust::entities::ClipMode;
     let mut doc = CadDocument::new();
     let definition = image_definition(&mut doc, "crop.png");
     let handle = image(&mut doc, "crop.png", definition, 0.0);
     let Some(EntityType::RasterImage(raster)) = doc.get_entity_mut(handle) else { panic!("raster"); };
-    raster.set_clip_rect(Vector2::new(0.0, 0.0), Vector2::new(2.0, 2.0));
+    raster.set_clip_rect(Vector2::new(-0.5, -0.5), Vector2::new(1.5, 1.5));
     raster.clip_boundary.clip_mode = ClipMode::Inside;
     let pixels = png([100, 20, 10]);
     let mut files = Files::default();
