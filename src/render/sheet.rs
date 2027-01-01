@@ -2,7 +2,7 @@
 
 use crate::document::CadDocument;
 use crate::entities::Viewport;
-use crate::objects::ObjectType;
+use crate::objects::{ObjectType, PlotPaperUnits, ScaledType};
 use crate::types::{Matrix3, Matrix4, Transform, Vector2, Vector3};
 
 /// Drawing units per millimetre of displayed lineweight.
@@ -49,7 +49,7 @@ pub(crate) fn draws_viewports_first(doc: &CadDocument, name: &str) -> bool {
 
 /// Assigned lineweights plot independently of their screen display. The
 /// plot scale changes their physical width only when the page setup asks.
-pub(crate) fn plot_lineweight_scale(doc: &CadDocument, space: &super::DisplaySpace) -> f64 {
+pub(crate) fn plot_lineweight_scale(doc: &CadDocument, space: &super::DisplaySpace, local_page: bool) -> f64 {
     let name = match space {
         super::DisplaySpace::Model => "Model",
         super::DisplaySpace::Layout(name) => name,
@@ -62,6 +62,12 @@ pub(crate) fn plot_lineweight_scale(doc: &CadDocument, space: &super::DisplaySpa
         return 1.0;
     };
     let flags = layout.plot_flags;
+    // A local page has no physical device settings for Model, Fit, or pixels.
+    if local_page && (name.eq_ignore_ascii_case("Model") || layout.plot_paper_units == PlotPaperUnits::Pixels as i16
+        || (flags.use_standard_scale && layout.plot_scale_type == ScaledType::ScaleToFit as i16))
+    {
+        return 1.0;
+    }
     if !(flags.print_lineweights || flags.plot_plot_styles) {
         return 0.0;
     }

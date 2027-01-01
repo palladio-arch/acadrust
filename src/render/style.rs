@@ -361,7 +361,7 @@ fn inherit_color(color: Color, frame: &Frame) -> Color {
         if frame.in_insert {
             frame.color
         } else {
-            Color::ByLayer
+            Color::WHITE
         }
     } else {
         color
@@ -373,7 +373,7 @@ fn inherit_weight(weight: LineWeight, frame: &Frame) -> LineWeight {
         if frame.in_insert {
             frame.lineweight
         } else {
-            LineWeight::ByLayer
+            LineWeight::Default
         }
     } else {
         weight
@@ -399,7 +399,7 @@ fn inherit_linetype<'a>(name: &'a str, scope: usize, frame: &'a Frame) -> (usize
         if frame.in_insert {
             (frame.linetype_scope, frame.linetype.as_str())
         } else {
-            (scope, "ByLayer")
+            (scope, "Continuous")
         }
     } else {
         (scope, name)

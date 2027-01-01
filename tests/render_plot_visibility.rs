@@ -2,8 +2,8 @@
 
 use acadrust::entities::{AttributeDefinition, AttributeEntity, Dimension, DimensionLinear, EntityType, Insert, Line, Solid, Viewport, Wipeout};
 use acadrust::objects::{ObjectType, SortEntitiesTable};
-use acadrust::render::{compile, CompileOptions, DisplaySpace, Scene};
-use acadrust::tables::{BlockRecord, Layer};
+use acadrust::render::{compile, compile_with, CompileOptions, DisplaySpace, Scene, SheetOptions};
+use acadrust::tables::{BlockRecord, Layer, LineType, LineTypeElement};
 use acadrust::types::{Color, Handle, LineWeight, Vector3};
 use acadrust::{CadDocument, DwgWriter};
 
@@ -273,6 +273,96 @@ fn plotted_lineweight_does_not_follow_lwdisplay() {
         let scene = plot(&doc);
         let style = &scene.strokes.iter().find(|stroke| stroke.source.handle == handle).unwrap().style;
         assert!((style.lineweight_mm - expected).abs() < 1e-9, "LWDISPLAY={screen}, plot lineweights={plotted}, plot styles={plot_styles}, scale weights={scale}: {} mm", style.lineweight_mm);
+    }
+}
+
+#[test]
+fn bound_model_fit_and_pixel_plots_keep_physical_lineweight() {
+    let mut doc = CadDocument::new();
+    let mut mark = line(0.0);
+    mark.common.line_weight = LineWeight::Value(70);
+    let model = doc.add_entity(EntityType::Line(mark.clone())).unwrap();
+    let paper = paper(&mut doc, EntityType::Line(mark));
+    for (space, handle, standard, units, expected) in [
+        (DisplaySpace::Model, model, false, 1, 0.7),
+        (DisplaySpace::Layout("Layout1".into()), paper, true, 1, 0.7),
+        (DisplaySpace::Layout("Layout1".into()), paper, false, 2, 0.7),
+        (DisplaySpace::Layout("Layout1".into()), paper, false, 1, 0.35),
+    ] {
+        for object in doc.objects.values_mut() {
+            if let ObjectType::Layout(layout) = object {
+                layout.plot_flags.print_lineweights = true;
+                layout.plot_flags.scale_lineweights = true;
+                layout.plot_flags.use_standard_scale = standard;
+                layout.plot_scale_type = 0;
+                layout.plot_scale_factor = 0.5;
+                layout.plot_scale_numerator = 1.0;
+                layout.plot_scale_denominator = 2.0;
+                layout.plot_paper_units = units;
+            }
+        }
+        let options = CompileOptions { space, skip_non_plot_layers: true, ..CompileOptions::default() };
+        let result = compile_with(&doc, &options, &SheetOptions::default()).unwrap();
+        let mark = result.scene.strokes.iter().find(|stroke| stroke.source.handle == handle).unwrap();
+        assert!((mark.style.lineweight_mm - expected).abs() < 1e-9, "standard={standard}, units={units}, weight={}", mark.style.lineweight_mm);
+    }
+}
+
+fn root_byblock_marks(configure: impl Fn(&mut acadrust::entities::EntityCommon)) -> (Scene, [Handle; 2]) {
+    let mut doc = CadDocument::new();
+    let mut pattern = LineType::new("Dashed");
+    pattern.elements = vec![LineTypeElement::dash(2.0), LineTypeElement::space(1.0)];
+    pattern.pattern_length = 3.0;
+    doc.line_types.add(pattern).unwrap();
+    let mut layer = Layer::with_color("Marks", Color::RED);
+    layer.line_weight = LineWeight::Value(70);
+    layer.line_type = "Dashed".into();
+    doc.layers.add(layer).unwrap();
+    for object in doc.objects.values_mut() {
+        if let ObjectType::Layout(layout) = object {
+            layout.plot_flags.print_lineweights = true;
+        }
+    }
+    let owner = block(&mut doc, "MARK");
+    let mut member = Line::from_coords(-8.0, 0.0, 0.0, 8.0, 0.0, 0.0);
+    member.common.layer = "Marks".into();
+    configure(&mut member.common);
+    let root = paper(&mut doc, EntityType::Line(member.clone()));
+    member.common.owner_handle = owner;
+    let child = doc.add_entity(EntityType::Line(member)).unwrap();
+    let mut insert = Insert::new("MARK", Vector3::UNIT_Y * 4.0);
+    insert.common.layer = "Marks".into();
+    configure(&mut insert.common);
+    paper(&mut doc, EntityType::Insert(Box::new(insert)));
+    (plot(&doc), [root, child])
+}
+
+#[test]
+fn root_byblock_colour_is_aci_seven_and_is_inherited() {
+    let (scene, handles) = root_byblock_marks(|common| common.color = Color::ByBlock);
+    for handle in handles {
+        let ink = scene.strokes.iter().find(|stroke| stroke.source.handle == handle).unwrap();
+        assert!(ink.style.aci7, "{handle:?} took its layer colour rather than ACI 7");
+    }
+}
+
+#[test]
+fn root_byblock_lineweight_is_default_and_is_inherited() {
+    let (scene, handles) = root_byblock_marks(|common| common.line_weight = LineWeight::ByBlock);
+    for handle in handles {
+        let ink = scene.strokes.iter().find(|stroke| stroke.source.handle == handle).unwrap();
+        assert!((ink.style.lineweight_mm - 0.25).abs() < 1e-9, "{handle:?} took its layer weight");
+    }
+}
+
+#[test]
+fn root_byblock_linetype_is_solid_and_is_inherited() {
+    let (scene, handles) = root_byblock_marks(|common| common.linetype = "ByBlock".into());
+    for handle in handles {
+        let mut ink = scene.strokes.iter().filter(|stroke| stroke.source.handle == handle);
+        let stroke = ink.next().unwrap();
+        assert!(ink.next().is_none() && stroke.pattern.is_none());
+        assert!((stroke.points[0].x + 8.0).abs() < 1e-9 && (stroke.points[1].x - 8.0).abs() < 1e-9);
     }
 }
 

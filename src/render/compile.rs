@@ -162,7 +162,9 @@ fn compile_scene<'a>(
         chord_tolerance: options.chord_tolerance,
         include_hidden_layers: options.include_hidden_layers,
         skip_non_plot_layers: options.skip_non_plot_layers,
-        plot_weight_scale: options.skip_non_plot_layers.then(|| super::sheet::plot_lineweight_scale(doc, &options.space)),
+        plot_weight_scale: options.skip_non_plot_layers.then(|| {
+            super::sheet::plot_lineweight_scale(doc, &options.space, sheet_options.is_some())
+        }),
         linetypes: options.linetypes,
         curve_samples: options.curve_samples,
         active_transform: Transform::identity(),
