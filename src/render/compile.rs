@@ -1542,6 +1542,14 @@ impl<'doc> Compiler<'doc> {
             self.omit_at(entity, path, kind, || format!("layer {layer} is off or frozen"));
             return;
         }
+        // The drawing's dynamic dimensional constraints use this reserved
+        // display layer. Annotational dimensions on normal layers still plot.
+        if self.skip_non_plot_layers
+            && matches!(entity, EntityType::Dimension(_))
+            && layer.eq_ignore_ascii_case("*ADSK_CONSTRAINTS")
+        {
+            return;
+        }
         // A viewport on a layer that does not plot still plots what it shows;
         // `draw_viewport` leaves out its frame.
         if self.skip_non_plot_layers
