@@ -2541,10 +2541,11 @@ impl<'doc> Compiler<'doc> {
         }
         let (layer, row) = self.layer(&viewport.common, frame);
         let border_visible = !viewport.common.invisible && self.layer_omission(layer, row).is_none();
+        let outline = self.viewport_outline(viewport, frame);
         if !super::sheet::viewport_shows_model(viewport) {
             if viewport.id != 1 && border_visible && self.skip_non_plot_layers
                 && viewport.width.abs() > 1e-9 && viewport.height.abs() > 1e-9
-                && self.boundary_polygon(viewport.clip_boundary_handle).is_none()
+                && self.boundary_polygon(outline).is_none()
             {
                 self.emit_viewport_border(
                     super::sheet::viewport_rectangle(viewport), viewport.center.z, entity, frame, transform, source,
@@ -2561,8 +2562,8 @@ impl<'doc> Compiler<'doc> {
         }
         let scale = super::sheet::viewport_scale(viewport);
         let frozen: HashSet<Handle> = viewport.frozen_layers.iter().copied().collect();
-        let custom = self.boundary_polygon(viewport.clip_boundary_handle);
-        if !viewport.clip_boundary_handle.is_null() && custom.is_none() {
+        let custom = self.boundary_polygon(outline);
+        if !outline.is_null() && custom.is_none() {
             self.diagnostic(viewport.common.handle, "Viewport", DiagnosticKind::ClipStandIn);
         }
         let rect = super::sheet::viewport_rectangle(viewport);
@@ -2741,6 +2742,17 @@ impl<'doc> Compiler<'doc> {
             self.order += 1;
             self.stamp_order(self.order, from, entity.common().handle);
         }
+    }
+
+    /// The object that cuts the viewport. One on a frozen layer cuts nothing:
+    /// the viewport shows its whole box.
+    fn viewport_outline(&self, viewport: &crate::entities::Viewport, frame: &Frame) -> Handle {
+        let handle = viewport.clip_boundary_handle;
+        let frozen = self.doc.get_entity(handle).is_some_and(|outline| {
+            let (layer, row) = self.layer(outline.common(), frame);
+            self.layer_omission(layer, row) == Some(LayerOmission::Frozen)
+        });
+        if frozen { Handle::NULL } else { handle }
     }
 
     fn boundary_polygon(&self, handle: Handle) -> Option<Vec<Vector2>> {
