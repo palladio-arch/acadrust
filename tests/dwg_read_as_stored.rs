@@ -17142,15 +17142,32 @@ mod untouched {
         assert_eq!(parameter.owner, Handle::new(BODY));
     }
 
-    /// A limit: AC1009 holds no such objects, and a save in it writes none.
+    /// The direct AC1009 bridge refuses actions with values and no body.
+    /// If an entity needs R12 conversion, the save omits the actions without
+    /// refusing them, whether or not they have a body.
     #[test]
-    fn limit_a_save_in_ac1009_of_a_drawing_with_an_actions_value_goes_through() {
+    fn limit_ac1009_action_refusal_depends_on_entity_downsave() {
         for (what, names, data) in actions_with_a_value() {
+            let has_body = matches!(&data, AssociativeData::Action(action) if action.action_body == Handle::new(BODY));
             let source = write(&holding(names, data));
             for (way, read) in ALL_WAYS {
                 let mut doc = read(&source);
                 doc.version = AC1009;
-                assert!(write(&doc).starts_with(b"AC1009"), "{what}, read {way}");
+                if has_body {
+                    assert!(write(&doc).starts_with(b"AC1009"), "{what}, read {way}");
+                } else {
+                    assert_eq!(not_refused_for_values(&doc), None, "{what}, read {way}");
+                }
+
+                doc.add_entity(EntityType::MText(Box::new(MText::with_value("legacy text", Vector3::ZERO)))).unwrap();
+                let converted = DwgWriter::write_to_vec(&doc)
+                    .unwrap_or_else(|error| panic!("{what}, read {way}, with MTEXT: {error}"));
+                assert!(converted.starts_with(b"AC1009"), "{what}, read {way}, with MTEXT");
+                let converted = read_ordinary(&converted);
+                assert!(converted.entities().any(|entity| matches!(entity, EntityType::Text(_))),
+                    "{what}, read {way}: MTEXT becomes TEXT");
+                assert!(!converted.objects.values().any(|object| matches!(object, ObjectType::Associative(_))),
+                    "{what}, read {way}: the R12 conversion omits the associative objects");
             }
         }
     }
