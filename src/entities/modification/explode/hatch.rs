@@ -879,8 +879,7 @@ fn point_segment_distance(p: Vector2, a: Vector2, b: Vector2) -> f64 {
 /// with islands subtracted according to the hatch style.
 pub(crate) fn hatch_area(hatch: &Hatch) -> Option<f64> {
     let loops: Vec<(f64, Vec<Vector2>)> = hatch
-        .paths
-        .iter()
+        .fill_paths()
         .filter_map(|path| {
             let polygon = path_polygon(path, &mut Bounds::empty());
             (polygon.len() >= 3).then(|| (loop_area(path).abs(), polygon))

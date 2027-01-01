@@ -87,6 +87,7 @@ fn an_outer_hatch_keeps_the_hole_only_when_it_is_marked_outermost() {
         assert_eq!(mids.iter().any(|&p| inside(p, 4.0, 4.0, 2.0)), hole_flag == 2);
 
         patterned.is_solid = true;
+        let reported = patterned.area();
         let mut doc = CadDocument::new();
         doc.add_entity(EntityType::Hatch(Box::new(patterned))).unwrap();
         let scene = compile(&doc, &CompileOptions::default());
@@ -95,6 +96,7 @@ fn an_outer_hatch_keeps_the_hole_only_when_it_is_marked_outermost() {
             .sum();
         let expected = if hole_flag == 2 { 100.0 } else { 64.0 };
         assert!((area - expected).abs() < 1e-9, "hole mark {hole_flag}: area {area}");
+        assert!((reported.unwrap() - expected).abs() < 1e-9, "hole mark {hole_flag}: reported {reported:?}");
     }
 }
 
