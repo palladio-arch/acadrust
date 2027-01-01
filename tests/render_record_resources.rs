@@ -12,7 +12,7 @@ use acadrust::entities::{AttributeEntity, EntityType, Insert, Line, RasterImage,
 use acadrust::objects::{ImageDefinition, ObjectType, RasterVariables};
 use acadrust::render::{
     compile, compile_with, ArrayCell, ClipSense, ClipSource, CompileLimit, CompileOptions, DiagnosticKind, DisplaySpace,
-    DrawingId, DrawingInput, InstanceKind, PictureMode, RecordId, ResourceKind, SheetOptions,
+    DrawingId, DrawingInput, InstanceKind, PictureMode, PicturePixels, RecordId, ResourceKind, SheetOptions,
     SheetResources, Showing, ViewportProjection, XrefLimits,
 };
 use acadrust::tables::{LineType, LineTypeElement, TableEntry};
@@ -26,6 +26,7 @@ struct Files<'a> {
     xrefs: HashMap<RecordId, DrawingId>,
     drawings: HashMap<DrawingId, DrawingInput<'a>>,
     images: HashMap<RecordId, &'a [u8]>,
+    pixels: HashMap<RecordId, PicturePixels>,
     loads: RefCell<Vec<DrawingId>>,
 }
 
@@ -41,6 +42,10 @@ impl SheetResources for Files<'_> {
 
     fn image(&self, record: RecordId) -> Option<&[u8]> {
         self.images.get(&record).copied()
+    }
+
+    fn picture_pixels(&self, record: RecordId) -> Option<&PicturePixels> {
+        self.pixels.get(&record)
     }
 }
 
@@ -152,6 +157,45 @@ fn supplied_image_definitions_override_an_existing_path_without_using_it_on_a_mi
     assert_eq!(&a.pixels.rgba[..4], &[255, 0, 0, 255]);
     assert_eq!(&picture(other).pixels.rgba[..4], &[0, 255, 0, 255]);
     assert!(result.diagnostics.iter().any(|d| d.source.object == root(absent) && d.kind == DiagnosticKind::MissingResource { kind: ResourceKind::Image, record: root(missing) }));
+}
+
+#[test]
+fn decoded_image_resources_keep_their_alpha_and_are_adjusted_per_placement() {
+    use acadrust::entities::ImageDisplayFlags;
+
+    let mut doc = CadDocument::new();
+    let valid = image_definition(&mut doc, "handed.png");
+    let invalid = image_definition(&mut doc, "incomplete.png");
+    let original = image(&mut doc, "handed.png", valid, 0.0);
+    let adjusted = image(&mut doc, "handed.png", valid, 4.0);
+    let truncated = image(&mut doc, "incomplete.png", invalid, 8.0);
+    let Some(EntityType::RasterImage(placement)) = doc.get_entity_mut(original) else {
+        panic!("original raster placement");
+    };
+    placement.flags.insert(ImageDisplayFlags::TRANSPARENCY_ON);
+    let Some(EntityType::RasterImage(placement)) = doc.get_entity_mut(adjusted) else {
+        panic!("adjusted raster placement");
+    };
+    placement.flags.remove(ImageDisplayFlags::TRANSPARENCY_ON);
+    placement.brightness = 75;
+    let mut files = Files::default();
+    files.pixels.insert(root(valid), PicturePixels { width: 1, height: 1, rgba: vec![60, 90, 120, 77] });
+    files.pixels.insert(root(invalid), PicturePixels { width: 1, height: 1, rgba: vec![60, 90, 120] });
+    files.images.insert(root(valid), b"not a decodable image");
+    let result = compile_with(&doc, &CompileOptions::default(), &SheetOptions {
+        pictures: PictureMode::Placements,
+        ..settings(&files)
+    }).unwrap();
+    assert_eq!(result.pictures.len(), 2);
+    let picture = |handle| result.pictures.iter().find(|p| result.source(p.order).unwrap().object == root(handle)).unwrap();
+    assert_eq!(picture(original).pixels.rgba, [60, 90, 120, 77]);
+    assert_eq!(picture(original).pixel_x, Vector3::UNIT_X * 2.0);
+    let lighter = &picture(adjusted).pixels.rgba;
+    assert!(lighter[0] > 60 && lighter[1] > 90 && lighter[2] > 120);
+    assert_eq!(lighter[3], 255);
+    assert_eq!(files.pixels[&root(valid)].rgba, [60, 90, 120, 77]);
+    assert!(result.diagnostics.iter().any(|d| d.source.object == root(truncated)
+        && d.kind == DiagnosticKind::UnreadableResource { kind: ResourceKind::Image, record: root(invalid) }));
 }
 
 #[test]

@@ -39,8 +39,22 @@ impl RasterCache {
             transparency: image.flags.contains(ImageDisplayFlags::TRANSPARENCY_ON),
         };
         self.0.entry(key).or_insert_with(|| {
-            let bytes = resources.and_then(|r| r.image(definition)).ok_or(ImageFailure::Missing)?;
-            let mut decoded = super::bitmap::decode(bytes).map_err(|_decode_error| ImageFailure::Unreadable)?;
+            let resources = resources.ok_or(ImageFailure::Missing)?;
+            let mut decoded = if let Some(pixels) = resources.picture_pixels(definition) {
+                let length = usize::try_from(u64::from(pixels.width) * u64::from(pixels.height))
+                    .ok().and_then(|area| area.checked_mul(4));
+                if pixels.width == 0 || pixels.height == 0 || length != Some(pixels.rgba.len()) {
+                    return Err(ImageFailure::Unreadable);
+                }
+                super::bitmap::RgbaImage {
+                    width: pixels.width,
+                    height: pixels.height,
+                    pixels: pixels.rgba.clone(),
+                }
+            } else {
+                let bytes = resources.image(definition).ok_or(ImageFailure::Missing)?;
+                super::bitmap::decode(bytes).map_err(|_decode_error| ImageFailure::Unreadable)?
+            };
             super::bitmap::adjust(&mut decoded, key.brightness, key.contrast, 0);
             if !key.transparency {
                 for pixel in decoded.pixels.as_chunks_mut::<4>().0 {

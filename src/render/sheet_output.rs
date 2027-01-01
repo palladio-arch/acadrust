@@ -37,6 +37,12 @@ pub trait SheetResources {
     fn drawing(&self, id: DrawingId) -> Option<DrawingInput<'_>>;
     /// `record` is the image definition, not the raster placement.
     fn image(&self, record: RecordId) -> Option<&[u8]>;
+    /// Optional decoded, unadjusted RGBA for an image definition. Takes
+    /// precedence over encoded bytes. Supply exactly `width * height * 4`
+    /// bytes with nonzero dimensions, in row-major order from the top row.
+    fn picture_pixels(&self, _record: RecordId) -> Option<&PicturePixels> {
+        None
+    }
 }
 
 /// Limits on distinct external drawings and external steps on one path.
@@ -161,7 +167,8 @@ pub enum PictureMode {
     Placements,
 }
 
-/// Adjusted, row-major RGBA pixels, from the top row down.
+/// Row-major RGBA pixels, from the top row down. Resources supply unadjusted
+/// pixels; placements return the pixels after the entity's adjustments.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PicturePixels {
     pub width: u32,
