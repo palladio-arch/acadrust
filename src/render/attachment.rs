@@ -50,6 +50,7 @@ pub(super) struct AttachmentScope<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct Look<'a> {
     pub root: &'a CadDocument,
+    pub display: &'a CadDocument,
     pub doc: &'a CadDocument,
     pub scopes: &'a [AttachmentScope<'a>],
 }
@@ -60,7 +61,7 @@ impl<'a> Look<'a> {
     }
 
     pub(super) fn header(self) -> &'a HeaderVariables {
-        &self.root.header
+        &self.display.header
     }
 
     pub(super) fn layer(self, scope: usize, name: &str) -> Option<&'a Layer> {

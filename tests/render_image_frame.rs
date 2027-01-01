@@ -45,6 +45,7 @@ fn a_plotted_frame_is_plotted() {
 }
 
 #[test]
-fn model_space_shows_a_display_only_frame() {
+fn model_space_keeps_its_display_frames() {
     assert_eq!(frame_strokes(2, false), 1);
+    assert_eq!(frame_strokes(0, false), 1);
 }

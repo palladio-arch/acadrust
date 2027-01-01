@@ -8,10 +8,10 @@ use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use acadrust::entities::{AttributeEntity, EntityType, Insert, Line, RasterImage, Viewport};
-use acadrust::objects::{ImageDefinition, ObjectType};
+use acadrust::entities::{AttributeEntity, EntityType, Insert, Line, RasterImage, Viewport, Wipeout};
+use acadrust::objects::{ImageDefinition, ObjectType, RasterVariables};
 use acadrust::render::{
-    compile_with, ArrayCell, ClipSense, ClipSource, CompileLimit, CompileOptions, DiagnosticKind, DisplaySpace,
+    compile, compile_with, ArrayCell, ClipSense, ClipSource, CompileLimit, CompileOptions, DiagnosticKind, DisplaySpace,
     DrawingId, DrawingInput, InstanceKind, PictureMode, RecordId, ResourceKind, SheetOptions,
     SheetResources, Showing, ViewportProjection, XrefLimits,
 };
@@ -262,6 +262,55 @@ fn bound_references_use_plot_layer_states_from_the_host_only_when_retained() {
         }).collect();
         seen.sort_unstable();
         assert_eq!(seen, expected, "VISRETAIN={retain}");
+    }
+}
+
+#[test]
+fn a_reference_uses_the_hosts_attribute_and_frame_display_settings() {
+    let mut part = CadDocument::new();
+    part.header.attribute_visibility = 0;
+    part.set_wipeout_frame(1);
+    let mut mode = RasterVariables::new();
+    mode.handle = part.allocate_handle();
+    mode.display_image_frame = 1;
+    part.objects.insert(mode.handle, ObjectType::RasterVariables(mode));
+    block(&mut part, "LABEL", false, false);
+    let mut label = Insert::new("LABEL", Vector3::ZERO);
+    let mut tag = AttributeEntity::simple("VISIBLE", "H");
+    let tagged = part.allocate_handle();
+    tag.common.handle = tagged;
+    label.attributes.push(tag);
+    part.add_entity(EntityType::Insert(Box::new(label))).unwrap();
+    let mask = part.add_entity(EntityType::Wipeout(Box::new(Wipeout::from_corners(
+        Vector3::ZERO, Vector3::UNIT_X + Vector3::UNIT_Y,
+    )))).unwrap();
+    let raster = image(&mut part, "unbound.png", Handle::NULL, 8.0);
+
+    let mut host = CadDocument::new();
+    host.header.attribute_visibility = 1;
+    host.set_wipeout_frame(0);
+    let mut mode = RasterVariables::new();
+    mode.handle = host.allocate_handle();
+    mode.display_image_frame = 0;
+    host.objects.insert(mode.handle, ObjectType::RasterVariables(mode));
+    let attach = block(&mut host, "PART", true, false);
+    insert(&mut host, "PART", 0.0);
+    let files = Files {
+        xrefs: HashMap::from([(root(attach), DrawingId(3))]),
+        drawings: HashMap::from([(DrawingId(3), DrawingInput::Document(&part))]),
+        ..Default::default()
+    };
+    let options = CompileOptions {
+        skip_non_plot_layers: true,
+        xref_files: vec![("parts/base.dwg".into(), DxfWriter::new(&part).write_to_vec().unwrap())],
+        ..Default::default()
+    };
+    let legacy = compile(&host, &options);
+    let bound = compile_with(&host, &options, &settings(&files)).unwrap();
+    for scene in [&legacy, &bound.scene] {
+        assert!(scene.strokes.iter().any(|stroke| stroke.source.handle == tagged));
+        assert!(scene.fills.iter().any(|fill| fill.source.handle == mask && fill.background));
+        assert!(!scene.strokes.iter().any(|stroke| [mask, raster].contains(&stroke.source.handle)));
     }
 }
 

@@ -1382,7 +1382,7 @@ fn shp_text_accepts_an_in_memory_font_file() {
 }
 
 #[test]
-fn text_style_defaults_are_applied_to_strokes() {
+fn saved_text_width_and_style_orientation_are_applied_to_strokes() {
     let dir = std::env::temp_dir().join("acadrust-render-text-style-font");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -1407,6 +1407,7 @@ fn text_style_defaults_are_applied_to_strokes() {
 
     let mut narrow_text = Text::with_value("A", Vector3::ZERO).with_height(6.0);
     narrow_text.style = "Narrow".to_string();
+    narrow_text.width_factor = 0.5;
     let narrow_handle = doc.add_entity(EntityType::Text(Box::new(narrow_text))).unwrap();
     let mut mirrored_text = Text::with_value("A", Vector3::new(20.0, 0.0, 0.0)).with_height(6.0);
     mirrored_text.style = "Mirrored".to_string();
@@ -5198,7 +5199,7 @@ fn complex_linetype_is_still_cut_in_pattern_mode() {
         .iter()
         .filter(|stroke| stroke.source.handle == handle && stroke.points.iter().all(|p| p.y == 0.0))
         .count();
-    assert_eq!(dashes, 3, "the dashes are still cut");
+    assert_eq!(dashes, 4, "three repeats share the first dash between both ends");
     assert_eq!(scene.strokes, cut.strokes);
     assert!(scene.patterns.is_empty());
 }
@@ -5229,8 +5230,12 @@ fn assert_same_end_points(
         .iter()
         .filter(|stroke| stroke.source.handle == handle)
     {
-        for (start, end) in pattern_spans(pattern, stroke) {
-            expected.push((stroke_point(stroke, start), stroke_point(stroke, end)));
+        if stroke.pattern.is_some() {
+            for (start, end) in pattern_spans(pattern, stroke) {
+                expected.push((stroke_point(stroke, start), stroke_point(stroke, end)));
+            }
+        } else {
+            expected.push((stroke.points[0], *stroke.points.last().unwrap()));
         }
     }
     let actual: Vec<(Vector3, Vector3)> = cut
@@ -5381,9 +5386,15 @@ fn viewport_clip_keeps_each_piece_phase() {
 fn curve_pattern_matches_cut() {
     let mut doc = doc();
     add_dash_dot(&mut doc);
-    let mut arc = Arc::from_center_radius_angles(Vector3::new(1.0, 1.0, 0.0), 7.3, 0.2, 4.4);
-    arc.common.linetype = "DASHDOT".to_string();
-    let arc = doc.add_entity(EntityType::Arc(arc)).unwrap();
+    let arc = |length| {
+        let mut arc = Arc::from_center_radius_angles(Vector3::new(1.0, 1.0, 0.0), 7.3, 0.2, 0.2 + length / 7.3);
+        arc.common.linetype = "DASHDOT".to_string();
+        EntityType::Arc(arc)
+    };
+    let periodic = doc.add_entity(arc(30.125)).unwrap();
+    // The 0.875 remainder extends each end past a full 0.5 dash;
+    // one periodic phase cannot express it without changing interior ink.
+    let extended = doc.add_entity(arc(30.875)).unwrap();
     let mut spline = Spline::from_control_points(
         3,
         vec![
@@ -5399,14 +5410,18 @@ fn curve_pattern_matches_cut() {
 
     let scene = compile(&doc, &pattern_mode());
     let cut = compile(&doc, &CompileOptions::default());
-    for handle in [arc, spline] {
+    for handle in [periodic, extended, spline] {
         let strokes: Vec<_> = scene
             .strokes
             .iter()
             .filter(|stroke| stroke.source.handle == handle)
             .collect();
-        assert_eq!(strokes.len(), 1);
-        assert!(!strokes[0].curves.is_empty(), "analytic curves kept");
+        assert!(strokes.iter().any(|stroke| !stroke.curves.is_empty()), "analytic curves kept");
+        if handle == periodic {
+            assert!(matches!(strokes.as_slice(), [stroke] if stroke.pattern.is_some()));
+        } else if handle == extended {
+            assert!(strokes.iter().all(|stroke| stroke.pattern.is_none()));
+        }
         assert!(cut
             .strokes
             .iter()
@@ -5656,7 +5671,7 @@ fn complex_linetype_in_a_scaled_insert_scales_dashes_and_marks_together() {
         options.font_dirs.push(dir.clone());
         let scene = compile(&doc, &options);
         let dashes = dash_lengths(&scene, line, scale);
-        assert_eq!(dashes.len(), 3, "scale {scale}: {} dashes", dashes.len());
+        assert_open_dash_fit(&dashes, 3, 4.0 * scale);
         let height = scene
             .strokes
             .iter()
@@ -5665,7 +5680,7 @@ fn complex_linetype_in_a_scaled_insert_scales_dashes_and_marks_together() {
             .map(|point| point.y)
             .fold(0.0_f64, f64::max);
         assert!(height > 0.0, "scale {scale}: no mark drawn");
-        measured.push((dashes[0], height));
+        measured.push((dashes[1], height));
     }
     let (dash_1, height_1) = measured[0];
     let (dash_k, height_k) = measured[1];
@@ -5692,6 +5707,24 @@ fn mini_shape_dir(name: &str) -> std::path::PathBuf {
     )
     .unwrap();
     dir
+}
+
+/// A whole number of periods produces one full dash's worth of end caps.
+fn assert_open_dash_fit(dashes: &[f64], repeats: usize, full: f64) {
+    assert_eq!(dashes.len(), repeats + 1, "{dashes:?}");
+    for (index, dash) in dashes.iter().enumerate() {
+        let expected = if index == 0 || index == repeats { full * 0.5 } else { full };
+        assert!((dash - expected).abs() < 1e-6, "dash {index}: {dash}, expected {expected}");
+    }
+}
+
+#[test]
+fn dash_fitting_rounds_an_exact_multiple_despite_float_representation() {
+    let dashes: Vec<_> = super::dash::fit_runs(3.0, &[0.2, -0.1], false).into_iter().map(|run| match run {
+        super::Run::Dash { start, end } => end - start,
+        super::Run::Dot { .. } => panic!("the pattern has no dot"),
+    }).collect();
+    assert_open_dash_fit(&dashes, 10, 0.2);
 }
 
 #[test]
@@ -5728,11 +5761,9 @@ fn insert_scale_does_not_leak_to_what_is_drawn_after_it() {
     let big = lengths(&|s| s.source.handle == inner && s.source.insert_path.first() != Some(&sibling));
     let small = lengths(&|s| s.source.handle == inner && s.source.insert_path.first() == Some(&sibling));
     let model = lengths(&|s| s.source.handle == after);
-    assert_eq!(big.len(), 2, "{big:?}");
-    assert!(big.iter().all(|dash| (dash - 1000.0).abs() < 1e-6), "{big:?}");
+    assert_open_dash_fit(&big, 2, 1000.0);
     for dashes in [&small, &model] {
-        assert_eq!(dashes.len(), 2, "{dashes:?}");
-        assert!(dashes.iter().all(|dash| (dash - 1.0).abs() < 1e-9), "{dashes:?}");
+        assert_open_dash_fit(dashes, 2, 1.0);
     }
 }
 
@@ -5789,8 +5820,12 @@ fn every_minsert_cell_scales_its_dashes_once() {
         .filter(|stroke| stroke.source.handle == inner && !stroke.dot)
         .map(|stroke| super::dash::polyline_length(&stroke.points))
         .collect();
-    assert_eq!(dashes.len(), 6 * 2, "{} dashes", dashes.len());
-    assert!(dashes.iter().all(|dash| (dash - 1000.0).abs() < 1e-6), "{dashes:?}");
+    let (cells, remaining) = dashes.as_chunks::<3>();
+    assert_eq!(cells.len(), 6, "{} dashes", dashes.len());
+    assert!(remaining.is_empty());
+    for cell in cells {
+        assert_open_dash_fit(cell, 2, 1000.0);
+    }
 }
 
 #[test]
@@ -5857,12 +5892,8 @@ fn viewport_of_a_scaled_insert_applies_each_scale_once() {
             .filter(|stroke| stroke.source.handle == line && !stroke.dot)
             .map(|stroke| super::dash::polyline_length(&stroke.points))
             .collect();
-        let expected = (40.0 / (2.0 * paper_dash)) as usize;
-        assert_eq!(dashes.len(), expected, "PSLTSCALE {psltscale}: {} dashes", dashes.len());
-        assert!(
-            dashes.iter().all(|dash| (dash - paper_dash).abs() < 1e-6),
-            "PSLTSCALE {psltscale}: {dashes:?}"
-        );
+        let repeats = (40.0_f64 / (2.0 * paper_dash)).round() as usize;
+        assert_open_dash_fit(&dashes, repeats, paper_dash);
     }
 }
 

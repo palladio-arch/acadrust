@@ -178,6 +178,23 @@ fn effective_text_width_is_not_multiplied_by_the_style_width() {
 }
 
 #[test]
+fn paragraph_runs_use_the_style_width_and_measure_it_for_placement() {
+    let mut doc = CadDocument::new();
+    let options = use_font(&mut doc, "test.ttf", TTF);
+    doc.text_styles.get_mut("Standard").unwrap().width_factor = 0.5;
+    let mut mtext = acadrust::entities::MText::new();
+    mtext.value = r"AA{\W2;BB}CC".into();
+    mtext.height = 6.0;
+    let mark = doc.add_entity(EntityType::MText(Box::new(mtext))).unwrap();
+    let scene = compile(&doc, &options);
+    let glyph = |text| scene.glyphs.iter().find(|glyph| glyph.source.handle == mark && glyph.text == text).unwrap();
+    let (a, b, c) = (glyph("AA"), glyph("BB"), glyph("CC"));
+    assert!((a.width_factor - 0.5).abs() < 1e-9 && (b.width_factor - 1.0).abs() < 1e-9
+        && (c.width_factor - 0.5).abs() < 1e-9, "showing widths {:?}", [a.width_factor,b.width_factor,c.width_factor]);
+    assert!(a.anchor.x < b.anchor.x && b.anchor.x < c.anchor.x);
+}
+
+#[test]
 fn the_generated_diameter_sign_matches_the_explicit_diameter_code() {
     let mut doc = CadDocument::new();
     let options = use_font(&mut doc, "test.ttf", TTF);

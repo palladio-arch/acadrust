@@ -38,14 +38,20 @@ fn fit(length: f64, elements: &[f64], closed: bool) -> Option<Fit> {
         let repeats = pattern_repeats(length, period)?;
         return Some(Fit { repeats: repeats as usize, stretch: length / (repeats * period), cap: None });
     }
-    let repeats = (length / period).floor();
+    let ratio = length / period;
+    let nearest = ratio.round();
+    let repeats = if (ratio - nearest).abs() <= 8.0 * f64::EPSILON * ratio {
+        nearest
+    } else {
+        ratio.floor()
+    };
     if !(1.0..=MAX_PATTERN_REPEATS).contains(&repeats) {
         return None;
     }
     Some(Fit {
         repeats: repeats as usize,
         stretch: 1.0,
-        cap: Some((first + length - repeats * period) * 0.5),
+        cap: Some((first + (length - repeats * period).max(0.0)) * 0.5),
     })
 }
 

@@ -138,8 +138,8 @@ pub enum LinetypeMode {
     ///
     /// Complex linetypes (text or shapes) and paths whose extended endpoint
     /// dashes cannot be represented by a periodic stroke are emitted as in
-    /// `Cut`. The `gpu` feature's renderer does not read the
-    /// pattern and draws such strokes solid.
+    /// `Cut`. The `gpu` feature's renderer draws strokes carrying pattern
+    /// descriptors solid; it does not interpret those descriptors.
     Pattern,
 }
 
@@ -218,7 +218,10 @@ pub struct CompileOptions {
     /// false) or is `Defpoints`, which never plots, is skipped with reason
     /// `layer {name} is not plotted`. The layer is the effective one, so
     /// layer-0 geometry inside an insert follows the insert's layer.
-    /// Defaults to `false`: the on-screen view keeps those layers.
+    ///
+    /// Also use plot ordering, attribute visibility, frames, and page
+    /// lineweights instead of their display defaults, and omit dynamic
+    /// dimension constraints. Defaults to `false` for on-screen compilation.
     pub skip_non_plot_layers: bool,
     /// Stop compiling once the scene holds this many vertices (stroke points
     /// plus fill and picture triangle corners). Every entity reached after

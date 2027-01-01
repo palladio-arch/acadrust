@@ -815,6 +815,7 @@ impl<'doc> Compiler<'doc> {
     fn look(&self) -> Look<'_> {
         Look {
             root: if self.sheet_walk.is_some() { self.root_doc } else { self.doc },
+            display: self.root_doc,
             doc: self.doc,
             scopes: &self.attachments,
         }
@@ -1731,7 +1732,7 @@ impl<'doc> Compiler<'doc> {
             EntityType::LwPolyline(poly) => {
                 if has_width(poly) {
                     if self.look().header().fill_mode {
-                        let restart = self.restarts_pattern(entity, frame, poly.plinegen);
+                        let restart = self.restarts_pattern(entity, frame, lw_pattern_continues(poly));
                         let band = wide_polyline(
                             lwpolyline_wide_segments(poly), poly.normal, poly.is_closed, restart, transform,
                         );
@@ -1846,8 +1847,7 @@ impl<'doc> Compiler<'doc> {
                 }
                 if polyline2d_has_width(poly) {
                     if self.look().header().fill_mode {
-                        let continuous = poly.flags.bits() & crate::entities::PolylineFlags::LINETYPE_CONTINUOUS.bits() != 0;
-                        let restart = self.restarts_pattern(entity, frame, continuous);
+                        let restart = self.restarts_pattern(entity, frame, old_polyline_pattern_continues(poly));
                         let band = wide_polyline(
                             polyline2d_wide_segments(poly), poly.normal, poly.is_closed(), restart, transform,
                         );
@@ -1952,7 +1952,7 @@ impl<'doc> Compiler<'doc> {
                     let triangles = wipeout_triangles(&corners, clip.as_deref(), inverted);
                     self.emit_fill(&world(transform, triangles), entity, frame, source.clone(), true);
                 }
-                if frame_shows(self.doc.wipeout_frame(), self.skip_non_plot_layers) {
+                if frame_shows(self.look().display.wipeout_frame(), self.skip_non_plot_layers) {
                     if clip.is_none() || inverted {
                         self.draw_image_frame(corners, entity, frame, transform, source.clone());
                     }
@@ -2102,7 +2102,7 @@ impl<'doc> Compiler<'doc> {
                     frame.in_insert
                         && (!attribute.flags.constant || !self.attribute_shows(attribute.flags.invisible))
                 } else {
-                    frame.in_insert || !self.attribute_shows(attribute.flags.invisible)
+                    frame.in_insert || attribute.flags.invisible
                 } {
                     return;
                 }
@@ -2487,7 +2487,7 @@ impl<'doc> Compiler<'doc> {
             self.visual.linetypes = linetypes;
         }
         self.scene.visual_style = self.visual.clone();
-        self.pattern_scale = if self.doc.header.paper_space_linetype_scaling {
+        self.pattern_scale = if self.look().header().paper_space_linetype_scaling {
             1.0
         } else {
             scale.abs()
@@ -3963,6 +3963,11 @@ impl<'doc> Compiler<'doc> {
                 advance = f64::max(advance, (place - row_start).dot(&x_axis));
             }
             if let EntityType::Text(text) = &mut parts[index] {
+                // MTEXT runs have a relative inline width, not a saved TEXT
+                // width. Apply their style before measuring or drawing.
+                let style_width = super::style::text_style(self.doc, &text.style)
+                    .map_or(1.0, |style| super::text_draw::effective_width(style.width_factor));
+                text.width_factor *= style_width;
                 text.insertion_point = row_start + x_axis * advance;
                 if text.alignment_point.is_some() {
                     text.alignment_point = Some(text.insertion_point);
@@ -4788,7 +4793,7 @@ impl<'doc> Compiler<'doc> {
         frame: &Frame,
         source: EntityRef,
     ) {
-        let continuous = poly.plinegen || lw_tapers(poly);
+        let continuous = lw_pattern_continues(poly);
         if lw_has_bulge(poly) {
             if self.restarts_pattern(entity, frame, continuous) {
                 self.emit_vertex_curves(lwpolyline_wide_segments(poly), poly.normal, entity, frame, transform, source);
@@ -4812,8 +4817,7 @@ impl<'doc> Compiler<'doc> {
         frame: &Frame,
         source: EntityRef,
     ) {
-        let continuous = poly.flags.bits() & crate::entities::PolylineFlags::LINETYPE_CONTINUOUS.bits() != 0
-            || polyline2d_tapers(poly);
+        let continuous = old_polyline_pattern_continues(poly);
         if polyline2d_has_bulge(poly) {
             if self.restarts_pattern(entity, frame, continuous) {
                 self.emit_vertex_curves(polyline2d_wide_segments(poly), poly.normal, entity, frame, transform, source);
@@ -6452,7 +6456,10 @@ impl<'doc> Compiler<'doc> {
     }
 
     fn image_frame_shows(&self) -> bool {
-        let mode = self.doc.objects.values().find_map(|object| match object {
+        if !self.sheet && !self.skip_non_plot_layers {
+            return true;
+        }
+        let mode = self.look().display.objects.values().find_map(|object| match object {
             crate::objects::ObjectType::RasterVariables(settings) => Some(settings.display_image_frame),
             _ => None,
         }).unwrap_or(1);
@@ -8722,17 +8729,28 @@ fn section_curves(vertices: &[SymbolVertex]) -> Vec<Curve> {
         .collect()
 }
 
-fn lw_tapers(poly: &LwPolyline) -> bool {
-    let segments = poly.vertices.len().saturating_sub(usize::from(!poly.is_closed));
-    poly.vertices.iter().take(segments).any(|v| (v.start_width.abs() - v.end_width.abs()).abs() > 1e-9)
+fn pattern_continues(plinegen: bool, tapered: impl FnOnce() -> bool) -> bool {
+    // PLINEGEN does not govern tapered segments. Keeping their phase through
+    // a vertex is provisional until the tapered case is measured.
+    plinegen || tapered()
 }
 
-fn polyline2d_tapers(poly: &crate::entities::Polyline2D) -> bool {
-    if poly.has_own_widths() {
-        polyline2d_pairs(poly).any(|(from, _)| (from.start_width.abs() - from.end_width.abs()).abs() > 1e-9)
-    } else {
-        (poly.start_width.abs() - poly.end_width.abs()).abs() > 1e-9
-    }
+fn lw_pattern_continues(poly: &LwPolyline) -> bool {
+    pattern_continues(poly.plinegen, || {
+        let segments = poly.vertices.len().saturating_sub(usize::from(!poly.is_closed));
+        poly.vertices.iter().take(segments).any(|v| (v.start_width.abs() - v.end_width.abs()).abs() > 1e-9)
+    })
+}
+
+fn old_polyline_pattern_continues(poly: &crate::entities::Polyline2D) -> bool {
+    let plinegen = poly.flags.bits() & crate::entities::PolylineFlags::LINETYPE_CONTINUOUS.bits() != 0;
+    pattern_continues(plinegen, || {
+        if poly.has_own_widths() {
+            polyline2d_pairs(poly).any(|(from, _)| (from.start_width.abs() - from.end_width.abs()).abs() > 1e-9)
+        } else {
+            (poly.start_width.abs() - poly.end_width.abs()).abs() > 1e-9
+        }
+    })
 }
 
 fn has_width(poly: &LwPolyline) -> bool {
@@ -8959,7 +8977,7 @@ fn wide_polyline(
     segments: impl Iterator<Item = WideSegment>,
     normal: Vector3,
     closed: bool,
-    mut restart: bool,
+    restart: bool,
     transform: &Transform,
 ) -> WidePolyline {
     let ocs = Matrix3::arbitrary_axis(normal);
@@ -8976,11 +8994,6 @@ fn wide_polyline(
     for segment in segments {
         let steps = segment.samples.len().saturating_sub(1);
         let [start_width, end_width] = segment.widths;
-        // Linetype generation does not apply to a tapered polyline.
-        if restart && (start_width - end_width).abs() > 1e-9 {
-            restart = false;
-            band.breaks.clear();
-        }
         if restart {
             band.breaks.push(steps);
         }

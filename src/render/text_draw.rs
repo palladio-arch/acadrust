@@ -108,6 +108,8 @@ pub(crate) fn anchor_of(label: &GlyphLabel<'_>) -> Vector3 {
 }
 
 /// The angle and length of a two-point baseline in the label's plane.
+/// Backward text still reflects about the start; its fitted plot behavior
+/// is unverified.
 pub(crate) fn fit_baseline(label: &GlyphLabel<'_>) -> Option<(f64, f64)> {
     if !matches!(label.horizontal, 3 | 5) {
         return None;

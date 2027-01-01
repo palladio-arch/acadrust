@@ -271,19 +271,6 @@ fn prepare(
     parent_linetypes: &[LineType],
     host: &CadDocument,
 ) {
-    // AutoCAD displays an xref with the host's display variables.
-    let from = &host.header;
-    let to = &mut doc.header;
-    to.fill_mode = from.fill_mode;
-    to.linetype_scale = from.linetype_scale;
-    to.lineweight_display = from.lineweight_display;
-    to.paper_space_linetype_scaling = from.paper_space_linetype_scaling;
-    to.point_display_mode = from.point_display_mode;
-    to.point_display_size = from.point_display_size;
-    to.quick_text_mode = from.quick_text_mode;
-    to.sort_entities = from.sort_entities;
-    to.spline_frame = from.spline_frame;
-
     // `<block name>|<name>`, the names the parent's tables give the rows.
     let linetypes = rename_rows(
         doc.line_types.iter().map(|row| row.name.clone()).collect(),
