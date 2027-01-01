@@ -58,8 +58,7 @@ fn dash_lengths(doc: &CadDocument) -> Vec<f64> {
         .collect()
 }
 
-/// Every dash of a dashed ellipse arc from `start` to `end` is one stretched
-/// pattern dash long, measured on the ellipse itself.
+/// Interior and endpoint dashes are measured on the ellipse itself.
 fn assert_true_dashes(start: f64, end: f64) {
     let length = arc_length(
         Vector3::new(10.0, 0.0, 0.0),
@@ -67,11 +66,19 @@ fn assert_true_dashes(start: f64, end: f64) {
         start,
         end - start,
     );
-    let repeats = (length / 2.0).round();
-    let dash = length / repeats / 2.0;
+    let full = ((end - start) - std::f64::consts::TAU).abs() < 1e-9;
+    let repeats = if full { (length / 2.0).round() } else { (length / 2.0).floor() };
     let dashes = dash_lengths(&dashed_ellipse(start, end));
-    assert_eq!(dashes.len() as f64, repeats, "dashes on a curve {length} long");
+    let expected = if full { repeats } else { repeats + 1.0 };
+    assert_eq!(dashes.len() as f64, expected, "dashes on a curve {length} long");
     for (index, found) in dashes.iter().enumerate() {
+        let dash = if full {
+            length / repeats / 2.0
+        } else if index == 0 || index + 1 == dashes.len() {
+            (1.0 + length - 2.0 * repeats) * 0.5
+        } else {
+            1.0
+        };
         assert!(
             (found - dash).abs() < 1e-4,
             "dash {index} is {found} long on the ellipse, expected {dash}"
