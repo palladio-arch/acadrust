@@ -1297,11 +1297,7 @@ fn mtext_from_data(data: entities::MTextData, common: EntityCommon, maps: &Handl
         9 => AttachmentPoint::BottomRight,
         _ => AttachmentPoint::TopLeft,
     };
-    e.drawing_direction = match data.drawing_direction {
-        3 => DrawingDirection::TopToBottom,
-        5 => DrawingDirection::ByStyle,
-        _ => DrawingDirection::LeftToRight,
-    };
+    e.drawing_direction = DrawingDirection::from_value(data.drawing_direction);
     e.set_x_direction(data.x_direction);
     e.line_spacing_factor = data.linespacing_factor;
     e.line_spacing_style = LineSpacingStyle::from(data.linespacing_style);

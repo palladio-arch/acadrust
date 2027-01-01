@@ -50,10 +50,27 @@ impl From<i16> for AttachmentPoint {
 pub enum DrawingDirection {
     /// Left to right
     LeftToRight = 1,
-    /// Top to bottom (DXF 72 = 3 — the TEXT-era code set skips 2 and 4)
+    /// Right to left (DXF 72 = 2, which the DXF reference leaves out)
+    RightToLeft = 2,
+    /// Top to bottom (DXF 72 = 3)
     TopToBottom = 3,
+    /// Bottom to top (DXF 72 = 4, which the DXF reference leaves out)
+    BottomToTop = 4,
     /// By style (DXF 72 = 5)
     ByStyle = 5,
+}
+
+impl DrawingDirection {
+    /// Create from the value that a DWG or a DXF states
+    pub fn from_value(value: i16) -> Self {
+        match value {
+            2 => Self::RightToLeft,
+            3 => Self::TopToBottom,
+            4 => Self::BottomToTop,
+            5 => Self::ByStyle,
+            _ => Self::LeftToRight,
+        }
+    }
 }
 
 /// Column layout for an [`MText`] entity (stored in R2018+ DWG, non-annotative).

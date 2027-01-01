@@ -685,11 +685,7 @@ fn parse(entries: &[XRecordEntry]) -> Option<Record> {
                 }
             }
             (72, _) => {
-                mtext.drawing_direction = match short.unwrap_or(1) {
-                    3 => DrawingDirection::TopToBottom,
-                    5 => DrawingDirection::ByStyle,
-                    _ => DrawingDirection::LeftToRight,
-                }
+                mtext.drawing_direction = DrawingDirection::from_value(short.unwrap_or(1));
             }
             (73, _) => {
                 if let Some(v) = short {

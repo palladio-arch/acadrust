@@ -11915,11 +11915,7 @@ impl<'a> SectionReader<'a> {
                     };
                 }
                 72 => {
-                    mtext.drawing_direction = match pair.as_i16().unwrap_or(1) {
-                        3 => DrawingDirection::TopToBottom,
-                        5 => DrawingDirection::ByStyle,
-                        _ => DrawingDirection::LeftToRight,
-                    };
+                    mtext.drawing_direction = DrawingDirection::from_value(pair.as_i16().unwrap_or(1));
                 }
                 73 => {
                     if let Some(v) = pair.as_i16() {
@@ -13958,11 +13954,7 @@ impl<'a> SectionReader<'a> {
                 }
                 72 => {
                     if let Some(dd) = pair.as_i16() {
-                        mtext.drawing_direction = match dd {
-                            3 => DrawingDirection::TopToBottom,
-                            5 => DrawingDirection::ByStyle,
-                            _ => DrawingDirection::LeftToRight,
-                        };
+                        mtext.drawing_direction = DrawingDirection::from_value(dd);
                     }
                 }
                 44 => {
