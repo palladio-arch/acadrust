@@ -204,6 +204,68 @@ fn xref_records_can_share_a_file_or_resolve_differently_and_cycles_include_the_r
 }
 
 #[test]
+fn bound_references_use_plot_layer_states_from_the_host_only_when_retained() {
+    let mut part = CadDocument::new();
+    part.layers.add(Layer::new("SOURCE-ON")).unwrap();
+    let mut unplotted = Layer::new("SOURCE-OFF");
+    unplotted.is_plottable = false;
+    part.layers.add(unplotted).unwrap();
+    part.layers.add(Layer::new("WINDOW-LAYER")).unwrap();
+    let source_plotted = line(&mut part, "SOURCE-ON", 1.0);
+    let source_unplotted = line(&mut part, "SOURCE-OFF", 2.0);
+    let window_layer = line(&mut part, "WINDOW-LAYER", 3.0);
+
+    let mut host = CadDocument::new();
+    let attachment = block(&mut host, "PART", true, false);
+    insert(&mut host, "PART", 0.0);
+    let mut host_unplotted = Layer::new("PART|SOURCE-ON");
+    host_unplotted.flags.xref_dependent = true;
+    host_unplotted.flags.off = true;
+    host_unplotted.handle = host.allocate_handle();
+    host.layers.add(host_unplotted).unwrap();
+    let mut host_plotted = Layer::new("PART|SOURCE-OFF");
+    host_plotted.flags.xref_dependent = true;
+    host_plotted.handle = host.allocate_handle();
+    host.layers.add(host_plotted).unwrap();
+    let mut host_window = Layer::new("PART|WINDOW-LAYER");
+    host_window.flags.xref_dependent = true;
+    let frozen = host.allocate_handle();
+    host_window.handle = frozen;
+    host.layers.add(host_window).unwrap();
+    let first = window(&mut host, 30.0);
+    let second = window(&mut host, 90.0);
+    let Some(EntityType::Viewport(viewport)) = host.get_entity_mut(second) else {
+        panic!("the second window");
+    };
+    viewport.frozen_layers.push(frozen);
+
+    let drawing = DrawingId(11);
+    let mut files = Files::default();
+    files.xrefs.insert(root(attachment), drawing);
+    files.drawings.insert(drawing, DrawingInput::Document(&part));
+    let options = CompileOptions {
+        space: DisplaySpace::Layout("Layout1".into()),
+        skip_non_plot_layers: true,
+        ..Default::default()
+    };
+    for (retain, expected) in [
+        (true, &[(source_unplotted, first), (source_unplotted, second), (window_layer, first)][..]),
+        (false, &[(source_plotted, first), (source_plotted, second), (window_layer, first), (window_layer, second)][..]),
+    ] {
+        host.header.retain_xref_visibility = retain;
+        let result = compile_with(&host, &options, &settings(&files)).unwrap();
+        let mut seen: Vec<_> = result.scene.strokes.iter().filter_map(|stroke| {
+            let source = result.source(stroke.order)?;
+            let record = source.record.filter(|record| record.drawing == drawing)?;
+            let Showing::Viewport(viewport) = source.showing else { return None; };
+            Some((record.handle, viewport.handle))
+        }).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, expected, "VISRETAIN={retain}");
+    }
+}
+
+#[test]
 fn reference_depth_and_distinct_drawing_limits_do_not_return_partial_sheets() {
     let mut leaf = CadDocument::new();
     line(&mut leaf, "0", 0.0);

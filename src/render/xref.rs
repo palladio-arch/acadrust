@@ -321,11 +321,10 @@ fn prepare(
 
     let retain = host.header.retain_xref_visibility;
     for layer in doc.layers.iter_mut() {
-        // Viewport freezes name the host's rows by handle; the xref's own
-        // handles mean nothing there.
-        let host_row = host.layers.get(&layer.name);
-        layer.handle = host_row.map_or(Handle::NULL, |row| row.handle);
-        let Some(row) = host_row.filter(|row| retain && row.flags.xref_dependent) else {
+        // Only retained layer rows can still be frozen by a host viewport.
+        let retained = host.layers.get(&layer.name).filter(|row| retain && row.flags.xref_dependent);
+        layer.handle = retained.map_or(Handle::NULL, |row| row.handle);
+        let Some(row) = retained else {
             continue;
         };
         layer.flags.off = row.flags.off;

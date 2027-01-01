@@ -17,9 +17,12 @@ impl AttachmentLayers {
             if !layer.name.contains('|') {
                 projected.name = format!("{block}|{}", layer.name);
             }
-            let root_row = root.layers.get(&projected.name);
-            projected.handle = root_row.map_or(Handle::NULL, |row| row.handle);
-            if let Some(row) = root_row.filter(|row| root.header.retain_xref_visibility && row.flags.xref_dependent) {
+            let retained = root.layers.get(&projected.name)
+                .filter(|row| root.header.retain_xref_visibility && row.flags.xref_dependent);
+            // If the source replaces the host's layer, the host viewport's
+            // freeze of that row no longer applies either.
+            projected.handle = retained.map_or(Handle::NULL, |row| row.handle);
+            if let Some(row) = retained {
                 projected.flags.off = row.flags.off;
                 projected.flags.frozen = row.flags.frozen;
                 projected.color = row.color;
