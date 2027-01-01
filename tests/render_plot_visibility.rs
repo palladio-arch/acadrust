@@ -132,6 +132,35 @@ fn an_off_insert_layer_hides_only_children_on_its_effective_layer() {
 }
 
 #[test]
+fn defpoints_suppresses_other_layers_only_when_its_plot_flag_is_off() {
+    let mut doc = CadDocument::new();
+    doc.layers.add(Layer::new("Defpoints")).unwrap();
+    doc.layers.add(Layer::new("Marks")).unwrap();
+    let owner = block(&mut doc, "MARK");
+    let mut inherited = line(1.0);
+    inherited.common.owner_handle = owner;
+    let inherited = doc.add_entity(EntityType::Line(inherited)).unwrap();
+    let mut separate = line(2.0);
+    separate.common.owner_handle = owner;
+    separate.common.layer = "Marks".into();
+    let separate = doc.add_entity(EntityType::Line(separate)).unwrap();
+    let mut direct = line(3.0);
+    direct.common.layer = "Defpoints".into();
+    let direct = paper(&mut doc, EntityType::Line(direct));
+    let mut insert = Insert::new("MARK", Vector3::ZERO);
+    insert.common.layer = "Defpoints".into();
+    paper(&mut doc, EntityType::Insert(Box::new(insert)));
+
+    for plottable in [true, false] {
+        doc.layers.get_mut("Defpoints").unwrap().is_plottable = plottable;
+        let scene = plot(&doc);
+        let observed = [direct, inherited, separate]
+            .map(|handle| scene.strokes.iter().any(|stroke| stroke.source.handle == handle));
+        assert_eq!(observed, [false, false, plottable], "Defpoints plot flag={plottable}");
+    }
+}
+
+#[test]
 fn an_off_dimension_layer_keeps_cached_marks_on_other_layers() {
     let mut doc = CadDocument::new();
     holder_layer(&mut doc);

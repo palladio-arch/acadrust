@@ -393,6 +393,7 @@ enum LayerOmission {
     Off,
     Frozen,
     NoPlot,
+    Defpoints,
     ViewportFrozen,
 }
 
@@ -402,7 +403,7 @@ impl LayerOmission {
             Self::Off => ("is off or frozen", DiagnosticKind::LayerOff),
             Self::Frozen => ("is off or frozen", DiagnosticKind::LayerFrozen),
             Self::ViewportFrozen => ("is frozen in this viewport", DiagnosticKind::ViewportLayerFrozen),
-            Self::NoPlot => ("is not plotted", DiagnosticKind::LayerNotPlotted),
+            Self::NoPlot | Self::Defpoints => ("is not plotted", DiagnosticKind::LayerNotPlotted),
         }
     }
 }
@@ -1566,14 +1567,18 @@ impl<'doc> Compiler<'doc> {
         // A viewport's layer governs the boundary, not the model view.
         if !matches!(entity, EntityType::Viewport(_)) {
             if let Some(omission) = self.layer_omission(layer, row) {
-                // Off hides ink on the layer, not the differently layered
-                // objects held there. Frozen and no-plot suppress the holder.
-                let traverse = omission == LayerOmission::Off
+                // Off and Defpoints by name hide only ink on that layer.
+                // Frozen and an explicit no-plot flag also suppress the holder.
+                let traverse = matches!(omission, LayerOmission::Off | LayerOmission::Defpoints)
                     && matches!(entity, EntityType::Insert(_) | EntityType::Dimension(_));
                 if !traverse {
                     let (reason, kind) = omission.report();
-                    let layer = layer.to_owned();
-                    self.omit_at(entity, path, kind, || format!("layer {layer} {reason}"));
+                    if self.sheet_walk.is_some() {
+                        self.diagnostic(entity.common().handle, kind_of(entity), kind);
+                    } else {
+                        let reason = format!("layer {layer} {reason}");
+                        self.omit_at(entity, path, kind, || reason);
+                    }
                     return;
                 }
             }
@@ -2258,14 +2263,14 @@ impl<'doc> Compiler<'doc> {
     fn layer_omission(&self, name: &str, row: Option<&crate::tables::Layer>) -> Option<LayerOmission> {
         if !self.include_hidden_layers && row.is_some_and(|layer| layer.flags.frozen) {
             Some(LayerOmission::Frozen)
-        } else if self.skip_non_plot_layers
-            && (name.eq_ignore_ascii_case("Defpoints") || row.is_some_and(|layer| !layer.is_plottable))
-        {
+        } else if self.skip_non_plot_layers && row.is_some_and(|layer| !layer.is_plottable) {
             Some(LayerOmission::NoPlot)
         } else if !self.viewport_frozen.is_empty() && row.is_some_and(|layer| {
             !layer.handle.is_null() && self.viewport_frozen.contains(&layer.handle)
         }) {
             Some(LayerOmission::ViewportFrozen)
+        } else if self.skip_non_plot_layers && name.eq_ignore_ascii_case("Defpoints") {
+            Some(LayerOmission::Defpoints)
         } else if !self.include_hidden_layers && row.is_some_and(|layer| layer.flags.off) {
             Some(LayerOmission::Off)
         } else {
