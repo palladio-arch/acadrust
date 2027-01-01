@@ -1,6 +1,7 @@
 //! Solid and gradient hatch fills, including holes.
 //!
-//! `Normal` keeps odd-parity islands. `Outer` fills only the outermost band.
+//! `Normal` keeps what lies in an odd number of loops, also where loops
+//! overlap. `Outer` fills only the outermost band.
 //! `Ignore` fills the outer ring and drops every island.
 
 use crate::entities::{BoundaryPathFlags, Hatch, HatchStyleType};
@@ -46,7 +47,101 @@ pub(crate) fn solid_hatch(
     if rings.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let mut parents = parents_of(&rings, &text_boxes);
+    let triangles = (hatch.style == HatchStyleType::Normal)
+        .then(|| overlapping_parity(&rings, &text_boxes)).flatten()
+        .unwrap_or_else(|| nested_triangles(hatch.style, &rings, &text_boxes));
+    let points: Vec<Vector3> = triangles.into_iter().map(V::to_point).collect();
+    let colors = if hatch.gradient_color.is_enabled() {
+        gradient_colors(hatch, &points, color_of)
+    } else {
+        Vec::new()
+    };
+    let points = points
+        .into_iter()
+        .map(|point| to_world(hatch, point))
+        .collect();
+    (points, colors)
+}
+
+/// The fill of loops of which two overlap without one inside the other,
+/// which no nesting describes. `None` when none do.
+fn overlapping_parity(rings: &[Vec<V>], text_boxes: &[bool]) -> Option<Vec<V>> {
+    let areas: Vec<(&Vec<V>, [f64; 4])> = rings.iter().zip(text_boxes).filter(|(_, text_box)| !**text_box)
+        .map(|(ring, _)| (ring, bounds(ring))).collect();
+    let crossed = areas.iter().enumerate().any(|(index, (ring, around))| {
+        areas[index + 1..].iter().any(|(other, beside)| rings_cross(ring, around, other, beside))
+    });
+    if !crossed {
+        return None;
+    }
+    let side = |text: bool| rings.iter().zip(text_boxes).filter(|(_, text_box)| **text_box == text)
+        .map(|(ring, _)| ring.iter().map(|point| [point.x, point.y]).collect::<Vec<_>>()).collect::<Vec<_>>();
+    let shapes = super::outline::odd_areas(&side(false), &side(true)).ok()?;
+    let z = rings[0][0].z;
+    let mut triangles = Vec::new();
+    for shape in shapes {
+        let shape: Vec<Vec<V>> = shape.into_iter()
+            .map(|ring| ring.into_iter().map(|[x, y]| V { x, y, z }).collect()).collect();
+        if let [outer, holes @ ..] = &shape[..] {
+            triangles.extend(triangulate(outer, &holes.iter().map(Vec::as_slice).collect::<Vec<_>>()));
+        }
+    }
+    Some(triangles)
+}
+
+/// Left, bottom, right and top of a ring.
+fn bounds(ring: &[V]) -> [f64; 4] {
+    ring.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |[l, b, r, t], p| {
+        [l.min(p.x), b.min(p.y), r.max(p.x), t.max(p.y)]
+    })
+}
+
+/// Whether `a` and `b` overlap and neither lies inside the other. Only edges
+/// that reach into the other ring's bounds are compared.
+fn rings_cross(a: &[V], a_bounds: &[f64; 4], b: &[V], b_bounds: &[f64; 4]) -> bool {
+    let reaches = |x: &[f64; 4], y: &[f64; 4]| x[0] <= y[2] && y[0] <= x[2] && x[1] <= y[3] && y[1] <= x[3];
+    if !reaches(a_bounds, b_bounds) {
+        return false;
+    }
+    let edges = |ring: &[V], other: &[f64; 4]| -> Vec<(V, V)> {
+        (0..ring.len()).map(|i| (ring[i], ring[(i + 1) % ring.len()]))
+            .filter(|(p, q)| reaches(&bounds(&[*p, *q]), other)).collect()
+    };
+    let others = edges(b, a_bounds);
+    let side = |p: V, q: V, r: V| (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+    let mut touch = false;
+    for (p, q) in edges(a, b_bounds) {
+        for &(r, s) in &others {
+            let (along, across) = (side(p, q, r) * side(p, q, s), side(r, s, p) * side(r, s, q));
+            if along < 0.0 && across < 0.0 {
+                return true;
+            }
+            touch |= along <= 0.0 && across <= 0.0;
+        }
+    }
+    touch && (straddles(a, b) || straddles(b, a))
+}
+
+/// Whether `ring`, which only touches `other`, runs both inside and outside
+/// it: loops that overlap along a common edge cross at corners alone.
+fn straddles(ring: &[V], other: &[V]) -> bool {
+    let (mut inside, mut outside) = (false, false);
+    for (i, p) in ring.iter().enumerate() {
+        let q = ring[(i + 1) % ring.len()];
+        for point in [Vector2::new(p.x, p.y), Vector2::new((p.x + q.x) / 2.0, (p.y + q.y) / 2.0)] {
+            if !on_boundary(other, point) {
+                if contains(other, point) { inside = true } else { outside = true }
+            }
+        }
+        if inside && outside {
+            return true;
+        }
+    }
+    false
+}
+
+fn nested_triangles(style: HatchStyleType, rings: &[Vec<V>], text_boxes: &[bool]) -> Vec<V> {
+    let mut parents = parents_of(rings, text_boxes);
     // A text box that crosses the ring it lies in, or overlaps another hole
     // (an island or a text box kept before it), would hand the triangulator
     // a hole outside its outer ring or overlapping holes, and the fill would
@@ -74,30 +169,20 @@ pub(crate) fn solid_hatch(
         if parents[index].is_some() || text_boxes[index] {
             continue;
         }
-        match hatch.style {
+        match style {
             HatchStyleType::Ignore => {
                 triangles.extend(triangulate(&rings[index], &[]));
             }
             HatchStyleType::Outer => {
-                let holes = child_rings(&rings, &parents, index);
+                let holes = child_rings(rings, &parents, index);
                 triangles.extend(triangulate(&rings[index], &holes));
             }
             HatchStyleType::Normal => {
-                append_parity(&rings, &parents, index, &mut triangles);
+                append_parity(rings, &parents, index, &mut triangles);
             }
         }
     }
-    let points: Vec<Vector3> = triangles.iter().copied().map(V::to_point).collect();
-    let colors = if hatch.gradient_color.is_enabled() {
-        gradient_colors(hatch, &points, color_of)
-    } else {
-        Vec::new()
-    };
-    let points = points
-        .into_iter()
-        .map(|point| to_world(hatch, point))
-        .collect();
-    (points, colors)
+    triangles
 }
 
 fn append_parity(rings: &[Vec<V>], parents: &[Option<usize>], index: usize, out: &mut Vec<V>) {

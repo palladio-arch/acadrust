@@ -40,6 +40,14 @@ pub(super) fn cut_rings(
         .overlay(rule, fill).into_iter().flatten().collect())
 }
 
+/// The areas that lie in an odd number of `rings` and outside `kept_clear`,
+/// each as its outer ring and the holes in it.
+pub(super) fn odd_areas(rings: &[Vec<Point>], kept_clear: &[Vec<Point>]) -> Result<Vec<Vec<Vec<Point>>>, CutFailure> {
+    check(rings.iter().chain(kept_clear).flatten().copied())?;
+    Ok(FloatOverlay::<Point, i64>::from_subj_and_clip(rings, kept_clear)
+        .overlay(OverlayRule::Difference, FillRule::EvenOdd))
+}
+
 pub(super) fn mesh_rings(triangles: &[Vector3], clips: &[ClipBoundary]) -> Result<Vec<Vec<Vector3>>, CutFailure> {
     check(triangles.iter().copied().map(xy).map(point))?;
     if triangles.iter().any(|p| !p.z.is_finite()) {
