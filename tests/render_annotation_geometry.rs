@@ -206,13 +206,13 @@ fn diameter_text_preserves_its_raw_sign_and_uses_the_selected_face_for_ink() {
     let empty_set = doc.add_entity(EntityType::Text(Box::new(Text::with_value("∅", Vector3::ZERO)))).unwrap();
     let scene = compile(&doc, &options);
     let value = |handle| scene.glyphs.iter().find(|g| g.source.handle == handle).unwrap().text.as_str();
-    assert_eq!(value(code), "Ø");
     let face = fontdue::Font::from_bytes(TTF, fontdue::FontSettings::default()).unwrap();
     let display = if face.lookup_glyph_index('∅') == 0 && face.lookup_glyph_index('Ø') != 0 {
         "Ø"
     } else {
         "∅"
     };
+    assert_eq!(value(code), display);
     assert_eq!(value(empty_set), display);
     assert!(value(d).starts_with(display), "generated diameter label: {:?}", value(d));
     let sheet = compile_with(&doc, &options, &SheetOptions::default()).unwrap();
@@ -221,6 +221,8 @@ fn diameter_text_preserves_its_raw_sign_and_uses_the_selected_face_for_ink() {
     assert_eq!(source.object.handle, d);
     assert_eq!(source.record, None);
     let deferred = compile_with(&doc, &options, &SheetOptions { text: TextMode::Defer, ..Default::default() }).unwrap();
+    let authored_code = deferred.text.iter().find(|item| item.record.is_some_and(|record| record.handle == code)).unwrap();
+    assert!(matches!(&authored_code.content, TextContent::SingleLine(line) if line.value == "%%c"));
     assert!(deferred.text.iter().any(|item| matches!(&item.content,
         TextContent::Paragraph(paragraph) if (paragraph.value.contains('∅') || paragraph.value.contains("\\U+2205"))
             && !paragraph.value.contains('Ø')
@@ -235,10 +237,15 @@ fn a_shape_font_prefers_the_real_diameter_or_draws_its_alternate() {
         let mut doc = CadDocument::new();
         let bytes = if real { format!("{ALTERNATE}{TRUE_SIGN}") } else { ALTERNATE.to_owned() };
         let options = use_font(&mut doc, "test.shp", bytes.as_bytes());
-        let text = Text::with_value("∅", Vector3::ZERO).with_height(6.0);
-        let handle = doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
-        let (lo, hi) = x_extent(&compile(&doc, &options), handle);
-        assert!((hi - lo - width).abs() < 1e-9, "real glyph present: {real}, ink: {lo}..{hi}");
+        let labels = ["%%c", "∅", "Ø"].map(|value| {
+            let text = Text::with_value(value, Vector3::ZERO).with_height(6.0);
+            doc.add_entity(EntityType::Text(Box::new(text))).unwrap()
+        });
+        let scene = compile(&doc, &options);
+        for (handle, expected) in labels.into_iter().zip([width, width, 6.0]) {
+            let (lo, hi) = x_extent(&scene, handle);
+            assert!((hi - lo - expected).abs() < 1e-9, "real glyph present: {real}, ink: {lo}..{hi}, expected {expected}");
+        }
     }
 }
 

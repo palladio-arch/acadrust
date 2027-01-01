@@ -17,7 +17,7 @@ use std::fmt::Write;
 /// ACAD special character codes (`%%...`).
 ///
 /// These are escape sequences in MTEXT/TEXT strings that represent special symbols.
-/// Only `%%c` (diameter Ø), `%%d` (degree °), and `%%p` (plus-minus ±) are
+/// Only `%%c` (diameter ∅), `%%d` (degree °), and `%%p` (plus-minus ±) are
 /// valid special characters. `%%%%` produces a literal percent sign.
 ///
 /// Note: `%%o`, `%%u`, `%%k` are TEXT entity formatting codes and are NOT
@@ -31,19 +31,19 @@ pub enum SpecialChar {
     Degree,
     /// Plus-minus symbol (±) — `%%p`
     PlusMinus,
-    /// Diameter symbol (Ø) — `%%c`
+    /// Diameter symbol (U+2205) — `%%c`
     Diameter,
     /// Literal percent sign (%) — `%%%%`
     Percent,
 }
 
 impl SpecialChar {
-    /// The character this special code renders as.
+    /// The Unicode character represented by this escape.
     pub fn to_char(self) -> char {
         match self {
             SpecialChar::Degree => '°',
             SpecialChar::PlusMinus => '±',
-            SpecialChar::Diameter => 'Ø',
+            SpecialChar::Diameter => '\u{2205}',
             SpecialChar::Percent => '%',
         }
     }
@@ -1349,7 +1349,7 @@ mod tests {
     fn test_special_char_to_char() {
         assert_eq!(SpecialChar::Degree.to_char(), '°');
         assert_eq!(SpecialChar::PlusMinus.to_char(), '±');
-        assert_eq!(SpecialChar::Diameter.to_char(), 'Ø');
+        assert_eq!(SpecialChar::Diameter.to_char(), '∅');
         assert_eq!(SpecialChar::Percent.to_char(), '%');
     }
 

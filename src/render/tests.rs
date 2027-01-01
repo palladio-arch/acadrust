@@ -1656,7 +1656,7 @@ fn assert_line(value: &str, line: &[Vector3], start: f64, end: f64, band: (f64, 
 #[test]
 fn text_percent_codes_draw_their_symbols() {
     for (coded, decoded) in [
-        ("%%c25", "Ø25"),
+        ("%%c25", "∅25"),
         ("45%%d", "45°"),
         ("10%%p0.1", "10±0.1"),
         ("%%176", "°"),
@@ -1742,7 +1742,7 @@ fn attrib_strokes(value: &str) -> Vec<Vec<Vector3>> {
 
 #[test]
 fn attribute_value_decodes_percent_codes() {
-    let expected = attrib_strokes("Ø25");
+    let expected = attrib_strokes("∅25");
     assert!(!expected.is_empty(), "the attribute draws");
     assert_same_strokes("%%c25", &attrib_strokes("%%c25"), &expected);
 }
@@ -1790,9 +1790,13 @@ fn truetype_text_run_carries_the_decoded_string() {
         Box::new(Text::with_value("%%c25", Vector3::ZERO).with_height(CODE_TEXT_HEIGHT)),
     ))
     .unwrap();
+    doc.add_entity(EntityType::Text(
+        Box::new(Text::with_value("∅25", Vector3::ZERO).with_height(CODE_TEXT_HEIGHT)),
+    ))
+    .unwrap();
     let scene = compile(&doc, &options);
-    assert_eq!(scene.glyphs.len(), 1);
-    assert_eq!(scene.glyphs[0].text, "Ø25");
+    assert_eq!(scene.glyphs.len(), 2);
+    assert_eq!(scene.glyphs[0].text, scene.glyphs[1].text);
 }
 
 #[cfg(feature = "render")]
