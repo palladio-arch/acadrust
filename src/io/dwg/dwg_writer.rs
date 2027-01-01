@@ -2016,6 +2016,10 @@ fn validate_version(version: DxfVersion) -> Result<()> {
 
 /// Build class records from the objects that were actually encoded.
 ///
+/// The mark that a class's program was not loaded says nothing of how its
+/// records are written: AutoCAD sets it beside records in the class's own form.
+/// A class that has it keeps it, whatever is written of it.
+///
 /// A zero-version class with no emitted instances is an unloaded declaration,
 /// not a live runtime class. Describing it as live leaves class dictionary
 /// slots that a database audit has to replace with dummy entries. Fixed object
@@ -2057,9 +2061,6 @@ fn reconciled_classes(
                 document.is_format_read(document.version)
                     && codes.filter_map(|code| records.get(&code)).sum::<i32>() == held
             });
-            if own.anew > 0 || own.has_sequence {
-                class.was_zombie = false;
-            }
             if own.anew > 0 {
                 class.instance_count = held;
             } else if held > 0 || !counts_complete {

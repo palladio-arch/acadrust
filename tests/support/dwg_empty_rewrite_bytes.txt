@@ -517,7 +517,7 @@ E0 19:78a4976072b6bef6 20:620927ea66299e7c library-form
 578 48:f44206d3dc68ee6b 49:fcf1e4d4d701cc60 library-form
 579 31:9997f45dde1e7cac 33:b03496d3b6aeb30b library-form
 57A 33:f05d11fa9c512d74 35:5d2c85d7a232dd81 library-form
-AcDb:Classes 19038:9509333befa6d1a7 19038:9ee56f9199ef3ac8 class-instance-counts
+AcDb:Classes 19038:9509333befa6d1a7 19038:fea5eb9637617d47 class-instance-counts
 FileHeader:writer-maintenance-byte 1:af64724c8602eb6e 1:af63bd4c8601b7df file-writer-provenance
 
 @ fixtures/annotative-mtext-columns/annotative-columns-2007.dwg
@@ -761,7 +761,7 @@ FF 74:cbd61b49f63067e4 74:e557285cea593bdc both-owner-reference
 256 5602:a0f1b0cb4b2dfbbc 5604:fb27dfb98197b5ec both-owner-reference
 258 91:378aa3a2bc35c212 93:5803e25a56b10a82 both-owner-reference
 25A 91:4220a3e6b0070793 93:d506bc77aa5c74db both-owner-reference
-AcDb:Classes 33086:6440f620c5922f8 33086:242bf7ae8b43006b class-instance-counts
+AcDb:Classes 33086:6440f620c5922f8 33086:89e58efdd2aa2e1d class-instance-counts
 FileHeader:writer-version 1:af639c4c86017fcc 1:af63d64c8601e25a file-writer-provenance
 FileHeader:writer-maintenance-byte 1:af64724c8602eb6e 1:af63d44c8601def4 file-writer-provenance
 
@@ -862,7 +862,7 @@ D9 81:b56916b65338b51c 81:54d2e8450fcddfbf rest-own-data
 DA 81:86fa3e900e73139e 81:90152c2978213c27 rest-own-data
 DB 81:211e25bb5e1b6bef 81:3e35102d375c64a6 rest-own-data
 E0 16:29b248aace08dc55 17:594fce974fbd540e both-owner-reference
-AcDb:Classes 33089:4dbcfef3430af77d 33089:3c7cff4c41c75616 class-instance-counts
+AcDb:Classes 33089:4dbcfef3430af77d 33089:3bf61d33c3547901 class-instance-counts
 FileHeader:writer-maintenance-word 4:f39f80eafec06a19 4:4d25767f9dce13f5 file-writer-provenance
 
 @ fixtures/annotative-mtext-columns/annotative-columns-single-2007.dwg
@@ -1011,7 +1011,7 @@ FF 47:a6025e23b36061bd 48:abad496d3f994e05 both-owner-reference
 14A 5602:e34f3d022299ff5e 5604:ca6bb168cac7e18f both-owner-reference
 14C 91:5913c8aad018678f 93:97eff5d7ecde9495 both-owner-reference
 14E 91:546df8d7b5e4523f 93:a263e1d3c168f9e0 both-owner-reference
-AcDb:Classes 33086:a63286828b8ffb09 33086:2eca2529220110ae class-instance-counts
+AcDb:Classes 33086:a63286828b8ffb09 33086:bb95796d20db044c class-instance-counts
 FileHeader:writer-version 1:af639c4c86017fcc 1:af63d64c8601e25a file-writer-provenance
 FileHeader:writer-maintenance-byte 1:af64724c8602eb6e 1:af63d44c8601def4 file-writer-provenance
 

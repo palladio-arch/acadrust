@@ -3,6 +3,10 @@
 //! its written file holds, whether the save encodes a record anew or copies the
 //! bytes it was read from.
 //!
+//! The list also states for each class whether its program was not loaded when the
+//! drawing was last saved. AutoCAD states that beside objects that it stores in
+//! the class's own form, and it stays whatever is done to them.
+//!
 //! The objects are counted in the written file's own records, by the number of
 //! the class, and not in the library's document.
 
@@ -100,7 +104,7 @@ fn check(stated: i32, expected: Class, change: impl Fn(&mut CadDocument, [Handle
 /// Two are copied and one is encoded anew.
 #[test]
 fn a_class_of_which_one_object_is_changed_states_all_its_objects() {
-    let expected = Class { stated: 3, held: 3, not_loaded: false };
+    let expected = Class { stated: 3, held: 3, not_loaded: true };
     check(3, expected, |document, handles| recolour(document, handles[1]));
 }
 
@@ -117,7 +121,7 @@ fn a_class_of_which_one_object_is_taken_out_states_those_that_are_left() {
 /// Three are copied and one is encoded for the first time.
 #[test]
 fn a_class_to_which_an_object_is_added_states_all_its_objects() {
-    let expected = Class { stated: 4, held: 4, not_loaded: false };
+    let expected = Class { stated: 4, held: 4, not_loaded: true };
     check(3, expected, |document, _| {
         document.add_entity(wipeout()).unwrap();
     });
@@ -185,9 +189,43 @@ fn control_a_class_of_which_nothing_is_changed_keeps_the_sources_number() {
 
 #[test]
 fn control_a_class_whose_objects_are_all_changed_states_their_number() {
-    check(7, Class { stated: 3, held: 3, not_loaded: false }, |document, handles| {
+    check(7, Class { stated: 3, held: 3, not_loaded: true }, |document, handles| {
         handles.into_iter().for_each(|handle| recolour(document, handle));
     });
+}
+
+/// An object, unlike an entity, is encoded anew in every save.
+#[test]
+fn a_class_of_objects_keeps_that_its_program_was_not_loaded() {
+    const VARIABLES: (&str, &str) = ("DICTIONARYVAR", "AcDbDictionaryVar");
+    let mut faults = Vec::new();
+    for version in FORMATS {
+        let mut document = CadDocument::with_version(version);
+        let mut variable = DictionaryVariable::new("First", "1");
+        variable.handle = document.allocate_handle();
+        variable.owner_handle = document.header.named_objects_dict_handle;
+        document.named_objects_dictionary_mut().unwrap().add_entry("FIRST", variable.handle);
+        let handle = variable.handle;
+        document.objects.insert(handle, ObjectType::DictionaryVariable(variable));
+        let file = write(&document);
+        let held = class(&file, VARIABLES.1).held;
+        let source = stating(&file, VARIABLES, held, true);
+        let expected = Class { stated: held, held, not_loaded: true };
+        assert_eq!(class(&source, VARIABLES.1), expected, "{version:?}: the source");
+        for way in WAYS {
+            let mut document = read(&source, way);
+            let unchanged = class(&write(&document), VARIABLES.1);
+            let Some(ObjectType::DictionaryVariable(variable)) = document.objects.get_mut(&handle) else {
+                panic!("the variable");
+            };
+            variable.value = "2".into();
+            let changed = class(&write(&document), VARIABLES.1);
+            if [unchanged, changed] != [expected; 2] {
+                faults.push(format!("{version:?} {way:?}: {unchanged:?}, then {changed:?}"));
+            }
+        }
+    }
+    assert_none(&faults);
 }
 
 /// Whether the program of a class was loaded is taken from the source for the
@@ -334,12 +372,11 @@ fn a_number_of_placeholders_stays_where_the_file_has_none() {
 }
 
 /// A block reference that goes back with its attributes by the bytes of them all
-/// is not encoded anew either. That its class's program was not loaded is told
-/// for it as for one that is encoded. Once another one is changed, both count.
+/// is not encoded anew either. Once another one is changed, both count.
 #[test]
 fn a_class_whose_block_reference_is_copied_with_its_attributes_keeps_the_sources_number() {
     const VIEW: (&str, &str) = ("ACDBVIEWREPBLOCKREFERENCE", "AcDbViewRepBlockReference");
-    let expected = Class { stated: 7, held: 2, not_loaded: false };
+    let expected = Class { stated: 7, held: 2, not_loaded: true };
     let mut faults = Vec::new();
     for version in FORMATS {
         let mut document = CadDocument::with_version(version);
@@ -357,7 +394,7 @@ fn a_class_whose_block_reference_is_copied_with_its_attributes_keeps_the_sources
         document.block_records.add(block).unwrap();
         let references = [(); 2].map(|()| document.add_entity(EntityType::Insert(Box::new(insert.clone()))).unwrap());
         let source = stating(&write(&document), VIEW, 7, true);
-        assert_eq!(class(&source, VIEW.1), Class { not_loaded: true, ..expected }, "{version:?}: the source");
+        assert_eq!(class(&source, VIEW.1), expected, "{version:?}: the source");
         let mut document = read(&source, Way::Stored);
         let unchanged = write(&document);
         recolour(&mut document, references[1]);

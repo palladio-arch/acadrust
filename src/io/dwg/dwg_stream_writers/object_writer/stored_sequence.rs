@@ -99,14 +99,6 @@ impl DwgObjectWriter<'_> {
             self.register_raw_object(record.handle, record.data, record.handle_bits);
             self.class_counts_complete = is_complete;
         }
-        if let (EntityType::Insert(_), Some(own)) = (read, records.first()) {
-            let code = DwgObjectReader::new(Vec::new(), self.dxf_version, Default::default())
-                .and_then(|objects| objects.read_raw_record(own.data, own.handle_bits))
-                .map(|(code, _)| code);
-            if let Some(code) = code.ok().filter(|code| *code >= 500) {
-                self.class_instance_counts.entry(code).or_default().has_sequence = true;
-            }
-        }
         true
     }
 

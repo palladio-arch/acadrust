@@ -233,9 +233,6 @@ pub(crate) struct ClassRecords {
     pub(crate) anew: i32,
     /// Those that went back by the bytes they were read from.
     pub(crate) copied: i32,
-    /// A block reference is among the copied ones that went back with all of its
-    /// attributes. The program of its class counts as loaded, as for one encoded.
-    pub(crate) has_sequence: bool,
 }
 
 /// What [`DwgObjectWriter::write_with_class_metadata`] gives: the records, the
@@ -2991,7 +2988,6 @@ impl<'a> DwgObjectWriter<'a> {
             let sum = self.class_instance_counts.entry(type_code).or_default();
             sum.anew += count.anew;
             sum.copied += count.copied;
-            sum.has_sequence |= count.has_sequence;
         }
         self.class_counts_complete &= batch.class_counts_complete;
         self.refused_eed.extend(batch.refused_eed);
