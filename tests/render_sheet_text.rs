@@ -8,14 +8,55 @@ use acadrust::entities::{
 };
 use acadrust::objects::{Dictionary, ObjectType, SpatialFilter};
 use acadrust::render::{
-    compile_with, ClipSense, ClipSource, CompileOptions, DisplaySpace, RecordId,
-    SheetOptions, Showing, TextContent, TextMode,
+    compile_with, compile_with_text, ClipSense, ClipSource, CompileOptions, CompileTextError,
+    DisplaySpace, RecordId, SheetOptions, Showing, TextContent, TextContentRef, TextMode,
 };
 use acadrust::tables::{BlockRecord, LineType, LineTypeComplexContent, LineTypeComplexData, LineTypeElement};
 use acadrust::types::{Color, Handle, LineWeight, Transparency, Vector2, Vector3};
 use acadrust::{CadDocument, Layer};
 
 const FONT: &[u8] = include_bytes!("data/acadrust-test.ttf");
+
+#[test]
+fn the_visitor_gets_the_stored_text_and_each_windows_placement_without_retaining_text() {
+    let mut doc = CadDocument::new();
+    let text = Text::with_value("Same label in two windows", Vector3::ZERO).with_height(1.0);
+    let text = doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
+    let first = window(&mut doc, 40.0, 20.0);
+    let second = window(&mut doc, 40.0, 10.0);
+    let Some(EntityType::Text(stored)) = doc.get_entity(text) else { panic!("the text record"); };
+    let sheet_options = SheetOptions::default();
+    let id = |handle| RecordId { drawing: sheet_options.root, handle };
+    let mut seen = Vec::new();
+    let sheet = compile_with_text(&doc, &layout(), &sheet_options, |item, source| {
+        let TextContentRef::SingleLine(payload) = item.content else { panic!("single-line text"); };
+        assert_eq!(payload.value.as_ptr(), stored.value.as_ptr(), "borrow the record's string");
+        assert_eq!(source.record, Some(id(text)));
+        assert_eq!(item.clips.len(), 1);
+        seen.push((item.order, source.showing, item.transform.axis_x.x));
+        Ok::<_, ()>(())
+    }).unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].0 < seen[1].0);
+    assert_eq!((seen[0].1, seen[0].2), (Showing::Viewport(id(first)), 2.0));
+    assert_eq!((seen[1].1, seen[1].2), (Showing::Viewport(id(second)), 4.0));
+    assert!(sheet.text.is_empty());
+    assert!(!sheet.scene.strokes.iter().any(|stroke| stroke.source.handle == text));
+}
+
+#[test]
+fn a_text_visitor_can_stop_before_the_next_record() {
+    let mut doc = CadDocument::new();
+    let first = doc.add_entity(EntityType::Text(Box::new(Text::with_value("First", Vector3::ZERO)))).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(Text::with_value("Second", Vector3::UNIT_X)))).unwrap();
+    let mut calls = 0;
+    let result = compile_with_text(&doc, &CompileOptions::default(), &SheetOptions::default(), |_, source| {
+        calls += 1;
+        Err(source.object.handle)
+    });
+    assert_eq!(calls, 1);
+    assert!(matches!(result, Err(CompileTextError::Visitor(handle)) if handle == first));
+}
 
 fn block(doc: &mut CadDocument, name: &str) -> Handle {
     let mut record = BlockRecord::new(name);

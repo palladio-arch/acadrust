@@ -41,6 +41,7 @@ mod raster_placement;
 mod scene;
 mod sheet;
 mod sheet_output;
+mod sheet_text_ref;
 mod shx;
 mod stroke_font;
 mod style;
@@ -82,6 +83,9 @@ pub use sheet_output::{
     ResourceKind, SheetOptions, SheetResources, Showing, SingleLineText, TextBackground,
     TextContent, TextFont, TextItem, TextMode, TextTransform, ViewportProjection, ViewportShowing,
     XrefLimits,
+};
+pub use sheet_text_ref::{
+    CompileTextError, ParagraphTextRef, SingleLineTextRef, TextContentRef, TextFontRef, TextItemRef,
 };
 pub use stroke_font::{acadrust_shp, acadrust_shx};
 pub use visual_style::{
@@ -504,6 +508,20 @@ pub fn compile_with(
     sheet: &SheetOptions<'_>,
 ) -> Result<CompiledSheet, CompileLimit> {
     compile::compile_with(doc, options, sheet)
+}
+
+/// Visit deferred text in draw order without retaining it in the sheet.
+///
+/// The visitor borrows the original text and sees the showing and clip stack.
+/// Its error stops the walk and returns no partial sheet. The returned sheet
+/// has no text items or provenance entries for the visited text ranks.
+pub fn compile_with_text<E>(
+    doc: &CadDocument,
+    options: &CompileOptions,
+    sheet: &SheetOptions<'_>,
+    visit: impl for<'a> FnMut(TextItemRef<'a>, &Provenance) -> Result<(), E>,
+) -> Result<CompiledSheet, CompileTextError<E>> {
+    compile::compile_with_text(doc, options, sheet, visit)
 }
 
 #[cfg(test)]

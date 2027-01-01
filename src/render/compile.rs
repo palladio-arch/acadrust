@@ -21,14 +21,20 @@ use super::style::{pattern_elements, resolve_style, Frame, StyleCache};
 use super::visual_style;
 use super::xref::{BoundDrawings, BoundFailure, XrefLink};
 use super::{
-    ArrayCell, ClipBoundary, ClipSense, ClipSource, CompileLimit, CompileOptions, CompiledSheet,
+    ArrayCell, ClipBoundary, ClipSense, ClipSource, CompileLimit, CompileOptions, CompileTextError,
+    CompiledSheet,
     Diagnostic, DiagnosticKind, DrawingId, InstanceKind, InstanceStep, Provenance, RecordId,
     OutlineFill, PicturePlacement, ResourceKind, SheetOptions, Showing, TextBackground,
-    TextContent, TextItem, TextMode, TextTransform, ViewportProjection, ViewportShowing,
+    TextContentRef, TextItem, TextItemRef, TextMode, TextTransform, ViewportProjection, ViewportShowing,
 };
 
+type TextVisitor<'a> = dyn for<'item> Fn(TextItemRef<'item>, &Provenance) -> bool + 'a;
+
 pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
-    compile_scene(doc, options, None).expect("legacy compilation returns a scene").scene
+    compile_scene(doc, options, None, None)
+        .expect("legacy compilation returns a scene")
+        .expect("legacy compilation has no visitor")
+        .scene
 }
 
 pub(crate) fn compile_with(
@@ -36,14 +42,40 @@ pub(crate) fn compile_with(
     options: &CompileOptions,
     sheet: &SheetOptions<'_>,
 ) -> Result<CompiledSheet, CompileLimit> {
-    compile_scene(doc, options, Some(sheet))
+    compile_scene(doc, options, Some(sheet), None)
+        .map(|output| output.expect("compilation has no visitor"))
+}
+
+pub(crate) fn compile_with_text<E>(
+    doc: &CadDocument,
+    options: &CompileOptions,
+    sheet: &SheetOptions<'_>,
+    visit: impl for<'a> FnMut(TextItemRef<'a>, &Provenance) -> Result<(), E>,
+) -> Result<CompiledSheet, CompileTextError<E>> {
+    let visitor = std::cell::RefCell::new((visit, None));
+    let dispatch = |item: TextItemRef<'_>, source: &Provenance| {
+        let mut visitor = visitor.borrow_mut();
+        match (visitor.0)(item, source) {
+            Ok(()) => true,
+            Err(error) => {
+                visitor.1 = Some(error);
+                false
+            }
+        }
+    };
+    match compile_scene(doc, options, Some(sheet), Some(&dispatch)) {
+        Ok(Some(output)) => Ok(output),
+        Ok(None) => Err(CompileTextError::Visitor(visitor.into_inner().1.expect("a halted visitor returned an error"))),
+        Err(limit) => Err(CompileTextError::Limit(limit)),
+    }
 }
 
 fn compile_scene<'a>(
     doc: &'a CadDocument,
     options: &'a CompileOptions,
     sheet_options: Option<&'a SheetOptions<'a>>,
-) -> Result<CompiledSheet, CompileLimit> {
+    text_visitor: Option<&'a TextVisitor<'a>>,
+) -> Result<Option<CompiledSheet>, CompileLimit> {
     let mut visual = visual_style::resolve(doc, &options.visual_style);
     if let Some(linetypes) = options.linetypes {
         visual.linetypes = linetypes;
@@ -66,7 +98,7 @@ fn compile_scene<'a>(
                 entity_kind: "Layout",
                 kind: DiagnosticKind::NotShown,
             });
-            return Ok(output);
+            return Ok(Some(output));
         }
         let name = match &options.space {
             super::DisplaySpace::Layout(name) => name.clone(),
@@ -80,7 +112,7 @@ fn compile_scene<'a>(
                 insert_path: std::sync::Arc::from([]),
             },
         });
-        return Ok(CompiledSheet::new(scene));
+        return Ok(Some(CompiledSheet::new(scene)));
     };
     let sheet = super::sheet::is_sheet_block(&block);
     let viewports_first = match &options.space {
@@ -104,6 +136,8 @@ fn compile_scene<'a>(
         xrefs: &xrefs,
         bound_drawings: &bound_drawings,
         sheet_walk: sheet_options.map(SheetWalk::new),
+        text_visitor,
+        text_halted: false,
         other_docs: HashMap::new(),
         scene,
         visual,
@@ -148,6 +182,9 @@ fn compile_scene<'a>(
         cached_path: std::sync::Arc::from([]),
     };
     compiler.walk_block(&block, &Frame::model(), &Transform::identity(), &[]);
+    if compiler.text_halted {
+        return Ok(None);
+    }
     let mut scene = compiler.scene;
     scene.patterns = compiler.patterns.elements;
     if let Some(state) = &mut compiler.sheet_walk {
@@ -160,9 +197,9 @@ fn compile_scene<'a>(
     match compiler.sheet_walk {
         Some(state) => match state.limit {
             Some(limit) => Err(limit),
-            None => Ok(state.finish(scene)),
+            None => Ok(Some(state.finish(scene))),
         },
-        None => Ok(CompiledSheet::new(scene)),
+        None => Ok(Some(CompiledSheet::new(scene))),
     }
 }
 
@@ -418,6 +455,8 @@ struct Compiler<'a> {
     xrefs: &'a super::xref::XrefSet,
     bound_drawings: &'a BoundDrawings<'a>,
     sheet_walk: Option<SheetWalk<'a>>,
+    text_visitor: Option<&'a TextVisitor<'a>>,
+    text_halted: bool,
     /// Per-drawing caches of the drawings not being walked, by id.
     other_docs: HashMap<DocId, DocCaches<'a>>,
     /// Draw order tables by the block that owns them, for blocks without an
@@ -891,7 +930,8 @@ impl<'doc> Compiler<'doc> {
     }
 
     fn defer_text(&self) -> bool {
-        !self.measuring && self.sheet_walk.as_ref().is_some_and(|state| state.options.text == TextMode::Defer)
+        !self.measuring && (self.text_visitor.is_some()
+            || self.sheet_walk.as_ref().is_some_and(|state| state.options.text == TextMode::Defer))
     }
 
     fn push_text(
@@ -899,10 +939,13 @@ impl<'doc> Compiler<'doc> {
         entity: &EntityType,
         frame: &Frame,
         style_name: &str,
-        content: TextContent,
+        content: TextContentRef<'_>,
         transform: TextTransform,
         stored: bool,
     ) {
+        if self.text_halted {
+            return;
+        }
         let Some(mut provenance) = self.provenance(entity.common().handle) else { return; };
         if !stored {
             provenance.record = None;
@@ -913,16 +956,21 @@ impl<'doc> Compiler<'doc> {
         let state = self.sheet_walk.as_mut().expect("deferred text has sheet state");
         self.order += 1;
         let order = self.order;
-        state.text.push(TextItem {
+        let item = TextItemRef {
             order,
             record: provenance.record,
             content,
             transform,
             font,
-            style,
-            clips: std::sync::Arc::clone(&state.clips),
-        });
-        state.sources.push((order, provenance));
+            style: &style,
+            clips: &state.clips,
+        };
+        if let Some(visit) = self.text_visitor {
+            self.text_halted = !visit(item, &provenance);
+        } else {
+            state.text.push(item.to_owned());
+            state.sources.push((order, provenance));
+        }
     }
 
     fn defer_tolerance(
@@ -952,8 +1000,8 @@ impl<'doc> Compiler<'doc> {
             entity,
             frame,
             name,
-            TextContent::SingleLine(super::SingleLineText {
-                value: tolerance.text.clone(),
+            TextContentRef::SingleLine(super::SingleLineTextRef {
+                value: &tolerance.text,
                 height,
                 width_factor: 1.0,
                 oblique: 0.0,
@@ -1005,7 +1053,7 @@ impl<'doc> Compiler<'doc> {
         };
         self.push_text(
             entity, frame, &mtext.style,
-            TextContent::Paragraph(super::deferred_text::paragraph(mtext, background)),
+            TextContentRef::Paragraph(super::deferred_text::paragraph(mtext, background)),
             TextTransform {
                 origin: transform.apply(mtext.insertion_point),
                 axis_x: transform.apply_rotation(x),
@@ -1056,6 +1104,9 @@ impl<'doc> Compiler<'doc> {
         let cull = path.is_empty() && key == "*model_space";
         let top_model = path.is_empty() && key == "*model_space";
         for handle in handles {
+            if self.text_halted {
+                break;
+            }
             if cull && self.outside_viewport(handle) && !(self.annotation.is_some() && self.holds_annotative(handle)) {
                 continue;
             }
@@ -1465,7 +1516,7 @@ impl<'doc> Compiler<'doc> {
         transform: &Transform,
         path: &[Handle],
     ) {
-        if !self.measuring && self.sheet_walk.as_ref().is_some_and(|state| state.limit.is_some()) {
+        if self.text_halted || (!self.measuring && self.sheet_walk.as_ref().is_some_and(|state| state.limit.is_some())) {
             return;
         }
         let saved = self.active_transform;
@@ -1985,10 +2036,16 @@ impl<'doc> Compiler<'doc> {
                 }
             }
             EntityType::Text(text) => {
-                let decoded = crate::entities::mtext_format::decode_single_line(&text.value);
+                let decoded;
+                let (value, lines) = if self.defer_text() {
+                    (text.value.as_str(), &[][..])
+                } else {
+                    decoded = crate::entities::mtext_format::decode_single_line(&text.value);
+                    (decoded.text.as_str(), decoded.lines.as_slice())
+                };
                 self.draw_label(
                     &super::text_draw::GlyphLabel {
-                        text: &decoded.text,
+                        text: value,
                         shape_number: None,
                         insertion: text.insertion_point,
                         alignment: text.alignment_point.unwrap_or(text.insertion_point),
@@ -2005,7 +2062,7 @@ impl<'doc> Compiler<'doc> {
                         normal: text.normal,
                         backward: text.generation_flags & 2 != 0,
                         upside_down: text.generation_flags & 4 != 0,
-                        lines: &decoded.lines,
+                        lines,
                     },
                     &text.style,
                     entity,
@@ -2068,7 +2125,9 @@ impl<'doc> Compiler<'doc> {
                     return;
                 }
                 let decoded;
-                let (text, lines) = if attribute.is_multiline {
+                let (text, lines) = if self.defer_text() {
+                    (attribute.value.as_str(), &[][..])
+                } else if attribute.is_multiline {
                     let text = attribute
                         .embedded_mtext
                         .as_ref()
@@ -2942,6 +3001,9 @@ impl<'doc> Compiler<'doc> {
         };
         let columns = u32::from(insert.column_count.max(1));
         for (index, cell) in cells.into_iter().enumerate() {
+            if self.text_halted {
+                break;
+            }
             let index = index as u32;
             let previous = if generated_insert {
                 None
@@ -2993,6 +3055,9 @@ impl<'doc> Compiler<'doc> {
                 self.sheet_walk.as_mut().expect("generated insert has sheet state").generated = false;
             }
             for handle in &handles {
+                if self.text_halted {
+                    break;
+                }
                 if path.is_empty() && self.child_outside_viewport(insert.common.handle, *handle) && !(self.annotation.is_some() && self.holds_annotative(*handle)) {
                     continue;
                 }
@@ -3059,7 +3124,7 @@ impl<'doc> Compiler<'doc> {
                     _ => (label.text, false),
                 };
                 let (content, placement) = super::deferred_text::single_line(raw, label, anchor_transform, glyph_transform);
-                self.push_text(entity, frame, style_name, TextContent::SingleLine(content), placement, stored);
+                self.push_text(entity, frame, style_name, TextContentRef::SingleLine(content), placement, stored);
             }
             return;
         }

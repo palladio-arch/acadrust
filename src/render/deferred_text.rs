@@ -5,16 +5,16 @@ use crate::tables::TextStyle;
 use crate::types::{Matrix3, Transform, Vector3};
 
 use super::text_draw::GlyphLabel;
-use super::{ParagraphText, SingleLineText, TextBackground, TextFont, TextTransform};
+use super::{ParagraphTextRef, SingleLineTextRef, TextBackground, TextFontRef, TextTransform};
 
-pub(super) fn requested_font(name: &str, style: Option<&TextStyle>) -> TextFont {
+pub(super) fn requested_font<'a>(name: &'a str, style: Option<&'a TextStyle>) -> TextFontRef<'a> {
     let primary = style.map(|style| {
         if style.font_file.is_empty() { &style.true_type_font } else { &style.font_file }
     });
-    TextFont {
-        style_name: name.to_owned(),
-        primary: primary.cloned().unwrap_or_default(),
-        companion: style.filter(|style| !style.big_font_file.is_empty()).map(|style| style.big_font_file.clone()),
+    TextFontRef {
+        style_name: name,
+        primary: primary.map_or("", String::as_str),
+        companion: style.filter(|style| !style.big_font_file.is_empty()).map(|style| style.big_font_file.as_str()),
         fixed_height: style.map_or(0.0, |style| style.height),
         width_factor: style.map_or(1.0, |style| style.width_factor),
         oblique: style.map_or(0.0, |style| style.oblique_angle),
@@ -24,12 +24,12 @@ pub(super) fn requested_font(name: &str, style: Option<&TextStyle>) -> TextFont 
     }
 }
 
-pub(super) fn single_line(
-    raw: &str,
+pub(super) fn single_line<'a>(
+    raw: &'a str,
     label: &GlyphLabel<'_>,
     anchor: &Transform,
     glyph: &Transform,
-) -> (SingleLineText, TextTransform) {
+) -> (SingleLineTextRef<'a>, TextTransform) {
     let rotation = Matrix3::rotation_z(label.rotation);
     let ocs = Matrix3::arbitrary_axis(label.normal);
     let horizontal = match label.horizontal {
@@ -46,8 +46,8 @@ pub(super) fn single_line(
         3 => V::Top,
         _ => V::Baseline,
     };
-    let payload = SingleLineText {
-        value: raw.to_owned(),
+    let payload = SingleLineTextRef {
+        value: raw,
         height: label.height,
         width_factor: label.width_factor,
         oblique: label.oblique,
@@ -66,9 +66,9 @@ pub(super) fn single_line(
     (payload, placement)
 }
 
-pub(super) fn paragraph(mtext: &MText, background: Option<TextBackground>) -> ParagraphText {
-    ParagraphText {
-        value: mtext.value.clone(),
+pub(super) fn paragraph(mtext: &MText, background: Option<TextBackground>) -> ParagraphTextRef<'_> {
+    ParagraphTextRef {
+        value: &mtext.value,
         height: mtext.height,
         rectangle_width: mtext.rectangle_width,
         measured_width: mtext.extents_width,
@@ -77,7 +77,7 @@ pub(super) fn paragraph(mtext: &MText, background: Option<TextBackground>) -> Pa
         direction: mtext.drawing_direction,
         line_spacing_style: mtext.line_spacing_style,
         line_spacing_factor: mtext.line_spacing_factor,
-        columns: (mtext.column_data.column_type != 0).then(|| mtext.column_data.clone()),
+        columns: (mtext.column_data.column_type != 0).then_some(&mtext.column_data),
         background,
     }
 }
