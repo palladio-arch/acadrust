@@ -6247,7 +6247,7 @@ fn over_dense_outer_hatch_fill_keeps_to_its_contours() {
     };
     // An L: the concavity is the square (20..40, 20..40).
     hatch.paths.push(ring(&[(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (20.0, 20.0), (20.0, 40.0), (0.0, 40.0)], 1));
-    hatch.paths.push(ring(&[(4.0, 4.0), (10.0, 4.0), (10.0, 10.0), (4.0, 10.0)], 0));
+    hatch.paths.push(ring(&[(4.0, 4.0), (10.0, 4.0), (10.0, 10.0), (4.0, 10.0)], 16));
     hatch.paths.push(ring(&[(60.0, 0.0), (80.0, 0.0), (80.0, 20.0), (60.0, 20.0)], 1));
     // Label boxes outside the area, one bridging the islands' gap.
     hatch.paths.push(ring(&[(42.0, 5.0), (58.0, 5.0), (58.0, 9.0), (42.0, 9.0)], 8));
