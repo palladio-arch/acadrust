@@ -1,15 +1,137 @@
 #![cfg(feature = "render")]
 
-use acadrust::entities::{Circle, EntityType, Insert, Line, LwPolyline, Solid, Viewport};
+use acadrust::entities::{Circle, Dimension, DimensionAligned, EntityType, Insert, Line, LwPolyline, RasterImage, Solid, Spline, Text, Viewport};
 use acadrust::render::{
-    compile_with, CompileLimit, CompileOptions, Curve, DiagnosticKind, DisplaySpace, DrawingId,
-    DrawingInput, FillMode, RecordId, SheetOptions, SheetResources, Showing,
+    compile, compile_with, compile_with_text, CompileLimit, CompileOptions, Curve, DiagnosticKind,
+    DisplaySpace, DrawingId, DrawingInput, FillMode, PictureMode, PicturePixels, RecordId,
+    SheetOptions, SheetResources, Showing,
 };
 use acadrust::tables::{BlockRecord, LineType, LineTypeComplexContent, LineTypeComplexData, LineTypeElement, TextStyle};
 use acadrust::{CadDocument, Handle, Vector2, Vector3};
 
 fn layout() -> CompileOptions {
     CompileOptions { space: DisplaySpace::Layout("Layout1".into()), ..Default::default() }
+}
+
+#[test]
+fn a_long_cubic_crossing_a_tiny_window_keeps_its_analytic_ink() {
+    let mut doc = CadDocument::new();
+    let spline = Spline::from_control_points(3, vec![
+        Vector3::new(-5000.0, 0.0, 0.0), Vector3::new(-3600.0, 1.0, 0.0),
+        Vector3::new(4400.0, -1.0, 0.0), Vector3::new(5000.0, 0.0, 0.0),
+    ]);
+    let spline = doc.add_entity(EntityType::Spline(Box::new(spline))).unwrap();
+    let mut view = window();
+    view.width = 2.0;
+    view.height = 2.0;
+    view.view_height = 2.0;
+    doc.add_entity_to_layout(EntityType::Viewport(Box::new(view)), "Layout1").unwrap();
+    for scene in [compile(&doc, &layout()), compile_with(&doc, &layout(), &SheetOptions::default()).unwrap().scene] {
+        let stroke = scene.strokes.iter().find(|stroke| stroke.source.handle == spline).expect("the spline crosses the whole window");
+        assert!(stroke.curves.iter().any(|curve| matches!(curve, Curve::Cubic { .. })));
+        assert!((stroke.points.first().unwrap().x + 1.0).abs() < 1e-7);
+        assert!((stroke.points.last().unwrap().x - 1.0).abs() < 1e-7);
+    }
+}
+
+#[test]
+fn depth_uses_a_unit_direction_and_preserves_unaffected_analytic_strokes() {
+    let make = |clipped| {
+        let mut doc = CadDocument::new();
+        let circle = doc.add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 2.0))).unwrap();
+        let line = doc.add_entity(EntityType::Line(Line::from_coords(-2.0, 3.0, 0.75, 2.0, 3.0, 0.75))).unwrap();
+        let mut view = window();
+        view.view_direction = Vector3::UNIT_Z * 2.0;
+        view.status.front_clipping = clipped;
+        view.status.back_clipping = clipped;
+        view.front_clip_z = 1.0;
+        view.back_clip_z = -1.0;
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(view)), "Layout1").unwrap();
+        (doc, circle, line)
+    };
+    let (base, circle, line) = make(false);
+    let (cut, _, _) = make(true);
+    for (a, b) in [
+        (compile(&base, &layout()), compile(&cut, &layout())),
+        (compile_with(&base, &layout(), &SheetOptions::default()).unwrap().scene,
+         compile_with(&cut, &layout(), &SheetOptions::default()).unwrap().scene),
+    ] {
+        for handle in [circle, line] {
+            let old = a.strokes.iter().find(|stroke| stroke.source.handle == handle).unwrap();
+            let now = b.strokes.iter().find(|stroke| stroke.source.handle == handle).unwrap();
+            assert_eq!(old.points, now.points);
+        }
+    }
+}
+
+struct Raster(PicturePixels);
+impl SheetResources for Raster {
+    fn xref(&self, _: RecordId) -> Option<DrawingId> { None }
+    fn drawing(&self, _: DrawingId) -> Option<DrawingInput<'_>> { None }
+    fn image(&self, _: RecordId) -> Option<&[u8]> { None }
+    fn picture_pixels(&self, _: RecordId) -> Option<&PicturePixels> { Some(&self.0) }
+}
+
+#[test]
+fn the_depth_slab_hides_flat_raster_placements_and_streamed_labels() {
+    let mut doc = CadDocument::new();
+    let hidden = doc.add_entity(EntityType::Text(Box::new(Text::with_value("hidden", Vector3::new(0.0, 0.0, -5.0))))).unwrap();
+    let visible = doc.add_entity(EntityType::Text(Box::new(Text::with_value("shown", Vector3::ZERO)))).unwrap();
+    doc.add_entity(EntityType::RasterImage(Box::new(RasterImage::new("provided.png", Vector3::new(0.0, 0.0, 5.0), 2.0, 2.0)))).unwrap();
+    let mut tilted_label = Text::with_value("tilted", Vector3::ZERO);
+    tilted_label.normal = Vector3::UNIT_Y;
+    let tilted_label = doc.add_entity(EntityType::Text(Box::new(tilted_label))).unwrap();
+    let mut tilted_raster = RasterImage::new("tilted.png", Vector3::ZERO, 2.0, 2.0);
+    tilted_raster.v_vector = Vector3::new(0.0, 1.0, 2.0);
+    let tilted_raster = doc.add_entity(EntityType::RasterImage(Box::new(tilted_raster))).unwrap();
+    let mut view = window();
+    view.status.front_clipping = true;
+    view.status.back_clipping = true;
+    view.front_clip_z = 1.0;
+    view.back_clip_z = -1.0;
+    doc.add_entity_to_layout(EntityType::Viewport(Box::new(view)), "Layout1").unwrap();
+    let pixels = Raster(PicturePixels { width: 1, height: 1, rgba: vec![0, 0, 0, 255] });
+    for pictures in [PictureMode::Triangles, PictureMode::Placements] {
+        let mut text = Vec::new();
+        let result = compile_with_text(&doc, &layout(), &SheetOptions {
+            resources: Some(&pixels), pictures, ..Default::default()
+        }, |_, source| { text.push(source.object); Ok::<_, ()>(()) }).unwrap();
+        assert_eq!(text, [id(visible)], "a depth-hidden label {hidden:?} cannot reach the callback");
+        assert!(result.pictures.is_empty());
+        assert!(result.scene.pictures.is_empty());
+        for handle in [tilted_label, tilted_raster] {
+            assert!(result.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ClipStandIn
+                && d.source.object == id(handle) && d.source.record == Some(id(handle))));
+        }
+    }
+}
+
+#[test]
+fn cached_dimension_blocks_spend_the_same_nesting_limit() {
+    let mut doc = CadDocument::new();
+    let mut parent = None;
+    for level in 0..80 {
+        let name = format!("*D{level}");
+        let mut record = BlockRecord::new(&name);
+        record.handle = doc.allocate_handle();
+        let owner = record.handle;
+        doc.block_records.add(record).unwrap();
+        let mut dimension = DimensionAligned::new(Vector3::ZERO, Vector3::new(1.0, 0.0, 0.0));
+        dimension.base.block_name = name;
+        if let Some(parent) = parent {
+            dimension.base.common.owner_handle = parent;
+        }
+        doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dimension)))).unwrap();
+        parent = Some(owner);
+    }
+    let mut line = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+    line.common.owner_handle = parent.unwrap();
+    doc.add_entity(EntityType::Line(line)).unwrap();
+    let result = std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(move || {
+        compile_with(&doc, &CompileOptions::default(), &SheetOptions::default())
+    }).unwrap().join().unwrap();
+    assert!(matches!(result, Err(CompileLimit::BlockDepth { record, limit: 64 })
+        if record.drawing == DrawingId(0) && !record.handle.is_null()));
 }
 
 fn window() -> Viewport {
@@ -49,7 +171,7 @@ fn viewport_depth_keeps_the_intersection_and_hides_both_fill_forms() {
     let a = Vector3::new(-4.0, -4.0, 0.0);
     let b = Vector3::new(-6.0, -4.0, 2.0);
     let c = Vector3::new(-4.0, -6.0, 2.0);
-    doc.add_entity(EntityType::Solid(Box::new(Solid::new(a, b, c, c)))).unwrap();
+    let crossing = doc.add_entity(EntityType::Solid(Box::new(Solid::new(a, b, c, c)))).unwrap();
     for (mode, expected) in [(FillMode::Triangles, (1, 0)), (FillMode::Outlines, (0, 1))] {
         let result = compile_with(&doc, &layout(), &SheetOptions { fills: mode, ..Default::default() }).unwrap();
         for (handle, start, end) in [(through, -1.0, 1.0), (one_end, 0.0, 1.0)] {
@@ -63,7 +185,7 @@ fn viewport_depth_keeps_the_intersection_and_hides_both_fill_forms() {
             .all(|order| result.source(order).unwrap().object == id(visible)));
         assert_eq!((result.scene.fills.len(), result.fills.len()), expected);
         assert!(result.diagnostics.iter().any(|diagnostic| {
-            diagnostic.source.object == id(view) && diagnostic.kind == DiagnosticKind::ClipStandIn
+            diagnostic.source.object == id(crossing) && diagnostic.kind == DiagnosticKind::ClipStandIn
         }), "a fill intersecting a depth plane is omitted and reported");
     }
 }

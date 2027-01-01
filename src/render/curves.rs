@@ -932,7 +932,7 @@ pub(crate) fn clip_curves(curves: &[Curve], polygon: &[Vector2]) -> Vec<Curve> {
                 weights,
             } => {
                 let hom = cubic_hom([*p0, *p1, *p2, *p3], weights);
-                out.extend(clip_cubic(&hom, polygon, 0));
+                out.extend(clip_cubic_along(&hom, polygon).into_iter().map(|(curve, _)| curve));
             }
         }
     }
@@ -1012,7 +1012,7 @@ pub(crate) fn clip_curves_along(curves: &[Curve], polygon: &[Vector2]) -> Vec<(C
             } => {
                 let points = [*p0, *p1, *p2, *p3];
                 let hom = cubic_hom(points, weights);
-                for (piece, t0) in clip_cubic_along(&hom, polygon, 0, 0.0, 1.0) {
+                for (piece, t0) in clip_cubic_along(&hom, polygon) {
                     out.push((piece, origin + cubic_length(&points, weights, 0.0, t0)));
                 }
             }
@@ -1087,7 +1087,7 @@ pub(super) fn clip_curves_to_boundary(
                 let points = [*p0, *p1, *p2, *p3];
                 let hom = cubic_hom(points, weights);
                 ranges.clear();
-                clipped_cubic_ranges(&hom, clip, 0.0, 1.0, &mut ranges);
+                clipped_cubic_ranges(&hom, clip, stops, &mut ranges);
                 for &(a, b) in &ranges {
                     let piece = if a == 0.0 && b == 1.0 {
                         curve.clone()
@@ -1110,32 +1110,74 @@ pub(super) fn clip_curves_to_boundary(
 }
 
 fn clipped_cubic_ranges(
-    points: &[[f64; 4]],
+    points: &[[f64; 4]; 4],
     clip: &super::polygon_cut::PolygonCut,
-    start: f64,
-    end: f64,
+    stops: &mut Vec<f64>,
     ranges: &mut Vec<(f64, f64)>,
 ) {
     use super::polygon_cut::{xy, Bounds, Cut};
 
     let bounds = Bounds::from_points(points.iter().copied().map(|point| xy(cartesian(point))));
-    let keep = match clip.classify(bounds) {
-        Cut::Keep => true,
-        Cut::Drop => false,
-        Cut::Crosses if end - start <= 1.0 / 1024.0 => {
-            clip.keeps(xy(cartesian(de_casteljau(points, 0.5))))
-        }
-        Cut::Crosses => {
-            let mid = (start + end) * 0.5;
-            let (left, right) = split_hom(points, 0.5);
-            clipped_cubic_ranges(&left, clip, start, mid, ranges);
-            clipped_cubic_ranges(&right, clip, mid, end, ranges);
-            return;
-        }
-    };
-    if keep {
-        append_kept_range(ranges, start, end);
+    match clip.classify(bounds) {
+        Cut::Keep => { ranges.push((0.0, 1.0)); return; }
+        Cut::Drop => return,
+        Cut::Crosses => {}
     }
+    stops.clear();
+    stops.extend([0.0, 1.0]);
+    for (a, b) in clip.ring.iter().copied().zip(clip.ring.iter().copied().cycle().skip(1)) {
+        if !bounds.overlaps(Bounds::from_points([a, b])) {
+            continue;
+        }
+        let edge = b - a;
+        let coefficients = points.map(|[x, y, _, w]| {
+            edge.x * (y - a.y * w) - edge.y * (x - a.x * w)
+        });
+        roots_of_coefficients(coefficients, stops);
+    }
+    stops.sort_unstable_by(f64::total_cmp);
+    stops.dedup_by(|a, b| (*a - *b).abs() <= 8.0 * f64::EPSILON);
+    for interval in stops.windows(2) {
+        let mid = (interval[0] + interval[1]) * 0.5;
+        if clip.keeps(xy(cartesian(de_casteljau(points, mid)))) {
+            append_kept_range(ranges, interval[0], interval[1]);
+        }
+    }
+}
+
+fn roots_of_coefficients(coefficients: [f64; 4], stops: &mut Vec<f64>) {
+    if coefficients.iter().all(|coefficient| coefficient.is_finite()) {
+        let scale = coefficients.iter().copied().map(f64::abs).fold(0.0, f64::max);
+        if scale != 0.0 {
+            bernstein_roots(coefficients.map(|coefficient| coefficient / scale), 0.0, 1.0, stops);
+        }
+    }
+}
+
+/// Isolates crossings of an edge's supporting line using its Bernstein
+/// coefficients. A hull all on one side has no crossing. Only branches
+/// containing a root subdivide; convergence is to parameter precision,
+/// independent of the ratio of curve size to aperture size.
+fn bernstein_roots([a, b, c, d]: [f64; 4], start: f64, end: f64, roots: &mut Vec<f64>) {
+    if [a, b, c, d].iter().all(|&x| x >= 0.0) || [a, b, c, d].iter().all(|&x| x <= 0.0) {
+        return;
+    }
+    let mid = (start + end) * 0.5;
+    if end - start <= 4.0 * f64::EPSILON {
+        roots.push(mid);
+        return;
+    }
+    let ab = (a + b) * 0.5;
+    let bc = (b + c) * 0.5;
+    let cd = (c + d) * 0.5;
+    let left = (ab + bc) * 0.5;
+    let right = (bc + cd) * 0.5;
+    let center = (left + right) * 0.5;
+    if center == 0.0 {
+        roots.push(mid);
+    }
+    bernstein_roots([a, ab, left, center], start, mid, roots);
+    bernstein_roots([center, right, cd, d], mid, end, roots);
 }
 
 pub(super) fn depth_interval(a: f64, b: f64, bounds: [f64; 2]) -> Option<(f64, f64)> {
@@ -1165,7 +1207,8 @@ pub(super) fn clip_curves_to_depth(
             Curve::Line { start, end } => {
                 if let Some((a, b)) = depth_interval(depth(start), depth(end), bounds) {
                     let d = end - start;
-                    out.push((Curve::Line { start: start + d * a, end: start + d * b },
+                    let point = |t| if t == 1.0 { end } else { start + d * t };
+                    out.push((Curve::Line { start: point(a), end: point(b) },
                         if patterned { origin + d.length() * a } else { 0.0 }));
                 }
             }
@@ -1209,7 +1252,7 @@ pub(super) fn clip_curves_to_depth(
                 let points = [p0, p1, p2, p3];
                 let hom = cubic_hom(points, &weights);
                 ranges.clear();
-                cubic_depth_ranges(&hom, &depth, bounds, 0.0, 1.0, &mut ranges);
+                cubic_depth_ranges(&hom, &depth, bounds, &mut stops, &mut ranges);
                 for &(a, b) in &ranges {
                     let piece = if a == 0.0 && b == 1.0 {
                         curve.clone()
@@ -1228,32 +1271,34 @@ pub(super) fn clip_curves_to_depth(
 }
 
 fn cubic_depth_ranges(
-    points: &[[f64; 4]],
+    points: &[[f64; 4]; 4],
     depth: &impl Fn(Vector3) -> f64,
     bounds: [f64; 2],
-    start: f64,
-    end: f64,
+    stops: &mut Vec<f64>,
     ranges: &mut Vec<(f64, f64)>,
 ) {
-    let depths = points.iter().map(|point| depth(cartesian(*point)));
-    let low = depths.clone().fold(f64::INFINITY, f64::min);
-    let high = depths.fold(f64::NEG_INFINITY, f64::max);
+    let depths = points.map(|point| depth(cartesian(point)));
+    let low = depths.into_iter().fold(f64::INFINITY, f64::min);
+    let high = depths.into_iter().fold(f64::NEG_INFINITY, f64::max);
     if high < bounds[0] || low > bounds[1] {
         return;
     }
     if low >= bounds[0] && high <= bounds[1] {
-        append_kept_range(ranges, start, end);
-    } else if end - start <= 1.0 / 1024.0 {
-        let a = depth(cartesian(points[0]));
-        let b = depth(cartesian(points[points.len() - 1]));
-        if let Some((a, b)) = depth_interval(a, b, bounds) {
-            append_kept_range(ranges, start + (end - start) * a, start + (end - start) * b);
+        ranges.push((0.0, 1.0));
+        return;
+    }
+    stops.clear();
+    stops.extend([0.0, 1.0]);
+    for boundary in bounds.into_iter().filter(|boundary| boundary.is_finite()) {
+        roots_of_coefficients(std::array::from_fn(|i| (depths[i] - boundary) * points[i][3]), stops);
+    }
+    stops.sort_unstable_by(f64::total_cmp);
+    stops.dedup_by(|a, b| (*a - *b).abs() <= 8.0 * f64::EPSILON);
+    for interval in stops.windows(2) {
+        let mid = (interval[0] + interval[1]) * 0.5;
+        if (bounds[0]..=bounds[1]).contains(&depth(cartesian(de_casteljau(points, mid)))) {
+            append_kept_range(ranges, interval[0], interval[1]);
         }
-    } else {
-        let mid = (start + end) * 0.5;
-        let (left, right) = split_hom(points, 0.5);
-        cubic_depth_ranges(&left, depth, bounds, start, mid, ranges);
-        cubic_depth_ranges(&right, depth, bounds, mid, end, ranges);
     }
 }
 
@@ -1265,38 +1310,11 @@ fn append_kept_range(ranges: &mut Vec<(f64, f64)>, start: f64, end: f64) {
     }
 }
 
-/// [`clip_cubic`] for the cubic `points` covering the parameters `[t0, t1]` of
-/// its source, with the source parameter at which each piece starts.
-fn clip_cubic_along(
-    points: &[[f64; 4]],
-    polygon: &[Vector2],
-    depth: usize,
-    t0: f64,
-    t1: f64,
-) -> Vec<(Curve, f64)> {
-    let cartesian_points: Vec<Vector3> = points.iter().copied().map(cartesian).collect();
-    if cartesian_points
-        .iter()
-        .all(|point| super::clip::point_inside(*point, polygon))
-    {
-        return vec![(cubic_from_hom(points), t0)];
-    }
-    if outside_one_edge(&cartesian_points, polygon) {
-        return Vec::new();
-    }
-    if depth >= 10 {
-        let mid = cartesian(de_casteljau(points, 0.5));
-        return if super::clip::point_inside(mid, polygon) {
-            vec![(cubic_from_hom(points), t0)]
-        } else {
-            Vec::new()
-        };
-    }
-    let (left, right) = split_hom(points, 0.5);
-    let mid = (t0 + t1) * 0.5;
-    let mut out = clip_cubic_along(&left, polygon, depth + 1, t0, mid);
-    out.extend(clip_cubic_along(&right, polygon, depth + 1, mid, t1));
-    out
+fn clip_cubic_along(points: &[[f64; 4]; 4], polygon: &[Vector2]) -> Vec<(Curve, f64)> {
+    let clip = super::polygon_cut::PolygonCut::new(polygon, super::ClipSense::KeepInside);
+    let mut ranges = Vec::new();
+    clipped_cubic_ranges(points, &clip, &mut Vec::new(), &mut ranges);
+    ranges.into_iter().map(|(a, b)| (cubic_from_hom(&split_range(points, a, b)), a)).collect()
 }
 
 fn elliptic_point(center: Vector3, u: Vector3, v: Vector3, t: f64) -> Vector3 {
@@ -2152,30 +2170,6 @@ fn elliptic_edge_hits(
         }
     }
     hits
-}
-
-fn clip_cubic(points: &[[f64; 4]], polygon: &[Vector2], depth: usize) -> Vec<Curve> {
-    if points.len() != 4 {
-        return bezier_to_cubics(points, 0)
-            .into_iter()
-            .flat_map(|curve| clip_curves(&[curve], polygon))
-            .collect();
-    }
-    clip_cubic_along(points, polygon, depth, 0.0, 1.0)
-        .into_iter()
-        .map(|(curve, _)| curve)
-        .collect()
-}
-
-fn outside_one_edge(points: &[Vector3], polygon: &[Vector2]) -> bool {
-    polygon.iter().enumerate().any(|(index, start)| {
-        let end = polygon[(index + 1) % polygon.len()];
-        points.iter().all(|point| {
-            let cross =
-                (end.x - start.x) * (point.y - start.y) - (end.y - start.y) * (point.x - start.x);
-            cross < -1e-7
-        })
-    })
 }
 
 #[cfg(test)]

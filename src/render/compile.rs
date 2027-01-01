@@ -187,6 +187,7 @@ fn compile_scene<'a>(
         pending_strokes: Vec::new(),
         segment_stops: Vec::new(),
         block_depth: 0,
+        depth_slab: None,
     };
     compiler.walk_block(&block, &Frame::model(), &Transform::identity(), &[]);
     if compiler.text_halted {
@@ -562,6 +563,7 @@ struct Compiler<'a> {
     pending_strokes: Vec<Stroke>,
     segment_stops: Vec<f64>,
     block_depth: usize,
+    depth_slab: Option<DepthSlab>,
 }
 
 /// [`Scene::patterns`] being built, each element list stored once.
@@ -966,6 +968,16 @@ impl<'doc> Compiler<'doc> {
     ) {
         if self.text_halted {
             return;
+        }
+        if let Some(slab) = self.depth_slab {
+            match slab.text_plane(transform.origin, transform.axis_x, transform.axis_y) {
+                Cut::Keep => {}
+                Cut::Drop => return,
+                Cut::Crosses => {
+                    self.diagnostic(entity.common().handle, kind_of(entity), DiagnosticKind::ClipStandIn);
+                    return;
+                }
+            }
         }
         let Some(mut provenance) = self.provenance(entity.common().handle) else { return; };
         if !stored {
@@ -2481,14 +2493,18 @@ impl<'doc> Compiler<'doc> {
         let clip = super::sheet::map_polygon(transform, custom.as_deref().unwrap_or(&rect));
         let border = (custom.is_none() && border_visible).then_some(rect);
         let center_z = viewport.center.z;
-        let to_paper = super::sheet::model_to_paper(viewport).then(transform);
+        let length = viewport.view_direction.length();
+        let direction = if length.is_finite() && length > 1e-9 {
+            viewport.view_direction * (1.0 / length)
+        } else {
+            Vector3::UNIT_Z
+        };
+        let to_paper = super::sheet::model_to_paper(viewport, direction).then(transform);
         let record = self.record_id(viewport.common.handle);
         let mut sheet_boundary = None;
         if !self.measuring {
             if let Some(state) = &mut self.sheet_walk {
-                let direction = viewport.view_direction;
-                let projection = if direction.length_squared() <= 1e-18
-                    || (direction.z > 0.0 && direction.x.hypot(direction.y) <= direction.z * 1e-9)
+                let projection = if direction.z > 0.0 && direction.x.hypot(direction.y) <= direction.z * 1e-9
                 {
                     ViewportProjection::Plan {
                         origin: to_paper.apply(Vector3::ZERO),
@@ -2540,7 +2556,6 @@ impl<'doc> Compiler<'doc> {
         let fill_from = self.scene.fills.len();
         let glyph_from = self.scene.glyphs.len();
         let picture_from = self.scene.pictures.len();
-        let outline_from = self.sheet_walk.as_ref().map_or(0, |state| state.fills.len());
         let cut_from = self.cut_mark();
         let budget_before = self.budget.clone();
         let mut low = Vector2::new(f64::INFINITY, f64::INFINITY);
@@ -2578,7 +2593,14 @@ impl<'doc> Compiler<'doc> {
         if streamed_strokes {
             self.stroke_cuts.push(StrokeCut::new(&clip, ClipSense::KeepInside, true));
         }
+        let slab = DepthSlab::new(viewport, &to_paper, direction);
+        if slab.is_none() && (viewport.status.front_clipping || viewport.status.back_clipping) {
+            self.omit_at(entity, &source.insert_path, DiagnosticKind::ClipStandIn,
+                || "viewport depth cannot be mapped".into());
+        }
+        let saved_depth = std::mem::replace(&mut self.depth_slab, slab);
         self.walk_block("*Model_Space", &Frame::model(), &to_paper, &[]);
+        self.depth_slab = saved_depth;
         if streamed_strokes {
             self.stroke_cuts.pop();
         }
@@ -2595,22 +2617,8 @@ impl<'doc> Compiler<'doc> {
         self.viewport_frozen = saved_frozen;
         self.visual = saved_visual;
         self.scene.visual_style = self.visual.clone();
-        if viewport.status.front_clipping || viewport.status.back_clipping {
-            let mut no_outlines = Vec::new();
-            let outlines = self.sheet_walk.as_mut().map_or(&mut no_outlines, |state| &mut state.fills);
-            let stand_in = clip_viewport_depth(
-                &mut self.scene,
-                &self.patterns.elements,
-                [stroke_from, fill_from, glyph_from, picture_from, outline_from],
-                outlines,
-                viewport,
-                &to_paper,
-                self.curve_samples,
-            );
-            if stand_in {
-                self.omit_at(entity, &source.insert_path, DiagnosticKind::ClipStandIn,
-                    || "viewport depth crosses a filled surface or picture".into());
-            }
+        if let Some(slab) = slab {
+            clip_stroke_depth(&mut self.scene.strokes, &self.patterns.elements, stroke_from, slab, self.curve_samples);
         }
         let planar_stroke_from = if streamed_strokes { self.scene.strokes.len() } else { stroke_from };
         clip_recent_geometry(
@@ -2882,19 +2890,7 @@ impl<'doc> Compiler<'doc> {
         transform: &Transform,
         path: &[Handle],
     ) {
-        const MAX_BLOCK_DEPTH: usize = 64;
-        if self.block_depth >= MAX_BLOCK_DEPTH {
-            let record = self.record_id(insert.common.handle);
-            if let Some(state) = &mut self.sheet_walk {
-                if !self.measuring {
-                    state.limit = Some(CompileLimit::BlockDepth { record, limit: MAX_BLOCK_DEPTH });
-                }
-            } else {
-                self.omit(
-                    EntityRef { handle: insert.common.handle, insert_path: path.into() },
-                    "Insert", DiagnosticKind::Unsupported, || "insert nesting is too deep".into(),
-                );
-            }
+        if self.block_depth_spent(insert.common.handle, path, "Insert") {
             return;
         }
         let insert_doc = self.doc;
@@ -3065,6 +3061,23 @@ impl<'doc> Compiler<'doc> {
             return;
         }
         self.leave_doc(saved);
+    }
+
+    fn block_depth_spent(&mut self, handle: Handle, path: &[Handle], kind: &'static str) -> bool {
+        const MAX_BLOCK_DEPTH: usize = 64;
+        if self.block_depth < MAX_BLOCK_DEPTH {
+            return false;
+        }
+        let record = self.record_id(handle);
+        if let Some(state) = &mut self.sheet_walk {
+            if !self.measuring && state.limit.is_none() {
+                state.limit = Some(CompileLimit::BlockDepth { record, limit: MAX_BLOCK_DEPTH });
+            }
+        } else {
+            self.omit(EntityRef { handle, insert_path: path.into() }, kind,
+                DiagnosticKind::Unsupported, || "block nesting is too deep".into());
+        }
+        true
     }
 
     fn insert_cells(&mut self, insert: &Insert, path: &[Handle]) -> Option<Vec<Transform>> {
@@ -3428,6 +3441,17 @@ impl<'doc> Compiler<'doc> {
                 let axis_y = glyph_transform.apply_rotation(local_y);
                 let scale_x = axis_x.length().max(1e-9);
                 let scale_y = axis_y.length().max(1e-9);
+                if let Some(slab) = self.depth_slab {
+                    match slab.text_plane(anchor, axis_x, axis_y) {
+                        Cut::Keep => {}
+                        Cut::Drop => return,
+                        Cut::Crosses => {
+                            self.omit(source, kind_of(entity), DiagnosticKind::ClipStandIn,
+                                || "depth clipping requires the outline of a tilted glyph run".into());
+                            return;
+                        }
+                    }
+                }
                 self.scene.glyphs.push(super::scene::GlyphRun {
                     text: painted.into_owned(),
                     anchor,
@@ -3969,6 +3993,9 @@ impl<'doc> Compiler<'doc> {
         if self.stack.contains(&key) {
             return false;
         }
+        if self.block_depth_spent(table.common.handle, path, "Table") {
+            return true;
+        }
         // The block is saved already turned to the table's direction (a
         // table turned 90° stores block lines along +Y and MTEXT with
         // direction (0,1)), so it is only moved to the insertion point.
@@ -3988,14 +4015,7 @@ impl<'doc> Compiler<'doc> {
         let owner = self.replace_owner(Some(picture_owner));
         let mut child_path = path.to_vec();
         child_path.push(table.common.handle);
-        let handles = self.ordered_handles(record);
-        self.stack.insert(key.clone());
-        for handle in &handles {
-            if let Some(entity) = self.doc.get_entity(*handle) {
-                self.draw(entity, &child, &placed, &child_path);
-            }
-        }
-        self.stack.remove(&key);
+        self.walk_picture(record, key, &child, &placed, &child_path);
         self.replace_owner(owner);
         true
     }
@@ -4031,6 +4051,9 @@ impl<'doc> Compiler<'doc> {
         if self.stack.contains(&key) {
             return false;
         }
+        if self.block_depth_spent(base.common.handle, path, "Dimension") {
+            return true;
+        }
         let child = Frame::from_insert(self.look(), frame, &base.common);
         let picture_owner = self.sheet_walk.as_ref().and_then(|state| state.owner)
             .unwrap_or_else(|| self.record_id(base.common.handle));
@@ -4041,16 +4064,25 @@ impl<'doc> Compiler<'doc> {
         let placed = Transform::from_matrix(Matrix4::translation(offset.x, offset.y, offset.z)).then(transform);
         let mut child_path = path.to_vec();
         child_path.push(base.common.handle);
-        let handles = self.ordered_handles(record);
-        self.stack.insert(key.clone());
-        for handle in &handles {
-            if let Some(entity) = self.doc.get_entity(*handle) {
-                self.draw(entity, &child, &placed, &child_path);
-            }
-        }
-        self.stack.remove(&key);
+        self.walk_picture(record, key, &child, &placed, &child_path);
         self.replace_owner(owner);
         true
+    }
+
+    fn walk_picture(
+        &mut self, record: &crate::tables::BlockRecord, key: String,
+        frame: &Frame, transform: &Transform, path: &[Handle],
+    ) {
+        let handles = self.ordered_handles(record);
+        self.stack.insert(key.clone());
+        self.block_depth += 1;
+        for handle in &handles {
+            if let Some(entity) = self.doc.get_entity(*handle) {
+                self.draw(entity, frame, transform, path);
+            }
+        }
+        self.block_depth -= 1;
+        self.stack.remove(&key);
     }
 
     /// Sets the runs `explode` makes of an MTEXT one after another, as they measure. They come with their places in the
@@ -5036,6 +5068,17 @@ impl<'doc> Compiler<'doc> {
         if triangles.len() < 3 {
             self.fallback(entity, frame, source);
             return;
+        }
+        if let Some(slab) = self.depth_slab {
+            match slab.classify(triangles.iter().copied()) {
+                Cut::Keep => {}
+                Cut::Drop => return,
+                Cut::Crosses => {
+                    self.omit(source, kind_of(entity), DiagnosticKind::ClipStandIn,
+                        || "viewport depth crosses a filled surface".into());
+                    return;
+                }
+            }
         }
         let mut style = resolve_style(self.look(), entity.common(), frame, &self.visual, self.sheet, self.plot_weight_scale);
         let background = background
@@ -6144,6 +6187,17 @@ impl<'doc> Compiler<'doc> {
         if self.image_frame_shows() {
             self.draw_image_frame(image.corners(), entity, frame, transform, source.clone());
         }
+        if let Some(slab) = self.depth_slab {
+            match slab.classify(image.corners().map(|point| transform.apply(point))) {
+                Cut::Keep => {}
+                Cut::Drop => return,
+                Cut::Crosses => {
+                    self.omit(source, "RasterImage", DiagnosticKind::ClipStandIn,
+                        || "viewport depth crosses a raster image".into());
+                    return;
+                }
+            }
+        }
         if self.sheet_walk.is_some() {
             self.draw_bound_raster(image, transform, source);
             return;
@@ -6713,6 +6767,17 @@ impl<'doc> Compiler<'doc> {
         transform: &Transform,
         source: EntityRef,
     ) {
+        if let Some(slab) = self.depth_slab {
+            match slab.classify(corners.map(|point| transform.apply(point))) {
+                Cut::Keep => {}
+                Cut::Drop => return,
+                Cut::Crosses => {
+                    let kind = self.doc.get_entity(source.handle).map_or("Picture", kind_of);
+                    self.omit(source, kind, DiagnosticKind::ClipStandIn, || "viewport depth crosses a picture".into());
+                    return;
+                }
+            }
+        }
         let (triangles, uvs) = quad_triangles(corners, decoded.width as f32, decoded.height as f32);
         self.scene.pictures.push(super::scene::Picture {
             triangles: world(transform, triangles),
@@ -7017,87 +7082,90 @@ fn has_drawable_pattern_line(hatch: &crate::entities::Hatch) -> bool {
     })
 }
 
-fn clip_viewport_depth(
-    scene: &mut Scene,
-    patterns: &[Vec<f64>],
-    [stroke_from, fill_from, glyph_from, picture_from, outline_from]: [usize; 5],
-    outlines: &mut Vec<OutlineFill>,
-    viewport: &crate::entities::Viewport,
-    paper_transform: &Transform,
-    curve_samples: bool,
-) -> bool {
-    let linear = Matrix3::from_rows(
-        [
-            paper_transform.matrix.m[0][0],
-            paper_transform.matrix.m[0][1],
-            paper_transform.matrix.m[0][2],
-        ],
-        [
-            paper_transform.matrix.m[1][0],
-            paper_transform.matrix.m[1][1],
-            paper_transform.matrix.m[1][2],
-        ],
-        [
-            paper_transform.matrix.m[2][0],
-            paper_transform.matrix.m[2][1],
-            paper_transform.matrix.m[2][2],
-        ],
-    );
-    let inverse = linear.inverse();
-    let translation = Vector3::new(
-        paper_transform.matrix.m[0][3],
-        paper_transform.matrix.m[1][3],
-        paper_transform.matrix.m[2][3],
-    );
-    let depth = |point: Vector3| {
-        let model = inverse
-            .as_ref()
-            .map(|transform| *transform * (point - translation))
-            .unwrap_or(point);
-        (model - viewport.view_target).dot(&viewport.view_direction)
-    };
-    let low = if viewport.status.back_clipping { viewport.back_clip_z } else { f64::NEG_INFINITY };
-    let high = if viewport.status.front_clipping { viewport.front_clip_z } else { f64::INFINITY };
-    let visible = |point| (low..=high).contains(&depth(point));
-    for stroke in scene.strokes.split_off(stroke_from) {
+#[derive(Clone, Copy)]
+struct DepthSlab {
+    origin: Vector3,
+    axis: Vector3,
+    bounds: [f64; 2],
+}
+
+impl DepthSlab {
+    fn new(viewport: &crate::entities::Viewport, to_paper: &Transform, direction: Vector3) -> Option<Self> {
+        if !viewport.status.front_clipping && !viewport.status.back_clipping {
+            return None;
+        }
+        let m = &to_paper.matrix.m;
+        let inverse = Matrix3::from_rows(
+            [m[0][0], m[0][1], m[0][2]],
+            [m[1][0], m[1][1], m[1][2]],
+            [m[2][0], m[2][1], m[2][2]],
+        ).inverse()?;
+        let axis = inverse.transpose() * direction;
+        Some(Self {
+            origin: to_paper.apply(viewport.view_target),
+            axis,
+            bounds: [
+                if viewport.status.back_clipping { viewport.back_clip_z } else { f64::NEG_INFINITY },
+                if viewport.status.front_clipping { viewport.front_clip_z } else { f64::INFINITY },
+            ],
+        })
+    }
+
+    fn depth(self, point: Vector3) -> f64 {
+        (point - self.origin).dot(&self.axis)
+    }
+
+    fn classify(self, points: impl IntoIterator<Item = Vector3>) -> Cut {
+        let (min, max) = points.into_iter().map(|point| self.depth(point)).fold(
+            (f64::INFINITY, f64::NEG_INFINITY),
+            |(min, max), value| (min.min(value), max.max(value)),
+        );
+        if max < self.bounds[0] || min > self.bounds[1] {
+            Cut::Drop
+        } else if min < self.bounds[0] || max > self.bounds[1] {
+            Cut::Crosses
+        } else {
+            Cut::Keep
+        }
+    }
+
+    fn text_plane(self, origin: Vector3, x: Vector3, y: Vector3) -> Cut {
+        if [x, y].into_iter().any(|axis| self.axis.dot(&axis).abs() > 1e-12 * self.axis.length() * axis.length()) {
+            // An unlaid-out tilted run has no reliable ink bounds.
+            Cut::Crosses
+        } else {
+            self.classify([origin])
+        }
+    }
+}
+
+fn clip_stroke_depth(
+    strokes: &mut Vec<Stroke>, patterns: &[Vec<f64>], stroke_from: usize,
+    slab: DepthSlab, curve_samples: bool,
+) {
+    let depth = |point| slab.depth(point);
+    let visible = |point| (slab.bounds[0]..=slab.bounds[1]).contains(&depth(point));
+    for stroke in strokes.split_off(stroke_from) {
         if stroke.curves.iter().all(|curve| matches!(curve, Curve::Line { .. })) {
             if stroke.points.iter().copied().all(visible) {
-                scene.strokes.push(stroke);
+                strokes.push(stroke);
             } else if !stroke.dot {
-                clip_linear_stroke(&mut scene.strokes, &stroke, patterns, |a, b, keep| {
-                    if let Some((start, end)) = super::curves::depth_interval(depth(a), depth(b), [low, high]) {
+                clip_linear_stroke(strokes, &stroke, patterns, |a, b, keep| {
+                    if let Some((start, end)) = super::curves::depth_interval(depth(a), depth(b), slab.bounds) {
                         let at = |t| if t == 1.0 { b } else { a + (b - a) * t };
                         keep(at(start), at(end));
                     }
                 });
             }
         } else {
-            let pieces = super::curves::clip_curves_to_depth(&stroke.curves, depth, [low, high], stroke.pattern.is_some());
-            emit_clipped_curves(&mut scene.strokes, &stroke, patterns, pieces, curve_samples);
+            let pieces = super::curves::clip_curves_to_depth(&stroke.curves, depth, slab.bounds, stroke.pattern.is_some());
+            if pieces.iter().map(|(curve, _)| curve).eq(&stroke.curves) {
+                strokes.push(stroke);
+            } else {
+                emit_clipped_curves(strokes, &stroke, patterns, pieces, curve_samples);
+            }
         }
     }
-    let keep_fill = |points: &mut dyn Iterator<Item = &Vector3>, stand_in: &mut bool| {
-        let (min, max) = points.copied().map(depth).fold((f64::INFINITY, f64::NEG_INFINITY),
-            |(min, max), value| (min.min(value), max.max(value)));
-        if max < low || min > high {
-            return false;
-        }
-        if min < low || max > high {
-            *stand_in = true;
-            return false;
-        }
-        true
-    };
-    let mut stand_in = false;
-    let fills = scene.fills.split_off(fill_from);
-    scene.fills.extend(fills.into_iter().filter(|fill| keep_fill(&mut fill.triangles.iter(), &mut stand_in)));
-    let rings = outlines.split_off(outline_from);
-    outlines.extend(rings.into_iter().filter(|fill| keep_fill(&mut fill.rings.iter().flatten(), &mut stand_in)));
-    let pictures = scene.pictures.split_off(picture_from);
-    scene.pictures.extend(pictures.into_iter().filter(|picture| keep_fill(&mut picture.triangles.iter(), &mut stand_in)));
-    let glyphs = scene.glyphs.split_off(glyph_from);
-    scene.glyphs.extend(glyphs.into_iter().filter(|glyph| visible(glyph.anchor)));
-    stand_in
 }
 
 /// Pattern of a curve of `length` kept whole, or `None` when `fit_runs`

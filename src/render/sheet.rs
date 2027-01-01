@@ -157,13 +157,8 @@ fn signed_area(polygon: &[Vector2]) -> f64 {
 /// twisted by `-a` shows a model text written at angle `a` horizontally. `view_center` is the
 /// display-coordinate point that lands on the viewport center. The projection
 /// is orthographic: a perspective flag does not foreshorten the window.
-pub(crate) fn model_to_paper(viewport: &Viewport) -> Transform {
+pub(crate) fn model_to_paper(viewport: &Viewport, direction: Vector3) -> Transform {
     let scale = viewport_scale(viewport);
-    let direction = if viewport.view_direction.length_squared() > 1e-18 {
-        viewport.view_direction
-    } else {
-        Vector3::UNIT_Z
-    };
     let to_view = Matrix4::from_matrix3(Matrix3::arbitrary_axis(direction).transpose());
     Transform::from_translation(-viewport.view_target)
         .then(&Transform::from_matrix(to_view))
