@@ -8,7 +8,7 @@ use super::{
     for_each_owned_handle, part_commons, subentity_records, AsRead, CadDocument, DrawnRecord,
     OwnedRecord, RecordNotes, SeededMap,
 };
-use crate::entities::{AttributeEntity, Block, EntityCommon, EntityType, RawRecord};
+use crate::entities::{AttributeEntity, Block, EntityCommon, EntityType, Leader, LeaderCreationType, RawRecord};
 use crate::io::dwg::dwg_document_builder::HIDDEN_NAME_APP;
 use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
 use crate::io::dwg::dwg_stream_writers::object_writer::begin_names;
@@ -748,6 +748,18 @@ impl CadDocument {
     pub(crate) fn is_from_reading(&self, common: &EntityCommon) -> bool {
         let reading = common.read_as.reading_of(common.handle);
         reading.is_some() && reading == self.as_read.records.reading
+    }
+
+    /// What a save states that `leader` has for its annotation. A program that
+    /// gave it one and did not say of what kind gets the kind it is.
+    pub(crate) fn written_annotation(&self, leader: &Leader) -> LeaderCreationType {
+        let is_unstated = leader.creation_type == LeaderCreationType::NoAnnotation && !self.is_from_reading(&leader.common);
+        match self.get_entity(leader.annotation_handle).filter(|_| is_unstated) {
+            Some(EntityType::MText(_)) => LeaderCreationType::WithText,
+            Some(EntityType::Tolerance(_)) => LeaderCreationType::WithTolerance,
+            Some(EntityType::Insert(_)) => LeaderCreationType::WithBlock,
+            _ => leader.creation_type,
+        }
     }
 
     /// Whether what is kept under the number `record`, beside the bytes, is of

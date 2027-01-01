@@ -55,6 +55,7 @@ fn leader_ending_at(degrees: f64) -> Leader {
         Vector3::new(0.0, 0.0, 0.0),
         Vector3::new(100.0 * radians.cos(), 100.0 * radians.sin(), 0.0),
     )
+    .with_creation_type(LeaderCreationType::WithText)
 }
 
 #[test]
@@ -83,7 +84,6 @@ fn r14_dwg_derives_the_hook_like_later_versions() {
 
     let mut steep = leader_ending_at(45.0);
     steep.hookline_enabled = false;
-    steep.creation_type = LeaderCreationType::WithText;
     assert!(round_trip(DxfVersion::AC1014, steep).hookline_enabled);
 }
 

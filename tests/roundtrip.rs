@@ -155,6 +155,7 @@ fn build_rich_document(version: DxfVersion) -> (CadDocument, usize) {
     // R2000+ DWG does not store the hook flag. This 45° text leader reads
     // back hooked, so the source matches that derived state.
     let mut leader = Leader::two_point(Vector3::new(0.0, 0.0, 0.0), Vector3::new(10.0, 10.0, 0.0));
+    leader.creation_type = LeaderCreationType::WithText;
     leader.hookline_enabled = true;
     doc.add_entity(EntityType::Leader(Box::new(leader))).unwrap();
     count += 1;
@@ -1746,7 +1747,8 @@ dwg_entity_roundtrip!(
 );
 dwg_entity_roundtrip!(dwg_rt_leader, {
     let mut leader = Leader::two_point(Vector3::new(0.0, 0.0, 0.0), Vector3::new(10.0, 10.0, 0.0));
-    // R2000+ DWG derives the hook from this 45° last segment.
+    // R2000+ DWG derives the hook of a text leader from this 45° last segment.
+    leader.creation_type = LeaderCreationType::WithText;
     leader.hookline_enabled = true;
     EntityType::Leader(Box::new(leader))
 });

@@ -1984,7 +1984,7 @@ impl<'a> DwgObjectWriter<'a> {
         // Unknown B
         self.writer.write_bit(e.dwg_unknown_bit1);
         // Annotation type BS
-        self.writer.write_bit_short(e.creation_type.to_value());
+        self.writer.write_bit_short(self.document.written_annotation(e).to_value());
         // Path type BS
         self.writer.write_bit_short(e.path_type as i16);
 

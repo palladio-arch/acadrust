@@ -4,13 +4,14 @@
 
 mod stored_records;
 
-use acadrust::entities::{EntityType, Line};
+use acadrust::entities::{EntityType, Insert, Leader, LeaderCreationType, Line, MText, Tolerance};
 use acadrust::nested_copy::NestedCopyMode;
 use acadrust::tables::{BlockRecord, LineType, LineTypeElement};
 use acadrust::types::DxfVersion::{
     self, AC1012, AC1014, AC1015, AC1018, AC1021, AC1024, AC1027, AC1032,
 };
-use acadrust::{CadDocument, DxfReader, DxfWriter};
+use acadrust::types::{Color, Vector3};
+use acadrust::{CadDocument, DxfReader, DxfWriter, Handle};
 use stored_records::*;
 
 const FORMATS: [DxfVersion; 8] = [
@@ -229,4 +230,172 @@ fn an_unbroken_line_type_stays_unbroken_in_a_dxf_of_release_12() {
         (length_of(&saved, "UNBROKEN"), length_of(&saved, "BUILT")),
         (0.0, 5.0)
     );
+}
+
+// ── Leaders ─────────────────────────────────────────────────────────────────
+
+fn leader() -> Leader {
+    Leader::two_point(Vector3::ZERO, Vector3::new(4.0, 3.0, 0.0))
+}
+
+fn add_leader(document: &mut CadDocument, leader: Leader) -> Handle {
+    document
+        .add_entity(EntityType::Leader(Box::new(leader)))
+        .unwrap()
+}
+
+fn annotation_of(document: &CadDocument, handle: Handle) -> LeaderCreationType {
+    match document.get_entity(handle) {
+        Some(EntityType::Leader(leader)) => leader.creation_type,
+        other => panic!("not a leader: {other:?}"),
+    }
+}
+
+/// A text, a tolerance and a block reference.
+fn annotations(document: &mut CadDocument) -> [(Handle, LeaderCreationType); 3] {
+    let mut block = BlockRecord::new("Balloon");
+    block.handle = document.allocate_handle();
+    block.block_entity_handle = document.allocate_handle();
+    block.block_end_handle = document.allocate_handle();
+    document.block_records.add(block).unwrap();
+    let at = Vector3::new(4.0, 3.0, 0.0);
+    [
+        (
+            EntityType::MText(Box::new(MText::with_value("a note", at))),
+            LeaderCreationType::WithText,
+        ),
+        (
+            EntityType::Tolerance(Box::new(Tolerance::with_text(at, "{\\Fgdt;p}%%v0.5"))),
+            LeaderCreationType::WithTolerance,
+        ),
+        (
+            EntityType::Insert(Box::new(Insert::new("Balloon", at))),
+            LeaderCreationType::WithBlock,
+        ),
+    ]
+    .map(|(entity, kind)| (document.add_entity(entity).unwrap(), kind))
+}
+
+/// AutoCAD's audit counts a leader as damaged that says it has a text and names
+/// none.
+#[test]
+fn a_leader_that_a_program_built_is_saved_with_the_kind_of_annotation_it_has() {
+    let mut faults = Vec::new();
+    for version in FORMATS {
+        let mut document = CadDocument::with_version(version);
+        let mut expected = vec![(
+            add_leader(&mut document, leader()),
+            LeaderCreationType::NoAnnotation,
+        )];
+        for (annotation, kind) in annotations(&mut document) {
+            expected.push((
+                add_leader(&mut document, leader().with_annotation(annotation)),
+                kind,
+            ));
+            // One that is given its annotation where it stands.
+            let later = add_leader(&mut document, leader());
+            let Some(EntityType::Leader(leader)) = document.get_entity_mut(later) else {
+                panic!("the leader");
+            };
+            leader.annotation_handle = annotation;
+            expected.push((later, kind));
+        }
+        let stated = leader().with_creation_type(LeaderCreationType::WithText);
+        expected.push((
+            add_leader(&mut document, stated),
+            LeaderCreationType::WithText,
+        ));
+        for (form, saved) in written(&document) {
+            for &(handle, kind) in &expected {
+                let now = annotation_of(&saved, handle);
+                if now != kind {
+                    faults.push(format!(
+                        "{version:?} {form}: {handle:?}: {now:?}, not {kind:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert_none(&faults);
+}
+
+/// The DXF with no annotation stated in the one leader that says it has a block.
+fn unsaid_in_dxf(file: &[u8]) -> Vec<u8> {
+    const KIND: &str = " 73\r\n     2\r\n";
+    let (before, leaders) = std::str::from_utf8(file)
+        .unwrap()
+        .split_once("\r\nLEADER\r\n")
+        .expect("the leaders");
+    assert_eq!(
+        leaders.matches(KIND).count(),
+        1,
+        "the kind that the leader states"
+    );
+    [
+        before,
+        "\r\nLEADER\r\n",
+        &leaders.replace(KIND, " 73\r\n     3\r\n"),
+    ]
+    .concat()
+    .into_bytes()
+}
+
+/// A drawing can state what does not fit: a text that is gone, or none beside
+/// one that is there. Both stay in a leader that is written anew.
+#[test]
+fn a_leader_that_was_read_keeps_the_kind_of_annotation_it_states() {
+    let mut faults = Vec::new();
+    for version in FORMATS {
+        let mut document = CadDocument::with_version(version);
+        let text_gone = add_leader(
+            &mut document,
+            leader().with_creation_type(LeaderCreationType::WithText),
+        );
+        let (text, _) = annotations(&mut document)[0];
+        let unsaid = add_leader(&mut document, leader().with_annotation(text));
+        let mut states = |kind| {
+            let Some(EntityType::Leader(leader)) = document.get_entity_mut(unsaid) else {
+                panic!("the leader");
+            };
+            leader.creation_type = kind;
+            write(&document)
+        };
+        let files = [
+            states(LeaderCreationType::WithTolerance),
+            states(LeaderCreationType::WithBlock),
+        ];
+        let source = with_small_number(&files, unsaid, LeaderCreationType::NoAnnotation as u8);
+        for way in WAYS {
+            let mut document = read(&source, way);
+            for handle in [text_gone, unsaid] {
+                document
+                    .get_entity_mut(handle)
+                    .expect("the leader")
+                    .common_mut()
+                    .color = Color::Index(3);
+            }
+            let saved = read(&write(&document), Way::Stored);
+            let now = [text_gone, unsaid].map(|handle| annotation_of(&saved, handle));
+            if now
+                != [
+                    LeaderCreationType::WithText,
+                    LeaderCreationType::NoAnnotation,
+                ]
+            {
+                faults.push(format!("{version:?} {way:?}: {now:?}"));
+            }
+        }
+        for (form, saved) in written(&read_dxf(unsaid_in_dxf(&dxf(&document)))) {
+            let now = [text_gone, unsaid].map(|handle| annotation_of(&saved, handle));
+            if now
+                != [
+                    LeaderCreationType::WithText,
+                    LeaderCreationType::NoAnnotation,
+                ]
+            {
+                faults.push(format!("{version:?} from a DXF to a {form}: {now:?}"));
+            }
+        }
+    }
+    assert_none(&faults);
 }

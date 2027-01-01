@@ -599,8 +599,8 @@ pub struct EntityCommon {
     pub extras: Option<Box<EntityExtras>>,
 }
 
-/// A record of a DWG reading, or none. Only the reader makes one that is not
-/// empty, and what is in it has a meaning for the library alone.
+/// A record of a DWG reading, or a leader of a DXF one, or none. Only the
+/// readers make one that is not empty, and what is in it has a meaning for the library alone.
 ///
 /// With the `serde` feature it is a text or nothing. What comes back from that
 /// form means the same as long as the document is open that it was read into,

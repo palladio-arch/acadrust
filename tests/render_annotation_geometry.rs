@@ -109,10 +109,17 @@ fn a_leader_with_text_extends_one_saved_gap_beyond_its_last_vertex() {
         }
         handles.push(doc.add_entity(EntityType::Leader(Box::new(leader))).unwrap());
     }
+    // One that names a text and leaves unsaid what it is ends as it does once it is saved.
+    let text = acadrust::entities::MText::with_value("a note", Vector3::new(16.0, 4.0, 0.0));
+    let text = doc.add_entity(EntityType::MText(Box::new(text))).unwrap();
+    let mut unsaid = Leader::from_vertices(vec![Vector3::ZERO, Vector3::new(7.0, 4.0, 0.0), Vector3::new(12.0, 4.0, 0.0)])
+        .with_annotation(text);
+    unsaid.arrow_enabled = false;
+    handles.push(doc.add_entity(EntityType::Leader(Box::new(unsaid))).unwrap());
     let options = CompileOptions { skip_non_plot_layers: true, ..Default::default() };
     let scene = compile(&doc, &options);
     for (index, handle) in handles.into_iter().enumerate() {
-        let expected = Vector3::new([15.0, 16.5, 12.0][index], 4.0, 0.0);
+        let expected = Vector3::new([15.0, 16.5, 12.0, 15.0][index], 4.0, 0.0);
         assert!(scene.strokes.iter().filter(|stroke| stroke.source.handle == handle)
             .flat_map(|stroke| &stroke.points).any(|point| (*point - expected).length() < 1e-9));
         if index == 1 {

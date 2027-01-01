@@ -8,7 +8,7 @@
 
 use std::io::Cursor;
 
-use acadrust::entities::{EntityType, HooklineDirection, Leader, LeaderPathType};
+use acadrust::entities::{EntityType, HooklineDirection, Leader, LeaderCreationType, LeaderPathType};
 use acadrust::types::{DxfVersion, Vector3};
 use acadrust::{CadDocument, DwgReader, DwgWriter, DxfReader, DxfWriter};
 
@@ -145,7 +145,8 @@ fn r14_arrowhead_field_is_not_the_hook() {
         Vector3::new(0.0, 0.0, 0.0),
         Vector3::new(10.0, 40.0, 0.0),
         Vector3::new(30.0, 10.0, 0.0),
-    ]);
+    ])
+    .with_creation_type(LeaderCreationType::WithText);
     let read = round_trip(hooked);
     assert_eq!(read.arrowhead_type, 0);
     assert!(read.hookline_enabled);

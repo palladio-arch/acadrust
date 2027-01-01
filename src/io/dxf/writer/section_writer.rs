@@ -93,6 +93,9 @@ pub struct SectionWriter<'a, W: DxfStreamWriter> {
     /// The dimension styles by upper-case name: a hooked LEADER's extra
     /// vertex lies one arrow of its style before its end.
     dim_styles: HashMap<String, DimStyle>,
+    /// What [`CadDocument::written_annotation`] gives for each leader of which
+    /// it is not the field.
+    leader_annotations: HashMap<Handle, LeaderCreationType>,
     /// Block-record names needed by legacy TABLE INSERT data.
     block_record_names: HashMap<Handle, String>,
     /// Reactors of objects whose model has no reactor list (SCALE,
@@ -136,6 +139,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             byblock_material: None,
             text_style_names: HashMap::new(),
             dim_styles: HashMap::new(),
+            leader_annotations: HashMap::new(),
             block_record_names: HashMap::new(),
             kept_reactors: HashMap::new(),
             loft_input_entities: HashMap::new(),
@@ -362,6 +366,16 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             set.insert(r.handle());
             self.dim_styles.insert(r.name.to_uppercase(), r.clone());
         }
+        self.leader_annotations = document
+            .entities()
+            .filter_map(|entity| {
+                let EntityType::Leader(leader) = entity else {
+                    return None;
+                };
+                let written = document.written_annotation(leader);
+                (written != leader.creation_type).then_some((leader.common.handle, written))
+            })
+            .collect();
         for r in document.app_ids.iter() {
             set.insert(r.handle());
         }
@@ -6509,7 +6523,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_i16(72, leader.path_type.to_value())?;
 
         // Creation type
-        self.writer.write_i16(73, leader.creation_type.to_value())?;
+        let annotation = self.leader_annotations.get(&leader.common.handle).unwrap_or(&leader.creation_type);
+        self.writer.write_i16(73, annotation.to_value())?;
 
         // Hookline direction
         self.writer

@@ -24,7 +24,7 @@ use acadrust::io::dwg::file_headers::{
 };
 use acadrust::io::dxf::code_page::{encode_legacy_string, encoding_from_dwg_code_page};
 use acadrust::types::DxfVersion::{self, AC1012, AC1015, AC1018, AC1021, AC1024, AC1027};
-use acadrust::{CadDocument, DwgReader, DwgWriter, DxfError};
+use acadrust::{CadDocument, DwgReader, DwgWriter, DxfError, Handle};
 
 pub const HEADER: &str = "AcDb:Header";
 pub const CLASSES: &str = "AcDb:Classes";
@@ -513,6 +513,21 @@ impl Stored {
         assert!(!changed.is_empty(), "the change alters something");
         self.with_records(&changed)
     }
+}
+
+/// A file in which a number from 1 to 255 of a record is `value`. `files` are the
+/// same drawing twice, with that number alone another, and 1 to 3 in both.
+pub fn with_small_number(files: &[Vec<u8>; 2], handle: Handle, value: u8) -> Vec<u8> {
+    let stored = Stored::open(&files[0]);
+    let [mut record, other] = [stored.record(handle.value()), Stored::open(&files[1]).record(handle.value())];
+    let differing: Vec<_> = (0..record.bits.len()).filter(|&at| record.bits[at] != other.bits[at]).collect();
+    assert_eq!(record.bits.len(), other.bits.len());
+    assert!(matches!(differing[..], [_]) || matches!(differing[..], [at, next] if next == at + 1), "{differing:?}");
+    // Six bits that are 0 in both stand before the two that hold 1 to 3.
+    let start = differing[0] - 6;
+    assert_eq!(record.bits[start - 2..differing[0]], [&[false, true][..], &[false; 6]].concat());
+    record.replace(start..start + 8, &bits_of(&[value]));
+    stored.with_records(&[record])
 }
 
 // ── Texts before AC1021 ─────────────────────────────────────────────────────

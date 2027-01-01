@@ -118,7 +118,10 @@ pub struct Leader {
     pub arrow_enabled: bool,
     /// Path type
     pub path_type: LeaderPathType,
-    /// Creation type (what annotation is attached)
+    /// Creation type (what annotation is attached). A new leader has none. For
+    /// one that was not read and names an annotation but still says that it has
+    /// none, a save writes the type of the text, tolerance or block reference
+    /// that [`annotation_handle`](Self::annotation_handle) leads to.
     pub creation_type: LeaderCreationType,
     /// Which way the hook line runs from the leader's end, seen against
     /// [`horizontal_direction`](Self::horizontal_direction) (DXF 74, a bit
@@ -184,7 +187,7 @@ impl Leader {
             dimension_style: "Standard".to_string(),
             arrow_enabled: true,
             path_type: LeaderPathType::StraightLine,
-            creation_type: LeaderCreationType::WithText,
+            creation_type: LeaderCreationType::NoAnnotation,
             hookline_direction: HooklineDirection::Opposite,
             hookline_enabled: false,
             text_height: 2.5,
@@ -644,6 +647,7 @@ mod tests {
 
     fn text_leader(end: Vector3) -> Leader {
         Leader::two_point(Vector3::new(0.0, 0.0, 0.0), end)
+            .with_creation_type(LeaderCreationType::WithText)
     }
 
     fn at_degrees(degrees: f64) -> Leader {
@@ -702,14 +706,16 @@ mod tests {
         block.creation_type = LeaderCreationType::WithBlock;
         assert!(!block.derived_hookline_enabled());
 
-        let one_point = Leader::from_vertices(vec![Vector3::new(0.0, 0.0, 0.0)]);
+        let one_point = Leader::from_vertices(vec![Vector3::new(0.0, 0.0, 0.0)])
+            .with_creation_type(LeaderCreationType::WithText);
         assert!(!one_point.derived_hookline_enabled());
 
         let mut landing = Leader::with_landing(
             Vector3::new(0.0, 0.0, 0.0),
             Vector3::new(10.0, 10.0, 0.0),
             20.0,
-        );
+        )
+        .with_creation_type(LeaderCreationType::WithText);
         landing.hookline_enabled = false;
         assert!(!landing.derived_hookline_enabled());
     }

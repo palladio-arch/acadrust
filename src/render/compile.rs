@@ -4002,11 +4002,13 @@ impl<'doc> Compiler<'doc> {
         let arrow_enabled = leader.arrow_enabled
             && arrow_size > 0.0
             && !block.is_some_and(|r| r.name.eq_ignore_ascii_case("_NONE"));
+        let creation_type = self.doc.written_annotation(leader);
         let sized;
         let leader = if arrow_enabled != leader.arrow_enabled
+            || creation_type != leader.creation_type
             || (arrow_enabled && arrow_size != leader.arrow_size)
         {
-            sized = crate::entities::Leader { arrow_size, arrow_enabled, ..leader.clone() };
+            sized = crate::entities::Leader { arrow_size, arrow_enabled, creation_type, ..leader.clone() };
             &sized
         } else {
             leader

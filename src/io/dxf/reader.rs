@@ -14,7 +14,7 @@ use section_reader::SectionReader;
 
 use crate::document::CadDocument;
 use crate::entities::solid3d::AcisVersion;
-use crate::entities::EntityType;
+use crate::entities::{EntityType, ReadAs};
 use crate::error::{DxfError, Result};
 use crate::io::read::{push_read_diagnostic, ReadDiagnostic, ReadStage, SourceFormat};
 use crate::tables::TableEntry;
@@ -384,6 +384,7 @@ impl DxfReader {
         add_referenced_missing_layers(&mut document);
         document.resolve_references();
         document.line_types.keep_missing_lengths();
+        mark_leaders_read(&mut document);
         resolve_table_xrefs(&mut document);
         // Must follow `resolve_references`: handle-less legacy table records
         // (R12 STYLE entries) only receive their handles there, so running this
@@ -749,6 +750,20 @@ impl DxfReader {
             }
         }
         Ok(())
+    }
+}
+
+/// Mark the leaders as read, for what they state of their annotation: a save
+/// fills that in for those that a program built.
+fn mark_leaders_read(document: &mut CadDocument) {
+    if !document.entities().any(|entity| matches!(entity, EntityType::Leader(_))) {
+        return;
+    }
+    let reading = document.begin_reading();
+    for entity in document.entities_mut_keep_raw() {
+        if let EntityType::Leader(leader) = entity {
+            leader.common.read_as = ReadAs::new(reading, leader.common.handle);
+        }
     }
 }
 
