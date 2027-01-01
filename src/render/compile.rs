@@ -6382,7 +6382,19 @@ impl<'doc> Compiler<'doc> {
             return;
         }
         if self.image_frame_shows() {
-            self.draw_image_frame(image.corners(), entity, frame, transform, source.clone());
+            use super::raster_placement::{local_boundary, rasters_clip};
+
+            let kept = (rasters_clip(image) && image.clip_boundary.clip_mode == crate::entities::ClipMode::Outside)
+                .then(|| local_boundary(image)).flatten();
+            match kept {
+                Some(ring) => {
+                    let points = ring.iter().chain(&ring[..1]).map(|point| {
+                        transform.apply(image.insertion_point + image.u_vector * point.x + image.v_vector * point.y)
+                    }).collect::<Vec<_>>();
+                    self.emit_dedicated(&points, entity, frame, source.clone());
+                }
+                None => self.draw_image_frame(image.corners(), entity, frame, transform, source.clone()),
+            }
         }
         if let Some(slab) = self.depth_slab {
             match slab.classify(super::raster_placement::shown_corners(image).map(|point| transform.apply(point))) {

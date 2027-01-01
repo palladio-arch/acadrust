@@ -49,3 +49,21 @@ fn model_space_keeps_its_display_frames() {
     assert_eq!(frame_strokes(2, false), 1);
     assert_eq!(frame_strokes(0, false), 1);
 }
+
+/// The frame goes around the part its boundary leaves, in pixels from the
+/// centre of the top left one, whether or not the image file is there.
+#[test]
+fn the_frame_of_a_cropped_image_goes_around_the_part_that_is_left() {
+    use acadrust::entities::{ClipBoundary, ImageDisplayFlags};
+    use acadrust::types::Vector2;
+    let mut image = RasterImage::new("photo.png", Vector3::ZERO, 64.0, 32.0);
+    image.flags |= ImageDisplayFlags::USE_CLIPPING_BOUNDARY;
+    image.clipping_enabled = true;
+    image.clip_boundary = ClipBoundary::rectangular(Vector2::new(-0.5, -0.5), Vector2::new(63.5, 7.5));
+    let mut doc = CadDocument::new();
+    doc.add_entity(EntityType::RasterImage(Box::new(image))).unwrap();
+    let scene = compile(&doc, &CompileOptions::default());
+    let ys: Vec<f64> = scene.strokes.iter().flat_map(|stroke| &stroke.points).map(|point| point.y).collect();
+    assert_eq!(ys.iter().copied().fold(f64::INFINITY, f64::min), 24.0);
+    assert_eq!(ys.iter().copied().fold(f64::NEG_INFINITY, f64::max), 32.0);
+}

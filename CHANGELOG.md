@@ -8,6 +8,7 @@
 - **Render: a plotted leader runs on under its text** - to the far end of it, by the gap and the saved width of the text, where the text stands above the line; centred on the line (`DIMTAD` 0) it ends at its last vertex. It has no arrow where its first stretch is shorter than one.
 - **Render: the overlap of two loops of a solid NORMAL hatch is empty** - as for a pattern; it was filled.
 - **Render: a polyline whose vertices are all one point is a dot** - as such a LINE; it was not drawn.
+- **Render: the frame of a cropped raster image goes around the part that is left** - it went around the whole image.
 - **Render: the boundary of a raster image is read from its top left pixel** - as in a wipeout. It was read upwards and from the pixel's corner, so a whole image lost half a pixel on two sides and a part of it came from the other end.
 - **Render: a linetype whose `pattern_length` is 0 is drawn continuous** - on screen as in a plot, whatever elements it lists. Code that builds a `LineType` by hand has to set `pattern_length` to the sum of its elements; `add_element` does not.
 - **`%%c` is the diameter sign U+2205** - `parse_mtext`, `parse_plain_text`, `decode_single_line` and `SpecialChar::to_char` gave Ø (U+00D8). The renderer draws Ø where the font has no U+2205.
