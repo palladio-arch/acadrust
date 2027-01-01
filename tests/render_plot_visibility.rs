@@ -284,14 +284,14 @@ fn plotted_lineweight_does_not_follow_lwdisplay() {
 }
 
 #[test]
-fn bound_model_fit_and_pixel_plots_keep_physical_lineweight() {
+fn fit_and_pixel_plots_keep_physical_lineweight() {
     let mut doc = CadDocument::new();
     let mut mark = line(0.0);
     mark.common.line_weight = LineWeight::Value(70);
     let model = doc.add_entity(EntityType::Line(mark.clone())).unwrap();
     let paper = paper(&mut doc, EntityType::Line(mark));
     for (space, handle, standard, units, expected) in [
-        (DisplaySpace::Model, model, false, 1, 0.7),
+        (DisplaySpace::Model, model, false, 1, 0.35),
         (DisplaySpace::Layout("Layout1".into()), paper, true, 1, 0.7),
         (DisplaySpace::Layout("Layout1".into()), paper, false, 2, 0.7),
         (DisplaySpace::Layout("Layout1".into()), paper, false, 1, 0.35),
@@ -310,6 +310,28 @@ fn bound_model_fit_and_pixel_plots_keep_physical_lineweight() {
         let result = compile_with(&doc, &options, &SheetOptions::default()).unwrap();
         let mark = result.scene.strokes.iter().find(|stroke| stroke.source.handle == handle).unwrap();
         assert!((mark.style.lineweight_mm - expected).abs() < 1e-9, "standard={standard}, units={units}, weight={}", mark.style.lineweight_mm);
+    }
+}
+
+#[test]
+fn model_plot_uses_its_saved_weight_and_scale_flags() {
+    let mut doc = CadDocument::new();
+    let mut mark = line(0.0);
+    mark.common.line_weight = LineWeight::Value(70);
+    let handle = doc.add_entity(EntityType::Line(mark)).unwrap();
+    for (plotted, scaled, expected) in [(true, false, 0.7), (true, true, 0.014), (false, true, 0.0)] {
+        for_layouts(&mut doc, |layout| {
+            layout.plot_flags.print_lineweights = plotted;
+            layout.plot_flags.plot_plot_styles = false;
+            layout.plot_flags.scale_lineweights = scaled;
+            layout.plot_flags.use_standard_scale = false;
+            layout.plot_scale_numerator = 1.0;
+            layout.plot_scale_denominator = 50.0;
+        });
+        let options = CompileOptions { skip_non_plot_layers: true, ..Default::default() };
+        let result = compile_with(&doc, &options, &SheetOptions::default()).unwrap();
+        let stroke = result.scene.strokes.iter().find(|stroke| stroke.source.handle == handle).unwrap();
+        assert!((stroke.style.lineweight_mm - expected).abs() < 1e-9);
     }
 }
 

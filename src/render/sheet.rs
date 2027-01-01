@@ -72,16 +72,15 @@ pub(crate) fn plot_lineweight_scale(doc: &CadDocument, space: &super::DisplaySpa
         return 1.0;
     };
     let flags = layout.plot_flags;
-    // A local page has no physical device settings for Model, Fit, or pixels.
-    if local_page && (name.eq_ignore_ascii_case("Model") || layout.plot_paper_units == PlotPaperUnits::Pixels as i16
-        || (flags.use_standard_scale && layout.plot_scale_type == ScaledType::ScaleToFit as i16))
-    {
-        return 1.0;
-    }
     if !(flags.print_lineweights || flags.plot_plot_styles) {
         return 0.0;
     }
-    if !flags.scale_lineweights || name.eq_ignore_ascii_case("Model") {
+    // A plotted width is physical; a local Fit or pixel plot cannot use
+    // a saved drawing-unit scale to change it.
+    if !flags.scale_lineweights
+        || (local_page && (layout.plot_paper_units == PlotPaperUnits::Pixels as i16
+            || (flags.use_standard_scale && layout.plot_scale_type == ScaledType::ScaleToFit as i16)))
+    {
         return 1.0;
     }
     let scale = if flags.use_standard_scale {
