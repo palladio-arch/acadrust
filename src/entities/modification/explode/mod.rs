@@ -241,10 +241,12 @@ fn dimension_mtext(
         .with_height(height)
         .with_width(0.0);
     text.common = inherit_common(&base.common);
-    text.style = style
-        .map(|style| style.dimtxsty.clone())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| base.style_name.clone());
+    // Where the dimension's style names no text style, or is not known, the
+    // text stays in `Standard`. Nothing here asks whether the drawing has the
+    // one or the other.
+    if let Some(style) = style.filter(|style| !style.dimtxsty.is_empty()) {
+        text.style.clone_from(&style.dimtxsty);
+    }
     text.rotation = base.text_rotation;
     text.normal = base.normal;
     text.attachment_point = dimension_attachment(base.attachment_point);

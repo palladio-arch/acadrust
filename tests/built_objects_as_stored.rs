@@ -1,12 +1,17 @@
 //! What a program leaves unset in an object it builds, a save fills in, so that
-//! a CAD program draws the object and finds no fault in it. What the program
-//! stated stays, and so does what a drawing stated that was read.
+//! a CAD program draws the object and finds no fault in it: the length of a line
+//! type's pattern, the kind of a leader's annotation and the text style of a
+//! dimension's text. What the program stated stays, and so does what a drawing
+//! stated that was read.
 
 mod stored_records;
 
-use acadrust::entities::{EntityType, Insert, Leader, LeaderCreationType, Line, MText, Tolerance};
+use acadrust::entities::{
+    Dimension, DimensionLinear, EntityType, Insert, Leader, LeaderCreationType, Line, MText,
+    Tolerance,
+};
 use acadrust::nested_copy::NestedCopyMode;
-use acadrust::tables::{BlockRecord, LineType, LineTypeElement};
+use acadrust::tables::{BlockRecord, DimStyle, LineType, LineTypeElement, TextStyle};
 use acadrust::types::DxfVersion::{
     self, AC1012, AC1014, AC1015, AC1018, AC1021, AC1024, AC1027, AC1032,
 };
@@ -394,6 +399,89 @@ fn a_leader_that_was_read_keeps_the_kind_of_annotation_it_states() {
                 ]
             {
                 faults.push(format!("{version:?} from a DXF to a {form}: {now:?}"));
+            }
+        }
+    }
+    assert_none(&faults);
+}
+
+// ── The text of a dimension ─────────────────────────────────────────────────
+
+/// A text whose style is not in the drawing is stored with an empty reference,
+/// which AutoCAD's audit counts as damage.
+#[test]
+fn the_text_of_a_dimension_taken_apart_names_a_text_style_of_the_drawing() {
+    const HARD_POINTER: u8 = 5;
+    let mut faults = Vec::new();
+    for version in FORMATS {
+        let mut document = CadDocument::with_version(version);
+        let mut notes = TextStyle::new("Notes");
+        notes.handle = document.allocate_handle();
+        let notes_handle = notes.handle;
+        document.text_styles.add(notes).unwrap();
+        let standard = document.text_styles.get("Standard").unwrap().handle;
+        document
+            .dim_styles
+            .add(DimStyle {
+                dimtxsty: String::new(),
+                ..DimStyle::new("Without a text style")
+            })
+            .unwrap();
+        document
+            .dim_styles
+            .add(DimStyle {
+                dimtxsty: "Notes".into(),
+                dimtxsty_handle: notes_handle,
+                ..DimStyle::new("With one")
+            })
+            .unwrap();
+        let dimension = |style: &str| {
+            let mut made = DimensionLinear::new(Vector3::ZERO, Vector3::new(8.0, 0.0, 0.0));
+            made.definition_point = Vector3::new(8.0, 3.0, 0.0);
+            made.base.style_name = style.into();
+            EntityType::Dimension(Box::new(Dimension::Linear(made)))
+        };
+        let taken_apart = [
+            (
+                "without the drawing",
+                dimension("With one").explode(),
+                standard,
+            ),
+            (
+                "a style without a text style",
+                document.explode_entity(&dimension("Without a text style")),
+                standard,
+            ),
+            (
+                "a style that is not there",
+                document.explode_entity(&dimension("Gone")),
+                standard,
+            ),
+            (
+                "a style with a text style",
+                document.explode_entity(&dimension("With one")),
+                notes_handle,
+            ),
+        ];
+        let texts = taken_apart.map(|(what, parts, style)| {
+            let text = parts
+                .into_iter()
+                .find(|part| matches!(part, EntityType::MText(_)))
+                .expect("the text");
+            (what, document.add_entity(text).unwrap(), style)
+        });
+        let stored = Stored::open(&write(&document));
+        for (what, text, style) in texts {
+            let record = stored.record(text.value());
+            let references = record.places_of_references();
+            let named = (HARD_POINTER, style.value());
+            if !references
+                .iter()
+                .any(|place| Walk::new(&record.bits, place.start).handle() == named)
+            {
+                faults.push(format!(
+                    "{version:?}: {what}: the text does not name {style:?}"
+                ));
             }
         }
     }
