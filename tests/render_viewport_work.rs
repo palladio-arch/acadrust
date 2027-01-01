@@ -2,7 +2,7 @@
 //! model geometry or on internal diagonals of a concave boundary.
 #![cfg(feature = "render")]
 
-use acadrust::entities::{EntityType, Line, LwPolyline, Text, Viewport};
+use acadrust::entities::{Circle, EntityType, Line, LwPolyline, Text, Viewport};
 use acadrust::render::{compile, CompileOptions, DisplaySpace, VERTEX_BUDGET_EXCEEDED};
 use acadrust::types::{Vector2, Vector3};
 use acadrust::{CadDocument, Handle};
@@ -45,6 +45,22 @@ fn geometry_outside_the_first_window_cannot_spend_its_budget() {
     );
     let crossing = scene.strokes.iter().find(|s| s.source.handle == visible).unwrap();
     assert_eq!(crossing.points, [Vector3::new(-10.0, 0.0, 0.0), Vector3::new(10.0, 0.0, 0.0)]);
+}
+
+#[test]
+fn the_first_window_does_not_tessellate_far_away_curves() {
+    let mut doc = CadDocument::new();
+    for i in 0..32 {
+        let x = 100.0 + f64::from(i) * 2.0;
+        doc.add_entity(EntityType::Circle(Circle::from_coords(x, 0.0, 0.0, 1.0))).unwrap();
+    }
+    let visible = doc
+        .add_entity(EntityType::Line(Line::from_coords(-3.0, 0.0, 0.0, 3.0, 0.0, 0.0)))
+        .unwrap();
+    viewport(&mut doc, Handle::NULL);
+    let scene = compile(&doc, &CompileOptions { max_vertices: Some(16), ..layout() });
+    assert!(!scene.skipped.iter().any(|item| item.reason == VERTEX_BUDGET_EXCEEDED));
+    assert!(scene.strokes.iter().any(|s| s.source.handle == visible));
 }
 
 #[test]

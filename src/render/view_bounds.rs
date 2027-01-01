@@ -1,6 +1,6 @@
 //! Conservative candidate bounds without generating hatch lines or glyphs.
 
-use crate::entities::{BoundaryEdge, EntityType, Hatch};
+use crate::entities::{BoundaryEdge, EntityType, Hatch, LwPolyline};
 use crate::types::{Matrix3, Transform, Vector2, Vector3};
 
 use super::polygon_cut::{xy, Bounds};
@@ -12,9 +12,66 @@ pub(super) fn cheap_bounds(entity: &EntityType, transform: &Transform) -> Option
         EntityType::Line(line) if line.thickness == 0.0 => {
             Some(Bounds::from_points([xy(transform.apply(line.start)), xy(transform.apply(line.end))]))
         }
+        EntityType::Circle(circle) => Some(curve_bounds(super::curves::circle_curve(circle), transform)),
+        EntityType::Arc(arc) => Some(curve_bounds(super::curves::arc_curve(arc), transform)),
+        EntityType::Ellipse(ellipse) => super::curves::ellipse_curve(ellipse).map(|curve| curve_bounds(curve, transform)),
+        EntityType::LwPolyline(poly)
+            if poly.constant_width <= 0.0 && poly.thickness == 0.0
+                && poly.vertices.iter().all(|v| v.start_width <= 0.0 && v.end_width <= 0.0) =>
+        {
+            lwpolyline_bounds(poly, transform)
+        }
+        EntityType::Polyline(poly) => Some(Bounds::from_points(
+            poly.vertices.iter().map(|vertex| xy(transform.apply(vertex.location))),
+        )),
+        EntityType::Polyline3D(poly) => Some(Bounds::from_points(
+            poly.vertices.iter().map(|vertex| xy(transform.apply(vertex.position))),
+        )),
+        EntityType::Face3D(face) => Some(Bounds::from_points(
+            [face.first_corner, face.second_corner, face.third_corner, face.fourth_corner]
+                .map(|point| xy(transform.apply(point))),
+        )),
+        EntityType::RasterImage(image) => Some(Bounds::from_points(
+            image.corners().map(|point| xy(transform.apply(point))),
+        )),
         EntityType::Hatch(hatch) if !hatch.is_mpolygon => hatch_bounds(hatch, transform),
         _ => None,
     }
+}
+
+fn curve_bounds(curve: super::Curve, transform: &Transform) -> Bounds {
+    let (low, high) = super::curves::curve_bounds(&super::curves::transform_curve(transform, curve));
+    Bounds { low: xy(low), high: xy(high) }
+}
+
+fn lwpolyline_bounds(poly: &LwPolyline, transform: &Transform) -> Option<Bounds> {
+    let vertices = &poly.vertices;
+    if vertices.is_empty() {
+        return None;
+    }
+    let ocs = Matrix3::arbitrary_axis(poly.normal);
+    let point = |point: Vector2| ocs * Vector3::new(point.x, point.y, poly.elevation);
+    let mut bounds = Bounds::from_points(vertices.iter().map(|v| xy(transform.apply(point(v.location)))));
+    for (from, to) in vertices.iter().zip(vertices.iter().cycle().skip(1)).take(
+        if poly.is_closed { vertices.len() } else { vertices.len().saturating_sub(1) },
+    ) {
+        if from.bulge.abs() > 1e-10 {
+            let curve = super::curves::map_curve(
+                super::curves::bulge_curve(
+                    Vector3::new(from.location.x, from.location.y, poly.elevation),
+                    Vector3::new(to.location.x, to.location.y, poly.elevation),
+                    from.bulge,
+                ),
+                &|p| ocs * p,
+            );
+            let edge = curve_bounds(curve, transform);
+            bounds.low.x = bounds.low.x.min(edge.low.x);
+            bounds.low.y = bounds.low.y.min(edge.low.y);
+            bounds.high.x = bounds.high.x.max(edge.high.x);
+            bounds.high.y = bounds.high.y.max(edge.high.y);
+        }
+    }
+    Some(bounds)
 }
 
 fn hatch_bounds(hatch: &Hatch, transform: &Transform) -> Option<Bounds> {

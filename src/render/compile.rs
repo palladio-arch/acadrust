@@ -1702,15 +1702,13 @@ impl<'doc> Compiler<'doc> {
             return;
         }
         if let Some(window) = self.active_window {
-            // Complex linetype letters and shapes can extend outside a line's
-            // analytic bounds. Do not prune a line with an inherited pattern.
-            let name = &entity.common().linetype;
-            let simple = !matches!(entity, EntityType::Line(_))
-                || name.eq_ignore_ascii_case("Continuous")
-                || ((name.is_empty() || name.eq_ignore_ascii_case("ByLayer"))
-                    && row.is_none_or(|row| row.line_type.eq_ignore_ascii_case("Continuous")));
-            if simple && super::view_bounds::cheap_bounds(entity, transform)
-                .is_some_and(|bounds| !window.overlaps(bounds))
+            let outside = super::view_bounds::cheap_bounds(entity, transform)
+                .is_some_and(|bounds| !window.overlaps(bounds));
+            // Complex linetype letters and shapes may reach beyond the
+            // geometry's box, including when the pattern is inherited.
+            if outside && (!self.visual.linetypes
+                || super::style::patterned_linetype(self.look(), entity.common(), frame)
+                    .is_none_or(|pattern| pattern.elements.iter().all(|element| element.complex.is_none())))
             {
                 return;
             }
@@ -3063,6 +3061,15 @@ impl<'doc> Compiler<'doc> {
             }
             let terms = logical.as_ref().map(|(sense, ring)| (*sense, ring.as_slice()))
                 .or_else(|| polygon.as_deref().map(|ring| (ClipSense::KeepInside, ring)));
+            let previous_window = self.active_window;
+            if let Some((ClipSense::KeepInside, ring)) = terms {
+                let bounds = Bounds::from_points(ring.iter().copied());
+                if previous_window.is_some_and(|window| !window.overlaps(bounds)) {
+                    self.restore_instances(previous);
+                    continue;
+                }
+                self.active_window = Some(previous_window.map_or(bounds, |window| window.intersect(bounds)));
+            }
             let clips = if self.sheet_walk.is_some() && !self.measuring {
                 terms.map(|(sense, ring)| ClipBoundary {
                     source: ClipSource::Insert(insert_id),
@@ -3096,6 +3103,7 @@ impl<'doc> Compiler<'doc> {
                 self.sheet_walk.as_mut().expect("generated insert has sheet state").generated = true;
             }
             self.restore_clips(clips);
+            self.active_window = previous_window;
             if let Some(polygon) = polygon {
                 clip_recent_geometry(
                     &mut self.scene,

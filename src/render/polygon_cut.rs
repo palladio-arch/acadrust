@@ -24,6 +24,13 @@ impl Bounds {
         )
     }
 
+    pub(super) fn intersect(self, other: Self) -> Self {
+        Self {
+            low: Vector2::new(self.low.x.max(other.low.x), self.low.y.max(other.low.y)),
+            high: Vector2::new(self.high.x.min(other.high.x), self.high.y.min(other.high.y)),
+        }
+    }
+
     pub(super) fn overlaps(self, other: Self) -> bool {
         const EPS: f64 = 1e-8;
         self.low.x <= other.high.x + EPS && self.high.x >= other.low.x - EPS
