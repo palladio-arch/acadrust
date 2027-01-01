@@ -13,7 +13,7 @@ use acadrust::render::{
     TextContent, TextContentRef, TextMode,
 };
 use acadrust::tables::{BlockRecord, LineType, LineTypeComplexContent, LineTypeComplexData, LineTypeElement};
-use acadrust::types::{Color, Handle, LineWeight, Transparency, Vector2, Vector3};
+use acadrust::types::{Color, Handle, LineWeight, Matrix4, Transparency, Vector2, Vector3};
 use acadrust::{CadDocument, Layer};
 
 const FONT: &[u8] = include_bytes!("data/acadrust-test.ttf");
@@ -81,7 +81,7 @@ fn layout() -> CompileOptions {
     CompileOptions { space: DisplaySpace::Layout("Layout1".into()), ..Default::default() }
 }
 
-fn inverted_clip(doc: &mut CadDocument, insert: Handle) {
+fn inverted_clip(doc: &mut CadDocument, insert: Handle) -> Handle {
     let extension = doc.ensure_extension_dictionary(insert);
     let mut dictionary = Dictionary::new();
     dictionary.handle = doc.allocate_handle();
@@ -102,6 +102,25 @@ fn inverted_clip(doc: &mut CadDocument, insert: Handle) {
     doc.objects.insert(handle, ObjectType::SpatialFilter(Box::new(filter)));
     doc.objects.insert(dictionary.handle, ObjectType::Dictionary(dictionary));
     doc.set_inverted_clip(handle, &[Vector2::new(-2.0, -3.0), Vector2::new(2.0, 3.0)]).unwrap();
+    handle
+}
+
+#[test]
+fn a_moved_insert_composes_both_stored_clip_transforms() {
+    let mut doc = CadDocument::new();
+    let owner = block(&mut doc, "PART");
+    let mut line = Line::from_coords(-4.0, 0.0, 0.0, 4.0, 0.0, 0.0);
+    line.common.owner_handle = owner;
+    let line = doc.add_entity(EntityType::Line(line)).unwrap();
+    let insert = doc.add_entity(EntityType::Insert(Box::new(Insert::new("PART", Vector3::new(30.0, 0.0, 0.0))))).unwrap();
+    let filter = inverted_clip(&mut doc, insert);
+    let Some(ObjectType::SpatialFilter(filter)) = doc.objects.get_mut(&filter) else { panic!("spatial filter"); };
+    filter.inverse_block_transform = Matrix4::translation(-11.0, 0.0, 0.0);
+    filter.clip_bound_transform = Matrix4::scaling(2.0, 2.0, 1.0) * Matrix4::translation(-10.0, 0.0, 0.0);
+    let result = compile_with(&doc, &CompileOptions::default(), &SheetOptions::default()).unwrap();
+    let strokes: Vec<_> = result.scene.strokes.iter().filter(|stroke| stroke.source.handle == line)
+        .map(|stroke| (stroke.points.first().unwrap().x, stroke.points.last().unwrap().x)).collect();
+    assert_eq!(strokes, [(26.0, 28.0), (30.0, 34.0)]);
 }
 
 #[test]

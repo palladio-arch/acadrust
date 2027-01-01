@@ -3144,19 +3144,18 @@ impl<'doc> Compiler<'doc> {
             } else {
                 spatial_filter(insert_doc, insert).filter(|filter| filter.display_enabled)
             };
-            let polygon = filter.and_then(|filter| clip_polygon_world(filter, &filter.boundary_points, &to_world));
-            let mut logical = None;
-            if self.sheet_walk.is_some() && !self.measuring {
-                if let Some(filter) = filter {
+            let boundary = filter.and_then(|filter| {
+                let mapping = clip_to_world(filter, &to_world)?;
+                if self.sheet_walk.is_some() && !self.measuring {
                     if let Some(inverted) = insert_doc.inverted_clip(filter.handle) {
-                        if let Some(hole) = clip_polygon_world(filter, &inverted.boundary, &to_world) {
-                            logical = Some((ClipSense::KeepOutside, hole));
+                        if let Some(hole) = clip_polygon_world(&inverted.boundary, &mapping) {
+                            return Some((ClipSense::KeepOutside, hole));
                         }
                     }
                 }
-            }
-            let terms = logical.as_ref().map(|(sense, ring)| (*sense, ring.as_slice()))
-                .or_else(|| polygon.as_deref().map(|ring| (ClipSense::KeepInside, ring)));
+                clip_polygon_world(&filter.boundary_points, &mapping).map(|ring| (ClipSense::KeepInside, ring))
+            });
+            let terms = boundary.as_ref().map(|(sense, ring)| (*sense, ring.as_slice()));
             if filter.is_some() && terms.is_none() && !self.measuring {
                 if let Some(mut source) = self.provenance(insert.common.handle) {
                     source.object = insert_id;
@@ -8359,11 +8358,23 @@ fn point_along(points: &[Vector3], distance: f64) -> Option<(Vector3, Vector3)> 
     Some((*last, delta * (1.0 / length)))
 }
 
-fn clip_polygon_world(
-    filter: &crate::objects::SpatialFilter,
-    points: &[Vector2],
-    parent: &Transform,
-) -> Option<Vec<Vector2>> {
+fn clip_to_world(filter: &crate::objects::SpatialFilter, block_to_world: &Transform) -> Option<Transform> {
+    // The stored matrices both start in the parent space at clip creation.
+    // Undo the world-to-clip map, then apply the original inverse INSERT
+    // before placing the boundary in the current block instance.
+    let m = &filter.clip_bound_transform.m;
+    let linear = Matrix3::from_rows(
+        [m[0][0], m[0][1], m[0][2]],
+        [m[1][0], m[1][1], m[1][2]],
+        [m[2][0], m[2][1], m[2][2]],
+    ).inverse()?;
+    let translation = linear * -Vector3::new(m[0][3], m[1][3], m[2][3]);
+    let clip_to_original = Matrix4::translation(translation.x, translation.y, translation.z)
+        * Matrix4::from_matrix3(linear);
+    Some(Transform::from_matrix(filter.inverse_block_transform * clip_to_original).then(block_to_world))
+}
+
+fn clip_polygon_world(points: &[Vector2], clip_to_world: &Transform) -> Option<Vec<Vector2>> {
     let local = match points {
         [] | [_] => return None,
         [low, high] => super::clip::rectangle(*low, *high),
@@ -8372,10 +8383,7 @@ fn clip_polygon_world(
     let mut polygon: Vec<Vector2> = local
         .into_iter()
         .map(|point| {
-            let placed = filter
-                .clip_bound_transform
-                .transform_point(Vector3::new(point.x, point.y, 0.0));
-            let world = parent.apply(placed);
+            let world = clip_to_world.apply(Vector3::new(point.x, point.y, 0.0));
             Vector2::new(world.x, world.y)
         })
         .collect();
