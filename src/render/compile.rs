@@ -12,7 +12,8 @@ use super::curves::{
     ellipse_curve, ellipse_points, extract_range, fan_triangles, map_curve, path_length,
     point_at_distance, point_chains, sample_curve, spline_curves, spline_points, transform_curve,
 };
-use super::dash::{fit_periodic, fit_runs, fitted_elements, polyline_length, runs_on_segments, Run, SegmentPiece};
+use super::dash::{fit_periodic, fit_runs, fitted_elements, fitted_work, polyline_length, runs_on_segments,
+    visit_segment_pieces, Run, SegmentPiece, MAX_PATTERN_REPEATS};
 use super::polygon_cut::{xy, Bounds, Cut, PolygonCut};
 use super::scene::{
     Curve, DrawPath, EntityRef, FallbackEntry, Scene, SkippedEntity, Stroke, StrokePattern,
@@ -1144,6 +1145,29 @@ impl<'doc> Compiler<'doc> {
             });
         }
         true
+    }
+
+    fn remaining_vertices(&self) -> usize {
+        self.budget.as_ref().map_or(usize::MAX, |budget| budget.max.saturating_sub(budget.counted))
+    }
+
+    fn exhaust_vertices(&mut self, entity: &EntityType, source: &EntityRef) {
+        if let Some(budget) = &mut self.budget {
+            if !budget.exceeded {
+                if let Some(state) = &mut self.sheet_walk {
+                    if !self.measuring {
+                        state.limit = Some(CompileLimit::Vertices { limit: budget.max });
+                    }
+                } else {
+                    self.scene.skipped.push(SkippedEntity {
+                        kind: kind_of(entity).to_owned(),
+                        reason: super::VERTEX_BUDGET_EXCEEDED.to_owned(),
+                        source: source.clone(),
+                    });
+                }
+                budget.exceeded = true;
+            }
+        }
     }
 
     /// A drawing view (an insert of model documentation, `view_rep_handle`)
@@ -4484,7 +4508,8 @@ impl<'doc> Compiler<'doc> {
         frame: &Frame,
         source: EntityRef,
     ) {
-        let WidePolyline { points, widths, breaks, solid, normal } = band;
+        let WidePolyline { points, widths, breaks, segments, joins, normal, ocs, placement } = band;
+        let world = |point| placement.apply(ocs * point);
         let points = points.as_slice();
         let steps = breaks.as_slice();
         let marks = pattern_elements(
@@ -4508,7 +4533,27 @@ impl<'doc> Compiler<'doc> {
                 &points[first..=index]
             })
         };
-        let runs = if lengths.len() < 2 || !has_width {
+        let mut left = self.remaining_vertices();
+        let patterned = lengths.len() >= 2 && has_width;
+        let ink_elements = lengths.iter().filter(|&&length| length >= 0.0).count();
+        let (repeats, intervals) = if !patterned {
+            (0, 0)
+        } else if steps.is_empty() {
+            fitted_work(total, &lengths, chain_is_closed(points), ink_elements)
+        } else {
+            chains().fold((0usize, 0usize), |(repeats, runs), chain| {
+                let (r, n) = fitted_work(polyline_length(chain), &lengths, false, ink_elements);
+                (repeats.saturating_add(r), runs.saturating_add(n))
+            })
+        };
+        let period: f64 = lengths.iter().map(|length| length.abs()).sum();
+        let dense = patterned && (repeats as f64 > MAX_PATTERN_REPEATS
+            || (period > 1e-12 && total / period > MAX_PATTERN_REPEATS));
+        if !dense && intervals > left {
+            self.exhaust_vertices(entity, &source);
+            return;
+        }
+        let runs = if !patterned || dense {
             Vec::new()
         } else if steps.is_empty() {
             fit_runs(total, &lengths, chain_is_closed(points))
@@ -4517,10 +4562,21 @@ impl<'doc> Compiler<'doc> {
             let mut result = Vec::new();
             for chain in chains() {
                 let length = polyline_length(chain);
-                result.extend(fit_runs(length, &lengths, false).into_iter().map(|run| match run {
-                    Run::Dash { start, end } => Run::Dash { start: start + offset, end: end + offset },
-                    Run::Dot { at } => Run::Dot { at: at + offset },
-                }));
+                for run in fit_runs(length, &lengths, false) {
+                    match run {
+                        Run::Dash { start, end } => {
+                            let (start, end) = (start + offset, end + offset);
+                            if let Some(Run::Dash { end: prior, .. }) = result.last_mut() {
+                                if (*prior - start).abs() <= 1e-9 {
+                                    *prior = end;
+                                    continue;
+                                }
+                            }
+                            result.push(Run::Dash { start, end });
+                        }
+                        Run::Dot { at } => result.push(Run::Dot { at: at + offset }),
+                    }
+                }
                 offset += length;
             }
             result
@@ -4532,33 +4588,122 @@ impl<'doc> Compiler<'doc> {
             )));
             compiler.emit_plain(&[a, b], &[], std::sync::Arc::clone(style), source.clone());
         };
+        let mut charge = |needed: usize| {
+            if let Some(rest) = left.checked_sub(needed) {
+                left = rest;
+                true
+            } else {
+                false
+            }
+        };
         let continuous = runs.is_empty()
-            || matches!(runs.as_slice(), [Run::Dash { start, end }] if *start == 0.0 && *end == total);
+            || matches!(runs.as_slice(), [Run::Dash { start, end }] if *start <= 1e-9 && (*end - total).abs() <= 1e-9);
         let triangles = if continuous {
+            let mut solid = Vec::new();
+            for segment in segments {
+                let [from, to] = segment.widths;
+                if !append_wide_triangles(&segment.samples, from, to, Vector3::UNIT_Z, |triangles| {
+                    if !charge(triangles.len()) {
+                        return false;
+                    }
+                    solid.extend(triangles.iter().copied().map(world));
+                    true
+                }) {
+                    self.exhaust_vertices(entity, &source);
+                    return;
+                }
+            }
+            for (_, a, b) in joins {
+                let (corner, len) = wide_corner(a, b, true);
+                if !charge(len) {
+                    self.exhaust_vertices(entity, &source);
+                    return;
+                }
+                solid.extend(corner[..len].iter().copied().map(world));
+            }
             for (pair, &(from, to)) in points.windows(2).zip(&widths) {
                 if from <= 1e-9 && to <= 1e-9 {
+                    if !charge(2) {
+                        self.exhaust_vertices(entity, &source);
+                        return;
+                    }
                     thin(self, pair[0], pair[1]);
                 }
             }
             solid
         } else {
+            let corner = |step| joins.binary_search_by_key(&step, |(step, _, _)| *step).ok()
+                .map_or(([Vector3::ZERO; 6], 0), |index| {
+                    let (_, a, b) = joins[index];
+                    wide_corner(a, b, true)
+                });
             let mut triangles = Vec::new();
-            for piece in runs_on_segments(points, &runs) {
-                if let SegmentPiece::Dash { start, end, step, along } = piece {
+            let mut prior_tail = None;
+            let mut head = false;
+            let mut previous_dot = None;
+            if !visit_segment_pieces(points, &runs, |piece| match piece {
+                SegmentPiece::Dot(point) => {
+                    if previous_dot == Some(point) {
+                        return true;
+                    }
+                    if !charge(1) {
+                        return false;
+                    }
+                    previous_dot = Some(point);
+                    self.emit_dot(&[point], entity, frame, source.clone());
+                    true
+                }
+                SegmentPiece::Dash { start, end, step, along } => {
                     let (from, to) = widths[step];
                     let width = |t: f64| from + (to - from) * t;
                     let (w0, w1) = (width(along.0), width(along.1));
+                    if along.0 <= 1e-9 {
+                        if step == 0 {
+                            head = true;
+                        } else if prior_tail == Some(step - 1) {
+                            let (corner, len) = corner(step);
+                            if !charge(len) {
+                                return false;
+                            }
+                            triangles.extend(corner[..len].iter().copied().map(world));
+                        }
+                    }
+                    prior_tail = (along.1 >= 1.0 - 1e-9).then_some(step);
                     if w0 <= 1e-9 && w1 <= 1e-9 {
+                        if !charge(2) {
+                            return false;
+                        }
                         thin(self, start, end);
                     } else {
-                        append_wide_triangles(&mut triangles, &[start, end], w0, w1, normal);
+                        if !charge(6) {
+                            return false;
+                        }
+                        append_wide_triangles(&[start, end], w0, w1, normal, |band| {
+                            triangles.extend_from_slice(band);
+                            true
+                        });
                     }
+                    true
                 }
+            }) {
+                self.exhaust_vertices(entity, &source);
+                return;
+            }
+            if head && prior_tail == widths.len().checked_sub(1) {
+                let (corner, len) = corner(widths.len());
+                if !charge(len) {
+                    self.exhaust_vertices(entity, &source);
+                    return;
+                }
+                triangles.extend(corner[..len].iter().copied().map(world));
             }
             triangles
         };
         if !triangles.is_empty() {
             self.emit_fill(&triangles, entity, frame, source.clone(), false);
+        }
+        if dense {
+            return;
         }
         if steps.is_empty() {
             self.place_complex(points, &marks, entity, frame, source);
@@ -8683,24 +8828,25 @@ struct WideEnd {
     curved: bool,
 }
 
-fn join_wide_corner(triangles: &mut Vec<Vector3>, last: WideEnd, next: WideEnd, miter: bool) {
+fn wide_corner(last: WideEnd, next: WideEnd, miter: bool) -> ([Vector3; 6], usize) {
+    let mut triangles = [Vector3::ZERO; 6];
     if (last.point - next.point).length_squared() > 1e-18 {
-        return;
+        return (triangles, 0);
     }
     let dot = last.tangent.dot(&next.tangent);
     // The ends remain square at non-tangent arcs and tight reversals.
     if dot < -0.98 || ((last.curved || next.curved) && dot < 1.0 - 1e-9) {
-        return;
+        return (triangles, 0);
     }
     let turn = last.offset.cross(&next.offset).z;
     if turn.abs() <= 1e-12 {
-        return;
+        return (triangles, 0);
     }
     let side = -turn.signum();
     let a = last.point + last.offset * side;
     let b = next.point + next.offset * side;
     let [left, right] = if turn > 0.0 { [a, b] } else { [b, a] };
-    triangles.extend([last.point, left, right]);
+    triangles[..3].copy_from_slice(&[last.point, left, right]);
     if miter && !last.curved && !next.curved {
         // Join the two actual outside edges, not the segment centerlines.
         let d = last.tangent + last.taper * side;
@@ -8710,21 +8856,23 @@ fn join_wide_corner(triangles: &mut Vec<Vector3>, last: WideEnd, next: WideEnd, 
             let distance = (b - a).cross(&e).z / cross;
             let next_distance = (b - a).cross(&d).z / cross;
             if distance > 0.0 && next_distance < 0.0 {
-                triangles.extend([left, a + d * distance, right]);
+                triangles[3..].copy_from_slice(&[left, a + d * distance, right]);
+                return (triangles, 6);
             }
         }
     }
+    (triangles, 3)
 }
 
 fn append_wide_triangles(
-    triangles: &mut Vec<Vector3>,
     samples: &[Vector3],
     start_width: f64,
     end_width: f64,
     normal: Vector3,
-) {
+    mut append: impl FnMut(&[Vector3]) -> bool,
+) -> bool {
     if samples.len() < 2 || (start_width <= 1e-9 && end_width <= 1e-9) {
-        return;
+        return true;
     }
     let mut previous = None;
     let steps = samples.len() - 1;
@@ -8753,7 +8901,10 @@ fn append_wide_triangles(
                 curved: false,
             };
             if let Some(previous) = previous {
-                join_wide_corner(triangles, previous, current, false);
+                let (corner, len) = wide_corner(previous, current, false);
+                if !append(&corner[..len]) {
+                    return false;
+                }
             }
             previous = Some(WideEnd { point: b, offset: side * width1 * 0.5, ..current });
         }
@@ -8761,8 +8912,11 @@ fn append_wide_triangles(
         let a_right = a - side * (width0 * 0.5);
         let b_left = b + side * (width1 * 0.5);
         let b_right = b - side * (width1 * 0.5);
-        triangles.extend([a_left, b_left, b_right, a_left, b_right, a_right]);
+        if !append(&[a_left, b_left, b_right, a_left, b_right, a_right]) {
+            return false;
+        }
     }
+    true
 }
 
 /// The sampled pieces of `poly` in the plane of the polyline.
@@ -8792,8 +8946,11 @@ struct WidePolyline {
     points: Vec<Vector3>,
     widths: Vec<(f64, f64)>,
     breaks: Vec<usize>,
-    solid: Vec<Vector3>,
+    segments: Vec<WideSegment>,
+    joins: Vec<(usize, WideEnd, WideEnd)>,
     normal: Vector3,
+    ocs: Matrix3,
+    placement: Transform,
 }
 
 fn wide_polyline(
@@ -8809,8 +8966,8 @@ fn wide_polyline(
     let y = transform.apply_rotation(ocs * Vector3::UNIT_Y);
     let scale = x.length();
     let mut band = WidePolyline {
-        points: Vec::new(), widths: Vec::new(), breaks: Vec::new(), solid: Vec::new(),
-        normal: x.cross(&y).normalize(),
+        points: Vec::new(), widths: Vec::new(), breaks: Vec::new(), segments: Vec::new(), joins: Vec::new(),
+        normal: x.cross(&y).normalize(), ocs, placement: *transform,
     };
     let mut first = None;
     let mut previous = None;
@@ -8834,20 +8991,17 @@ fn wide_polyline(
             first = start;
         }
         if let (Some(last), Some(next)) = (previous, start) {
-            join_wide_corner(&mut band.solid, last, next, true);
+            band.joins.push((band.widths.len() - steps, last, next));
         }
         previous = segment.end(true);
-        append_wide_triangles(&mut band.solid, &segment.samples, start_width, end_width, Vector3::UNIT_Z);
         let skip = usize::from(!band.points.is_empty());
-        band.points.extend(segment.samples.into_iter().skip(skip).map(world));
+        band.points.extend(segment.samples.iter().copied().skip(skip).map(world));
+        band.segments.push(segment);
     }
     if closed {
         if let (Some(last), Some(next)) = (previous, first) {
-            join_wide_corner(&mut band.solid, last, next, true);
+            band.joins.push((band.widths.len(), last, next));
         }
-    }
-    for point in &mut band.solid {
-        *point = world(*point);
     }
     band
 }

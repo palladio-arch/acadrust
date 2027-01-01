@@ -1,7 +1,7 @@
 #![cfg(feature = "render")]
 
 use acadrust::entities::{EntityType, Line, LwPolyline, Polyline2D, Polyline3D, PolylineFlags, Vertex2D, VertexFlags};
-use acadrust::render::{compile, CompileOptions, LinetypeMode, Scene};
+use acadrust::render::{compile, compile_with, CompileLimit, CompileOptions, LinetypeMode, Scene, SheetOptions};
 use acadrust::tables::{LineType, LineTypeElement};
 use acadrust::types::{Handle, Vector2, Vector3};
 use acadrust::CadDocument;
@@ -101,6 +101,50 @@ fn wide_polyline_ink_connects_across_outer_corners_and_the_closing_seam() {
         assert!(paint_covers(&scene, handle, point(x + 11.5, -1.5)), "outer edges do not meet at the corner of {handle:?}");
         assert!(paint_covers(&scene, handle, point(x - 1.5, -1.5)), "outer edges do not meet at the closing corner of {handle:?}");
     }
+}
+
+#[test]
+fn a_restarted_pattern_when_each_leg_is_solid_keeps_the_corner() {
+    let mut doc = dashed_drawing();
+    let mut polyline = LwPolyline::from_points(vec![point(0.0, 0.0), point(2.0, 0.0), point(2.0, 2.0)]);
+    polyline.constant_width = 2.0;
+    polyline.common.linetype = "Dashes".into();
+    polyline.plinegen = false;
+    let handle = doc.add_entity(EntityType::LwPolyline(polyline)).unwrap();
+    assert!(paint_covers(&compile(&doc, &CompileOptions::default()), handle, point(2.5, -0.5)));
+}
+
+#[test]
+fn a_wide_dotted_polyline_keeps_the_dot_positions() {
+    let mut doc = CadDocument::new();
+    let mut pattern = LineType::new("Dots");
+    pattern.elements = vec![LineTypeElement::dash(0.0), LineTypeElement::space(2.0)];
+    pattern.pattern_length = 2.0;
+    doc.line_types.add(pattern).unwrap();
+    let mut polyline = LwPolyline::from_points(vec![point(0.0, 0.0), point(6.0, 0.0)]);
+    polyline.constant_width = 2.0;
+    polyline.common.linetype = "Dots".into();
+    let handle = doc.add_entity(EntityType::LwPolyline(polyline)).unwrap();
+    let scene = compile(&doc, &CompileOptions::default());
+    let dots: Vec<_> = scene.strokes.iter().filter(|stroke| stroke.dot && stroke.source.handle == handle)
+        .map(|stroke| stroke.points[0]).collect();
+    assert_eq!(dots, [Vector3::ZERO, Vector3::UNIT_X * 2.0, Vector3::UNIT_X * 4.0]);
+}
+
+#[test]
+fn restarted_wide_patterns_do_not_build_geometry_beyond_the_sheet_budget() {
+    let mut doc = dashed_drawing();
+    let mut polyline = LwPolyline::from_points(vec![point(0.0, 0.0), point(2_500.0, 0.0), point(2_500.0, 2_500.0),
+        point(0.0, 2_500.0), point(0.0, 0.0)]);
+    polyline.constant_width = 2.0;
+    polyline.common.linetype = "Dashes".into();
+    polyline.plinegen = false;
+    doc.add_entity(EntityType::LwPolyline(polyline)).unwrap();
+    let options = CompileOptions { max_vertices: Some(64), ..CompileOptions::default() };
+    let legacy = compile(&doc, &options);
+    let vertices = legacy.fills.iter().map(|fill| fill.triangles.len()).sum::<usize>();
+    assert!(vertices <= 64, "the wide pattern allocated {vertices} vertices under a 64 vertex limit");
+    assert!(matches!(compile_with(&doc, &options, &SheetOptions::default()), Err(CompileLimit::Vertices { limit: 64 })));
 }
 
 fn dashed_drawing() -> CadDocument {

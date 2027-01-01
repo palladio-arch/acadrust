@@ -92,6 +92,14 @@ pub(crate) fn fit_runs(length: f64, elements: &[f64], closed: bool) -> Vec<Run> 
     runs
 }
 
+/// Repeats and ink intervals a path would build, without visiting or allocating them.
+pub(crate) fn fitted_work(length: f64, elements: &[f64], closed: bool, ink_elements: usize) -> (usize, usize) {
+    let Some(fit) = fit(length, elements, closed) else {
+        return (0, usize::from(length > 1e-9));
+    };
+    (fit.repeats, fit.repeats.saturating_mul(ink_elements).saturating_add(usize::from(fit.cap.is_some())))
+}
+
 /// A periodic stroke can encode shortened endpoint dashes with phase alone.
 /// Long endpoint dashes need to be emitted separately from the periodic part.
 pub(crate) fn fit_periodic(length: f64, elements: &[f64], closed: bool) -> Option<(f64, f64)> {
@@ -188,9 +196,16 @@ pub enum Run {
 /// length the runs were fitted against.
 pub(crate) fn runs_on_segments(points: &[Vector3], runs: &[Run]) -> Vec<SegmentPiece> {
     let mut pieces = Vec::new();
-    if points.len() < 2 {
-        return pieces;
-    }
+    visit_segment_pieces(points, runs, |piece| {
+        pieces.push(piece);
+        true
+    });
+    pieces
+}
+
+/// Visits fitted pieces in path order. A caller can stop before emitting any
+/// piece that would exceed its remaining vertex allowance.
+pub(crate) fn visit_segment_pieces(points: &[Vector3], runs: &[Run], mut visit: impl FnMut(SegmentPiece) -> bool) -> bool {
     let mut origin = 0.0;
     let mut cursor = 0usize;
     for (step, pair) in points.windows(2).enumerate() {
@@ -227,26 +242,30 @@ pub(crate) fn runs_on_segments(points: &[Vector3], runs: &[Run]) -> Vec<SegmentP
                     let to = b.min(seg_end);
                     if to - from > 1e-9 {
                         let along = ((from - origin) / length, (to - origin) / length);
-                        pieces.push(SegmentPiece::Dash {
+                        if !visit(SegmentPiece::Dash {
                             start: point_at(start, delta, along.0),
                             end: point_at(start, delta, along.1),
                             step,
                             along,
-                        });
+                        }) {
+                            return false;
+                        }
                     }
                 }
                 Run::Dot { at } => {
                     if (at - origin) >= -1e-9 && at < seg_end + 1e-9 {
                         let point =
                             point_at(start, delta, ((at - origin) / length).clamp(0.0, 1.0));
-                        pieces.push(SegmentPiece::Dot(point));
+                        if !visit(SegmentPiece::Dot(point)) {
+                            return false;
+                        }
                     }
                 }
             }
         }
         origin = seg_end;
     }
-    pieces
+    true
 }
 
 #[derive(Debug, Clone, Copy)]
