@@ -1789,14 +1789,22 @@ impl<'doc> Compiler<'doc> {
                 }
             }
             EntityType::Wipeout(wipeout) => {
-                if !wipeout
-                    .flags
-                    .contains(crate::entities::WipeoutDisplayFlags::SHOW_IMAGE)
-                {
-                    return;
+                let corners = wipeout.corners();
+                let clip = wipeout_boundary(wipeout);
+                let inverted = wipeout.clip_mode == crate::entities::WipeoutClipMode::Inside;
+                if wipeout.flags.contains(crate::entities::WipeoutDisplayFlags::SHOW_IMAGE) {
+                    let triangles = wipeout_triangles(&corners, clip.as_deref(), inverted);
+                    self.emit_fill(&world(transform, triangles), entity, frame, source.clone(), true);
                 }
-                let triangles = wipeout_triangles(wipeout);
-                self.emit_fill(&world(transform, triangles), entity, frame, source, true);
+                if frame_shows(self.doc.wipeout_frame(), self.skip_non_plot_layers) {
+                    if clip.is_none() || inverted {
+                        self.draw_image_frame(corners, entity, frame, transform, source.clone());
+                    }
+                    if let Some(mut ring) = clip {
+                        ring.push(ring[0]);
+                        self.emit_dedicated(&world(transform, ring), entity, frame, source);
+                    }
+                }
             }
             EntityType::Hatch(hatch) if hatch.is_mpolygon => {
                 self.draw_mpolygon(hatch, entity, frame, transform, source);
@@ -5936,14 +5944,12 @@ impl<'doc> Compiler<'doc> {
         }
     }
 
-    /// A layout leaves a raster image's frame out when IMAGEFRAME hides it (0)
-    /// or keeps it to the screen (2).
     fn image_frame_shows(&self) -> bool {
-        !self.sheet
-            || !self.doc.objects.values().any(|object| {
-                matches!(object, crate::objects::ObjectType::RasterVariables(settings)
-                    if matches!(settings.display_image_frame, 0 | 2))
-            })
+        let mode = self.doc.objects.values().find_map(|object| match object {
+            crate::objects::ObjectType::RasterVariables(settings) => Some(settings.display_image_frame),
+            _ => None,
+        }).unwrap_or(1);
+        frame_shows(mode, self.sheet || self.skip_non_plot_layers)
     }
 
     fn draw_image_frame(
@@ -7447,15 +7453,18 @@ fn infinite_reach(doc: &CadDocument) -> f64 {
     }
 }
 
-fn wipeout_triangles(wipeout: &crate::entities::Wipeout) -> Vec<Vector3> {
-    let outer = wipeout.corners().to_vec();
+fn frame_shows(mode: i16, plot: bool) -> bool {
+    matches!(mode, 1) || (!plot && matches!(mode, 2))
+}
+
+fn wipeout_boundary(wipeout: &crate::entities::Wipeout) -> Option<Vec<Vector3>> {
     if !wipeout.clipping_enabled
         || !wipeout
             .flags
             .contains(crate::entities::WipeoutDisplayFlags::USE_CLIPPING_BOUNDARY)
         || wipeout.clip_boundary_vertices.len() < 2
     {
-        return fan_triangles(&outer);
+        return None;
     }
     let boundary = if wipeout.clip_type == crate::entities::WipeoutClipType::Rectangular
         && wipeout.clip_boundary_vertices.len() >= 2
@@ -7477,40 +7486,26 @@ fn wipeout_triangles(wipeout: &crate::entities::Wipeout) -> Vec<Vector3> {
             + wipeout.u_vector * (point.x + wipeout.size.x * 0.5)
             + wipeout.v_vector * (wipeout.size.y * 0.5 - point.y)
     };
-    let hole: Vec<Vector3> = boundary.into_iter().map(to_world).collect();
-    if hole.len() < 3 {
-        return fan_triangles(&outer);
-    }
-    let mut rings = outer.clone();
-    let mut flat = Vec::with_capacity((outer.len() + hole.len()) * 2);
-    for point in &outer {
-        flat.extend([point.x, point.y]);
-    }
-    let hole_start = outer.len();
-    rings.extend(hole.iter().copied());
-    for point in &hole {
-        flat.extend([point.x, point.y]);
-    }
-    let indices = if wipeout.clip_mode == crate::entities::WipeoutClipMode::Inside {
-        crate::render::earcut(&flat, &[hole_start])
-    } else {
-        let mut clipped = Vec::new();
-        let hole_flat: Vec<f64> = hole.iter().flat_map(|point| [point.x, point.y]).collect();
-        let indices = crate::render::earcut(&hole_flat, &[]);
-        for index in indices {
-            if let Some(point) = hole.get(index) {
-                clipped.push(*point);
-            }
-        }
-        return if clipped.is_empty() {
-            fan_triangles(&outer)
-        } else {
-            clipped
-        };
+    (boundary.len() >= 3).then(|| boundary.into_iter().map(to_world).collect())
+}
+
+fn wipeout_triangles(outer: &[Vector3; 4], clip: Option<&[Vector3]>, inverted: bool) -> Vec<Vector3> {
+    let Some(clip) = clip else {
+        return fan_triangles(outer);
     };
-    indices
+    if !inverted {
+        let flat: Vec<f64> = clip.iter().flat_map(|point| [point.x, point.y]).collect();
+        let indices = crate::render::earcut(&flat, &[]);
+        return if indices.is_empty() {
+            fan_triangles(outer)
+        } else {
+            indices.into_iter().map(|i| clip[i]).collect()
+        };
+    }
+    let flat: Vec<f64> = outer.iter().chain(clip).flat_map(|point| [point.x, point.y]).collect();
+    crate::render::earcut(&flat, &[outer.len()])
         .into_iter()
-        .filter_map(|index| rings.get(index).copied())
+        .map(|i| if i < outer.len() { outer[i] } else { clip[i - outer.len()] })
         .collect()
 }
 
