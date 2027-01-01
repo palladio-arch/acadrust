@@ -118,6 +118,7 @@ fn compile_scene<'a>(
         viewports_first,
         pattern_scale: 1.0,
         annotation: None,
+        annotation_resolved: false,
         annotative_blocks: HashMap::new(),
         block_scale: 1.0,
         viewport_frozen: HashSet::new(),
@@ -424,6 +425,7 @@ struct Compiler<'a> {
     pattern_scale: f64,
     /// Annotation scale of the viewport being drawn.
     annotation: Option<super::annotation::AnnotationView>,
+    annotation_resolved: bool,
     /// Whether a block holds an annotative object, at any depth, by upper-case name.
     annotative_blocks: HashMap<String, bool>,
     /// Scale of the inserts around the entity being drawn, for its linetype:
@@ -1462,7 +1464,9 @@ impl<'doc> Compiler<'doc> {
             super::annotation::Shown::As(drawn) => {
                 // Its parts are already at this scale.
                 let view = self.annotation.take();
+                let resolved = std::mem::replace(&mut self.annotation_resolved, true);
                 self.draw_inner(&drawn, frame, transform, path);
+                self.annotation_resolved = resolved;
                 self.annotation = view;
             }
         }
@@ -3453,12 +3457,7 @@ impl<'doc> Compiler<'doc> {
                 parts
             }
             EntityType::MultiLeader(leader) => self.multileader_parts(leader),
-            // The hook line is one arrow of the leader's dimension style.
-            EntityType::Leader(leader) => {
-                use crate::entities::modification::explode as ex;
-                let style = self.doc.dim_styles.get(&leader.dimension_style);
-                ex::explode_leader_hooked(leader, ex::leader_hook_size(leader, style))
-            }
+            EntityType::Leader(leader) => self.leader_parts(leader),
             _ => entity.explode(),
         };
         // A multileader's text is written in the style the multileader names, not the "Standard" explode leaves.
@@ -3530,6 +3529,67 @@ impl<'doc> Compiler<'doc> {
                 self.draw_inner(part, frame, transform, path);
             }
         }
+    }
+
+    fn leader_parts(&self, leader: &crate::entities::Leader) -> Vec<EntityType> {
+        use crate::entities::modification::explode as ex;
+
+        let Some(style) = self.doc.dim_styles.get(&leader.dimension_style) else {
+            return ex::explode_leader_hooked(leader, ex::leader_hook_size(leader, None));
+        };
+        let overridden = style.with_overrides(&leader.common.extended_data);
+        let style = overridden.as_ref().unwrap_or(style);
+        let size = (style.dimasz * ex::dimension_scale(style)).abs();
+        let arrow_size = if self.annotation_resolved { leader.arrow_size } else { size };
+        let block = (!style.dimldrblk.is_null()).then(|| {
+            self.doc.block_records.iter().find(|r| r.handle == style.dimldrblk)
+        }).flatten();
+        let arrow_enabled = leader.arrow_enabled
+            && arrow_size > 0.0
+            && !block.is_some_and(|r| r.name.eq_ignore_ascii_case("_NONE"));
+        let sized;
+        let leader = if arrow_enabled != leader.arrow_enabled
+            || (arrow_enabled && arrow_size != leader.arrow_size)
+        {
+            sized = crate::entities::Leader { arrow_size, arrow_enabled, ..leader.clone() };
+            &sized
+        } else {
+            leader
+        };
+        let mut parts = ex::explode_leader_hooked(leader, size);
+        if let Some(record) = block.filter(|_| arrow_enabled) {
+            if let (Some(arrow), [tip, next, ..]) = (parts.first_mut(), leader.vertices.as_slice()) {
+                let basis = Matrix3::arbitrary_axis(leader.normal).transpose();
+                let axis = basis * (*tip - *next);
+                let mut insert = Insert::new(record.name.clone(), basis * *tip)
+                    .with_uniform_scale(arrow_size);
+                insert.rotation = axis.y.atan2(axis.x);
+                insert.normal = leader.normal;
+                insert.common = arrow.common().clone();
+                *arrow = EntityType::Insert(Box::new(insert));
+            }
+        }
+        let color = style.dimclrd_true_color.or_else(|| {
+            (style.dimclrd != 0).then(|| crate::types::Color::from_index(style.dimclrd))
+        });
+        let weight = crate::types::LineWeight::from_value(style.dimlwd);
+        for part in &mut parts {
+            let common = part.common_mut();
+            if let Some(color) = color {
+                common.color = color;
+                common.color_name = None;
+                common.color_book_handle = None;
+            }
+            if weight != crate::types::LineWeight::ByBlock {
+                common.line_weight = weight;
+            }
+            if !style.dimltex_handle.is_null() {
+                common.linetype.clear();
+                common.linetype_handle = Some(style.dimltex_handle);
+            }
+        }
+        self.doc.name_linetypes(&mut parts);
+        parts
     }
 
     /// A table's anonymous `*T` block holds the picture as AutoCAD shows it:
