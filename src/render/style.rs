@@ -413,4 +413,3 @@ fn inherit_linetype<'a>(name: &'a str, scope: LinetypeScope, frame: &'a Frame) -
 fn is_inherited_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("bylayer") || name.eq_ignore_ascii_case("byblock")
 }
-

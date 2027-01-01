@@ -100,4 +100,3 @@ impl<'a> Look<'a> {
             .or_else(|| self.display.line_types.get(name).map(|row| (LinetypeScope::Host, row)))
     }
 }
-

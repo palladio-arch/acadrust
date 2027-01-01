@@ -499,7 +499,6 @@ struct Compiler<'a> {
     /// Extra multiplier for linetype lengths. Viewport contents use the
     /// viewport scale when `PSLTSCALE` is off, because the picture is already
     /// in paper units.
-    
     pattern_scale: f64,
     paper_pattern_scale: bool,
     /// Annotation scale of the viewport being drawn.
