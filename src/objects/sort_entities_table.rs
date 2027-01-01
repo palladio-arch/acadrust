@@ -3,7 +3,7 @@
 //! Controls the draw order of entities within a block reference.
 
 use crate::types::Handle;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 // ============================================================================
 // SortEntsEntry
@@ -261,6 +261,29 @@ impl SortEntitiesTable {
     /// Returns an iterator over all entries.
     pub fn entries(&self) -> impl Iterator<Item = &SortEntsEntry> {
         self.entries.iter()
+    }
+
+    /// The entries to save where the file had several for one entity, of which
+    /// this table holds the last. `read` has all of the file's, in their order.
+    /// Those of an entity whose key is still that last one all stay, one with
+    /// another key has that alone, and a new entity comes last.
+    pub(crate) fn entries_over<'a>(&'a self, read: &'a [SortEntsEntry]) -> Vec<&'a SortEntsEntry> {
+        let last: HashMap<_, _> = read.iter().map(|entry| (entry.entity_handle, entry.sort_handle)).collect();
+        let mut changed = HashSet::new();
+        let mut kept: Vec<_> = read
+            .iter()
+            .filter_map(|stated| {
+                let entity = stated.entity_handle;
+                let now = &self.entries[*self.entry_map.get(&entity.value())?];
+                if last.get(&entity) == Some(&now.sort_handle) {
+                    Some(stated)
+                } else {
+                    changed.insert(entity).then_some(now)
+                }
+            })
+            .collect();
+        kept.extend(self.entries.iter().filter(|entry| !last.contains_key(&entry.entity_handle)));
+        kept
     }
 
     /// Returns a mutable iterator over all entries.

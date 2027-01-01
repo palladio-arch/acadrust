@@ -3544,6 +3544,7 @@ impl DwgDocumentBuilder {
                     let as_read = std::sync::Arc::make_mut(&mut document.as_read);
                     as_read.given_points.extend(chunk.output.given_points.drain());
                 }
+                read_notes.doubled_keys.extend(chunk.output.read_notes.doubled_keys.drain());
                 read_notes.missing.extend(chunk.output.read_notes.missing.drain());
                 read_notes.empty_plot_styles.extend(chunk.output.read_notes.empty_plot_styles.drain());
                 for view_rep in chunk.output.section_view_reps.drain(..) {
@@ -8027,11 +8028,20 @@ impl DwgDocumentBuilder {
                     obj.handle = Handle::from(handle);
                     obj.owner_handle = owner_handle;
                     obj.block_owner_handle = Handle::from(data.block_owner_handle);
-                    for entry in data.entries {
+                    for entry in &data.entries {
                         obj.add_entry(
                             Handle::from(entry.entity_handle),
                             Handle::from(entry.sort_handle),
                         );
+                    }
+                    if is_stored && obj.len() < data.entries.len() {
+                        let entries = data.entries.iter().map(|entry| {
+                            crate::objects::SortEntsEntry::new(
+                                Handle::from(entry.entity_handle),
+                                Handle::from(entry.sort_handle),
+                            )
+                        });
+                        document.read_notes.doubled_keys.insert(obj.handle, entries.collect());
                     }
                     document.objects.insert(
                         Handle::from(handle),

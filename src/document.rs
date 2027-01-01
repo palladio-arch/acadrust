@@ -3028,6 +3028,9 @@ pub(crate) enum DwgList {
     ObjectReactors,
     /// The references to it that a block record lists.
     BlockReferences,
+    /// The entities that a table of draw order has a key for. An entry for none
+    /// at all is among the missing ones too.
+    SortedEntities,
 }
 
 /// What a DWG drawing read as it is stored held that its objects do not tell,
@@ -3052,6 +3055,9 @@ pub(crate) struct DwgReadNotes {
     /// The end markers and polyline vertices that say a plot style's handle
     /// follows, which is null.
     pub empty_plot_styles: HashSet<Handle>,
+    /// All entries of each table of draw order that has several for one entity,
+    /// or for none.
+    pub doubled_keys: HashMap<Handle, Vec<crate::objects::SortEntsEntry>>,
     /// See [`CadDocument::note_remade`]. It is noted on the copy of a save alone.
     pub remade: HashSet<Handle>,
 }
@@ -3066,6 +3072,8 @@ impl DwgReadNotes {
     /// Forget an object that goes, or that is given another handle.
     fn forget_object(&mut self, record: Handle) {
         self.missing.remove(&(record, DwgList::ObjectReactors));
+        self.missing.remove(&(record, DwgList::SortedEntities));
+        self.doubled_keys.remove(&record);
         self.own_reactors.remove(&record);
     }
 
@@ -3719,9 +3727,15 @@ impl CadDocument {
         for record in self.block_records.iter() {
             notes.note(record.handle, DwgList::BlockReferences, missing(&record.insert_handles));
         }
+        self.objects.iter().for_each(|(record, object)| {
+            if let ObjectType::SortEntitiesTable(table) = object {
+                let sorted = table.entries().map(|entry| entry.entity_handle);
+                notes.note(*record, DwgList::SortedEntities, sorted.filter(|entity| !is_in_file(*entity)).collect());
+            }
+        });
         let users = DwgObjectWriter::build_block_users(self).into_iter();
         notes.references = users.flat_map(|(block, list)| list.into_iter().map(move |h| (h, block))).collect();
-        notes.held = notes.missing.values().flatten().copied().collect();
+        notes.held = notes.missing.values().flatten().copied().filter(|handle| !handle.is_null()).collect();
         self.dwg_read_notes = notes;
     }
 

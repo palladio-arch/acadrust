@@ -10,7 +10,7 @@
 //!
 //! Ported from the reference `DwgObjectWriter` objects module.
 
-use crate::document::is_unchanged;
+use crate::document::{is_unchanged, DwgList};
 use crate::io::dwg::dwg_reference_type::{DwgReferenceType, HandleRefForm};
 use crate::io::dwg::dwg_stream_readers::object_reader::objects::{
     decode_xrecord_entries, read_xrecord, XRecordData,
@@ -20,6 +20,7 @@ use crate::types::{Color, DxfVersion, Handle};
 
 use super::common;
 use super::DwgObjectWriter;
+use std::collections::HashSet;
 
 /// Value type of an XRECORD/xdata resbuf item, keyed by its group code.
 /// Mirrors libredwg `dwg_resbuf_value_type`. Only `Str` is version-specific
@@ -2930,14 +2931,14 @@ impl DwgObjectWriter<'_> {
         self.write_common_non_entity_data(type_code, table.handle, table.owner_handle, &[], &None);
 
         // An entry for an entity that is no longer in the drawing (or for
-        // none at all) would leave the reader a draw order for nothing.
-        let entries: Vec<_> = table
-            .entries()
-            .filter(|entry| {
-                !entry.entity_handle.is_null()
-                    && self.live_handles.contains(&entry.entity_handle.value())
-            })
-            .collect();
+        // none at all) would leave the reader a draw order for nothing. One that
+        // a drawing read as it is stored had of itself stays.
+        let sorted: Vec<_> = table.entries().map(|entry| entry.entity_handle).collect();
+        let written: HashSet<_> =
+            self.written_members(table.handle, DwgList::SortedEntities, &sorted).into_iter().collect();
+        let read = self.document.dwg_read_notes.doubled_keys.get(&table.handle).filter(|_| self.is_format_read());
+        let mut entries = read.map_or_else(|| table.entries().collect(), |read| table.entries_over(read));
+        entries.retain(|entry| written.contains(&entry.entity_handle));
         self.writer.write_bit_long(entries.len() as i32);
 
         // Sort handles are stored inline in the DATA section (one per entry);
