@@ -51,6 +51,37 @@ fn an_ordinary_leader_uses_its_own_arrow_size_and_scale_over_the_style() {
 }
 
 #[test]
+#[expect(clippy::iter_over_hash_type, reason = "independent layout flag changes do not depend on iteration order")]
+fn the_plotted_leader_shaft_and_tip_take_the_style() {
+    let mut doc = CadDocument::new();
+    for object in doc.objects.values_mut() {
+        if let acadrust::objects::ObjectType::Layout(layout) = object {
+            layout.plot_flags.print_lineweights = true;
+        }
+    }
+    let mut style = DimStyle::new("Blue");
+    style.dimasz = 95.0;
+    style.dimscale = 1.0;
+    style.dimclrd = 5;
+    style.dimlwd = 35;
+    doc.dim_styles.add(style).unwrap();
+    let mut leader = Leader::two_point(Vector3::ZERO, Vector3::UNIT_X * 200.0);
+    leader.dimension_style = "Blue".into();
+    leader.arrow_enabled = true;
+    let handle = doc.add_entity(EntityType::Leader(Box::new(leader))).unwrap();
+    let options = CompileOptions { skip_non_plot_layers: true, ..Default::default() };
+    let scene = compile(&doc, &options);
+    let shaft = scene.strokes.iter().find(|stroke| stroke.source.handle == handle).unwrap();
+    assert_eq!(shaft.style.rgb, [0, 0, 255]);
+    assert!((shaft.style.lineweight_mm - 0.35).abs() < 1e-9);
+    assert!((shaft.points[0].x - 95.0).abs() < 1e-9);
+    let tip = scene.fills.iter().find(|fill| fill.source.handle == handle).unwrap();
+    assert_eq!(tip.style.rgb, [0, 0, 255]);
+    let extent = tip.triangles.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.y), hi.max(p.y)));
+    assert!((extent.1 - extent.0 - 95.0 / 3.0).abs() < 1e-9);
+}
+
+#[test]
 fn a_leader_with_text_extends_one_saved_gap_beyond_its_last_vertex() {
     use acadrust::entities::{LeaderCreationType, LeaderPathType};
     let mut doc = CadDocument::new();

@@ -71,7 +71,7 @@ pub(crate) fn explode_leader_for_display(
         }
     }
     let gap = plot_gap.filter(|gap| *gap > 0.0 && gap.is_finite()
-        && leader.creation_type == crate::entities::LeaderCreationType::WithText);
+        && leader.creation_type == LeaderCreationType::WithText);
     let end = path[path.len() - 1];
     let tail = end - path[path.len() - 2];
     match leader.path_type {
@@ -108,7 +108,7 @@ pub(crate) fn explode_leader_for_display(
         };
         let side = tail.dot(&direction);
         let sign = if side < -1e-9 || (side.abs() <= 1e-9
-            && leader.hookline_direction == crate::entities::HooklineDirection::Same) { -1.0 } else { 1.0 };
+            && leader.hookline_direction == HooklineDirection::Same) { -1.0 } else { 1.0 };
         result.push(line_entity(end, end + direction * (sign * gap), 0.0, leader.normal, &leader.common));
     }
     result
