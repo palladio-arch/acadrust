@@ -340,7 +340,8 @@ fn text_of(attribute: &mut AttributeEntity) -> &mut MText {
 /// the numbers of a new text.
 #[test]
 fn a_multiline_attribute_beside_a_changed_one_keeps_what_stands_behind_its_text() {
-    let changes: [(&str, fn(&mut EntityType)); 2] = [
+    type EntityEdit = (&'static str, fn(&mut EntityType));
+    let changes: [EntityEdit; 2] = [
         ("another text beside it", |entity| attribute(entity, SINGLE).set_value("as changed")),
         ("the reference moved", |entity| {
             let EntityType::Insert(reference) = entity else { panic!("a block reference") };
@@ -375,7 +376,8 @@ fn a_multiline_attribute_beside_a_changed_one_keeps_what_stands_behind_its_text(
 /// data go back over a caller's change.
 #[test]
 fn a_changed_multiline_attribute_does_not_keep_what_stood_behind_its_text() {
-    let changes: [(&str, fn(&mut AttributeEntity)); 5] = [
+    type AttributeEdit = (&'static str, fn(&mut AttributeEntity));
+    let changes: [AttributeEdit; 5] = [
         ("another text", |attribute| attribute.set_value("first\\Pas changed")),
         ("another text inside alone", |attribute| text_of(attribute).value = "first\\Pas changed".into()),
         ("another place", |attribute| attribute.insertion_point = Vector3::new(9.0, 9.0, 0.0)),
@@ -424,7 +426,8 @@ fn a_changed_multiline_attribute_does_not_keep_what_stood_behind_its_text() {
 /// are lost by each of the three.
 #[test]
 fn a_changed_moved_or_turned_multiline_attribute_keeps_its_line_type_and_material_and_is_not_annotative() {
-    let acts: [(&str, fn(&mut EntityType, u64)); 3] = [
+    type EntityEdit = (&'static str, fn(&mut EntityType, u64));
+    let acts: [EntityEdit; 3] = [
         ("another text", |entity, handle| attribute(entity, handle).set_value("first\\Pas changed")),
         ("the reference moved", |entity, _| entity.as_entity_mut().translate(Vector3::new(9.0, 9.0, 0.0))),
         ("the reference turned", |entity, _| entity.rotate(Vector3::new(3.0, 1.0, 0.0), 0.5)),
@@ -521,7 +524,8 @@ fn what_a_caller_set_in_the_inner_text_wins() {
 /// Today the rest is lost.
 #[test]
 fn nothing_behind_the_text_names_what_is_gone() {
-    let gone: [(&str, fn(&mut CadDocument)); 5] = [
+    type Removal = (&'static str, fn(&mut CadDocument));
+    let gone: [Removal; 5] = [
         ("the layer taken out", |doc| {
             doc.layers.remove("Inside").expect("layer");
         }),
@@ -791,7 +795,8 @@ fn an_inner_text_with_other_words_keeps_its_line_type_and_material() {
 /// reading fills these fields takes it up.
 #[test]
 fn limit_the_default_takes_no_line_type_or_material_from_an_inner_text() {
-    let changes: [(&str, [(u8, u64); 2], fn(&mut AttributeEntity)); 3] = [
+    type AttributeEdit = (&'static str, [(u8, u64); 2], fn(&mut AttributeEntity));
+    let changes: [AttributeEdit; 3] = [
         ("the defaults", [(3, LINE_TYPE), (3, MATERIAL)], |attribute| {
             let common = &mut text_of(attribute).common;
             (common.linetype, common.linetype_handle) = (String::new(), None);

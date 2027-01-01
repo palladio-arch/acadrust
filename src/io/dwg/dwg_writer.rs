@@ -4835,7 +4835,7 @@ mod tests {
             let mut expected: Vec<_> = owners.iter().enumerate()
                 .map(|(index, owner)| (owner.value(), index as u64)).collect();
             expected.sort_unstable();
-            let lookup: Vec<_> = bytes[store_lookup_range(bytes)].chunks_exact(LOOKUP_SIZE)
+            let lookup: Vec<_> = bytes[store_lookup_range(bytes)].as_chunks::<LOOKUP_SIZE>().0.iter()
                 .map(|entry| (u64_at(entry, 0), u64_at(entry, 16))).collect();
             assert_eq!(lookup, expected, "ordered handle lookup maps to data-index records");
         }
@@ -4847,12 +4847,12 @@ mod tests {
             expect_picture_lookup(bytes, &owners);
             let lookup = store_lookup_range(bytes);
             let mut entries: Vec<[u8; LOOKUP_SIZE]> = bytes[lookup.clone()]
-                .chunks_exact(LOOKUP_SIZE).map(|entry| entry.try_into().unwrap()).collect();
+                .as_chunks::<LOOKUP_SIZE>().0.to_vec();
             let entry = entries.iter_mut().find(|entry| u64_at(*entry, 0) == owner.value())
                 .expect("old picture owner has a handle lookup entry");
             entry[..8].copy_from_slice(&view.value().to_le_bytes());
             entries.sort_unstable_by_key(|entry| u64_at(entry, 0));
-            for (dest, entry) in bytes[lookup].chunks_exact_mut(LOOKUP_SIZE).zip(entries) {
+            for (dest, entry) in bytes[lookup].as_chunks_mut::<LOOKUP_SIZE>().0.iter_mut().zip(entries) {
                 dest.copy_from_slice(&entry);
             }
             bytes[owner_offset..owner_offset + 8].copy_from_slice(&view.value().to_le_bytes());
@@ -5435,7 +5435,7 @@ mod tests {
                 let mut doc = read_document(&fixture.bytes, stored);
                 let body = doc.add_entity(EntityType::Solid3D(Box::new(Solid3D::from_sab(SAB.to_vec())))).unwrap();
                 let line = doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 3., 1., 0.))).unwrap();
-                let empty = doc.add_entity(EntityType::Solid3D(Box::new(Solid3D::new()))).unwrap();
+                let empty = doc.add_entity(EntityType::Solid3D(Box::default())).unwrap();
                 assert!(doc.dwg_data_store_handles.insert(empty), "set claims the empty solid has data");
                 let output = Written::read(&save(&doc, Route::Vector));
                 let [body_at, line_at, empty_at] = [body, line, empty]

@@ -814,7 +814,8 @@ fn control_an_unchanged_drawing_keeps_its_measured_bytes() {
 /// way of reading a new object under the number of a missing reactor.
 #[test]
 fn a_changed_references_attributes_name_nothing_that_is_gone() {
-    let gone: [(&str, u64, fn(&mut CadDocument)); 3] = [
+    type Removal = (&'static str, u64, fn(&mut CadDocument));
+    let gone: [Removal; 3] = [
         ("line type", PART_LINE_TYPE, |doc| {
             doc.line_types.remove(PART_LINE_TYPE_NAME).expect("line type");
         }),

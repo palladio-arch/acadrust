@@ -1372,6 +1372,7 @@ impl DwgObjectWriter<'_> {
     /// As [`write_common_non_entity_data_eed`], but `stored_eed` is written as
     /// given: these blocks are the whole data of their applications, in order.
     /// An empty one holds the place of a block of the source that is left out.
+    #[expect(clippy::too_many_arguments, reason = "the common fields of an object as its caller gives them, and beside them its stored extended data")]
     pub(super) fn write_common_non_entity_data_stored_eed(
         &mut self,
         type_code: i16,

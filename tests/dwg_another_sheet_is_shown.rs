@@ -60,9 +60,11 @@ fn source_on_a_sheet(version: DxfVersion) -> (Vec<u8>, Handle) {
     on_the_shown_sheet(&stating(&write(&doc)), &rows)
 }
 
+type ShowSheet = (&'static str, fn(&mut CadDocument, Handle));
+
 /// The ways of showing another sheet: the header names it, and the names of the
 /// two blocks stay or change places. Which sheet is shown is the header's word.
-const WAYS: [(&str, fn(&mut CadDocument, Handle)); 2] = [
+const WAYS: [ShowSheet; 2] = [
     ("the header alone", |doc, other| doc.header.paper_space_block_handle = other),
     ("the header and the names", |doc, other| {
         doc.header.paper_space_block_handle = other;

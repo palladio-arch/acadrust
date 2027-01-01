@@ -197,7 +197,8 @@ fn a_colour_that_a_caller_set_gets_the_nearest_index_beside_it() {
 /// passes today, and fails where the nearest is put over the file's.
 #[test]
 fn control_an_unchanged_colour_keeps_the_index_that_the_file_stores() {
-    let acts: [(&str, fn(&mut EntityType)); 2] = [
+    type EntityEdit = (&'static str, fn(&mut EntityType));
+    let acts: [EntityEdit; 2] = [
         ("moved", |entity| {
             let EntityType::Circle(circle) = entity else { panic!("a circle") };
             circle.center.x += 1.0;

@@ -473,7 +473,7 @@ fn a_dxf_of_a_dwg_has_the_width_and_the_height_of_a_text_inside_an_attribute() {
         let text = String::from_utf8(dxf).expect("text");
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
         let (mut entity, mut is_inside, mut given) = ("", false, BTreeMap::new());
-        for pair in lines.chunks_exact(2) {
+        for pair in lines.as_chunks::<2>().0 {
             match (pair[0], pair[1]) {
                 ("0", name) => (entity, is_inside) = (name, false),
                 ("101", "Embedded Object") => is_inside = true,

@@ -467,8 +467,10 @@ mod aux_header_supply_sweep {
         }
 
         fn read(&self, failsafe: bool) -> [i32; 6] {
-            let mut options = DwgReadOptions::default();
-            options.failsafe = failsafe;
+            let options = DwgReadOptions {
+                failsafe,
+                ..DwgReadOptions::default()
+            };
             let mut reader = DwgReader::from_stream_with_options(Cursor::new(&self.bytes), options);
             let numbered = self.info.page_records.iter().map(|(&id, &row)| (i64::from(id), row));
             reader.numbered_pages = numbered.collect();
@@ -795,7 +797,9 @@ mod aux_header_supply_sweep {
         tally.check(&trial, "split section missing its second page data", None, Some(NEW));
     }
 
-    fn sweep(pass: usize) -> (Vec<(DxfVersion, Storage, [Classes; 2])>, Vec<String>) {
+    type ClassCases = Vec<(DxfVersion, Storage, [Classes; 2])>;
+
+    fn sweep(pass: usize) -> (ClassCases, Vec<String>) {
         let values = DwgAuxHeaderValues {
             first_save_count: SOUND[0],
             save_count_part1: SOUND[1] as i16,
@@ -7150,8 +7154,10 @@ mod whole_section_tests {
     }
 
     fn open(file: &[u8], failsafe: bool) -> (Reader, DwgFileHeaderInfo) {
-        let mut options = DwgReadOptions::default();
-        options.failsafe = failsafe;
+        let options = DwgReadOptions {
+            failsafe,
+            ..DwgReadOptions::default()
+        };
         let mut reader = DwgReader::from_stream_with_options(Cursor::new(file.to_vec()), options);
         let info = reader.read_file_header().unwrap();
         (reader, info)
@@ -7225,7 +7231,8 @@ mod whole_section_tests {
             let middle = ac18(&data(32..64), compressed, LEN);
             let same = |_: &mut DwgSectionInfo| {};
             let gap = |section: &mut DwgSectionInfo| leave_out(section, 1);
-            let layouts: [(&Vec<u8>, &dyn Fn(&mut DwgSectionInfo)); 2] =
+            type PageLayout<'a> = (&'a Vec<u8>, &'a dyn Fn(&mut DwgSectionInfo));
+            let layouts: [PageLayout<'_>; 2] =
                 [(&end, &same), (&middle, &gap)];
             for (file, edit) in layouts {
                 let missing = |section: &mut DwgSectionInfo| {

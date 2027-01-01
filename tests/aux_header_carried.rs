@@ -159,9 +159,10 @@ impl Repeated {
 // ── Reading and writing files ───────────────────────────────────────────────
 
 fn options(recovery: bool) -> DwgReadOptions {
-    let mut options = DwgReadOptions::default();
-    options.failsafe = recovery;
-    options
+    DwgReadOptions {
+        failsafe: recovery,
+        ..DwgReadOptions::default()
+    }
 }
 
 fn read_as(file: &[u8], recovery: bool) -> CadDocument {
@@ -620,7 +621,7 @@ struct Ac21Section {
 
 impl Ac21Section {
     fn is_aux(&self) -> bool {
-        self.name.chunks_exact(2).map(|pair| pair[0]).eq(AUX.bytes().chain([0]))
+        self.name.as_chunks::<2>().0.iter().map(|pair| pair[0]).eq(AUX.bytes().chain([0]))
     }
 }
 
@@ -1429,13 +1430,12 @@ fn ac18_page_with(source: &Dense, payload: &[u8]) -> Vec<u8> {
 /// Compressed data of an AC1021 page that is one literal run.
 fn ac21_literal(data: &[u8]) -> Vec<u8> {
     let mut payload = vec![0x0f, (data.len() - 23) as u8];
-    let mut chunks = data.chunks_exact(32);
-    for chunk in &mut chunks {
-        for lane in chunk.chunks_exact(8).rev() {
+    let (chunks, tail) = data.as_chunks::<32>();
+    for chunk in chunks {
+        for lane in chunk.as_chunks::<8>().0.iter().rev() {
             payload.extend_from_slice(lane);
         }
     }
-    let tail = chunks.remainder();
     let places: [u8; 32] = std::array::from_fn(|index| index as u8);
     let mut order = [0; 32];
     decompress_copy_n_reordered(&places, 0, &mut order, 0, tail.len());
@@ -2186,7 +2186,7 @@ fn lay_ac18(base: &[u8], laid: &Laid) -> (Vec<u8>, usize) {
         at = end;
     }
 
-    let mapped: i64 = page_map.chunks_exact(8).map(|row| i64::from(long(row, 4).max(0))).sum();
+    let mapped: i64 = page_map.as_chunks::<8>().0.iter().map(|row| i64::from(long(row, 4).max(0))).sum();
     let mut add_record = |id: i32, size: i64| {
         page_map.extend_from_slice(&id.to_le_bytes());
         page_map.extend_from_slice(&(size as i32).to_le_bytes());

@@ -719,7 +719,7 @@ mod class_version {
                     let text = dxf_text(&reading.read(&source.file));
                     let lines: Vec<&str> = text.lines().map(str::trim).collect();
                     let handle = format!("{:X}", source.reactor.value());
-                    let pairs: Vec<(&str, &str)> = lines.chunks_exact(2).map(|pair| (pair[0], pair[1])).collect();
+                    let pairs: Vec<(&str, &str)> = lines.as_chunks::<2>().0.iter().map(|pair| (pair[0], pair[1])).collect();
                     let record = pairs
                         .chunk_by(|_, next| next.0 != "0")
                         .find(|record| record[0] == ("0", CLASS) && record.contains(&("5", handle.as_str())))

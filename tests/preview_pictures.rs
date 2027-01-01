@@ -63,7 +63,7 @@ fn preview_entries(file: &[u8]) -> Vec<Entry<'_>> {
         "preview table extends past the payload end",
     );
     file[table_start..data_start]
-        .chunks_exact(DESCRIPTOR_LEN)
+        .as_chunks::<DESCRIPTOR_LEN>().0.iter()
         .enumerate()
         .map(|(index, descriptor)| {
             let start = le_u32(descriptor, 1);

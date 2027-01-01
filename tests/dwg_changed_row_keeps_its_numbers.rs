@@ -193,7 +193,8 @@ fn a_new_row_under_old_numbers_gets_none_of_its_numbers() {
 /// way of reading a new object under the number of a missing reactor.
 #[test]
 fn a_changed_meshs_parts_name_nothing_that_is_gone() {
-    let gone: [(&str, u64, fn(&mut CadDocument)); 3] = [
+    type Removal = (&'static str, u64, fn(&mut CadDocument));
+    let gone: [Removal; 3] = [
         ("line type", PART_LINE_TYPE, |doc| {
             doc.line_types.remove(PART_LINE_TYPE_NAME).expect("line type");
         }),

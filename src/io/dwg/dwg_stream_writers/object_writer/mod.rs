@@ -424,6 +424,8 @@ pub struct DwgObjectWriter<'a> {
     refused_eed: Vec<RefusedEed>,
 }
 
+type EedBlock = (u64, Vec<u8>);
+
 /// What [`DwgObjectWriter::written_xdata`] finds: the blocks of each record,
 /// each with the handle of its application.
 pub(crate) type WrittenXData = HashMap<Handle, Vec<(u64, Vec<u8>)>>;
@@ -1597,7 +1599,7 @@ impl<'a> DwgObjectWriter<'a> {
     fn layer_description_eed(
         &self,
         layer: &crate::tables::Layer,
-    ) -> (Option<(u64, Vec<u8>)>, Vec<(u64, Vec<u8>)>) {
+    ) -> (Option<EedBlock>, Vec<EedBlock>) {
         let Some(app) = self.document.app_ids.get(crate::tables::layer::LAYER_DESCRIPTION_APP) else {
             return (None, Vec::new());
         };

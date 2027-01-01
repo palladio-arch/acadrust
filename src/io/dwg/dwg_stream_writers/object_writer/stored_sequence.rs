@@ -276,10 +276,11 @@ fn sequence_records<'r>(
             extension_dictionary: common.xdictionary_handle,
         })
     };
-    let without = |((handle, data), (bytes, handle_bits, has_store_data)): (
-        (Handle, Option<&'r crate::entities::SubentityData>),
-        (&'r [u8], i64, bool),
-    )| {
+    type StoredPart<'a> = (
+        (Handle, Option<&'a crate::entities::SubentityData>),
+        (&'a [u8], i64, bool),
+    );
+    let without = |((handle, data), (bytes, handle_bits, has_store_data)): StoredPart<'r>| {
         Some(SequenceRecord {
             handle,
             data: bytes,

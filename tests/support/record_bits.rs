@@ -613,7 +613,7 @@ pub fn put_together(
         main.splice(at..at + 32, size.0);
     }
     main.extend(references.iter().flatten());
-    while main.len() % 8 != 0 {
+    while !main.len().is_multiple_of(8) {
         main.push(true);
     }
     let bytes: Vec<u8> =

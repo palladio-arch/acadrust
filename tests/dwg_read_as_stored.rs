@@ -1352,7 +1352,7 @@ fn set_ac21_page(file: &mut [u8], part: &str, page: i32) {
         let (name, place, end) = ac21_entry(&map, at);
         if name == part {
             assert!(end > place.end, "{part} has a page");
-            for entry in map[place.end..end].chunks_exact_mut(56) {
+            for entry in map[place.end..end].as_chunks_mut::<56>().0 {
                 entry[16..24].copy_from_slice(&i64::from(page).to_le_bytes());
             }
             break;
@@ -1385,7 +1385,7 @@ fn parts_that_run_past_the_end_of_an_ac1021_file_are_refused() {
         // Two pages more in the list of pages: a gap, then one behind it.
         let page = last_ac21_page(&source) + 2;
         let mut pages = ac21_list(&source, Ac21List::Pages);
-        let used = pages.chunks_exact(16).position(|entry| *entry == [0; 16]).unwrap_or(pages.len() / 16);
+        let used = pages.as_chunks::<16>().0.iter().position(|entry| *entry == [0; 16]).unwrap_or(pages.len() / 16);
         pages.truncate(16 * used);
         for (size, number) in [(0x100_0000_i64, page - 1), (0x400, page)] {
             pages.extend(size.to_le_bytes());
@@ -1462,7 +1462,7 @@ fn shrink_ac18_page_record(file: &mut Vec<u8>, page_number: i32, size: usize) {
     } else {
         payload.to_vec()
     };
-    let at = map.chunks_exact(8).position(|row| word(row, 0) == page_number).unwrap() * 8;
+    let at = map.as_chunks::<8>().0.iter().position(|row| word(row, 0) == page_number).unwrap() * 8;
     let old_size = word(&map, at + 4);
     let size = i32::try_from(size).unwrap();
     assert!(size < old_size);
@@ -2593,7 +2593,7 @@ fn set_locator(file: &mut [u8], part: u8, start: usize, size: usize) {
     use acadrust::io::dwg::crc::{crc16, CRC16_SEED};
     let count = u32::from_le_bytes(file[0x15..0x19].try_into().unwrap()) as usize;
     let end = 0x19 + 9 * count;
-    let locator = file[0x19..end].chunks_exact_mut(9).find(|locator| locator[0] == part).unwrap();
+    let locator = file[0x19..end].as_chunks_mut::<9>().0.iter_mut().find(|locator| locator[0] == part).unwrap();
     locator[1..5].copy_from_slice(&(start as u32).to_le_bytes());
     locator[5..9].copy_from_slice(&(size as u32).to_le_bytes());
     let crc = crc16(CRC16_SEED, &file[..end]);
@@ -2602,7 +2602,7 @@ fn set_locator(file: &mut [u8], part: u8, start: usize, size: usize) {
 
 fn locator(file: &[u8], part: u8) -> (usize, usize) {
     let count = u32::from_le_bytes(file[0x15..0x19].try_into().unwrap()) as usize;
-    let found = file[0x19..][..9 * count].chunks_exact(9).find(|locator| locator[0] == part).unwrap();
+    let found = file[0x19..][..9 * count].as_chunks::<9>().0.iter().find(|locator| locator[0] == part).unwrap();
     let word = |at: usize| u32::from_le_bytes(found[at..at + 4].try_into().unwrap()) as usize;
     (word(1), word(5))
 }
@@ -3342,7 +3342,7 @@ fn number_at(bytes: &[u8], at: usize, length: usize) -> u64 {
 /// One entry of an AC1021 list: 8 numbers, the name, 7 numbers for each page.
 fn ac21_entry(map: &[u8], at: usize) -> (String, std::ops::Range<usize>, usize) {
     let name = at + 64..at + 64 + number_at(map, at + 32, 8) as usize;
-    let units: Vec<_> = map[name.clone()].chunks_exact(2).map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect();
+    let units: Vec<_> = map[name.clone()].as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect();
     let end = name.end + 56 * number_at(map, at + 56, 8) as usize;
     (String::from_utf16(&units).unwrap().trim_end_matches('\0').to_owned(), name, end)
 }
@@ -3436,7 +3436,7 @@ fn entries(file: &[u8]) -> Vec<Entry> {
 fn stated_parts(file: &[u8]) -> Vec<Part> {
     if matches!(&file[..6], b"AC1012" | b"AC1014" | b"AC1015") {
         let count = number_at(file, 0x15, 4) as usize;
-        return file[0x19..][..9 * count].chunks_exact(9)
+        return file[0x19..][..9 * count].as_chunks::<9>().0.iter()
             .map(|entry| Part::new(&entry[0].to_string(), number_at(entry, 5, 4))).collect();
     }
     entries(file).into_iter().map(|entry| entry.part).filter(|part| !part.name.is_empty()).collect()
@@ -3555,7 +3555,7 @@ fn with_unknown_numbers(seventh: bool) -> (Vec<u8>, Vec<Part>) {
     assert_eq!(expected.len(), 6);
     let mut made = base.clone();
     let mut locators = base[0x19..][..54].to_vec();
-    let free_space = locators.chunks_exact_mut(9).find(|entry| entry[0] == 3).unwrap();
+    let free_space = locators.as_chunks_mut::<9>().0.iter_mut().find(|entry| entry[0] == 3).unwrap();
     free_space[0] = 201;
     let entry = expected.iter_mut().find(|part| part.name == "3").unwrap();
     entry.name = "201".into();
@@ -3565,7 +3565,7 @@ fn with_unknown_numbers(seventh: bool) -> (Vec<u8>, Vec<Part>) {
         // to the end of the file. No record's place changes.
         let (start, size) = locator(&base, 0);
         assert_eq!(start, 0x61);
-        let header = locators.chunks_exact_mut(9).find(|entry| entry[0] == 0).unwrap();
+        let header = locators.as_chunks_mut::<9>().0.iter_mut().find(|entry| entry[0] == 0).unwrap();
         header[1..5].copy_from_slice(&(made.len() as u32).to_le_bytes());
         made.extend_from_slice(&base[start..start + size]);
         let part = Part::new("203", 777);
@@ -4576,7 +4576,8 @@ mod added {
         for (source, version) in [(COLUMNS_2004, AC1018), (COLUMNS_SINGLE, AC1021), (BLOCK_2013, AC1027)] {
             let sound = Paged::take(source, version, MANIFEST);
             const STORED: &str = "stored in a way this library does not write";
-            let edits: [(&str, usize, &str, &dyn Fn(&mut Paged)); 6] = [
+            type Edit<'a> = (&'a str, usize, &'a str, &'a dyn Fn(&mut Paged));
+            let edits: [Edit<'_>; 6] = [
                 ("as it was", 0, "", &|_| ()),
                 ("another page size", 1, STORED, &|paged| paged.entry().decompressed_size += 32),
                 ("another way of storing", 1, STORED, &|paged| paged.entry().encoding = 1),
@@ -5068,7 +5069,7 @@ mod added {
             let size = self.entry().decompressed_size;
             let first = ac18_page(&ac18_packed(&vec![b'x'; size as usize]), 0);
             self.set_page(first, size as usize, 0, 2);
-            let last = ac18_page(&ac18_packed(&vec![b'y'; 100]), 2 * size);
+            let last = ac18_page(&ac18_packed(&[b'y'; 100]), 2 * size);
             let mut listed = self.page().clone();
             listed.page_number = FIRST_ID + 1;
             listed.offset = 2 * size;
@@ -5471,7 +5472,7 @@ mod added {
         let (source, dictionary, line) = later_line_source();
         let entries = |file: &[u8]| {
             let raw = RawDrawing::read(file);
-            raw.inventory().contains_key(&dictionary).then(|| raw.dictionary(dictionary)).unwrap_or_default()
+            if raw.inventory().contains_key(&dictionary) { raw.dictionary(dictionary) } else { Default::default() }
         };
         let own = BTreeMap::from([("ACAD_MLATT_LINE_1".to_owned(), line)]);
         assert_eq!(entries(&source), own);
@@ -5518,7 +5519,8 @@ mod added {
         let both = |mark| BTreeMap::from([(changed, mark), (untouched, false)]);
         assert_eq!(marked_styles(&source), (both(false), 0));
         assert_eq!(marked_styles(&rewrite_stored(&source)), (both(false), 0));
-        let changes: [(&str, fn(&mut CadDocument, u64)); 3] = [
+        type StyleEdit = (&'static str, fn(&mut CadDocument, u64));
+        let changes: [StyleEdit; 3] = [
             ("a value", change_style),
             ("extended data", |doc, style| {
                 let mut record = ExtendedDataRecord::new("ACAD");
@@ -6377,14 +6379,14 @@ mod added {
             (&mut seven, &[(201, 3), (203, 4)][..]), (&mut six, &[(3, 4)]), (&mut behind, &[(203, 3)]),
         ] {
             let end = 0x19 + 9 * number_at(file, 0x15, 4) as usize;
-            for locator in file[0x19..end].chunks_exact_mut(9) {
+            for locator in file[0x19..end].as_chunks_mut::<9>().0 {
                 if let Some((_, number)) = numbers.iter().find(|(from, _)| *from == locator[0]) { locator[0] = *number; }
             }
             let checksum = crc16(CRC16_SEED, &file[..end]);
             file[end..end + 2].copy_from_slice(&checksum.to_le_bytes());
         }
         made.push(("a seventh locator".into(), seven, TEMPLATE, 777));
-        let first = six[0x19..][..54].chunks_exact(9).find(|locator| locator[0] == 4).unwrap();
+        let first = six[0x19..][..54].as_chunks::<9>().0.iter().find(|locator| locator[0] == 4).unwrap();
         let length = number_at(first, 5, 4);
         made.push(("two of six locators".into(), six, TEMPLATE, length));
         for (label, file, name, length) in made {
@@ -6981,7 +6983,7 @@ mod added {
     fn with_locator(file: &[u8], number: u8, start: i64, size: i64) -> Vec<u8> {
         let mut file = file.to_vec();
         let end = 0x19 + 9 * number_at(&file, 0x15, 4) as usize;
-        let locator = file[0x19..end].chunks_exact_mut(9).find(|locator| locator[0] == number).unwrap();
+        let locator = file[0x19..end].as_chunks_mut::<9>().0.iter_mut().find(|locator| locator[0] == number).unwrap();
         locator[1..5].copy_from_slice(&(start as i32).to_le_bytes());
         locator[5..9].copy_from_slice(&(size as i32).to_le_bytes());
         let checksum = crc16(CRC16_SEED, &file[..end]);
@@ -7693,7 +7695,8 @@ mod one_of_two_forms {
         let copy = |doc: &mut CadDocument| -> Vec<EntityType> {
             [LINE_AT, POLYLINE_AT, INSERT_AT].map(|at| doc.get_entity(Handle::new(set + at)).unwrap().clone()).into()
         };
-        let ways: [(&str, &dyn Fn(&mut CadDocument) -> Vec<EntityType>, usize); 2] =
+        type EntitiesToAdd<'a> = (&'a str, &'a dyn Fn(&mut CadDocument) -> Vec<EntityType>, usize);
+        let ways: [EntitiesToAdd<'_>; 2] =
             [("new", &add_new, 10), ("copied", &copy, 8)];
         for version in FORMATS {
             let source = source_of_numbers(version);
@@ -9042,7 +9045,8 @@ mod points_beside_bodies {
     /// What a caller does to one entity says nothing of another.
     #[test]
     fn an_unchanged_solid_keeps_its_point_beside_what_a_caller_changes() {
-        let changes: [(&str, fn(&mut CadDocument, Handle)); 4] = [
+        type DocumentEdit = (&'static str, fn(&mut CadDocument, Handle));
+        let changes: [DocumentEdit; 4] = [
             ("another solid moved", |document, other| {
                 document.get_entity_mut(other).unwrap().translate(Vector3::new(5.0, 0.0, 0.0));
             }),
@@ -9071,7 +9075,8 @@ mod points_beside_bodies {
     /// An undo puts back the entity that was read, and its point with it.
     #[test]
     fn an_entity_that_an_undo_puts_back_keeps_its_point() {
-        let undos: [(&str, fn(&mut CadDocument, Handle)); 2] = [
+        type Undo = (&'static str, fn(&mut CadDocument, Handle));
+        let undos: [Undo; 2] = [
             ("taken out and put back", |document, handle| {
                 let image = document.remove_entity_arc(handle).unwrap();
                 assert!(document.get_entity(handle).is_none());
@@ -9174,7 +9179,8 @@ mod points_beside_bodies {
             let (data, ..) = parts_of(entity);
             (data.is_binary, data.sab_data.clone(), data.sat_data.clone())
         };
-        let changes: [(&str, fn(&mut EntityType)); 4] = [
+        type EntityEdit = (&'static str, fn(&mut EntityType));
+        let changes: [EntityEdit; 4] = [
             ("moved", |entity| entity.translate(Vector3::new(5.0, 6.0, 7.0))),
             ("turned", |entity| entity.rotate(Vector3::ZERO, 0.5)),
             ("with another body", |changed| {
@@ -12210,7 +12216,8 @@ mod names_nothing {
     /// The slot is the record's own and says nothing of its owner.
     #[test]
     fn an_empty_slot_stays_where_a_caller_changes_the_owner() {
-        let changes: [(&str, fn(&mut EntityCommon)); 3] = [
+        type CommonEdit = (&'static str, fn(&mut EntityCommon));
+        let changes: [CommonEdit; 3] = [
             ("plot style", |common| (common.plotstyle_flags, common.plotstyle_handle) = (1, None)),
             ("layer", |common| common.layer = "Another".into()),
             ("colour", |common| common.color = Color::from_index(3)),
@@ -14834,10 +14841,12 @@ mod blocks_in_their_places {
         Host { app: "ACAD", first: vec![XDataValue::String("NOLOAD".into())], second: vec![], put: put_definition }.check();
     }
 
+    type DocumentEdit = (&'static str, fn(&mut CadDocument));
+
     /// Nobody changed the drawing, or something else than the blocks.
     fn check_stored(
         app: &str, put_record: fn(&mut CadDocument, Handle), versions: &[DxfVersion], blocks: &[(bool, Vec<XDataValue>)],
-        changes: &[(&str, fn(&mut CadDocument))],
+        changes: &[DocumentEdit],
     ) {
         let mut wrong = Vec::new();
         for version in versions {
@@ -14852,7 +14861,7 @@ mod blocks_in_their_places {
         assert!(wrong.is_empty(), "nobody changed the blocks\n{}", wrong.join("\n"));
     }
 
-    const NOTHING: [(&str, fn(&mut CadDocument)); 1] = [("nothing changed", |_| {})];
+    const NOTHING: [DocumentEdit; 1] = [("nothing changed", |_| {})];
 
     fn opaque() -> (bool, Vec<XDataValue>) { (true, vec![XDataValue::Integer16(OPAQUE)]) }
 
@@ -16057,7 +16066,7 @@ mod untouched {
         use acadrust::render::{compile, CompileOptions};
         let scene = compile(&doc, &CompileOptions::default());
         let mut widths = vec![(0.0, 0.0); 4];
-        for triangle in scene.fills.iter().flat_map(|fill| fill.triangles.chunks_exact(3)) {
+        for triangle in scene.fills.iter().flat_map(|fill| fill.triangles.as_chunks::<3>().0) {
             let first = triangle.iter().map(|point| point.x).fold(f64::INFINITY, f64::min);
             let (start, end): &mut Widths = &mut widths[first as usize];
             for point in triangle {
@@ -17425,10 +17434,12 @@ mod untouched {
         raw.objects.read_common_entity_data(&mut frame, code).color
     }
 
+    type ReadWay<'a> = (&'a str, fn(&[u8]) -> CadDocument);
+
     /// `source` saved in its format, untouched or with another colour, after
     /// each way of reading. `same` says what is wrong with a file, if anything.
     fn check_own_format(
-        what: &str, source: &[u8], handle: u64, changed: bool, ways: &[(&str, fn(&[u8]) -> CadDocument)],
+        what: &str, source: &[u8], handle: u64, changed: bool, ways: &[ReadWay<'_>],
         same: impl Fn(&[u8]) -> Option<String>,
     ) -> Vec<String> {
         assert_eq!(same(source), None, "{what}: the source");
@@ -17906,7 +17917,8 @@ mod untouched {
         })
     }
 
-    const DECODED: [(&str, fn(DxfVersion) -> Vec<u8>); 2] = [("a map", map), ("an underlay", underlay)];
+    type Fixture = (&'static str, fn(DxfVersion) -> Vec<u8>);
+    const DECODED: [Fixture; 2] = [("a map", map), ("an underlay", underlay)];
 
     #[test]
     fn a_map_and_an_underlay_nobody_changed_are_written_back_as_stored() {
@@ -18393,7 +18405,9 @@ mod untouched {
             .flat_map(|(_, bytes)| acadrust::io::dwg::eed_codec::decode_values(bytes, raw.version >= AC1021, |_| None).unwrap()).collect()
     }
 
-    fn unmarked() -> Vec<(&'static str, fn() -> EntityType, [&'static str; 2], DxfVersion, bool)> {
+    type UnmarkedEntity = (&'static str, fn() -> EntityType, [&'static str; 2], DxfVersion, bool);
+
+    fn unmarked() -> Vec<UnmarkedEntity> {
         marked_entities().into_iter()
             .flat_map(|(what, make, class)| [(what, make, class, AC1015, false), (what, make, class, AC1018, true)]).collect()
     }
@@ -20665,7 +20679,7 @@ mod untouched {
                 assert!(blocks_of_entity(&rewrite_ordinary(&source), part).is_empty(), "{version:?}: a part");
                 assert_eq!(blocks_of_entity(&rewrite_stored(&source), part), [(first, own.clone())], "{version:?}: read as stored");
             }
-            let source = with_record_and_data(CadDocument::with_version(version), ["VLO-VL", "vlo_VL"], &[], false, &[own.clone()], |w| {
+            let source = with_record_and_data(CadDocument::with_version(version), ["VLO-VL", "vlo_VL"], &[], false, std::slice::from_ref(&own), |w| {
                 w.write_bit_long(-64512);
                 w.write_bit_long(5);
                 w.write_bit_long(0);

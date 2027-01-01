@@ -5059,7 +5059,7 @@ impl<'a> DwgObjectWriter<'a> {
         let (line_type_flags, line_type) = match stated_line_type {
             Some(stated) => {
                 let (flags, line_type) = self.embedded_line_type(stated);
-                (flags, Some(line_type).filter(|_| flags == 0b11))
+                (flags, (flags == 0b11).then_some(line_type))
             }
             None => (line_type_flags, line_type),
         };

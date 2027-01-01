@@ -213,6 +213,7 @@ fn assert_fixture_part(path: &str, name: &str, present: bool, zero_len: Option<u
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "the part it compares, both files and their version, by which the expected bytes of one part move, and the fixture and the round for its message")]
 fn assert_fixture_bytes(
     path: &str, name: &str, version: DxfVersion, source: &[u8], written: &[u8],
     output: &mut Container<'_>, expected: &[u8], iteration: usize,
@@ -1947,11 +1948,11 @@ fn assert_storage_carried(version: DxfVersion, part: usize, layout: StorageCase)
 }
 
 fn storage_cases(version: DxfVersion, part: usize) -> impl Iterator<Item = StorageCase> {
-    STORAGE_CASES.into_iter().filter(move |layout| match (version, part, layout) {
-        (AC1021, _, StorageCase::OmittedTail | StorageCase::Pageless) => false,
-        (_, 0, StorageCase::OmittedTail) => false,
-        _ => true,
-    })
+    STORAGE_CASES.into_iter().filter(move |layout| !matches!(
+        (version, part, layout),
+        (AC1021, _, StorageCase::OmittedTail | StorageCase::Pageless)
+            | (_, 0, StorageCase::OmittedTail)
+    ))
 }
 
 macro_rules! storage_cells {
@@ -2636,8 +2637,10 @@ mod supplied {
     const MISSING_ID: i64 = 0x7fff;
 
     fn read_as(file: &[u8], recovery: bool) -> acadrust::Result<CadDocument> {
-        let mut options = DwgReadOptions::default();
-        options.failsafe = recovery;
+        let options = DwgReadOptions {
+            failsafe: recovery,
+            ..DwgReadOptions::default()
+        };
         DwgReader::from_stream_with_options(Cursor::new(file), options).read()
     }
 
@@ -2879,11 +2882,10 @@ mod supplied {
     fn ac21_literal(data: &[u8]) -> Vec<u8> {
         assert!((23..=278).contains(&data.len()));
         let mut payload = vec![0x0f, (data.len() - 23) as u8];
-        let mut chunks = data.chunks_exact(32);
-        for chunk in &mut chunks {
-            for lane in chunk.chunks_exact(8).rev() { payload.extend_from_slice(lane); }
+        let (chunks, tail) = data.as_chunks::<32>();
+        for chunk in chunks {
+            for lane in chunk.as_chunks::<8>().0.iter().rev() { payload.extend_from_slice(lane); }
         }
-        let tail = chunks.remainder();
         let places: [u8; 32] = std::array::from_fn(|index| index as u8);
         let mut order = [0; 32];
         decompress_copy_n_reordered(&places, 0, &mut order, 0, tail.len());
@@ -3038,7 +3040,7 @@ mod supplied {
             if version < AC1021 { return Some(()); }
             if len % 2 != 0 { return None; }
             // Texts of four bytes a letter occur beside UTF-16.
-            let long = len % 4 == 0 && text.chunks_exact(4).all(|letter| letter[2..] == [0, 0]);
+            let long = len % 4 == 0 && text.as_chunks::<4>().0.iter().all(|letter| letter[2..] == [0, 0]);
             let units = text.chunks_exact(if long { 4 } else { 2 }).map(|unit| u16_at(unit, 0));
             char::decode_utf16(units).all(|letter| letter.is_ok()).then_some(())
         }
@@ -3805,7 +3807,7 @@ mod supplied {
         let seven = LOCATORS_START + 7 * LOCATOR_BYTES;
         assert!(seven <= end + 18);
         out[end..seven].fill(0);
-        for record in out[end..seven].chunks_exact_mut(LOCATOR_BYTES) { record[0] = 6; }
+        for record in out[end..seven].as_chunks_mut::<LOCATOR_BYTES>().0 { record[0] = 6; }
         set32(&mut out, 0x15, 7);
         out
     }

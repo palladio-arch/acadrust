@@ -83,9 +83,11 @@ fn control_a_changed_handle_is_among_the_items_and_the_references() {
     }
 }
 
+type RecordEdit = (&'static str, fn(&mut XRecord));
+
 /// The ways of the library to take every item out of a record of texts and
 /// one handle.
-const EMPTIED: [(&str, fn(&mut XRecord)); 2] = [
+const EMPTIED: [RecordEdit; 2] = [
     ("cleared", XRecord::clear),
     ("each code taken out", |record| {
         record.remove_by_code(1);
@@ -186,7 +188,7 @@ fn an_extension_record_of_a_dxf_that_a_caller_empties_holds_nothing() {
     let Some(ObjectType::Dictionary(entries)) = doc.objects.get_mut(&root) else { panic!("the root dictionary") };
     entries.add_entry("HOLDER", handle);
     let dxf = DxfWriter::new(&doc).write_to_vec().unwrap();
-    let ways: [(&str, fn(&mut XRecord)); 2] =
+    let ways: [RecordEdit; 2] =
         [("cleared", XRecord::clear), ("its code taken out", |record| record.remove_by_code(310))];
     for (what, empty) in ways {
         let mut doc = DxfReader::from_reader(Cursor::new(dxf.clone())).unwrap().read().unwrap();
@@ -237,7 +239,7 @@ const UNKNOWN: [u8; 5] = [0xF4, 1, 7, 7, 7];
 /// out of it, and where one takes out the only item that was read.
 #[test]
 fn a_record_that_is_not_read_whole_keeps_its_bytes_when_items_are_taken_out() {
-    let ways: [(&str, fn(&mut XRecord)); 3] = [
+    let ways: [RecordEdit; 3] = [
         ("a code", |record| record.remove_by_code(1)),
         ("a code of a handle", |record| record.remove_by_code(330)),
         ("the coordinates", |record| record.set_mesh_texture_coordinates(&[])),
@@ -374,7 +376,7 @@ fn emptied_texture_coordinates_of_a_mesh_stay_away_through_a_copy_by_json() {
 #[test]
 fn bytes_that_a_caller_gives_an_emptied_extension_record_are_in_the_file() {
     let given = [&70_u16.to_le_bytes()[..], &5_i16.to_le_bytes()].concat();
-    let ways: [(&str, fn(&mut XRecord)); 2] = [("cleared", XRecord::clear), ("items alone", |record| record.entries.clear())];
+    let ways: [RecordEdit; 2] = [("cleared", XRecord::clear), ("items alone", |record| record.entries.clear())];
     for version in FORMATS {
         let (source, handle) = with_record(version);
         for (what, empty) in ways {
@@ -640,7 +642,8 @@ fn control_a_changed_code_and_a_changed_sign_of_zero_are_among_the_items() {
     let zero = |sign: f64| [&40_u16.to_le_bytes()[..], &(0.0_f64).copysign(sign).to_le_bytes()].concat();
     let text = |code: u8| [&[code, 0, 8, 0, 30][..], b"\\U+0151r"].concat();
     let given = [&FOREIGN_ITEM[..], &zero(1.0)].concat();
-    let cases: [(&str, fn(&mut XRecord), Vec<u8>); 2] = [
+    type RecordEditWithBytes = (&'static str, fn(&mut XRecord), Vec<u8>);
+    let cases: [RecordEditWithBytes; 2] = [
         ("the code", |record| record.entries[0].code = 1, [text(1), zero(1.0)].concat()),
         ("the sign", |record| record.entries[1].value = XRecordValue::Double(-0.0), [text(102), zero(-1.0)].concat()),
     ];

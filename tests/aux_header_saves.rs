@@ -189,7 +189,7 @@ fn patch_legacy(fields: &[(usize, &[u8])]) -> Vec<u8> {
     // keep the locators and the rest of the file byte-for-byte unchanged.
     let record_count = long(LEGACY, 0x15) as usize;
     let record = LEGACY[0x19..][..9 * record_count]
-        .chunks_exact(9)
+        .as_chunks::<9>().0.iter()
         .find(|record| record[0] == 5)
         .expect("AC1015 AuxHeader locator");
     let start = long(record, 1) as usize;
@@ -461,7 +461,7 @@ fn change_aux_locator(change: impl FnOnce(&mut [u8])) -> Vec<u8> {
     let mut source = legacy_with_aux_values(DISTINCT_COUNTS, EDUCATIONAL_MARK);
     let locator_end = 0x19 + 9 * long(&source, 0x15) as usize;
     let aux_locator = source[0x19..locator_end]
-        .chunks_exact_mut(9)
+        .as_chunks_mut::<9>().0.iter_mut()
         .find(|record| record[0] == 5)
         .expect("AC1015 AuxHeader locator");
     change(aux_locator);
@@ -689,7 +689,7 @@ fn shrink_ac18_page_record(source: &mut Vec<u8>, number: i32, size: usize) {
     } else {
         payload.to_vec()
     };
-    let at = map.chunks_exact(8).position(|row| long(row, 0) == number).unwrap() * 8;
+    let at = map.as_chunks::<8>().0.iter().position(|row| long(row, 0) == number).unwrap() * 8;
     let old_size = long(&map, at + 4);
     let size = size as i32;
     assert!(old_size > size);
@@ -716,8 +716,10 @@ fn shrink_ac18_page_record(source: &mut Vec<u8>, number: i32, size: usize) {
 }
 
 fn rewritten_aux_values(source: &[u8], failsafe: bool) -> (SaveCounts, i32) {
-    let mut options = acadrust::DwgReadOptions::default();
-    options.failsafe = failsafe;
+    let options = acadrust::DwgReadOptions {
+        failsafe,
+        ..Default::default()
+    };
     let mut reader = DwgReader::from_stream_with_options(Cursor::new(source), options);
     let doc = reader.read().expect("read drawing with auxiliary page");
     assert!(doc.entities().next().is_some(), "drawing entities remain readable");
@@ -793,13 +795,12 @@ fn ac21_literal(data: &[u8]) -> Vec<u8> {
     use acadrust::io::dwg::decompressor_ac21::decompress_copy_n_reordered;
 
     let mut payload = vec![0x0f, (data.len() - 23) as u8];
-    let mut chunks = data.chunks_exact(32);
-    for chunk in &mut chunks {
-        for lane in chunk.chunks_exact(8).rev() {
+    let (chunks, tail) = data.as_chunks::<32>();
+    for chunk in chunks {
+        for lane in chunk.as_chunks::<8>().0.iter().rev() {
             payload.extend_from_slice(lane);
         }
     }
-    let tail = chunks.remainder();
     let mut order = [0_u8; 32];
     let indices = std::array::from_fn::<u8, 32, _>(|index| index as u8);
     decompress_copy_n_reordered(&indices, 0, &mut order, 0, tail.len());

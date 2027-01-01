@@ -166,7 +166,8 @@ fn an_attribute_in_a_style_made_again_under_its_name_is_written_in_the_new_one()
 /// The number in the bytes is still right, and the old name leads nowhere.
 #[test]
 fn control_a_row_goes_back_by_its_bytes_when_what_it_names_is_only_renamed() {
-    let renames: [(&str, fn(&mut CadDocument)); 3] =
+    type Rename = (&'static str, fn(&mut CadDocument));
+    let renames: [Rename; 3] =
         [("layer", rename_layer), ("block", rename_block), ("text style", rename_style)];
     let mut wrong = Vec::new();
     for version in FORMATS {

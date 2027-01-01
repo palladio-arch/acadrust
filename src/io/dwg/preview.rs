@@ -74,7 +74,7 @@ impl SourcePreview {
     fn entries(&self) -> impl ExactSizeIterator<Item = (u8, &[u8])> + Clone + '_ {
         let table_end = payload_start(usize::from(self.bytes[COUNT_OFFSET]));
         self.bytes[DESCRIPTORS_START..table_end]
-            .chunks_exact(DESCRIPTOR_LEN)
+            .as_chunks::<DESCRIPTOR_LEN>().0.iter()
             .map(move |descriptor| {
                 let range = data_range(descriptor, self.base).expect("validated preview entry");
                 (descriptor[0], &self.bytes[range])
@@ -115,7 +115,7 @@ fn validated_primary(bytes: &[u8], base: u64) -> Option<Option<PrimaryPicture>> 
     let body_prefix_len = data_start - COUNT_OFFSET;
     let mut remaining = bytes.len().min(BODY_LIMIT - 1 - body_prefix_len);
     let mut primary = None;
-    for descriptor in table.chunks_exact(DESCRIPTOR_LEN) {
+    for descriptor in table.as_chunks::<DESCRIPTOR_LEN>().0 {
         let range = data_range(descriptor, base)?;
         if range.start < data_start || range.end > data_end {
             return None;

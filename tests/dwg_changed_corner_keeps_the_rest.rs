@@ -46,6 +46,9 @@ const HALF: u8 = 11;
 
 // ── One change of each field ────────────────────────────────────────────────
 
+type CommonEdit = Box<dyn Fn(u64, &mut Common)>;
+type NamedEdit<T> = (&'static str, fn(&mut T));
+
 /// A change of a row, and what it changes in the common values of its folded
 /// records. What it changes of the record's own data, and what stands in the
 /// fields for data, reactors and a dictionary, is held against a save that
@@ -54,7 +57,7 @@ struct Case {
     what: String,
     owner: u64,
     act: Box<dyn Fn(&mut EntityType)>,
-    change: Box<dyn Fn(u64, &mut Common)>,
+    change: CommonEdit,
 }
 
 fn check(source: impl Fn(DxfVersion) -> Vec<u8>, cases: &[Case]) {
@@ -81,7 +84,7 @@ fn data() -> ExtendedDataRecord {
 }
 
 /// The three things that a folded record has in a field of its owner.
-const ATTACHED: [(&str, fn(&mut SubentityData)); 3] = [
+const ATTACHED: [NamedEdit<SubentityData>; 3] = [
     ("extended data", |held| held.extended_data.upsert_record(data())),
     ("reactors", |held| held.reactors.push(Handle::new(OTHER_REACTOR))),
     ("a dictionary", |held| held.xdictionary_handle = Some(Handle::new(OTHER_DICTIONARY))),
@@ -104,7 +107,7 @@ fn corner_3d(entity: &mut EntityType, n: usize) -> &mut Vertex3DPolyline {
 /// One change of each public field of a corner but its handle, under another
 /// of which it is a new one, on each of the three corners.
 fn corner_cases() -> Vec<Case> {
-    let fields: [(&str, fn(&mut Vertex2D)); 8] = [
+    let fields: [NamedEdit<Vertex2D>; 8] = [
         ("place", |corner| corner.location = Vector3::new(7.5, -2.0, 0.0)),
         ("bulge", |corner| corner.bulge = -0.25),
         ("start width", |corner| corner.start_width = 2.0),
@@ -114,19 +117,19 @@ fn corner_cases() -> Vec<Case> {
         ("id", |corner| corner.id = 77),
         ("line weight", |corner| corner.line_weight = LineWeight::W0_50),
     ];
-    let fields_3d: [(&str, fn(&mut Vertex3DPolyline)); 2] = [
+    let fields_3d: [NamedEdit<Vertex3DPolyline>; 2] = [
         ("place", |corner| corner.position = Vector3::new(7.5, -2.0, 0.0)),
         ("flags", |corner| corner.flags = 40),
     ];
     let mut cases = Vec::new();
-    for n in 0..3 {
+    for (n, &corner_handle) in CORNERS.iter().enumerate() {
         for (what, act) in fields {
             cases.push(Case {
                 what: format!("the {what} of corner {n}"),
                 owner: POLYLINE,
                 act: Box::new(move |entity| act(corner(entity, n))),
                 change: Box::new(move |record, common| {
-                    if what == "line weight" && record == CORNERS[n] {
+                    if what == "line weight" && record == corner_handle {
                         common.line_weight = HALF;
                     }
                 }),
@@ -370,7 +373,7 @@ fn a_corner_that_a_readings_visitor_changed_keeps_its_other_values() {
 /// parts that had the owner's keep what it left.
 #[test]
 fn a_part_follows_its_owner_only_where_it_had_the_owners_value() {
-    let changes: [(&str, fn(&mut EntityType)); 8] = [
+    let changes: [NamedEdit<EntityType>; 8] = [
         ("layer", |entity| entity.common_mut().layer = OTHER_LAYER.into()),
         ("colour", |entity| entity.common_mut().color = Color::Index(5)),
         ("colour of a book", |entity| {
@@ -390,7 +393,8 @@ fn a_part_follows_its_owner_only_where_it_had_the_owners_value() {
     let is_end = |record: u64| SEQUENCES.iter().any(|row| row.end == record);
     // Which parts have the owner's values, and whether every end marker says
     // "by the layer" for its line type.
-    let sources: [(&str, fn(u64) -> bool, bool); 3] = [
+    type SourceCase = (&'static str, fn(u64) -> bool, bool);
+    let sources: [SourceCase; 3] = [
         ("the first and the last corner follow", |record| {
             [CORNERS, CORNERS_3D].iter().any(|corners| [corners[0], corners[2]].contains(&record))
         }, false),
@@ -1087,7 +1091,8 @@ fn a_new_row_gets_no_values_of_one_that_a_visitor_changed_after_a_second_build()
 /// its end marker take nothing from the records here.
 #[test]
 fn a_polyline_of_another_reading_takes_no_values_of_the_one_it_replaces() {
-    let ways: [(&str, fn(&mut CadDocument, Arc<EntityType>)); 2] = [
+    type Replacement = (&'static str, fn(&mut CadDocument, Arc<EntityType>));
+    let ways: [Replacement; 2] = [
         ("replace_entity_arc", |doc, image| {
             assert!(doc.replace_entity_arc(image.common().handle, image).is_some());
         }),

@@ -1260,8 +1260,10 @@ pub fn new_row(version: DxfVersion, owner: u64) -> EntityType {
     entity
 }
 
+type Replacement = (&'static str, fn(&mut CadDocument, EntityType));
+
 /// The ways to put a new entity in the place of an old one, under its number.
-pub const REPLACEMENTS: [(&str, fn(&mut CadDocument, EntityType)); 3] = [
+pub const REPLACEMENTS: [Replacement; 3] = [
     ("taken out for good, a new one added", |doc, new| {
         doc.remove_entity(new.common().handle).expect("take out");
         doc.add_entity(new).expect("add");

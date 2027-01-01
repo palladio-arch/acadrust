@@ -311,7 +311,7 @@ impl Record {
         }
         self.bits.splice(place, by.iter().copied());
         // As the library fills the last byte.
-        while self.bits.len() % 8 != 0 {
+        while !self.bits.len().is_multiple_of(8) {
             self.bits.push(true);
         }
         if let Some(at) = self.states_references {
@@ -742,7 +742,7 @@ pub fn with_parts(file: &[u8], changes: &[(&str, &[u8])]) -> Vec<u8> {
         for (name, bytes) in changes {
             let number = number_of(name);
             let start = made.len() as u32;
-            let locator = made[0x19..end].chunks_exact_mut(9).find(|locator| locator[0] == number).unwrap();
+            let locator = made[0x19..end].as_chunks_mut::<9>().0.iter_mut().find(|locator| locator[0] == number).unwrap();
             locator[1..5].copy_from_slice(&start.to_le_bytes());
             locator[5..9].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
             made.extend_from_slice(bytes);

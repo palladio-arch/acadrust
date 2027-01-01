@@ -1764,7 +1764,7 @@ fn two_stretches_of_data_are_both_kept() {
                 vec![(APP, first(from, 0x0300_00DF)), zebra(from), (APP, stored(from, &second))];
             for bytes_alone in [false, true] {
                 for (set, lead) in [(T_32, 0x0300_00DF), (T_33, own(T_33)), (OPAQUE, own(OPAQUE))] {
-                    let mut document = read_layers(from, &[blocks.clone()]);
+                    let mut document = read_layers(from, std::slice::from_ref(&blocks));
                     assert_eq!(transparency_of_first(&document), T_32);
                     set_transparency(&mut document, &layer_name(0), set);
                     if bytes_alone {
@@ -1919,7 +1919,7 @@ fn data_that_would_grow_too_large_is_refused() {
     for version in VERSIONS {
         assert_eq!(stored(version, &holds).len(), 0x7FFF);
         let case = Case::kept(holds.clone(), T_33);
-        assert_refused(&new_document(version, &[case.clone()]), "writes no such record there");
+        assert_refused(&new_document(version, std::slice::from_ref(&case)), "writes no such record there");
         assert_refused(&new_document_by_field(version, &case), "encodes to 32772 bytes; a DWG XDATA block holds at most 32767");
 
         let mut holds = holds.clone();
@@ -1998,7 +1998,7 @@ fn a_text_too_long_beside_a_description_is_copied_or_refused() {
         // Two blocks under this application are both copied, each in its place.
         let blocks = [stored(version, &described), letters_in_1254()];
         let blocks = blocks.map(|data| (DESCRIPTION, data)).to_vec();
-        let document = read_layers(version, &[blocks.clone()]);
+        let document = read_layers(version, std::slice::from_ref(&blocks));
         assert_eq!(written_applications(&document), listed(blocks), "{version:?}");
     }
     for from in VERSIONS.into_iter().filter(|&version| version >= AC1021) {
@@ -2102,7 +2102,7 @@ fn a_text_too_long_at_the_head_is_refused() {
         for items in [vec![long.clone(), number(0x0300_00DF)], vec![long.clone()]] {
             for version in before_2007() {
                 let case = Case::kept(items.clone(), OPAQUE);
-                assert_refused(&new_document(version, &[case.clone()]), "longer than the 255 bytes");
+                assert_refused(&new_document(version, std::slice::from_ref(&case)), "longer than the 255 bytes");
                 let mut document = new_document_by_field(version, &case);
                 assert_text_refused(&document, APP, bytes);
                 set_transparency(&mut document, &layer_name(0), T_33);

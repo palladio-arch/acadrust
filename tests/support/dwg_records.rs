@@ -158,7 +158,7 @@ impl Records {
             .collect::<Vec<_>>();
         // The references moved by whole bytes, so the record still ends with one.
         let merged: Vec<u8> =
-            all.chunks_exact(8).map(|byte| byte.iter().fold(0, |value, bit| value << 1 | *bit as u8)).collect();
+            all.as_chunks::<8>().0.iter().map(|byte| byte.iter().fold(0, |value, bit| value << 1 | *bit as u8)).collect();
         assert_eq!(merged.len() * 8, all.len(), "{handle:X}: whole bytes");
         framed(self.version, &merged, (all.len() - start) as i64)
     }

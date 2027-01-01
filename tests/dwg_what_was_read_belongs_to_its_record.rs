@@ -293,8 +293,10 @@ impl Rest {
     }
 }
 
+type Undo = (&'static str, fn(&mut CadDocument, Arc<EntityType>));
+
 /// The ways by which an undo puts an image in the place of what is there.
-const UNDOS: [(&str, fn(&mut CadDocument, Arc<EntityType>)); 2] = [
+const UNDOS: [Undo; 2] = [
     ("remove_entity_arc, restore_entity_arc", |doc, image| {
         doc.remove_entity_arc(image.common().handle).expect("take out");
         doc.restore_entity_arc(image).expect("put back");
@@ -1046,7 +1048,8 @@ fn the_parts_of_an_entity_from_its_serialized_form_keep_what_was_read() {
 #[cfg(feature = "serde")]
 #[test]
 fn a_form_of_another_reading_or_without_the_mark_gives_a_new_entity() {
-    let forms: [(&str, bool, fn(&mut serde_json::Value)); 3] = [
+    type EditForm = (&'static str, bool, fn(&mut serde_json::Value));
+    let forms: [EditForm; 3] = [
         ("of another reading", true, |_| {}),
         ("without the mark", false, |form| {
             each_mark(form, &mut |fields| {

@@ -374,7 +374,7 @@ fn control_the_records_of_the_formats_without_the_bit_are_written_as_read() {
 fn dxf_flags(dxf: &[u8], table: &str) -> Vec<i32> {
     let text = String::from_utf8_lossy(dxf);
     let lines: Vec<_> = text.lines().map(str::trim).collect();
-    let pairs: Vec<_> = lines.chunks_exact(2).map(|pair| (pair[0], pair[1])).collect();
+    let pairs: Vec<_> = lines.as_chunks::<2>().0.iter().map(|pair| (pair[0], pair[1])).collect();
     // An entry's own groups follow the group 0 that names it.
     let names = pairs.iter().filter(|pair| pair.0 == "0").map(|pair| pair.1);
     let bodies = pairs.split(|pair| pair.0 == "0").skip(1);

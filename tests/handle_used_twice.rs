@@ -228,7 +228,7 @@ impl File {
             file[base..base + self.objects.len()].copy_from_slice(&self.objects);
             let end = 0x19 + 9 * usize::from(file[0x15]);
             let start = u32::try_from(file.len()).unwrap();
-            let entry = file[0x19..end].chunks_exact_mut(9).find(|entry| entry[0] == 2).unwrap();
+            let entry = file[0x19..end].as_chunks_mut::<9>().0.iter_mut().find(|entry| entry[0] == 2).unwrap();
             entry[1..5].copy_from_slice(&start.to_le_bytes());
             entry[5..].copy_from_slice(&u32::try_from(index.len()).unwrap().to_le_bytes());
             let sum = crc16(CRC16_SEED, &file[..end]);

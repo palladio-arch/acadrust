@@ -183,7 +183,8 @@ fn put_on_another_layer(document: &mut CadDocument, handle: Handle) {
 /// another entity has a part in it.
 #[test]
 fn a_point_of_zeros_or_none_goes_back_beside_what_a_caller_changes() {
-    let changes: [(&str, fn(&mut CadDocument, [Handle; 2])); 5] = [
+    type EditPair = (&'static str, fn(&mut CadDocument, [Handle; 2]));
+    let changes: [EditPair; 5] = [
         ("its colour changed", |document, [kept, _]| recolour(document, kept)),
         ("its layer changed", |document, [kept, _]| put_on_another_layer(document, kept)),
         ("another moved", |document, [_, other]| edit(document, other).as_entity_mut().translate(OTHER)),
@@ -211,7 +212,8 @@ fn a_point_of_zeros_or_none_goes_back_beside_what_a_caller_changes() {
 
 #[test]
 fn a_point_of_zeros_or_none_goes_back_in_a_newer_record_that_is_made_anew() {
-    let changes: [(&str, fn(&mut CadDocument, Handle)); 2] =
+    type EditSolid = (&'static str, fn(&mut CadDocument, Handle));
+    let changes: [EditSolid; 2] =
         [("its colour changed", recolour), ("its layer changed", put_on_another_layer)];
     let mut wrong = Vec::new();
     for version in NEWER {
@@ -267,7 +269,8 @@ fn control_the_ordinary_reading_puts_the_centre_in_the_place_of_zeros_or_none() 
 /// Each with the point that the entity has then.
 #[test]
 fn control_a_solid_that_a_caller_changes_has_the_point_of_the_entity() {
-    let changes: [(&str, Vector3, fn(&mut EntityType)); 7] = [
+    type EditWithPoint = (&'static str, Vector3, fn(&mut EntityType));
+    let changes: [EditWithPoint; 7] = [
         ("moved", CENTRE + OTHER, |entity| entity.as_entity_mut().translate(OTHER)),
         ("another point", OTHER, |entity| *parts(entity).1 = OTHER),
         ("the mark set or taken away", CENTRE, |entity| {
