@@ -15,7 +15,7 @@
 //! `None`, and the caller keeps the cached text.
 
 use crate::document::{CadDocument, FieldDef};
-use crate::entities::table::{CellValue, CellValueType, Table};
+use crate::entities::table::{CellType, CellValue, CellValueType, Table};
 use crate::entities::{EntityCommon, EntityType};
 use crate::objects::{Dictionary, Field, FieldChildValue, FieldList, ObjectType};
 use crate::types::Handle;
@@ -851,15 +851,18 @@ impl ExprParser<'_> {
 }
 
 fn cell_value(doc: &CadDocument, table: &Table, col: usize, row: usize, depth: u8) -> CellNum {
-    let Some(content) = table
-        .rows
-        .get(row)
-        .and_then(|r| r.cells.get(col))
-        .and_then(|c| c.contents.first())
-    else {
+    let Some(cell) = table.rows.get(row).and_then(|r| r.cells.get(col)) else {
         return CellNum::Blank;
     };
-    if let Some(fh) = content.field_handle {
+    let content = cell.contents.first();
+    // DWG tables store a text cell's field container on `cell.value_handle`
+    // while leaving `content.field_handle` empty on the parsed `Value` slot.
+    let field_handle = content.and_then(|c| c.field_handle).or_else(|| {
+        (cell.cell_type == CellType::Text)
+            .then_some(cell.value_handle)
+            .flatten()
+    });
+    if let Some(fh) = field_handle {
         let Some(mut f) = doc.fields.get(&fh) else {
             return CellNum::Unknown;
         };
@@ -894,6 +897,9 @@ fn cell_value(doc: &CadDocument, table: &Table, col: usize, row: usize, depth: u
             Err(ExprError::Unresolved) => CellNum::Unknown,
         };
     }
+    let Some(content) = content else {
+        return CellNum::Blank;
+    };
     let cv = &content.value;
     match cv.value_type {
         CellValueType::Long => CellNum::Num(Num::Int(cv.numeric_value as i64)),
@@ -1053,7 +1059,7 @@ fn find_entity(doc: &CadDocument, h: Handle) -> Option<std::borrow::Cow<'_, Enti
             .attributes
             .iter()
             .find(|a| a.common.handle == h)
-            .map(|a| Cow::Owned(EntityType::AttributeEntity(a.clone()))),
+            .map(|a| Cow::Owned(EntityType::AttributeEntity(Box::new(a.clone())))),
         _ => None,
     })
 }
@@ -1447,8 +1453,11 @@ fn spline_measure(
     Some((4.0 * fine - coarse) / 3.0)
 }
 
+/// An `(x, y, bulge)` vertex of a 2-D polyline.
+type BulgeVertex = (f64, f64, f64);
+
 /// The `(x, y, bulge)` vertices of a 2-D polyline and whether it is closed.
-fn bulge_vertices(e: &EntityType) -> Option<(Vec<(f64, f64, f64)>, bool)> {
+fn bulge_vertices(e: &EntityType) -> Option<(Vec<BulgeVertex>, bool)> {
     let (vertices, closed): (Vec<_>, bool) = match e {
         EntityType::LwPolyline(p) => (
             p.vertices
@@ -2961,11 +2970,7 @@ impl CadDocument {
         &self,
         t: &Table,
         extra: &[(usize, usize)],
-    ) -> (
-        Vec<((usize, usize), crate::entities::MText)>,
-        Vec<crate::entities::Line>,
-        Vec<crate::entities::Solid>,
-    ) {
+    ) -> TableBlockPlan {
         use crate::entities::table::CellStylePropertyFlags as P;
         use crate::entities::{Line, MText, Solid};
         use crate::types::{Color, LineWeight, Transparency, Vector3};
@@ -3062,10 +3067,8 @@ impl CadDocument {
                 continue;
             }
             span[r][c] = (w.min(nc - c), h.min(nr - r));
-            for rr in r..(r + h).min(nr) {
-                for cc in c..(c + w).min(nc) {
-                    owner[rr][cc] = (r, c);
-                }
+            for row in &mut owner[r..(r + h).min(nr)] {
+                row[c..(c + w).min(nc)].fill((r, c));
             }
         }
         let vmargin = style.as_ref().map_or(0.06, |s| s.vertical_margin);
@@ -3382,7 +3385,7 @@ impl CadDocument {
                 .chain(
                     fills
                         .iter()
-                        .filter_map(|f| key(&EntityType::Solid(f.clone()))),
+                        .filter_map(|f| key(&EntityType::Solid(Box::new(f.clone())))),
                 )
                 .collect();
             now.sort();
@@ -3467,7 +3470,7 @@ impl CadDocument {
         // Cell backgrounds first, under the texts and the grid.
         for mut f in fills {
             f.common.owner_handle = owner;
-            self.push_entity(EntityType::Solid(f));
+            self.push_entity(EntityType::Solid(Box::new(f)));
         }
         for (cell, mut m) in texts {
             m.common.owner_handle = owner;
@@ -3503,7 +3506,7 @@ impl CadDocument {
         template: &str,
         children: Vec<NewField>,
     ) -> Option<Handle> {
-        use crate::entities::table::{CellContent, CellType, TableCellContentType};
+        use crate::entities::table::{CellContent, TableCellContentType};
         match self.get_entity(table)? {
             EntityType::Table(t) if t.cell(row, column).is_some() => {}
             _ => return None,

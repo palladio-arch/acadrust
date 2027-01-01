@@ -20,6 +20,7 @@ use crate::objects::{
     VisualStyle, VisualStyleProperty, VisualStylePropertyValue, WipeoutVariables, XRecord,
     XRecordEntry,
 };
+use crate::tables::layer::{changed_description, LAYER_DESCRIPTION_APP};
 use crate::tables::*;
 use crate::types::{Color, DxfVersion, Handle, LineWeight, Vector3};
 use crate::xdata::{ExtendedData, ExtendedDataRecord, XDataValue};
@@ -333,10 +334,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                     EntityType::Line(value) => EmbeddedEntity::Line(value.clone()),
                     EntityType::Arc(value) => EmbeddedEntity::Arc(value.clone()),
                     EntityType::Circle(value) => EmbeddedEntity::Circle(value.clone()),
-                    EntityType::Ellipse(value) => EmbeddedEntity::Ellipse(value.clone()),
-                    EntityType::Spline(value) => EmbeddedEntity::Spline(value.clone()),
+                    EntityType::Ellipse(value) => EmbeddedEntity::Ellipse(value.as_ref().clone()),
+                    EntityType::Spline(value) => EmbeddedEntity::Spline(value.as_ref().clone()),
                     EntityType::LwPolyline(value) => EmbeddedEntity::LwPolyline(value.clone()),
-                    EntityType::Region(value) => EmbeddedEntity::Region(value.clone()),
+                    EntityType::Region(value) => EmbeddedEntity::Region(value.as_ref().clone()),
                     EntityType::Ray(value) => EmbeddedEntity::Ray(value.clone()),
                     EntityType::XLine(value) => EmbeddedEntity::XLine(value.clone()),
                     _ => continue,
@@ -1701,17 +1702,14 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
 
         // ... and the description as AcAecLayerStandard XDATA, the text being
         // the second of two strings.
-        if !layer.description.is_empty()
-            || document
-                .object_xdata
-                .get(&layer.handle)
-                .is_some_and(|data| data.get_record("AcAecLayerStandard").is_some())
-        {
-            let mut record = ExtendedDataRecord::new("AcAecLayerStandard");
-            record.values = vec![
-                XDataValue::String(String::new()),
-                XDataValue::String(layer.description.clone()),
-            ];
+        let stored = document
+            .object_xdata
+            .get(&layer.handle)
+            .and_then(|data| data.get_record(LAYER_DESCRIPTION_APP));
+        let stored = stored.map_or(&[][..], |record| &record.values);
+        if let Some(values) = changed_description(stored, &layer.description) {
+            let mut record = ExtendedDataRecord::new(LAYER_DESCRIPTION_APP);
+            record.values = values.to_vec();
             generated.push(record);
         }
         self.write_table_xdata(document, layer.handle, &generated)?;
@@ -4673,6 +4671,26 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         Ok(())
     }
 
+    /// The linetype and the colour of a polyline on one of its vertices: the
+    /// reference application's audit reports a vertex that differs in them.
+    fn write_owner_display(&mut self, owner: &EntityCommon) -> Result<()> {
+        if owner.has_linetype() {
+            self.writer.write_string(6, &owner.linetype)?;
+        }
+        if owner.color != Color::ByLayer {
+            self.writer.write_color(62, owner.color)?;
+        }
+        if self.dxf_version >= DxfVersion::AC1018 {
+            if let Some(tc) = owner.color.to_true_color_value() {
+                self.writer.write_i32(420, tc)?;
+            }
+            if let Some(name) = &owner.color_name {
+                self.writer.write_string(430, name)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Write POLYLINE entity (3D polyline)
     fn write_polyline(&mut self, polyline: &Polyline, owner: Handle) -> Result<()> {
         self.writer.write_entity_type("POLYLINE")?;
@@ -4707,10 +4725,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             self.writer.write_handle(330, polyline_handle)?;
             self.writer.write_subclass("AcDbEntity")?;
             self.writer.write_string(8, &polyline.common.layer)?;
-            // Propagate parent color to vertex so CAD doesn't flag mismatch
-            if polyline.common.color != Color::ByLayer {
-                self.writer.write_color(62, polyline.common.color)?;
-            }
+            self.write_owner_display(&polyline.common)?;
             self.writer.write_subclass("AcDbVertex")?;
             self.writer.write_subclass("AcDb3dPolylineVertex")?;
             self.writer.write_point3d(10, vertex.location)?;
@@ -4788,10 +4803,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             self.writer.write_handle(330, polyline_handle)?;
             self.writer.write_subclass("AcDbEntity")?;
             self.writer.write_string(8, &polyline.common.layer)?;
-            // Propagate parent color to vertex so CAD doesn't flag mismatch
-            if polyline.common.color != Color::ByLayer {
-                self.writer.write_color(62, polyline.common.color)?;
-            }
+            self.write_owner_display(&polyline.common)?;
             if vertex.line_weight != LineWeight::ByLayer && self.dxf_version >= DxfVersion::AC1015 {
                 self.writer.write_i16(370, vertex.line_weight.value())?;
             }
@@ -4999,6 +5011,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         // Background fill — only when enabled by the flags.
         if mtext.background_fill_flags != 0 {
             self.writer.write_i32(90, mtext.background_fill_flags)?;
+        }
+        // The rest goes only with a fill (1), or from 2018 on a frame (16):
+        // behind the drawing window colour (2) alone, or a frame alone in an
+        // older version, the reference application refuses the file.
+        let selectors = if self.dxf_version >= DxfVersion::AC1032 { 0x11 } else { 0x01 };
+        if mtext.background_fill_flags & selectors != 0 {
             self.writer.write_double(45, mtext.background_scale)?;
             // A true colour still needs its nearest index in 63: the reference
             // application refuses the file when 421 comes without 63.
@@ -5972,10 +5990,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             self.writer.write_subclass("AcDbEntity")?;
             self.writer
                 .write_string(8, vertex.layer_for_write(&polyline.common.layer))?;
-            // Propagate parent color to vertex so CAD doesn't flag mismatch
-            if polyline.common.color != Color::ByLayer {
-                self.writer.write_color(62, polyline.common.color)?;
-            }
+            self.write_owner_display(&polyline.common)?;
             self.writer.write_subclass("AcDbVertex")?;
             self.writer.write_subclass("AcDb3dPolylineVertex")?;
             self.writer.write_point3d(10, vertex.position)?;
@@ -7161,6 +7176,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         Ok(())
     }
 
+    #[expect(clippy::too_many_arguments, reason = "one argument per field of the record it writes")]
     fn write_proxy_body_dxf(
         &mut self,
         proxy_id: i32,
@@ -10011,6 +10027,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         Ok(())
     }
 
+    #[expect(clippy::too_many_arguments, reason = "one group code per field of the map it writes; the codes differ for each map")]
     fn write_material_dxf_map(
         &mut self,
         value: &MaterialMap,
@@ -10402,9 +10419,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     /// ACAD does: one matrix row per group of four, translation last
     /// (the bottom row is implied). See `matrix_from_dxf_4x3` in the reader.
     fn write_matrix_4x3(&mut self, m: &crate::types::Matrix4) -> Result<()> {
-        for row in 0..3 {
-            for col in 0..4 {
-                self.writer.write_double(40, m.m[row][col])?;
+        for row in &m.m[..3] {
+            for &value in row {
+                self.writer.write_double(40, value)?;
             }
         }
         Ok(())
@@ -11779,13 +11796,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     }
 
     fn write_surface(&mut self, surface: &Surface, owner: Handle) -> Result<()> {
-        // A NURBS surface is a plain one before R2013.
-        let plain = self.dxf_version < DxfVersion::AC1027 && surface.kind == SurfaceKind::Nurb;
-        let kind = if plain {
-            SurfaceKind::Generic
-        } else {
-            surface.kind
-        };
+        let kind = surface.kind.for_version(self.dxf_version);
+        let plain = kind != surface.kind;
         self.writer.write_entity_type(kind.dxf_name())?;
         self.write_common_entity_data(&surface.common, owner)?;
         self.writer.write_subclass("AcDbModelerGeometry")?;

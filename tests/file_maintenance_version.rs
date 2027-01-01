@@ -684,7 +684,7 @@ fn control_annotative_2018_frame_embedded_in_attribute_keeps_payload_below_two()
     attribute.is_multiline = true;
     attribute.mtext_flag = MTextFlag::ConstantMultiLine;
     attribute.embedded_mtext = Some(Box::new(frame()));
-    let handle = doc.add_entity(EntityType::AttributeDefinition(attribute)).unwrap();
+    let handle = doc.add_entity(EntityType::AttributeDefinition(Box::new(attribute))).unwrap();
     let written = write(&doc);
     let mut bits = object_record(&written, AC1032, handle, common::OBJ_ATTDEF);
     let attr = read_attribute_definition(
@@ -928,7 +928,7 @@ fn add_sweep_text(doc: &mut CadDocument, case: TextCase, index: usize) -> Handle
     attribute.is_multiline = true;
     attribute.mtext_flag = MTextFlag::ConstantMultiLine;
     attribute.embedded_mtext = Some(Box::new(text));
-    doc.add_entity(EntityType::AttributeDefinition(attribute)).unwrap()
+    doc.add_entity(EntityType::AttributeDefinition(Box::new(attribute))).unwrap()
 }
 
 fn read_payload(bits: &mut DwgMergedReader) -> Fill {

@@ -327,7 +327,7 @@ fn reordered_bytes(implied: bool) {
             entity.common.raw_record = None;
             entity.raw_dwg_data = Some(bits.raw_merged_data());
             entity.dwg_source_version = Some(version);
-            doc.replace_entity_arc(kept, std::sync::Arc::new(EntityType::Unknown(entity)));
+            doc.replace_entity_arc(kept, std::sync::Arc::new(EntityType::Unknown(Box::new(entity))));
             list_mut(&mut doc, MODEL).rotate_left(1);
 
             let written = write(&doc);

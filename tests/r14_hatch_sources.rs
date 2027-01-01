@@ -6,7 +6,17 @@ use acadrust::{
 };
 use std::io::Cursor;
 
+#[path = "support/dwg_records.rs"]
+mod dwg_records;
+#[path = "support/record_bits.rs"]
+mod record_bits;
+
 fn source(valid: bool, null: bool) -> (CadDocument, Handle, Handle) {
+    let (doc, hatch, boundary) = source_document(valid, null);
+    (cycle(&doc), hatch, boundary)
+}
+
+fn source_document(valid: bool, null: bool) -> (CadDocument, Handle, Handle) {
     use XDataValue::{Integer16 as s, Integer32 as n, Point3D as p, Real as r};
     let mut d = CadDocument::with_version(DxfVersion::AC1018);
     let mut block = BlockRecord::new("*X1");
@@ -49,13 +59,55 @@ fn source(valid: bool, null: bool) -> (CadDocument, Handle, Handle) {
         n(0),
     ];
     ins.common.extended_data.upsert_record(record);
-    let h = d.add_entity(EntityType::Insert(ins)).unwrap();
-    (cycle(&d), h, boundary)
+    let h = d.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
+    (d, h, boundary)
 }
 fn cycle(d: &CadDocument) -> CadDocument {
     let bytes = DwgWriter::write_to_vec(d).unwrap();
     DwgReader::from_stream(Cursor::new(bytes)).read().unwrap()
 }
+#[test]
+fn a_promoted_hatch_boundary_keeps_its_colour_index_after_an_edit() {
+    use dwg_records::{read, with_records, write, Reading, Records};
+    use record_bits::{Record, StoredColor};
+
+    let (doc, hatch, boundary) = source_document(true, false);
+    let handle = boundary.value();
+    let source = write(&doc);
+    let mut record = Record::of(&Records::of(&source), handle);
+    let color = StoredColor::long(0xc27a_7b7c, 251);
+    record.common.color = color;
+    let source = with_records(&source, &[(handle, record.encoded())]);
+
+    let mut doc = read(&source, Reading::Ordinary);
+    assert!(matches!(doc.get_entity(hatch), Some(EntityType::Hatch(_))));
+    let Some(EntityType::Circle(boundary)) = doc.get_entity_mut(boundary) else {
+        panic!("missing boundary circle");
+    };
+    assert!(boundary.common.reactors.contains(&hatch));
+    boundary.radius = 2.0;
+    let output = Records::of(&write(&doc));
+    assert_eq!(Record::of(&output, handle).common.color, color);
+}
+
+#[test]
+fn a_boundary_with_the_hatch_reactor_keeps_its_record_after_promotion() {
+    use dwg_records::{read, with_records, write, Reading, Records};
+    use record_bits::Record;
+
+    let (doc, hatch, boundary) = source_document(true, false);
+    let handle = boundary.value();
+    let source = write(&doc);
+    let mut record = Record::of(&Records::of(&source), handle);
+    record.common.reactors.push(hatch.value());
+    let source = with_records(&source, &[(handle, record.encoded())]);
+
+    let doc = read(&source, Reading::Ordinary);
+    assert!(matches!(doc.get_entity(hatch), Some(EntityType::Hatch(_))));
+    let output = Records::of(&write(&doc));
+    assert_eq!(output.bytes(handle), Records::of(&source).bytes(handle));
+}
+
 #[test]
 fn preserve_loop_source_on_conversion_and_rewrite() {
     let (d, h, b) = source(true, false);

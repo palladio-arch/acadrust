@@ -25,7 +25,7 @@ const NUMBERED: [(&str, &str, i16); 2] =
     [("LAYOUT", "AcDbLayout", LAYOUT), ("ACDBPLACEHOLDER", "AcDbPlaceHolder", PLACEHOLDER)];
 
 fn wipeout() -> EntityType {
-    EntityType::Wipeout(Wipeout::rectangular(Vector3::new(1.0, 2.0, 0.0), 3.0, 4.0))
+    EntityType::Wipeout(Box::new(Wipeout::rectangular(Vector3::new(1.0, 2.0, 0.0), 3.0, 4.0)))
 }
 
 /// What the list of a file states for a class, and how many records of it the
@@ -355,7 +355,7 @@ fn a_class_whose_block_reference_is_copied_with_its_attributes_keeps_the_sources
         insert.view_rep_handle = Some(block.block_entity_handle);
         insert.attributes.push(AttributeEntity::simple("TAG", "text"));
         document.block_records.add(block).unwrap();
-        let references = [(); 2].map(|()| document.add_entity(EntityType::Insert(insert.clone())).unwrap());
+        let references = [(); 2].map(|()| document.add_entity(EntityType::Insert(Box::new(insert.clone()))).unwrap());
         let source = stating(&write(&document), VIEW, 7, true);
         assert_eq!(class(&source, VIEW.1), Class { not_loaded: true, ..expected }, "{version:?}: the source");
         let mut document = read(&source, Way::Stored);

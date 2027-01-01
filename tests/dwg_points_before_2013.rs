@@ -43,9 +43,9 @@ fn shape(length: f64) -> AcisData {
 
 fn entity(kind: &str) -> EntityType {
     match kind {
-        "solid" => EntityType::Solid3D(Solid3D::new()),
-        "region" => EntityType::Region(Region::new()),
-        _ => EntityType::Body(Body::new()),
+        "solid" => EntityType::Solid3D(Box::new(Solid3D::new())),
+        "region" => EntityType::Region(Box::new(Region::new())),
+        _ => EntityType::Body(Box::new(Body::new())),
     }
 }
 

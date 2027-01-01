@@ -278,7 +278,7 @@ fn source() -> Vec<u8> {
     definition.mtext_flag = MTextFlag::MultiLine;
     definition.embedded_mtext = text_inside(false);
     definition.flags.verify = true;
-    doc.add_entity(EntityType::AttributeDefinition(definition)).unwrap();
+    doc.add_entity(EntityType::AttributeDefinition(Box::new(definition))).unwrap();
 
     let mut reference = Insert::new("Tagged", Vector3::new(3.0, 4.0, 0.0));
     reference.common.handle = Handle::new(REFERENCE);
@@ -297,7 +297,7 @@ fn source() -> Vec<u8> {
         reference.attributes.push(attribute);
     }
     reference.seqend_handle = Some(Handle::new(0x62990));
-    doc.add_entity(EntityType::Insert(reference)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(reference))).unwrap();
 
     let made = write(&doc);
     let records = Records::of(&made);
@@ -1052,7 +1052,7 @@ fn source_of_many() -> Vec<u8> {
             reference.attributes.push(attribute);
         }
         reference.seqend_handle = Some(Handle::new(end));
-        doc.add_entity(EntityType::Insert(reference)).expect("add");
+        doc.add_entity(EntityType::Insert(Box::new(reference))).expect("add");
     }
     let made = write(&doc);
     let records = Records::of(&made);

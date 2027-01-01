@@ -182,7 +182,7 @@ fn an_object_keeps_its_mark_when_a_new_polyline_brings_its_number() {
                     polyline.add_vertex(Vertex2D::new(Vector3::new(x, 0.0, 0.0)));
                 }
                 polyline.vertices[0].handle = Handle::new(holder);
-                doc.add_entity(EntityType::Polyline2D(polyline)).expect("add");
+                doc.add_entity(EntityType::Polyline2D(Box::new(polyline))).expect("add");
                 if !is_marked(&Records::of(&write(&doc)), holder) {
                     wrong.push(format!("{version:?} {reading:?}: the {what} {holder:X} lost its mark"));
                 }
@@ -1477,7 +1477,7 @@ fn with_view_reference(version: DxfVersion) -> (Vec<u8>, u64) {
     let mut reference = Insert::new("Tagged", Vector3::new(3.0, 4.0, 0.0));
     reference.common.color = COLOR;
     reference.view_rep_handle = Some(Handle::new(REACTOR));
-    let handle = doc.add_entity(EntityType::Insert(reference)).expect("add").value();
+    let handle = doc.add_entity(EntityType::Insert(Box::new(reference))).expect("add").value();
     let file = stating(&write(&doc), handle);
     assert_eq!(class_of(&file, handle), VIEW_CLASSES[0].0, "{version:?}: the class that the library writes");
     (file, handle)
@@ -1506,7 +1506,7 @@ fn of_the_second_class(file: &[u8], handle: u64) -> Vec<u8> {
     unknown.dwg_handle_bits = frame.get_handle_bits();
     unknown.dwg_source_version = Some(doc.version);
     doc.remove_entity(Handle::new(handle)).expect("the reference");
-    doc.add_entity(EntityType::Unknown(unknown)).expect("add");
+    doc.add_entity(EntityType::Unknown(Box::new(unknown))).expect("add");
     let file = write(&doc);
     assert_eq!(class_of(&file, handle), VIEW_CLASSES[1].0, "{:?}: the class in the source", doc.version);
     file
@@ -1569,7 +1569,7 @@ fn a_record_of_another_class_takes_no_numbers() {
             let mut doc = read(&file, reading);
             let mut wipeout = Wipeout::new();
             wipeout.common = doc.get_entity(Handle::new(handle)).expect("the light").common().clone();
-            let image = Arc::new(EntityType::Wipeout(wipeout));
+            let image = Arc::new(EntityType::Wipeout(Box::new(wipeout)));
             assert!(doc.replace_entity_arc(Handle::new(handle), image).is_some());
             let written = Records::of(&write(&doc));
             let now = written.kind(handle);

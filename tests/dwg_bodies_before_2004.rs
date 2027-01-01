@@ -42,17 +42,17 @@ fn entity(kind: &str, acis: AcisData) -> EntityType {
         "solid" => {
             let mut solid = Solid3D::new();
             solid.acis_data = acis;
-            EntityType::Solid3D(solid)
+            EntityType::Solid3D(Box::new(solid))
         }
         "region" => {
             let mut region = Region::new();
             region.acis_data = acis;
-            EntityType::Region(region)
+            EntityType::Region(Box::new(region))
         }
         "body" => {
             let mut body = Body::new();
             body.acis_data = acis;
-            EntityType::Body(body)
+            EntityType::Body(Box::new(body))
         }
         _ => {
             let mut surface = Surface::new(SurfaceKind::Lofted);

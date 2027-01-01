@@ -81,7 +81,7 @@ fn model_space_with_attribute_definition_does_not_gain_flag() {
         let mut document = CadDocument::with_version(version);
         let attdef = AttributeDefinition::new("TAG".into(), "Prompt".into(), String::new());
         let handle = document
-            .add_entity(EntityType::AttributeDefinition(attdef))
+            .add_entity(EntityType::AttributeDefinition(Box::new(attdef)))
             .expect("add attribute definition to model space");
         let model = document
             .block_records
@@ -121,11 +121,11 @@ fn non_layout_block_with_attribute_definition_gains_flag() {
     record.handle = document.allocate_handle();
     record.block_entity_handle = document.allocate_handle();
     record.block_end_handle = document.allocate_handle();
-    let mut attdef = EntityType::AttributeDefinition(AttributeDefinition::new(
+    let mut attdef = EntityType::AttributeDefinition(Box::new(AttributeDefinition::new(
         "TAG".into(),
         "Prompt".into(),
         String::new(),
-    ));
+    )));
     attdef.common_mut().owner_handle = record.handle;
     document.block_records.add(record).expect("add block record");
     document
@@ -148,7 +148,7 @@ fn paper_space_with_attribute_definition_does_not_gain_flag() {
         let mut document = CadDocument::with_version(version);
         let attdef = AttributeDefinition::new("TAG".into(), "Prompt".into(), String::new());
         document
-            .add_paper_space_entity(EntityType::AttributeDefinition(attdef))
+            .add_paper_space_entity(EntityType::AttributeDefinition(Box::new(attdef)))
             .expect("add attribute definition to paper space");
         assert!(
             !has_attribute_flag(&document, PAPER_SPACE),

@@ -93,7 +93,7 @@ fn drawing(version: DxfVersion) -> CadDocument {
     let mut data = ExtendedDataRecord::new("OWN_APPLICATION");
     data.add_value(XDataValue::String(IN_EXTENDED_DATA.into()));
     note.common.extended_data.add_record(data);
-    document.add_entity(EntityType::Text(note)).unwrap();
+    document.add_entity(EntityType::Text(Box::new(note))).unwrap();
     document.summary_info.title = "The title".into();
     document
 }

@@ -99,12 +99,12 @@ fn entities(doc: &mut CadDocument) -> Vec<(&'static str, EntityType)> {
     vec![
         ("line", EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0))),
         ("circle", EntityType::Circle(Circle::from_coords(5.0, 5.0, 0.0, 3.0))),
-        ("text", EntityType::Text(Text::with_value("as read", place))),
+        ("text", EntityType::Text(Box::new(Text::with_value("as read", place)))),
         ("multiline text", EntityType::MText(Box::new(MText::with_value("as read", place)))),
         ("light polyline", EntityType::LwPolyline(LwPolyline::from_points(light.to_vec()))),
         ("dimension", EntityType::Dimension(Box::new(Dimension::Linear(dimension)))),
-        ("block reference", EntityType::Insert(Insert::new("Own block", Vector3::new(7.0, 8.0, 0.0)))),
-        ("attribute", EntityType::Insert(reference)),
+        ("block reference", EntityType::Insert(Box::new(Insert::new("Own block", Vector3::new(7.0, 8.0, 0.0))))),
+        ("attribute", EntityType::Insert(Box::new(reference))),
     ]
 }
 

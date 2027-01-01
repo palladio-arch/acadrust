@@ -1,19 +1,17 @@
-//! What an AC1009 record states and the intermediate DXF leaves out: the
-//! oblique angle of a linear dimension, and the second point of an attribute
-//! that is not justified by it. A save in that format puts both into the
-//! records of a drawing that was read in it.
+//! An AC1009 record can state the second point of an attribute even when
+//! its justification does not use it. A save in that format puts the point
+//! back when the intermediate DXF leaves it out.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::entities::EntityRecord;
 use super::DxfRecords;
-use crate::entities::{Dimension, EntityType};
+use crate::entities::EntityType;
 use crate::error::{DxfError, Result};
 use crate::types::{is_same_real, DxfVersion, Handle, Vector3};
 use crate::CadDocument;
 
-const OBLIQUE_ANGLE: i32 = 52;
 const SECOND_POINT: i32 = 11;
 
 fn handle(record: &EntityRecord) -> Option<Handle> {
@@ -185,17 +183,7 @@ pub(super) fn restore(document: &CadDocument, records: &mut DxfRecords) -> Resul
         by_place.push((attribute, point));
     }
     for record in records.entities.iter_mut().chain(&mut records.blocks) {
-        if record.kind == "DIMENSION" && !record.has(OBLIQUE_ANGLE) {
-            let entity = handle(record).and_then(|handle| document.get_entity(handle));
-            if let Some(EntityType::Dimension(dimension)) = entity {
-                if let Dimension::Linear(linear) = &**dimension {
-                    if linear.ext_line_rotation != 0.0 {
-                        let angle = linear.ext_line_rotation.to_degrees();
-                        record.pairs.push((OBLIQUE_ANGLE, angle.to_string()));
-                    }
-                }
-            }
-        } else if is_attribute(record) {
+        if is_attribute(record) {
             let point = match handle(record) {
                 Some(handle) => by_handle.get(&handle).copied(),
                 None if by_place.is_empty() => None,

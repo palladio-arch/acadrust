@@ -47,17 +47,17 @@ fn entity(kind: &str, acis: AcisData) -> EntityType {
         "3DSOLID" => {
             let mut solid = Solid3D::new();
             solid.acis_data = acis;
-            return EntityType::Solid3D(solid);
+            return EntityType::Solid3D(Box::new(solid));
         }
         "REGION" => {
             let mut region = Region::new();
             region.acis_data = acis;
-            return EntityType::Region(region);
+            return EntityType::Region(Box::new(region));
         }
         "BODY" => {
             let mut body = Body::new();
             body.acis_data = acis;
-            return EntityType::Body(body);
+            return EntityType::Body(Box::new(body));
         }
         "SURFACE" => SurfaceKind::Generic,
         "PLANESURFACE" => SurfaceKind::Plane,
@@ -227,7 +227,7 @@ fn shape_as(version: DxfVersion, kind: &str, code: i32) -> EmbeddedEntity {
 
 fn text_as_bytes(version: DxfVersion) -> EmbeddedEntity {
     let mut document = CadDocument::with_version(version);
-    let handle = document.add_entity(EntityType::Text(Text::with_value("AB", Vector3::ZERO))).expect("add");
+    let handle = document.add_entity(EntityType::Text(Box::new(Text::with_value("AB", Vector3::ZERO)))).expect("add");
     as_profile(1, &(document, handle))
 }
 

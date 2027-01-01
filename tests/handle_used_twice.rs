@@ -135,13 +135,13 @@ fn sound(version: DxfVersion) -> Vec<u8> {
     face.common.handle = Handle::new(FACE);
     faces.add_face(face);
     for entity in [
-        EntityType::Polyline2D(flat),
-        EntityType::Insert(reference),
+        EntityType::Polyline2D(Box::new(flat)),
+        EntityType::Insert(Box::new(reference)),
         EntityType::Circle(circle),
         EntityType::Line(line),
-        EntityType::Polyline3D(spatial),
+        EntityType::Polyline3D(Box::new(spatial)),
         EntityType::PolygonMesh(mesh),
-        EntityType::PolyfaceMesh(faces),
+        EntityType::PolyfaceMesh(Box::new(faces)),
     ] {
         doc.add_entity(entity).unwrap();
     }

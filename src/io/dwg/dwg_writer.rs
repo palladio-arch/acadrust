@@ -339,7 +339,16 @@ fn with_steps_of_save(document: &CadDocument) -> Result<std::borrow::Cow<'_, Cad
         crate::objects::store_table_style_roundtrip(&mut owned);
         crate::objects::store_visual_style_roundtrip(&mut owned);
     }
-    Ok(std::borrow::Cow::Owned(owned))
+    let mut prepared: std::borrow::Cow<'_, CadDocument> = std::borrow::Cow::Owned(owned);
+    // AutoCAD rebuilds the tables of an R2000 drawing from their roundtrip
+    // records, for the objects the recompose record lists.
+    if prepared.version == DxfVersion::AC1015 {
+        // Editing a table that the file held changes its entity alone.
+        let keep_read = prepared.is_format_read(prepared.version);
+        crate::objects::prepare_table_entity_roundtrip(&mut prepared, keep_read);
+        crate::objects::prepare_table_recompose_data(&mut prepared, keep_read);
+    }
+    Ok(prepared)
 }
 
 /// Where a save of `document` writes other records than the file it was read
@@ -1619,10 +1628,10 @@ fn entity_class_name<'e>(document: &CadDocument, entity: &'e crate::entities::En
         crate::entities::EntityType::Insert(insert) if insert.view_rep_handle.is_some() => {
             "ACDBVIEWREPBLOCKREFERENCE"
         }
-        crate::entities::EntityType::RasterImage(crate::entities::RasterImage {
-            stored_class: Some(class),
-            ..
-        }) => &class.dxf_name,
+        crate::entities::EntityType::RasterImage(image) => match &image.stored_class {
+            Some(class) => &class.dxf_name,
+            None => entity.as_entity().entity_type(),
+        },
         _ => entity.as_entity().entity_type(),
     }
 }
@@ -4370,11 +4379,11 @@ mod tests {
             ))))
             .unwrap();
         document
-            .add_entity(EntityType::Wipeout(Wipeout::rectangular(
+            .add_entity(EntityType::Wipeout(Box::new(Wipeout::rectangular(
                 Vector3::ZERO,
                 10.0,
                 5.0,
-            )))
+            ))))
             .unwrap();
 
         let bytes = DwgWriter::write_to_vec(&document).unwrap();
@@ -5021,7 +5030,7 @@ mod tests {
                 for delta in [Vector3::ZERO, Vector3::UNIT_X, Vector3::UNIT_Y] {
                     poly.add_vertex(Vertex2D::new(origin + delta));
                 }
-                Record::entity(doc.add_entity(EntityType::Polyline2D(poly)).unwrap(), OBJ_POLYLINE_2D)
+                Record::entity(doc.add_entity(EntityType::Polyline2D(Box::new(poly))).unwrap(), OBJ_POLYLINE_2D)
             });
 
             const BLOCK: &str = "Tagged block";
@@ -5035,11 +5044,11 @@ mod tests {
                 AttributeEntity::new("FIRST".into(), "First value".into()),
                 AttributeEntity::new("SECOND".into(), "Second value".into()),
             ];
-            let insert = Record::entity(doc.add_entity(EntityType::Insert(insert)).unwrap(), OBJ_INSERT);
+            let insert = Record::entity(doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap(), OBJ_INSERT);
             let mut plain_insert = Insert::new(BLOCK, Vector3::UNIT_X + Vector3::UNIT_Y);
             plain_insert.attributes.push(AttributeEntity::new("FIRST".into(), "Other value".into()));
             let plain_insert = Record::entity(
-                doc.add_entity(EntityType::Insert(plain_insert)).unwrap(), OBJ_INSERT,
+                doc.add_entity(EntityType::Insert(Box::new(plain_insert))).unwrap(), OBJ_INSERT,
             );
 
             let seeded = DwgWriter::write_to_vec(&doc).expect("write handles before placing marks");
@@ -5424,9 +5433,9 @@ mod tests {
             let fixture = bodies_beside_pictures::body_alone();
             for stored in [false, true] {
                 let mut doc = read_document(&fixture.bytes, stored);
-                let body = doc.add_entity(EntityType::Solid3D(Solid3D::from_sab(SAB.to_vec()))).unwrap();
+                let body = doc.add_entity(EntityType::Solid3D(Box::new(Solid3D::from_sab(SAB.to_vec())))).unwrap();
                 let line = doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 3., 1., 0.))).unwrap();
-                let empty = doc.add_entity(EntityType::Solid3D(Solid3D::new())).unwrap();
+                let empty = doc.add_entity(EntityType::Solid3D(Box::new(Solid3D::new()))).unwrap();
                 assert!(doc.dwg_data_store_handles.insert(empty), "set claims the empty solid has data");
                 let output = Written::read(&save(&doc, Route::Vector));
                 let [body_at, line_at, empty_at] = [body, line, empty]
@@ -5446,7 +5455,7 @@ mod tests {
             let fixture = source(DxfVersion::AC1032);
             for stored in [false, true] {
                 let mut doc = read_document(&fixture.bytes, stored);
-                let solid = doc.add_entity(EntityType::Solid3D(Solid3D::from_sab(SAB.to_vec()))).unwrap();
+                let solid = doc.add_entity(EntityType::Solid3D(Box::new(Solid3D::from_sab(SAB.to_vec())))).unwrap();
                 if stored {
                     assert_eq!(bodies_beside_pictures::faults_of_refused_save(&doc), [""; 0],
                         "a save that would lose the pictures of the view and the layout must be refused");
@@ -5498,7 +5507,7 @@ mod tests {
                     let base = include_bytes!("../../../tests/fixtures/dynamic-blocks/constraints.dwg");
                     let mut doc = read_document(base, false);
                     let mut records: Vec<_> = bodies.iter().map(|body| {
-                        let solid = EntityType::Solid3D(Solid3D::from_sab(body.clone()));
+                        let solid = EntityType::Solid3D(Box::new(Solid3D::from_sab(body.clone())));
                         (doc.add_entity(solid).expect("add solid"), body.clone())
                     }).collect();
                     let solid = records[0].0;
@@ -5704,7 +5713,7 @@ mod tests {
                 }),
             ];
             const ADDED: Change =
-                ("body added", |doc, _| add(doc, EntityType::Solid3D(Solid3D::from_sab(a_box(7.0)))));
+                ("body added", |doc, _| add(doc, EntityType::Solid3D(Box::new(Solid3D::from_sab(a_box(7.0))))));
             const CHANGED: Change =
                 ("body changed", |doc, solid| *body_of_mut(doc, solid) = AcisData::from_sab(a_box(7.0)));
             const MOVED: Change =
@@ -5728,12 +5737,12 @@ mod tests {
                 ("region added", |doc, _| {
                     let mut region = Region::new();
                     region.acis_data = AcisData::from_sab(a_box(7.0));
-                    add(doc, EntityType::Region(region));
+                    add(doc, EntityType::Region(Box::new(region)));
                 }),
                 ("body entity added", |doc, _| {
                     let mut body = Body::new();
                     body.acis_data = AcisData::from_sab(a_box(7.0));
-                    add(doc, EntityType::Body(body));
+                    add(doc, EntityType::Body(Box::new(body)));
                 }),
                 ("surface added", |doc, _| {
                     let mut surface = Surface::new(SurfaceKind::Generic);
@@ -5746,7 +5755,7 @@ mod tests {
                 let mut solid = Solid3D::from_sat(make_sat_sample());
                 solid.acis_data.is_binary = is_binary;
                 assert!(solid.acis_data.sab_data.is_empty(), "the body is text alone");
-                add(doc, EntityType::Solid3D(solid));
+                add(doc, EntityType::Solid3D(Box::new(solid)));
             }
 
             type Case = (&'static Drawing, Change);
@@ -6520,7 +6529,7 @@ mod tests {
         let mut doc = CadDocument::new();
         doc.version = DxfVersion::AC1015;
         let solid = Solid3D::from_sat(make_sat_sample());
-        doc.push_entity(EntityType::Solid3D(solid));
+        doc.push_entity(EntityType::Solid3D(Box::new(solid)));
 
         let bytes = DwgWriter::write_to_vec(&doc).expect("write R2000 should succeed");
         assert!(bytes.len() > 200);
@@ -6532,7 +6541,7 @@ mod tests {
             .entities()
             .filter_map(|e| {
                 if let EntityType::Solid3D(s) = e {
-                    Some(s)
+                    Some(s.as_ref())
                 } else {
                     None
                 }
@@ -6560,7 +6569,7 @@ mod tests {
         let mut doc = CadDocument::new();
         doc.version = DxfVersion::AC1018;
         let solid = Solid3D::from_sat(make_sat_sample());
-        doc.push_entity(EntityType::Solid3D(solid));
+        doc.push_entity(EntityType::Solid3D(Box::new(solid)));
 
         let bytes = DwgWriter::write_to_vec(&doc).expect("write R2004 should succeed");
         assert!(bytes.len() > 200);
@@ -6572,7 +6581,7 @@ mod tests {
             .entities()
             .filter_map(|e| {
                 if let EntityType::Solid3D(s) = e {
-                    Some(s)
+                    Some(s.as_ref())
                 } else {
                     None
                 }
@@ -6593,7 +6602,7 @@ mod tests {
         let mut doc = CadDocument::new();
         doc.version = DxfVersion::AC1021;
         let solid = Solid3D::from_sat(make_sat_sample());
-        doc.push_entity(EntityType::Solid3D(solid));
+        doc.push_entity(EntityType::Solid3D(Box::new(solid)));
 
         let bytes = DwgWriter::write_to_vec(&doc).expect("write R2007 should succeed");
         assert!(bytes.len() > 200);
@@ -6605,7 +6614,7 @@ mod tests {
             .entities()
             .filter_map(|e| {
                 if let EntityType::Solid3D(s) = e {
-                    Some(s)
+                    Some(s.as_ref())
                 } else {
                     None
                 }
@@ -6627,7 +6636,7 @@ mod tests {
         let mut doc = CadDocument::new();
         doc.version = DxfVersion::AC1015;
         let region = Region::from_sat(make_sat_sample());
-        doc.push_entity(EntityType::Region(region));
+        doc.push_entity(EntityType::Region(Box::new(region)));
 
         let bytes = DwgWriter::write_to_vec(&doc).expect("write R2000 should succeed");
 
@@ -6638,7 +6647,7 @@ mod tests {
             .entities()
             .filter_map(|e| {
                 if let EntityType::Region(r) = e {
-                    Some(r)
+                    Some(r.as_ref())
                 } else {
                     None
                 }
@@ -6658,7 +6667,7 @@ mod tests {
         let mut doc = CadDocument::new();
         doc.version = DxfVersion::AC1018;
         let body = Body::from_sat(make_sat_sample());
-        doc.push_entity(EntityType::Body(body));
+        doc.push_entity(EntityType::Body(Box::new(body)));
 
         let bytes = DwgWriter::write_to_vec(&doc).expect("write R2004 should succeed");
 
@@ -6669,7 +6678,7 @@ mod tests {
             .entities()
             .filter_map(|e| {
                 if let EntityType::Body(b) = e {
-                    Some(b)
+                    Some(b.as_ref())
                 } else {
                     None
                 }
@@ -6689,9 +6698,9 @@ mod tests {
         let mut doc = CadDocument::new();
         doc.version = DxfVersion::AC1024;
 
-        doc.push_entity(EntityType::Solid3D(Solid3D::from_sat(make_sat_sample())));
-        doc.push_entity(EntityType::Region(Region::from_sat(make_sat_sample())));
-        doc.push_entity(EntityType::Body(Body::from_sat(make_sat_sample())));
+        doc.push_entity(EntityType::Solid3D(Box::new(Solid3D::from_sat(make_sat_sample()))));
+        doc.push_entity(EntityType::Region(Box::new(Region::from_sat(make_sat_sample()))));
+        doc.push_entity(EntityType::Body(Box::new(Body::from_sat(make_sat_sample()))));
 
         let bytes = DwgWriter::write_to_vec(&doc).expect("write R2010 should succeed");
 

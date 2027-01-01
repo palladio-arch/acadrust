@@ -876,9 +876,7 @@ impl<'a, W: DxfStreamWriter> R12Writer<'a, W> {
             .unwrap_or_else(|| NameMap::sanitize(name))
     }
 
-    fn common(&mut self, c: &EntityCommon, paper: bool) -> Result<()> {
-        let layer = self.layer(&c.layer);
-        self.writer.write_string(8, &layer)?;
+    fn linetype(&mut self, c: &EntityCommon) -> Result<()> {
         if c.has_linetype() {
             if c.linetype.eq_ignore_ascii_case("ByBlock") {
                 self.writer.write_string(6, "BYBLOCK")?;
@@ -886,6 +884,13 @@ impl<'a, W: DxfStreamWriter> R12Writer<'a, W> {
                 self.writer.write_string(6, &lt)?;
             }
         }
+        Ok(())
+    }
+
+    fn common(&mut self, c: &EntityCommon, paper: bool) -> Result<()> {
+        let layer = self.layer(&c.layer);
+        self.writer.write_string(8, &layer)?;
+        self.linetype(c)?;
         if !matches!(c.color, Color::ByLayer | Color::None) {
             self.writer.write_color(62, c.color)?;
         }
@@ -1297,6 +1302,9 @@ impl<'a, W: DxfStreamWriter> R12Writer<'a, W> {
         self.writer.write_entity_type("VERTEX")?;
         let layer = self.layer(&c.layer);
         self.writer.write_string(8, &layer)?;
+        // The reference application's audit reports a vertex whose linetype
+        // is not its polyline's.
+        self.linetype(c)?;
         if paper {
             self.writer.write_i16(67, 1)?;
         }
@@ -1802,7 +1810,7 @@ fn hatch_entities(hatch: &Hatch) -> Vec<EntityType> {
             xs.sort_by(|a, b| a.0.total_cmp(&b.0));
             for pair in xs.as_chunks::<2>().0 {
                 let (l, r) = (pair[0], pair[1]);
-                out.push(EntityType::Solid(Solid {
+                out.push(EntityType::Solid(Box::new(Solid {
                     common: common.clone(),
                     // SOLID corner order: 1-2 bottom, 3-4 top (3 below 1, 4 below 2 in drawing order)
                     first_corner: Vector3::new(l.1, y0, z),
@@ -1812,7 +1820,7 @@ fn hatch_entities(hatch: &Hatch) -> Vec<EntityType> {
                     normal,
                     thickness: 0.0,
                     is_trace: false,
-                }));
+                })));
             }
         }
         return out;

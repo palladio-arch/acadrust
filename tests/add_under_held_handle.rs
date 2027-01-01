@@ -476,13 +476,13 @@ impl Kind {
                 p.close();
                 (p.thickness, p.start_width, p.end_width) = (2.25, 0.5, 0.75);
                 p.vertices = points[..2].iter().map(|point| Vertex2D::new(*point)).collect();
-                EntityType::Polyline2D(p)
+                EntityType::Polyline2D(Box::new(p))
             }
             Spatial => {
                 let mut p = Polyline3D::new();
                 p.close();
                 p.vertices = points[..2].iter().map(|point| Vertex3DPolyline::new(*point)).collect();
-                EntityType::Polyline3D(p)
+                EntityType::Polyline3D(Box::new(p))
             }
             PolygonMesh => {
                 let mut p = PolygonMeshEntity::new();
@@ -495,7 +495,7 @@ impl Kind {
                 let mut p = PolyfaceMesh::new();
                 p.vertices = points[..3].iter().map(|point| PolyfaceVertex::new(*point)).collect();
                 p.add_face(PolyfaceFace::triangle(1, 2, 3));
-                EntityType::PolyfaceMesh(p)
+                EntityType::PolyfaceMesh(Box::new(p))
             }
             Reference => {
                 let mut insert = Insert::new(block, points[3]);
@@ -504,7 +504,7 @@ impl Kind {
                     .iter()
                     .map(|tag| AttributeEntity::new(tag.to_string(), format!("{tag} at {at}")))
                     .collect();
-                EntityType::Insert(insert)
+                EntityType::Insert(Box::new(insert))
             }
         };
         entity.common_mut().color = Color::from_index(3);
@@ -1570,7 +1570,7 @@ fn control_an_add_to_a_layout_that_is_not_there_changes_nothing() {
 
 fn beginning(record: &BlockRecord) -> EntityType {
     let mut entity = with_handle(
-        EntityType::Block(Block::new(record.name.clone(), Vector3::ZERO)),
+        EntityType::Block(Box::new(Block::new(record.name.clone(), Vector3::ZERO))),
         record.block_entity_handle,
     );
     entity.common_mut().owner_handle = record.handle;

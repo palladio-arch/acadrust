@@ -95,7 +95,7 @@ fn source(version: DxfVersion) -> Source {
     let made = [
         ("line", EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0))),
         ("circle", EntityType::Circle(Circle::from_coords(5.0, 5.0, 0.0, 3.0))),
-        ("text", EntityType::Text(text)),
+        ("text", EntityType::Text(Box::new(text))),
         (
             "light polyline",
             EntityType::LwPolyline(LwPolyline::from_points(vec![
@@ -104,7 +104,7 @@ fn source(version: DxfVersion) -> Source {
                 Vector2::new(4.0, 3.0),
             ])),
         ),
-        ("block reference", EntityType::Insert(Insert::new("Own block", Vector3::new(7.0, 8.0, 0.0)))),
+        ("block reference", EntityType::Insert(Box::new(Insert::new("Own block", Vector3::new(7.0, 8.0, 0.0))))),
     ];
     let drawn: Vec<(&'static str, Handle)> = made
         .into_iter()

@@ -3863,12 +3863,10 @@ fn read_table_cell(reader: &mut DwgMergedReader, version: DwgVersion) -> TableCe
     cell
 }
 
-/// The AcDbLinkedTableData / TABLECONTENT body. Returns the columns, rows and
-/// the trailing table-style handle.
-pub(crate) fn read_table_content(
-    reader: &mut DwgMergedReader,
-    version: DwgVersion,
-) -> (
+/// A TABLECONTENT body as read: name, description, columns, rows, field
+/// handles, base cell style (with its empty style type), merged ranges and
+/// the table-style handle.
+type TableContent = (
     String,
     String,
     Vec<TableColumn>,
@@ -3877,7 +3875,14 @@ pub(crate) fn read_table_content(
     (Option<CellStyle>, Option<i32>),
     Vec<crate::entities::table::CellRange>,
     u64,
-) {
+);
+
+/// The AcDbLinkedTableData / TABLECONTENT body. Returns the columns, rows and
+/// the trailing table-style handle.
+pub(crate) fn read_table_content(
+    reader: &mut DwgMergedReader,
+    version: DwgVersion,
+) -> TableContent {
     let name = reader.read_variable_text();
     let description = reader.read_variable_text();
 
@@ -4295,10 +4300,10 @@ pub fn read_table(
             });
         }
         style_handle = reader.read_handle();
-        for ri in 0..(nrows as usize) {
+        for row in &mut rows {
             for _ in 0..ncols {
                 let cell = read_table_cell_data(reader, version, dxf_version);
-                rows[ri].cells.push(cell);
+                row.cells.push(cell);
             }
         }
         if reader.read_bit() {
@@ -5343,8 +5348,8 @@ fn read_multileader_annotation_context_body(
             block_rotation = reader.read_bit_double();
             block_content_color = reader.read_cm_color();
 
-            for i in 0..16 {
-                transform_matrix[i] = reader.read_bit_double();
+            for value in &mut transform_matrix {
+                *value = reader.read_bit_double();
             }
         }
     }

@@ -205,7 +205,7 @@ fn a_dxf_with_a_copy_names_every_record_once() {
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
         let entities = lines.iter().position(|l| *l == "ENTITIES").unwrap();
         let mut seen = HashSet::new();
-        for pair in lines[entities + 1..].chunks_exact(2) {
+        for pair in lines[entities + 1..].as_chunks::<2>().0 {
             if pair[0] == "0" && pair[1] == "ENDSEC" {
                 break;
             }
@@ -237,7 +237,7 @@ fn free_handles_are_kept() {
         vertex.handle = *handle;
         line.vertices.push(vertex);
     }
-    let line = doc.add_entity(EntityType::Polyline3D(line)).unwrap();
+    let line = doc.add_entity(EntityType::Polyline3D(Box::new(line))).unwrap();
     let saved: Vec<Handle> = parts_at(&save(&doc), line).iter().map(|p| p.0).collect();
     assert_eq!(saved[..2], handles[..]);
 }
@@ -252,7 +252,7 @@ fn an_added_object_leaves_an_attribute_its_handle() {
         acadrust::entities::Insert::new("*Model_Space", acadrust::types::Vector3::ZERO);
     let attribute = acadrust::entities::AttributeEntity::new("TAG".into(), "value".into());
     insert.attributes.push(attribute);
-    let insert = doc.add_entity(EntityType::Insert(insert)).unwrap();
+    let insert = doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     // An add under a taken handle is refused, so the attribute gets it afterwards.
     let Some(EntityType::Insert(added)) = doc.get_entity_mut(insert) else { panic!("an INSERT") };
     added.attributes[0].common.handle = taken;

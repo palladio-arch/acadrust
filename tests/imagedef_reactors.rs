@@ -33,7 +33,7 @@ fn image_document_without_list() -> (CadDocument, Handle, Handle, Handle) {
 
     let mut image = RasterImage::new("photo.png", Vector3::ZERO, 64.0, 32.0);
     image.definition_handle = Some(def);
-    let image = doc.add_entity(EntityType::RasterImage(image)).unwrap();
+    let image = doc.add_entity(EntityType::RasterImage(Box::new(image))).unwrap();
 
     let mut reactor = ImageDefinitionReactor::new(image);
     reactor.handle = doc.allocate_handle();
@@ -388,7 +388,7 @@ mod class_version {
     fn add_image(doc: &mut CadDocument, def: Handle) -> (Handle, Handle) {
         let mut image = RasterImage::new("photo.png", Vector3::new(100.0, 0.0, 0.0), 64.0, 32.0);
         image.definition_handle = Some(def);
-        let image = doc.add_entity(EntityType::RasterImage(image)).unwrap();
+        let image = doc.add_entity(EntityType::RasterImage(Box::new(image))).unwrap();
         let handle = doc.allocate_handle();
         put_reactor(doc, handle, image, image);
         if let Some(EntityType::RasterImage(image)) = doc.get_entity_mut(image) {

@@ -65,8 +65,8 @@ fn block_members() -> [EntityType; 7] {
 pub const MODEL_LAYER_INDICES: [usize; 7] = [0, 0, 1, 1, 1, 1, 1];
 
 fn model_members(block: &str, x: f64) -> [(EntityType, &'static str); 7] {
-    let insert = |at, angle| EntityType::Insert(Insert::new(block, Vector3::new(at, 100.0, 0.0))
-        .with_uniform_scale(5.0).with_rotation(angle));
+    let insert = |at, angle| EntityType::Insert(Box::new(Insert::new(block, Vector3::new(at, 100.0, 0.0))
+        .with_uniform_scale(5.0).with_rotation(angle)));
     let edge = |y| EntityType::LwPolyline(LwPolyline::from_points(vec![Vector2::new(x, y), Vector2::new(x + 60.0, y)]));
     let mut path = BoundaryPath::external();
     path.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(vec![

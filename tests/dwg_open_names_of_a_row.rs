@@ -44,7 +44,7 @@ fn polyline(doc: &mut CadDocument, layer: &str, line_type: Option<(&str, Handle)
         polyline.vertices.push(corner);
     }
     polyline.seqend_handle = Some(row[3]);
-    doc.add_entity(EntityType::Polyline2D(polyline)).unwrap();
+    doc.add_entity(EntityType::Polyline2D(Box::new(polyline))).unwrap();
     row
 }
 
@@ -119,7 +119,7 @@ fn open_the_text_inside_an_attribute_is_written_on_the_layer_made_again_under_it
     reference.common.layer = "Outer".into();
     reference.attributes.push(attribute);
     reference.seqend_handle = Some(doc.allocate_handle());
-    doc.add_entity(EntityType::Insert(reference)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(reference))).unwrap();
     let zero = doc.layers.get("0").expect("layer 0").handle;
     let file = write(&doc);
     assert_eq!(layer_of_inner_text(&Records::of(&file), held), zero.value(), "the source");

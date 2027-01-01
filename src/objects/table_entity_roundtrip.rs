@@ -275,25 +275,31 @@ fn table_geometry(table: &Table) -> TableGeometry {
     }
 }
 
-fn table_handles(document: &CadDocument) -> Vec<Handle> {
-    document
-        .entities()
-        .filter_map(|entity| match entity {
-            EntityType::Table(table) => Some(table.common.handle),
-            _ => None,
-        })
-        .collect()
+fn table_handles(document: &CadDocument, keep_read: bool) -> impl Iterator<Item = Handle> + '_ {
+    document.entities().filter_map(move |entity| match entity {
+        EntityType::Table(table) if !keep_read || !document.is_from_reading(&table.common) => {
+            Some(table.common.handle)
+        }
+        _ => None,
+    })
 }
 
 /// Key of the root dictionary's recompose record.
 const RECOMPOSE_KEY: &str = "ACDB_RECOMPOSE_DATA";
 
-/// Before a DXF write, after the table styles' cell style maps and the
+/// Before a DXF or R2000 DWG write, after the table styles' cell style maps and the
 /// tables' roundtrip records are in place: the root dictionary's recompose
 /// record lists the table styles and tables that keep their R2010+ data in
 /// those records. A reader rebuilds only the objects listed there; a table
 /// style left out loses every cell style beyond title, header and data.
-pub(crate) fn prepare_table_recompose_data(document: &mut std::borrow::Cow<'_, CadDocument>) {
+pub(crate) fn prepare_table_recompose_data(
+    document: &mut std::borrow::Cow<'_, CadDocument>,
+    keep_read: bool,
+) {
+    if keep_read {
+        add_new_tables_to_recompose_data(document);
+        return;
+    }
     let in_dictionary = |document: &CadDocument, owner: Handle, key: &str| {
         document
             .extension_dictionary_handle(owner)
@@ -317,9 +323,7 @@ pub(crate) fn prepare_table_recompose_data(document: &mut std::borrow::Cow<'_, C
         .collect();
     targets.sort();
     targets.extend(
-        table_handles(document)
-            .into_iter()
-            .filter(|table| roundtrip_record(document, *table).is_some()),
+        table_handles(document, false).filter(|table| roundtrip_record(document, *table).is_some()),
     );
     let root = document.header.named_objects_dict_handle;
     let existing = document
@@ -404,6 +408,15 @@ pub(crate) fn prepare_table_recompose_data(document: &mut std::borrow::Cow<'_, C
         }
         return;
     }
+    write_recompose_record(document, root, existing, entries);
+}
+
+fn write_recompose_record(
+    document: &mut CadDocument,
+    root: Handle,
+    existing: Option<Handle>,
+    entries: impl IntoIterator<Item = XRecordEntry>,
+) {
     let handle = match existing {
         Some(record) if matches!(document.objects.get(&record), Some(ObjectType::XRecord(_))) => {
             record
@@ -428,12 +441,44 @@ pub(crate) fn prepare_table_recompose_data(document: &mut std::borrow::Cow<'_, C
     }
 }
 
+/// A save in the stored format leaves all existing entries as read, even
+/// when they do not match what the writer would list for a new drawing.
+fn add_new_tables_to_recompose_data(document: &mut std::borrow::Cow<'_, CadDocument>) {
+    let existing = document.named_objects_dictionary().and_then(|root| root.get(RECOMPOSE_KEY));
+    let listed = match existing.and_then(|handle| document.objects.get(&handle)) {
+        Some(ObjectType::XRecord(record)) if !record.entries_complete => return,
+        Some(ObjectType::XRecord(record)) => &record.entries[..],
+        _ => &[],
+    };
+    let missing: Vec<_> = table_handles(document, true)
+        .filter(|table| roundtrip_record(document, *table).is_some())
+        .filter(|table| !listed.iter().any(|entry| {
+            entry.code == 330 && entry.value.as_handle() == Some(*table)
+        }))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let document = document.to_mut();
+    let entries = missing.into_iter().map(|handle| XRecordEntry::handle(330, handle));
+    if let Some(ObjectType::XRecord(record)) = existing.and_then(|handle| document.objects.get_mut(&handle)) {
+        for entry in entries {
+            record.add_entry(entry);
+        }
+        record.synchronize_object_references();
+    } else {
+        let root = document.header.named_objects_dict_handle;
+        let entries = std::iter::once(XRecordEntry::int32(90, 1)).chain(entries);
+        write_recompose_record(document, root, existing, entries);
+    }
+}
+
 /// Completes the legacy DXF entity from its associated content and geometry.
 pub(crate) fn restore_table_entity_roundtrip(
     document: &mut CadDocument,
     diagnostics: &mut Vec<ReadDiagnostic>,
 ) {
-    for handle in table_handles(document) {
+    for handle in table_handles(document, false).collect::<Vec<_>>() {
         let content = roundtrip_entry(document, handle, 360).and_then(|target| {
             if let Some(ObjectType::TableContent(content)) = document.objects.get(&target) {
                 return Some(content.clone());
@@ -732,12 +777,15 @@ fn copy_field(
     Some(handle)
 }
 
-/// Before a DXF write: every table record gets its content object and its
+/// Before a DXF or R2000 DWG write: every table record gets its content object and its
 /// geometry object (where each cell's content sits), written from the
 /// table as it is now (objects read from a file are brought up to date with
 /// edits made since).
-pub(crate) fn prepare_table_entity_roundtrip(document: &mut std::borrow::Cow<'_, CadDocument>) {
-    let tables = table_handles(document);
+pub(crate) fn prepare_table_entity_roundtrip(
+    document: &mut std::borrow::Cow<'_, CadDocument>,
+    keep_read: bool,
+) {
+    let tables: Vec<_> = table_handles(document, keep_read).collect();
     if tables.is_empty() {
         return;
     }

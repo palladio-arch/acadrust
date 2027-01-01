@@ -97,13 +97,13 @@ fn with_new_entities(mut doc: CadDocument, color: Color) -> (Records, Vec<u64>) 
     for x in [0.0, 5.0] {
         polyline.add_vertex(Vertex2D::new(Vector3::new(x, 0.0, 0.0)));
     }
-    let polyline = doc.add_entity(EntityType::Polyline2D(polyline)).expect("add").value();
+    let polyline = doc.add_entity(EntityType::Polyline2D(Box::new(polyline))).expect("add").value();
     let mut reference = Insert::new("Tagged", Vector3::new(3.0, 4.0, 0.0));
     reference.common.color = color;
     let mut attribute = AttributeEntity::simple("TAG", "new");
     attribute.common.color = color;
     reference.attributes.push(attribute);
-    let reference = doc.add_entity(EntityType::Insert(reference)).expect("add").value();
+    let reference = doc.add_entity(EntityType::Insert(Box::new(reference))).expect("add").value();
     let written = Records::of(&write(&doc));
     let mut records = vec![line];
     records.extend(with_its_parts(&written, polyline, 3));
@@ -433,11 +433,11 @@ fn taken_apart(version: DxfVersion, color: StoredColor) -> TakenApart {
         copy.common.owner_handle = unnamed;
         copy.common.layer = name.into();
         copy.attributes.push(AttributeEntity::simple("TAG", text));
-        copies.push(doc.add_entity(EntityType::Insert(copy)).expect("a copy"));
+        copies.push(doc.add_entity(EntityType::Insert(Box::new(copy))).expect("a copy"));
     }
     let mut marked = Insert::new("*U1", Vector3::ZERO);
     marked.common.extended_data.upsert_record(mark());
-    let object = doc.add_entity(EntityType::Insert(marked)).expect("the marked reference");
+    let object = doc.add_entity(EntityType::Insert(Box::new(marked))).expect("the marked reference");
     let mut list = XRecord::named("ACDB_RECOMPOSE_DATA");
     list.handle = doc.allocate_handle();
     list.owner = doc.header.named_objects_dict_handle;
@@ -554,7 +554,7 @@ fn with_lines(version: DxfVersion, case: &Case) -> Vec<u8> {
     definition.is_multiline = true;
     definition.mtext_flag = MTextFlag::MultiLine;
     definition.embedded_mtext = inner_text();
-    doc.add_entity(EntityType::AttributeDefinition(definition)).expect("the definition");
+    doc.add_entity(EntityType::AttributeDefinition(Box::new(definition))).expect("the definition");
     let mut reference = Insert::new("Tagged", Vector3::new(3.0, 4.0, 0.0));
     reference.common.handle = Handle::new(TAGGED);
     reference.common.color = case.color();
@@ -566,7 +566,7 @@ fn with_lines(version: DxfVersion, case: &Case) -> Vec<u8> {
         attribute.common.color = case.color();
         reference.attributes.push(attribute);
     }
-    doc.add_entity(EntityType::Insert(reference)).expect("the reference");
+    doc.add_entity(EntityType::Insert(Box::new(reference))).expect("the reference");
 
     let made = write(&doc);
     let records = Records::of(&made);

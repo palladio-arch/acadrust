@@ -94,7 +94,7 @@ fn a_repair_leaves_an_entity_that_names_no_moved_object_as_it_was_read() {
     reference.common.handle = handle;
     reference.rotation = f64::NAN;
     let mut document = CadDocument::with_version(VERSION);
-    build_into(&mut document, vec![EntityType::Insert(reference)]);
+    build_into(&mut document, vec![EntityType::Insert(Box::new(reference))]);
     let place = |document: &CadDocument| std::ptr::from_ref(document.get_entity(handle).unwrap());
     let before = place(&document);
 

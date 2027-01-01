@@ -60,7 +60,7 @@ fn source(version: DxfVersion, blocks: &[(&str, Option<&str>)]) -> Source {
         let mut line = Line::from_coords(0.0, 0.0, 0.0, 5.0, 5.0, 0.0);
         line.common.owner_handle = block;
         doc.add_entity(EntityType::Line(line)).unwrap();
-        references.push(doc.add_entity(EntityType::Insert(Insert::new(*name, Vector3::ZERO))).unwrap());
+        references.push(doc.add_entity(EntityType::Insert(Box::new(Insert::new(*name, Vector3::ZERO)))).unwrap());
         if let Some(hidden) = hidden {
             doc.set_object_xdata_record(block, true_name(hidden));
         }

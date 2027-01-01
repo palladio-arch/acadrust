@@ -75,7 +75,7 @@ fn byblock_and_layer_zero_follow_the_insert() {
     insert.rotation = FRAC_PI_2;
     insert.common.layer = "Walls".to_string();
     insert.common.color = Color::RED;
-    doc.add_entity(EntityType::Insert(insert)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
 
     let scene = compile(&doc, &CompileOptions::default());
     assert_eq!(scene.strokes.len(), 1);
@@ -87,6 +87,84 @@ fn byblock_and_layer_zero_follow_the_insert() {
     let end = stroke.points[1];
     assert!((start.x - 5.0).abs() < 1e-6 && (start.y - 5.0).abs() < 1e-6);
     assert!((end.x - 5.0).abs() < 1e-6 && (end.y - 15.0).abs() < 1e-6);
+}
+
+/// A ByBlock line on layer "Inner" in a block, its insert ByLayer on "Walls"; with `nested`, that
+/// insert is itself ByBlock on "Middle", in a block whose insert is the one on "Walls".
+fn byblock_line_on_its_own_layer(nested: bool) -> super::Scene {
+    let mut doc = doc();
+    add_layer(&mut doc, "Walls", Color::GREEN);
+    for name in ["Inner", "Middle"] {
+        add_layer(&mut doc, name, Color::BLUE);
+        doc.layers.get_mut(name).unwrap().line_weight = LineWeight::Value(18);
+        doc.layers.get_mut(name).unwrap().transparency = crate::types::Transparency::from_percent(0.5);
+        doc.layers.get_mut(name).unwrap().line_type = "DASHED".to_string();
+    }
+    add_dashed(&mut doc);
+    let walls = doc.layers.get_mut("Walls").unwrap();
+    walls.line_weight = LineWeight::Value(70);
+    walls.transparency = crate::types::Transparency::from_percent(0.2);
+    doc.header.lineweight_display = true;
+    let mut line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+    line.common.layer = "Inner".to_string();
+    line.common.color = Color::ByBlock;
+    line.common.line_weight = LineWeight::ByBlock;
+    line.common.linetype = "ByBlock".to_string();
+    line.common.transparency = crate::types::Transparency::ByBlock;
+    add_block_line(&mut doc, "WIDGET", line);
+    let mut outer = Insert::new("WIDGET", Vector3::ZERO);
+    if nested {
+        let mut record = BlockRecord::new("HOLDER");
+        let handle = doc.allocate_handle();
+        record.set_handle(handle);
+        doc.block_records.add(record).unwrap();
+        let mut inner = Insert::new("WIDGET", Vector3::ZERO);
+        inner.common.owner_handle = handle;
+        inner.common.layer = "Middle".to_string();
+        inner.common.color = Color::ByBlock;
+        inner.common.line_weight = LineWeight::ByBlock;
+        inner.common.linetype = "ByBlock".to_string();
+        inner.common.transparency = crate::types::Transparency::ByBlock;
+        doc.add_entity(EntityType::Insert(Box::new(inner))).unwrap();
+        outer = Insert::new("HOLDER", Vector3::ZERO);
+    }
+    outer.common.layer = "Walls".to_string();
+    doc.add_entity(EntityType::Insert(Box::new(outer))).unwrap();
+    compile(&doc, &CompileOptions::default())
+}
+
+#[test]
+fn byblock_on_another_layer_takes_the_layer_of_the_insert() {
+    // As BricsCAD plots it: what is ByLayer on the insert is the insert's layer's, not the line's.
+    for nested in [false, true] {
+        let scene = byblock_line_on_its_own_layer(nested);
+        assert_eq!(scene.strokes.len(), 1, "one unbroken line, nested: {nested}");
+        let style = &scene.strokes[0].style;
+        assert_eq!(style.rgb, [0, 255, 0], "nested: {nested}");
+        assert!((style.opacity - 0.8).abs() < 0.01, "nested: {nested}, {}", style.opacity);
+        assert!((style.lineweight_mm - 0.7).abs() < 1e-9, "nested: {nested}, {}", style.lineweight_mm);
+        // Still on its own layer, to be frozen or switched off with it.
+        assert_eq!(style.layer, "Inner", "nested: {nested}");
+    }
+}
+
+#[test]
+fn byblock_linetype_is_continuous_where_the_layer_of_the_insert_is_missing() {
+    let mut doc = doc();
+    add_dashed(&mut doc);
+    add_layer(&mut doc, "Inner", Color::BLUE);
+    doc.layers.get_mut("Inner").unwrap().line_type = "DASHED".to_string();
+    let mut line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+    line.common.layer = "Inner".to_string();
+    line.common.linetype = "ByBlock".to_string();
+    add_block_line(&mut doc, "WIDGET", line);
+    let mut insert = Insert::new("WIDGET", Vector3::ZERO);
+    insert.common.layer = "Missing".to_string();
+    let insert = doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
+    assert_eq!(compile(&doc, &CompileOptions::default()).strokes.len(), 1);
+    // On a layer that is there, with that linetype, the same line is dashed.
+    doc.get_entity_mut(insert).unwrap().common_mut().layer = "Inner".to_string();
+    assert!(compile(&doc, &CompileOptions::default()).strokes.len() > 1);
 }
 
 #[test]
@@ -304,18 +382,18 @@ fn pick_screen_prefers_the_nearer_fill() {
     let mut doc = doc();
     doc.header.fill_mode = true;
     let far = doc
-        .add_entity(EntityType::Solid(Solid::triangle(
+        .add_entity(EntityType::Solid(Box::new(Solid::triangle(
             Vector3::new(-5.0, -5.0, 0.0),
             Vector3::new(5.0, -5.0, 0.0),
             Vector3::new(-5.0, 5.0, 0.0),
-        )))
+        ))))
         .unwrap();
     let near = doc
-        .add_entity(EntityType::Solid(Solid::triangle(
+        .add_entity(EntityType::Solid(Box::new(Solid::triangle(
             Vector3::new(-5.0, -5.0, 5.0),
             Vector3::new(5.0, -5.0, 5.0),
             Vector3::new(-5.0, 5.0, 5.0),
-        )))
+        ))))
         .unwrap();
     let scene = compile(&doc, &CompileOptions::default());
     let view = View {
@@ -338,10 +416,10 @@ fn picking_a_nested_line_selects_the_insert() {
     line.common.layer = "0".to_string();
     add_block_line(&mut doc, "WIDGET", line);
     let insert = doc
-        .add_entity(EntityType::Insert(Insert::new(
+        .add_entity(EntityType::Insert(Box::new(Insert::new(
             "WIDGET",
             Vector3::new(5.0, 5.0, 0.0),
-        )))
+        ))))
         .unwrap();
     let scene = compile(&doc, &CompileOptions::default());
     let view = View {
@@ -538,8 +616,10 @@ fn render_mode_and_named_style_both_resolve() {
     assert_eq!(resolved.edges, EdgeMode::Facet);
     assert_eq!(resolved.face_color, FaceColorMode::Mono);
 
-    let mut options = CompileOptions::default();
-    options.visual_style = VisualStyleRequest::RenderMode(ViewportRenderMode::HiddenLine);
+    let mut options = CompileOptions {
+        visual_style: VisualStyleRequest::RenderMode(ViewportRenderMode::HiddenLine),
+        ..CompileOptions::default()
+    };
     let scene = compile(&doc, &options);
     assert_eq!(scene.visual_style.kind, StandardVisualStyle::Hidden);
 
@@ -567,10 +647,12 @@ fn conceptual_keeps_entity_and_layer_colors() {
         g: 96,
         b: 200,
     };
-    doc.add_entity(EntityType::Solid(solid)).unwrap();
+    doc.add_entity(EntityType::Solid(Box::new(solid))).unwrap();
 
-    let mut options = CompileOptions::default();
-    options.visual_style = VisualStyleRequest::Standard(StandardVisualStyle::Conceptual);
+    let options = CompileOptions {
+        visual_style: VisualStyleRequest::Standard(StandardVisualStyle::Conceptual),
+        ..CompileOptions::default()
+    };
     let scene = compile(&doc, &options);
 
     let line = scene
@@ -600,10 +682,12 @@ fn conceptual_faces_use_the_entity_palette_color() {
         10.0,
     ));
     solid.common.color = Color::Index(3);
-    doc.add_entity(EntityType::Solid3D(solid)).unwrap();
+    doc.add_entity(EntityType::Solid3D(Box::new(solid))).unwrap();
 
-    let mut options = CompileOptions::default();
-    options.visual_style = VisualStyleRequest::Standard(StandardVisualStyle::Conceptual);
+    let options = CompileOptions {
+        visual_style: VisualStyleRequest::Standard(StandardVisualStyle::Conceptual),
+        ..CompileOptions::default()
+    };
     let image = match pollster::block_on(super::render_rgba(
         &doc,
         &View {
@@ -1021,11 +1105,11 @@ fn point_plus_and_solid_fill() {
     doc.header.fill_mode = true;
     doc.add_entity(EntityType::Point(Point::from_coords(0.0, 0.0, 0.0)))
         .unwrap();
-    doc.add_entity(EntityType::Solid(Solid::triangle(
+    doc.add_entity(EntityType::Solid(Box::new(Solid::triangle(
         Vector3::new(0.0, 0.0, 0.0),
         Vector3::new(10.0, 0.0, 0.0),
         Vector3::new(0.0, 10.0, 0.0),
-    )))
+    ))))
     .unwrap();
     let mut face = Face3D::triangle(
         Vector3::new(0.0, 0.0, 1.0),
@@ -1033,7 +1117,7 @@ fn point_plus_and_solid_fill() {
         Vector3::new(0.0, 1.0, 1.0),
     );
     face.invisible_edges = InvisibleEdgeFlags::FIRST;
-    doc.add_entity(EntityType::Face3D(face)).unwrap();
+    doc.add_entity(EntityType::Face3D(Box::new(face))).unwrap();
 
     let scene = compile(&doc, &CompileOptions::default());
     assert!(scene.fallbacks.is_empty());
@@ -1057,7 +1141,7 @@ fn polyline_spline_and_solid_hatch() {
         Vertex2D::new(Vector3::new(0.0, 0.0, 0.0)),
         Vertex2D::new(Vector3::new(5.0, 0.0, 0.0)),
     ];
-    doc.add_entity(EntityType::Polyline2D(heavy)).unwrap();
+    doc.add_entity(EntityType::Polyline2D(Box::new(heavy))).unwrap();
     doc.add_entity(EntityType::Polyline(Polyline::from_points(vec![
         Vector3::new(0.0, 1.0, 0.0),
         Vector3::new(4.0, 1.0, 2.0),
@@ -1066,8 +1150,8 @@ fn polyline_spline_and_solid_hatch() {
     let mut poly3 = Polyline3D::new();
     poly3.add_vertex(Vector3::new(0.0, 2.0, 0.0));
     poly3.add_vertex(Vector3::new(3.0, 2.0, 1.0));
-    doc.add_entity(EntityType::Polyline3D(poly3)).unwrap();
-    doc.add_entity(EntityType::Spline(Spline::from_control_points(
+    doc.add_entity(EntityType::Polyline3D(Box::new(poly3))).unwrap();
+    doc.add_entity(EntityType::Spline(Box::new(Spline::from_control_points(
         3,
         vec![
             Vector3::new(0.0, 3.0, 0.0),
@@ -1075,7 +1159,7 @@ fn polyline_spline_and_solid_hatch() {
             Vector3::new(2.0, 3.0, 0.0),
             Vector3::new(3.0, 4.0, 0.0),
         ],
-    )))
+    ))))
     .unwrap();
 
     let mut hatch = Hatch::solid();
@@ -1293,7 +1377,7 @@ fn shp_text_draws_the_letter_strokes() {
     doc.text_styles.get_mut("Standard").unwrap().font_file = "mini".to_string();
     let mut text = Text::with_value("A", Vector3::ZERO).with_height(6.0);
     text.style = "Standard".to_string();
-    doc.add_entity(EntityType::Text(text)).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
     let mut options = CompileOptions::default();
     options.font_dirs.push(dir);
     let scene = compile(&doc, &options);
@@ -1311,7 +1395,7 @@ fn shp_text_accepts_an_in_memory_font_file() {
     let mut doc = doc();
     doc.text_styles.get_mut("Standard").unwrap().font_file = "mini.shp".to_string();
     let text = Text::with_value("A", Vector3::ZERO).with_height(6.0);
-    doc.add_entity(EntityType::Text(text)).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
     let mut options = CompileOptions::default();
     options.font_files.push((
         "mini.shp".to_string(),
@@ -1353,13 +1437,13 @@ fn text_style_defaults_are_applied_to_strokes() {
 
     let mut narrow_text = Text::with_value("A", Vector3::ZERO).with_height(6.0);
     narrow_text.style = "Narrow".to_string();
-    let narrow_handle = doc.add_entity(EntityType::Text(narrow_text)).unwrap();
+    let narrow_handle = doc.add_entity(EntityType::Text(Box::new(narrow_text))).unwrap();
     let mut mirrored_text = Text::with_value("A", Vector3::new(20.0, 0.0, 0.0)).with_height(6.0);
     mirrored_text.style = "Mirrored".to_string();
-    let mirrored_handle = doc.add_entity(EntityType::Text(mirrored_text)).unwrap();
+    let mirrored_handle = doc.add_entity(EntityType::Text(Box::new(mirrored_text))).unwrap();
     let mut slanted_text = Text::with_value("A", Vector3::new(40.0, 0.0, 0.0)).with_height(6.0);
     slanted_text.style = "Slanted".to_string();
-    let slanted_handle = doc.add_entity(EntityType::Text(slanted_text)).unwrap();
+    let slanted_handle = doc.add_entity(EntityType::Text(Box::new(slanted_text))).unwrap();
 
     let mut options = CompileOptions::default();
     options.font_dirs.push(dir.clone());
@@ -1447,7 +1531,7 @@ fn standalone_attdef_draws_the_tag_instead_of_default_value() {
     let mut doc = doc();
     doc.text_styles.get_mut("Standard").unwrap().font_file = "mini".to_string();
     doc.add_entity(EntityType::AttributeDefinition(
-        AttributeDefinition::constant("TAG", "ATTDEF"),
+        Box::new(AttributeDefinition::constant("TAG", "ATTDEF")),
     ))
     .unwrap();
     let mut options = CompileOptions::default();
@@ -1463,7 +1547,7 @@ fn standalone_attdef_draws_the_tag_instead_of_default_value() {
 fn missing_text_font_uses_the_builtin_stroke_font() {
     let mut doc = doc();
     doc.add_entity(EntityType::Text(
-        Text::with_value("Se", Vector3::ZERO).with_height(72.0),
+        Box::new(Text::with_value("Se", Vector3::ZERO).with_height(72.0)),
     ))
     .unwrap();
     let scene = compile(&doc, &CompileOptions::default());
@@ -1491,7 +1575,7 @@ fn missing_shape_file_is_reported_and_not_replaced() {
     let style = doc.text_styles.get_mut("Standard").unwrap();
     style.font_file = "ltypeshp.shx".to_string();
     style.is_shape_file = true;
-    doc.add_entity(EntityType::Text(Text::with_value("BOX", Vector3::ZERO)))
+    doc.add_entity(EntityType::Text(Box::new(Text::with_value("BOX", Vector3::ZERO))))
         .unwrap();
     let scene = compile(&doc, &CompileOptions::default());
     assert!(scene.strokes.is_empty());
@@ -1519,7 +1603,7 @@ fn label_strokes(entity: EntityType) -> Vec<Vec<Vector3>> {
 
 fn text_strokes(value: &str) -> Vec<Vec<Vector3>> {
     label_strokes(EntityType::Text(
-        Text::with_value(value, Vector3::ZERO).with_height(CODE_TEXT_HEIGHT),
+        Box::new(Text::with_value(value, Vector3::ZERO).with_height(CODE_TEXT_HEIGHT)),
     ))
 }
 
@@ -1676,7 +1760,7 @@ fn attrib_strokes(value: &str) -> Vec<Vec<Vector3>> {
     attribute.height = CODE_TEXT_HEIGHT;
     let mut insert = Insert::new("TAGGED", Vector3::ZERO);
     insert.attributes.push(attribute);
-    doc.add_entity(EntityType::Insert(insert)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     let scene = compile(&doc, &CompileOptions::default());
     scene
         .strokes
@@ -1692,12 +1776,47 @@ fn attribute_value_decodes_percent_codes() {
     assert_same_strokes("%%c25", &attrib_strokes("%%c25"), &expected);
 }
 
+/// The scene of one insert on the green layer "Notes" (itself `color`) that holds `attribute`.
+fn attribute_on_green(attribute: crate::entities::AttributeEntity, color: Color) -> super::Scene {
+    let mut doc = doc();
+    add_layer(&mut doc, "Notes", Color::GREEN);
+    let mut record = BlockRecord::new("TAGGED");
+    record.set_handle(doc.allocate_handle());
+    doc.block_records.add(record).unwrap();
+    let mut insert = Insert::new("TAGGED", Vector3::ZERO);
+    insert.common.layer = "Notes".to_string();
+    insert.common.color = color;
+    insert.attributes.push(attribute);
+    doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
+    compile(&doc, &CompileOptions::default())
+}
+
+#[test]
+fn a_byblock_or_layer_zero_attribute_takes_the_look_of_its_insert() {
+    // ByBlock takes the insert's colour; ByLayer on layer 0, the colour of the insert's layer.
+    for (color, insert, rgb) in [
+        (Color::ByBlock, Color::ByLayer, [0, 255, 0]),
+        (Color::ByBlock, Color::RED, [255, 0, 0]),
+        (Color::ByLayer, Color::RED, [0, 255, 0]),
+    ] {
+        let mut attribute = crate::entities::AttributeEntity::new("TAG".to_string(), "AB".to_string());
+        attribute.height = CODE_TEXT_HEIGHT;
+        attribute.common.color = color;
+        let scene = attribute_on_green(attribute, insert);
+        assert!(!scene.strokes.is_empty(), "the attribute draws");
+        for stroke in &scene.strokes {
+            assert_eq!(stroke.style.rgb, rgb, "{color:?}, insert colour {insert:?}");
+            assert_eq!(stroke.style.layer, "Notes");
+        }
+    }
+}
+
 #[test]
 fn truetype_text_run_carries_the_decoded_string() {
     let mut doc = doc();
     let options = ttf_standard(&mut doc, super::LinetypeMode::Cut);
     doc.add_entity(EntityType::Text(
-        Text::with_value("%%c25", Vector3::ZERO).with_height(CODE_TEXT_HEIGHT),
+        Box::new(Text::with_value("%%c25", Vector3::ZERO).with_height(CODE_TEXT_HEIGHT)),
     ))
     .unwrap();
     let scene = compile(&doc, &options);
@@ -1714,7 +1833,7 @@ fn truetype_text_underline_is_a_stroke_under_the_span() {
     let mut doc = doc();
     let options = ttf_standard(&mut doc, super::LinetypeMode::Cut);
     doc.add_entity(EntityType::Text(
-        Text::with_value(value, Vector3::ZERO).with_height(CODE_TEXT_HEIGHT),
+        Box::new(Text::with_value(value, Vector3::ZERO).with_height(CODE_TEXT_HEIGHT)),
     ))
     .unwrap();
     let scene = compile(&doc, &options);
@@ -1989,7 +2108,7 @@ fn insert_clip_cuts_a_line_to_the_rectangle() {
 
     let mut insert = Insert::new("CLIPPED", Vector3::ZERO);
     insert.common.xdictionary_handle = Some(filters_handle);
-    doc.add_entity(EntityType::Insert(insert)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     let scene = compile(&doc, &CompileOptions::default());
     assert!(!scene.strokes.is_empty());
     let max_x = scene
@@ -2033,7 +2152,7 @@ fn clipped_insert(doc: &mut CadDocument, mut entity: EntityType, min: Vector2, m
 
     let mut insert = Insert::new("CLIPPED", Vector3::ZERO);
     insert.common.xdictionary_handle = Some(filters_handle);
-    doc.add_entity(EntityType::Insert(insert)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
 }
 
 fn polyline(points: &[(f64, f64)]) -> EntityType {
@@ -2104,7 +2223,7 @@ fn ttf_style_becomes_a_glyph_run() {
     let mut doc = doc();
     doc.text_styles.get_mut("Standard").unwrap().font_file = file;
     doc.add_entity(EntityType::Text(
-        Text::with_value("A", Vector3::ZERO).with_height(10.0),
+        Box::new(Text::with_value("A", Vector3::ZERO).with_height(10.0)),
     ))
     .unwrap();
     let mut options = CompileOptions::default();
@@ -2520,7 +2639,7 @@ fn view_border_draws_its_rectangle() {
     let mut border = ViewBorder::new();
     border.min = [1.0, 2.0];
     border.max = [11.0, 8.0];
-    doc.add_entity(EntityType::ViewBorder(border)).unwrap();
+    doc.add_entity(EntityType::ViewBorder(Box::new(border))).unwrap();
     let scene = compile(&doc, &CompileOptions::default());
     assert!(scene.fallbacks.is_empty());
     assert!(!super::FALLBACK_KINDS.contains(&"ViewBorder"));
@@ -2540,7 +2659,7 @@ fn section_symbol_draws_the_cut_line() {
     let mut symbol = SectionSymbol::new();
     symbol.end_a = [0.0, 0.0];
     symbol.end_b = [10.0, 0.0];
-    doc.add_entity(EntityType::SectionSymbol(symbol)).unwrap();
+    doc.add_entity(EntityType::SectionSymbol(Box::new(symbol))).unwrap();
     let scene = compile(&doc, &CompileOptions::default());
     assert!(scene.fallbacks.is_empty());
     assert!(!super::FALLBACK_KINDS.contains(&"SectionSymbol"));
@@ -2585,7 +2704,7 @@ fn section_symbol_broken_style_draws_stubs_and_arrows() {
         arrow_end_handle: 0,
         arrow_is_default: true,
     });
-    doc.add_entity(EntityType::SectionSymbol(symbol)).unwrap();
+    doc.add_entity(EntityType::SectionSymbol(Box::new(symbol))).unwrap();
     let scene = compile(&doc, &CompileOptions::default());
     assert!(scene.fallbacks.is_empty());
     assert_eq!(scene.fills.len(), 2);
@@ -2699,13 +2818,14 @@ fn solid_from(document: crate::entities::acis::SatDocument) -> crate::entities::
 #[test]
 fn shaded_box_has_outward_normals_and_shared_edges() {
     let mut doc = doc();
-    doc.add_entity(EntityType::Solid3D(solid_from(
+    doc.add_entity(EntityType::Solid3D(Box::new(solid_from(
         crate::entities::acis::primitives::build_box([0.0, 0.0, 0.0], 10.0, 10.0, 10.0),
-    )))
+    ))))
     .unwrap();
-    let mut options = CompileOptions::default();
-    options.visual_style =
-        VisualStyleRequest::Standard(StandardVisualStyle::GouraudShadedWithEdges);
+    let options = CompileOptions {
+        visual_style: VisualStyleRequest::Standard(StandardVisualStyle::GouraudShadedWithEdges),
+        ..CompileOptions::default()
+    };
     let scene = compile(&doc, &options);
     assert!(scene.fallbacks.is_empty());
     assert!(!super::FALLBACK_KINDS.contains(&"Solid3D"));
@@ -3261,17 +3381,19 @@ fn cone_reaches_its_apex_and_base() {
 fn closed_spheres_and_tori_get_a_gpu_analytic_surface() {
     let mut document = doc();
     document
-        .add_entity(EntityType::Solid3D(solid_from(
+        .add_entity(EntityType::Solid3D(Box::new(solid_from(
             crate::entities::acis::primitives::build_sphere([0.0; 3], 5.0),
-        )))
+        ))))
         .unwrap();
     document
-        .add_entity(EntityType::Solid3D(solid_from(
+        .add_entity(EntityType::Solid3D(Box::new(solid_from(
             crate::entities::acis::primitives::build_torus([0.0; 3], 6.0, 1.5),
-        )))
+        ))))
         .unwrap();
-    let mut options = CompileOptions::default();
-    options.visual_style = VisualStyleRequest::Standard(StandardVisualStyle::Conceptual);
+    let options = CompileOptions {
+        visual_style: VisualStyleRequest::Standard(StandardVisualStyle::Conceptual),
+        ..CompileOptions::default()
+    };
     let scene = compile(&document, &options);
     assert_eq!(scene.fills.len(), 2);
     assert!(matches!(
@@ -3289,7 +3411,7 @@ fn closed_spheres_and_tori_get_a_gpu_analytic_surface() {
     let trimmed = trimmed_torus_face(false, crate::entities::acis::Sense::Forward);
     let mut trimmed_doc = doc();
     trimmed_doc
-        .add_entity(EntityType::Solid3D(solid_from(trimmed)))
+        .add_entity(EntityType::Solid3D(Box::new(solid_from(trimmed))))
         .unwrap();
     let trimmed_scene = compile(&trimmed_doc, &options);
     assert!(!trimmed_scene.fills.is_empty());
@@ -3303,12 +3425,14 @@ fn closed_spheres_and_tori_get_a_gpu_analytic_surface() {
 #[test]
 fn analytic_sphere_silhouette_stays_on_the_circle() {
     let mut doc = doc();
-    doc.add_entity(EntityType::Solid3D(solid_from(
+    doc.add_entity(EntityType::Solid3D(Box::new(solid_from(
         crate::entities::acis::primitives::build_sphere([0.0; 3], 5.0),
-    )))
+    ))))
     .unwrap();
-    let mut options = CompileOptions::default();
-    options.visual_style = VisualStyleRequest::Standard(StandardVisualStyle::Conceptual);
+    let options = CompileOptions {
+        visual_style: VisualStyleRequest::Standard(StandardVisualStyle::Conceptual),
+        ..CompileOptions::default()
+    };
     let width = 512u32;
     let height = 512u32;
     let view_height = 12.0;
@@ -3599,16 +3723,18 @@ fn trimmed_torus_fillet_has_shaded_faces_in_sat_and_sab_entities() {
             let entity = if body {
                 let mut entity = crate::entities::Body::new();
                 entity.acis_data = acis_data.clone();
-                EntityType::Body(entity)
+                EntityType::Body(Box::new(entity))
             } else {
                 let mut entity = crate::entities::Solid3D::new();
                 entity.acis_data = acis_data.clone();
-                EntityType::Solid3D(entity)
+                EntityType::Solid3D(Box::new(entity))
             };
             doc.add_entity(entity).unwrap();
-            let mut options = CompileOptions::default();
-            options.visual_style =
-                VisualStyleRequest::Standard(StandardVisualStyle::GouraudShadedWithEdges);
+            let options = CompileOptions {
+                visual_style:
+                    VisualStyleRequest::Standard(StandardVisualStyle::GouraudShadedWithEdges),
+                ..CompileOptions::default()
+            };
             let scene = compile(&doc, &options);
             assert!(scene.fallbacks.is_empty());
             assert_eq!(
@@ -3681,12 +3807,14 @@ fn bilinear_spline_patch_interpolates_its_corners() {
 #[test]
 fn wireframe_style_draws_isolines_instead_of_faces() {
     let mut doc = doc();
-    doc.add_entity(EntityType::Solid3D(solid_from(
+    doc.add_entity(EntityType::Solid3D(Box::new(solid_from(
         crate::entities::acis::primitives::build_sphere([0.0, 0.0, 0.0], 5.0),
-    )))
+    ))))
     .unwrap();
-    let mut options = CompileOptions::default();
-    options.solid_style = SolidStyle::Wireframe;
+    let options = CompileOptions {
+        solid_style: SolidStyle::Wireframe,
+        ..CompileOptions::default()
+    };
     let scene = compile(&doc, &options);
     assert!(scene.fills.is_empty());
     assert!(scene.strokes.len() > 6, "isolines {}", scene.strokes.len());
@@ -3704,7 +3832,7 @@ fn wireframe_styles_do_not_fill_mesh_faces() {
         Vector3::new(0.0, 2.0, 1.0),
     ];
     mesh.faces.push(crate::entities::MeshFace::quad(0, 1, 2, 3));
-    doc.add_entity(EntityType::Mesh(mesh)).unwrap();
+    doc.add_entity(EntityType::Mesh(Box::new(mesh))).unwrap();
     let scene = compile(&doc, &CompileOptions::default());
     assert!(scene.fills.is_empty(), "2D wireframe must not fill faces");
     assert!(!scene.strokes.is_empty(), "2D wireframe must draw edges");
@@ -3721,9 +3849,11 @@ fn shaded_style_draws_no_facet_edges() {
         Vector3::new(0.0, 2.0, 1.0),
     ];
     mesh.faces.push(crate::entities::MeshFace::quad(0, 1, 2, 3));
-    doc.add_entity(EntityType::Mesh(mesh)).unwrap();
-    let mut options = CompileOptions::default();
-    options.visual_style = VisualStyleRequest::Standard(StandardVisualStyle::GouraudShaded);
+    doc.add_entity(EntityType::Mesh(Box::new(mesh))).unwrap();
+    let options = CompileOptions {
+        visual_style: VisualStyleRequest::Standard(StandardVisualStyle::GouraudShaded),
+        ..CompileOptions::default()
+    };
     let scene = compile(&doc, &options);
     assert_eq!(scene.fills.len(), 1);
     assert!(scene.strokes.is_empty(), "plain shaded style has no edges");
@@ -3740,9 +3870,11 @@ fn hidden_style_uses_background_faces_as_occluders() {
         Vector3::new(0.0, 2.0, 1.0),
     ];
     mesh.faces.push(crate::entities::MeshFace::quad(0, 1, 2, 3));
-    doc.add_entity(EntityType::Mesh(mesh)).unwrap();
-    let mut options = CompileOptions::default();
-    options.visual_style = VisualStyleRequest::Standard(StandardVisualStyle::Hidden);
+    doc.add_entity(EntityType::Mesh(Box::new(mesh))).unwrap();
+    let options = CompileOptions {
+        visual_style: VisualStyleRequest::Standard(StandardVisualStyle::Hidden),
+        ..CompileOptions::default()
+    };
     let scene = compile(&doc, &options);
     assert_eq!(scene.fills.len(), 1);
     assert!(
@@ -3765,14 +3897,15 @@ fn mesh_and_light_have_dedicated_pictures() {
         Vector3::new(0.0, 2.0, 1.0),
     ];
     mesh.faces.push(crate::entities::MeshFace::quad(0, 1, 2, 3));
-    doc.add_entity(EntityType::Mesh(mesh)).unwrap();
+    doc.add_entity(EntityType::Mesh(Box::new(mesh))).unwrap();
     let mut light = crate::entities::Light::new();
     light.position = Vector3::new(5.0, 5.0, 5.0);
     light.target = Vector3::new(0.0, 0.0, 0.0);
     doc.add_entity(EntityType::Light(Box::new(light))).unwrap();
-    let mut options = CompileOptions::default();
-    options.visual_style =
-        VisualStyleRequest::Standard(StandardVisualStyle::GouraudShadedWithEdges);
+    let options = CompileOptions {
+        visual_style: VisualStyleRequest::Standard(StandardVisualStyle::GouraudShadedWithEdges),
+        ..CompileOptions::default()
+    };
     let scene = compile(&doc, &options);
     assert!(scene.fallbacks.is_empty());
     assert!(!super::FALLBACK_KINDS
@@ -3808,10 +3941,12 @@ fn closer_face_wins_the_depth_test() {
         Vector3::new(-8.0, 8.0, 0.0),
     ];
     far.faces.push(crate::entities::MeshFace::quad(0, 1, 2, 3));
-    doc.add_entity(EntityType::Mesh(near)).unwrap();
-    doc.add_entity(EntityType::Mesh(far)).unwrap();
-    let mut options = CompileOptions::default();
-    options.visual_style = VisualStyleRequest::Standard(StandardVisualStyle::GouraudShaded);
+    doc.add_entity(EntityType::Mesh(Box::new(near))).unwrap();
+    doc.add_entity(EntityType::Mesh(Box::new(far))).unwrap();
+    let options = CompileOptions {
+        visual_style: VisualStyleRequest::Standard(StandardVisualStyle::GouraudShaded),
+        ..CompileOptions::default()
+    };
     let image = match pollster::block_on(super::render_rgba(
         &doc,
         &View {
@@ -3878,7 +4013,7 @@ fn a_bmp_image_keeps_its_pixel_and_its_frame() {
         8.0,
         4.0,
     );
-    doc.add_entity(EntityType::RasterImage(image)).unwrap();
+    doc.add_entity(EntityType::RasterImage(Box::new(image))).unwrap();
     let mut options = CompileOptions::default();
     options.resource_dirs.push(dir.clone());
     let scene = compile(&doc, &options);
@@ -3888,7 +4023,7 @@ fn a_bmp_image_keeps_its_pixel_and_its_frame() {
     assert!((scene.pictures[0].triangles[1].x - 8.0).abs() < 1e-6);
     let absent = crate::entities::RasterImage::new("missing-photo.png", Vector3::ZERO, 4.0, 4.0);
     let mut bare = CadDocument::new();
-    bare.add_entity(EntityType::RasterImage(absent)).unwrap();
+    bare.add_entity(EntityType::RasterImage(Box::new(absent))).unwrap();
     let missing_scene = compile(&bare, &CompileOptions::default());
     assert!(missing_scene.pictures.is_empty());
     assert!(missing_scene
@@ -3928,7 +4063,7 @@ trailer << /Root 1 0 R >>\n",
     let mut underlay = crate::entities::Underlay::pdf();
     underlay.definition_handle = handle;
     underlay.insertion_point = Vector3::new(5.0, 6.0, 0.0);
-    doc.add_entity(EntityType::Underlay(underlay)).unwrap();
+    doc.add_entity(EntityType::Underlay(Box::new(underlay))).unwrap();
     let mut options = CompileOptions::default();
     options.resource_dirs.push(dir.clone());
     let scene = compile(&doc, &options);
@@ -3991,7 +4126,7 @@ fn dwf_line_is_placed_at_the_underlay_insertion() {
     let mut underlay = crate::entities::Underlay::dwf();
     underlay.definition_handle = handle;
     underlay.insertion_point = Vector3::new(10.0, 20.0, 0.0);
-    doc.add_entity(EntityType::Underlay(underlay)).unwrap();
+    doc.add_entity(EntityType::Underlay(Box::new(underlay))).unwrap();
     let mut options = CompileOptions::default();
     options.resource_dirs.push(dir.clone());
     let scene = compile(&doc, &options);
@@ -4126,7 +4261,7 @@ fn arch_profile_and_proxy_polyline_are_dedicated() {
     };
     let mut unknown = crate::entities::UnknownEntity::new("CUSTOM");
     unknown.common.graphic_data = graphics.encode();
-    doc.add_entity(EntityType::Unknown(unknown)).unwrap();
+    doc.add_entity(EntityType::Unknown(Box::new(unknown))).unwrap();
     let scene = compile(&doc, &CompileOptions::default());
     assert!(scene.fallbacks.is_empty());
     assert!(scene.strokes.iter().any(|stroke| {
@@ -4258,11 +4393,11 @@ fn order_follows_entity_emission_across_primitive_kinds() {
         )))
         .unwrap();
     let mask = doc
-        .add_entity(EntityType::Wipeout(crate::entities::Wipeout::rectangular(
+        .add_entity(EntityType::Wipeout(Box::new(crate::entities::Wipeout::rectangular(
             Vector3::new(1.0, -1.0, 0.0),
             2.0,
             2.0,
-        )))
+        ))))
         .unwrap();
     let second = doc
         .add_entity(EntityType::Line(Line::from_coords(
@@ -4271,7 +4406,7 @@ fn order_follows_entity_emission_across_primitive_kinds() {
         .unwrap();
     let text = doc
         .add_entity(EntityType::Text(
-            Text::with_value("A", Vector3::ZERO).with_height(2.0),
+            Box::new(Text::with_value("A", Vector3::ZERO).with_height(2.0)),
         ))
         .unwrap();
     let scene = compile(&doc, &CompileOptions::default());
@@ -4308,14 +4443,14 @@ fn every_primitive_of_a_mixed_drawing_has_a_rank() {
     let mut dashed = Circle::from_coords(0.0, 0.0, 0.0, 3.0);
     dashed.common.linetype = "DASHED".to_string();
     doc.add_entity(EntityType::Circle(dashed)).unwrap();
-    doc.add_entity(EntityType::Wipeout(crate::entities::Wipeout::rectangular(
+    doc.add_entity(EntityType::Wipeout(Box::new(crate::entities::Wipeout::rectangular(
         Vector3::ZERO,
         2.0,
         2.0,
-    )))
+    ))))
     .unwrap();
     doc.add_entity(EntityType::Text(
-        Text::with_value("A", Vector3::ZERO).with_height(2.0),
+        Box::new(Text::with_value("A", Vector3::ZERO).with_height(2.0)),
     ))
     .unwrap();
     let mut wide = LwPolyline::new();
@@ -4359,7 +4494,7 @@ fn insert_children_get_their_own_order() {
     let mut b = Line::from_coords(0.0, 1.0, 0.0, 1.0, 1.0, 0.0);
     b.common.owner_handle = block;
     let b = doc.add_entity(EntityType::Line(b)).unwrap();
-    doc.add_entity(EntityType::Insert(Insert::new("PAIR", Vector3::ZERO)))
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new("PAIR", Vector3::ZERO))))
         .unwrap();
     let scene = compile(&doc, &CompileOptions::default());
     let rank = |handle: Handle| {
@@ -4719,7 +4854,7 @@ fn arc_and_spline() -> CadDocument {
     )))
     .unwrap();
     // The control points reach y = 4, the curve stays below.
-    doc.add_entity(EntityType::Spline(Spline::from_control_points(
+    doc.add_entity(EntityType::Spline(Box::new(Spline::from_control_points(
         3,
         vec![
             Vector3::new(0.0, 3.0, 0.0),
@@ -4727,7 +4862,7 @@ fn arc_and_spline() -> CadDocument {
             Vector3::new(2.0, 3.0, 0.0),
             Vector3::new(3.0, 4.0, 0.0),
         ],
-    )))
+    ))))
     .unwrap();
     doc
 }
@@ -5187,7 +5322,7 @@ fn viewport_clip_keeps_each_piece_phase() {
         ],
     );
     spline.common.linetype = "DASHED".to_string();
-    let spline = doc.add_entity(EntityType::Spline(spline)).unwrap();
+    let spline = doc.add_entity(EntityType::Spline(Box::new(spline))).unwrap();
     doc.add_entity_to_layout(
         EntityType::Viewport(Box::new(model_window(Vector3::ZERO, 4.0, 4.0, 4.0))),
         "Layout1",
@@ -5289,7 +5424,7 @@ fn curve_pattern_matches_cut() {
         ],
     );
     spline.common.linetype = "DASHDOT".to_string();
-    let spline = doc.add_entity(EntityType::Spline(spline)).unwrap();
+    let spline = doc.add_entity(EntityType::Spline(Box::new(spline))).unwrap();
 
     let scene = compile(&doc, &pattern_mode());
     let cut = compile(&doc, &CompileOptions::default());
@@ -5426,7 +5561,7 @@ fn insert_patterned_line(
     line.common.linetype = linetype.to_string();
     let (_, handle) = add_block_patterned_line(doc, name, line);
     doc.add_entity(EntityType::Insert(
-        Insert::new(name, Vector3::ZERO).with_uniform_scale(scale),
+        Box::new(Insert::new(name, Vector3::ZERO).with_uniform_scale(scale)),
     ))
     .unwrap();
     handle
@@ -5482,9 +5617,9 @@ fn dashes_in_nested_and_mirrored_inserts_scale_with_them() {
     doc.block_records.add(outer).unwrap();
     let mut nested = Insert::new("INNER", Vector3::ZERO).with_scale(-10.0, 10.0, 10.0);
     nested.common.owner_handle = outer_handle;
-    doc.add_entity(EntityType::Insert(nested)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(nested))).unwrap();
     doc.add_entity(EntityType::Insert(
-        Insert::new("OUTER", Vector3::ZERO).with_uniform_scale(100.0),
+        Box::new(Insert::new("OUTER", Vector3::ZERO).with_uniform_scale(100.0)),
     ))
     .unwrap();
 
@@ -5596,15 +5731,15 @@ fn insert_scale_does_not_leak_to_what_is_drawn_after_it() {
     line.common.linetype = "DASHED".to_string();
     let (_, inner) = add_block_patterned_line(&mut doc, "DASHES", line);
     doc.add_entity(EntityType::Insert(
-        Insert::new("DASHES", Vector3::ZERO).with_uniform_scale(1000.0),
+        Box::new(Insert::new("DASHES", Vector3::ZERO).with_uniform_scale(1000.0)),
     ))
     .unwrap();
     // Drawn after the big insert: a sibling insert at scale 1 and a model line.
     let sibling = doc
-        .add_entity(EntityType::Insert(Insert::new(
+        .add_entity(EntityType::Insert(Box::new(Insert::new(
             "DASHES",
             Vector3::new(0.0, -10.0, 0.0),
-        )))
+        ))))
         .unwrap();
     let mut after = Line::from_coords(0.0, -20.0, 0.0, 4.0, -20.0, 0.0);
     after.common.linetype = "DASHED".to_string();
@@ -5648,7 +5783,7 @@ fn attributes_of_a_scaled_insert_keep_their_own_size() {
     let tag = attribute.common.handle;
     let mut insert = Insert::new("TAGGED", Vector3::ZERO).with_uniform_scale(1000.0);
     insert.attributes.push(attribute);
-    doc.add_entity(EntityType::Insert(insert)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     let mut options = CompileOptions::default();
     options.font_dirs.push(dir);
     let scene = compile(&doc, &options);
@@ -5675,7 +5810,7 @@ fn every_minsert_cell_scales_its_dashes_once() {
     insert.row_count = 2;
     insert.column_spacing = 10_000.0;
     insert.row_spacing = 10_000.0;
-    doc.add_entity(EntityType::Insert(insert)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     let scene = compile(&doc, &CompileOptions::default());
     let dashes: Vec<f64> = scene
         .strokes
@@ -6025,7 +6160,7 @@ fn a_leader_draws_the_block_it_shows() {
     let block = add_block_line(&mut doc, "BALLOON", Line::from_coords(0.0, 0.0, 0.0, 6.0, 0.0, 0.0));
     let mut number = AttributeDefinition::new("NUM".into(), String::new(), "7".into());
     (number.height, number.common.owner_handle) = (2.0, block);
-    let number = doc.add_entity(EntityType::AttributeDefinition(number)).unwrap();
+    let number = doc.add_entity(EntityType::AttributeDefinition(Box::new(number))).unwrap();
     let mut leader = MultiLeader::new();
     let at = Vector3::new(30.0, 10.0, 0.0);
     leader.set_block_content(block, at);
@@ -6036,7 +6171,7 @@ fn a_leader_draws_the_block_it_shows() {
     let scene = compile(&doc, &CompileOptions::default());
     let drawn = |stroke: &[Vector3]| scene.strokes.iter().any(|other| same_stroke(&other.points, stroke));
     assert!(drawn(&[at, at + Vector3::new(6.0, 0.0, 0.0)]), "the line of the block");
-    let text = label_strokes(EntityType::Text(Text::with_value("12", at).with_height(2.0)));
+    let text = label_strokes(EntityType::Text(Box::new(Text::with_value("12", at).with_height(2.0))));
     assert!(!text.is_empty() && text.iter().all(|stroke| drawn(stroke)), "the number");
 }
 
@@ -6259,7 +6394,7 @@ fn leader_hook_line_runs_one_arrow_toward_the_annotation() {
     leader.add_vertex(Vector3::new(0.0, 0.0, 0.0));
     leader.add_vertex(Vector3::new(10.0, 10.0, 0.0));
     leader.hookline_enabled = true;
-    doc.add_entity(EntityType::Leader(leader)).unwrap();
+    doc.add_entity(EntityType::Leader(Box::new(leader))).unwrap();
     let scene = compile(&doc, &CompileOptions::default());
     let at = |p: Vector3, x: f64, y: f64| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6;
     // How far a point is from the nearest stroke.

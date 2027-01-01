@@ -803,7 +803,7 @@ fn another_polylines_corner_that_takes_a_corners_number_is_written_as_the_new_on
                     other.add_vertex(Vertex2D::new(Vector3::new(20.0 + f64::from(n), 5.0, 0.0)));
                 }
                 other.vertices[0].handle = Handle::new(CORNERS[0]);
-                doc.add_entity(EntityType::Polyline2D(other)).expect("add")
+                doc.add_entity(EntityType::Polyline2D(Box::new(other))).expect("add")
             };
             let (mut doc, mut without) = (read(&file, reading), read_without_bytes(&file, reading));
             let new = act(&mut doc).value();

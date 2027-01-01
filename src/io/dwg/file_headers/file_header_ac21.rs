@@ -114,11 +114,11 @@ impl CrcRandomEncoder {
 
         // MT-style init for entries 2..624
         let mut value = table[1];
-        for i in 2..0x270usize {
+        for (i, entry) in table.iter_mut().enumerate().skip(2) {
             value = ((value >> 30) ^ value)
                 .wrapping_mul(0x6c078965)
                 .wrapping_add(i as u32);
-            table[i] = value;
+            *entry = value;
         }
 
         let mut encoder = Self {
@@ -652,34 +652,36 @@ impl DwgFileHeaderWriterAC21 {
         )?;
 
         // ── Step 4: Build compressed metadata ──
-        let mut metadata = Dwg21CompressedMetadata::default();
-        metadata.file_size = 0; // Patched after writing header copy
-
-        // Pages map fields — offsets relative to data start (RESERVED_HEADER_SIZE)
-        metadata.pages_map_crc_compressed = page_map_result.crc_compressed;
-        metadata.pages_map_correction_factor = page_map_result.correction_factor;
-        // pages_map_crc_seed is set later by the CRC random encoder (§5.2.1.1.4)
-        metadata.pages_map_offset = pm_abs_offset - RESERVED_HEADER_SIZE as u64;
-        metadata.pages_map_id = page_map_page_id as u64;
-        metadata.map2_offset = pm_abs_offset2 - RESERVED_HEADER_SIZE as u64;
-        metadata.map2_id = page_map2_page_id as u64;
-        metadata.pages_map_size_compressed = page_map_result.compressed_size;
-        metadata.pages_map_size_uncompressed = page_map_result.uncompressed_size;
         // Total pages = data pages + section map pages + page map pages
         let total_pages = self.page_records.len() as u64 + 2; // +2 for page map pages
-        metadata.pages_amount = total_pages;
-        metadata.pages_max_id = (self.next_page_id - 1) as u64;
-        metadata.pages_map_crc_uncompressed = page_map_result.crc_uncompressed;
+        let mut metadata = Dwg21CompressedMetadata {
+            file_size: 0, // Patched after writing header copy
 
-        // Sections map fields
-        metadata.sections_amount = (self.sections.len() + 1) as u64; // and the entry without a name
-        metadata.sections_map_crc_uncompressed = section_map_result.crc_uncompressed;
-        metadata.sections_map_size_compressed = section_map_result.compressed_size;
-        metadata.sections_map2_id = section_map2_result.page_id as u64;
-        metadata.sections_map_id = section_map_result.page_id as u64;
-        metadata.sections_map_size_uncompressed = section_map_result.uncompressed_size;
-        metadata.sections_map_crc_compressed = section_map_result.crc_compressed;
-        metadata.sections_map_correction_factor = section_map_result.correction_factor;
+            // Pages map fields — offsets relative to data start (RESERVED_HEADER_SIZE)
+            pages_map_crc_compressed: page_map_result.crc_compressed,
+            pages_map_correction_factor: page_map_result.correction_factor,
+            // pages_map_crc_seed is set later by the CRC random encoder (§5.2.1.1.4)
+            pages_map_offset: pm_abs_offset - RESERVED_HEADER_SIZE as u64,
+            pages_map_id: page_map_page_id as u64,
+            map2_offset: pm_abs_offset2 - RESERVED_HEADER_SIZE as u64,
+            map2_id: page_map2_page_id as u64,
+            pages_map_size_compressed: page_map_result.compressed_size,
+            pages_map_size_uncompressed: page_map_result.uncompressed_size,
+            pages_amount: total_pages,
+            pages_max_id: (self.next_page_id - 1) as u64,
+            pages_map_crc_uncompressed: page_map_result.crc_uncompressed,
+
+            // Sections map fields
+            sections_amount: (self.sections.len() + 1) as u64, // +1 per spec
+            sections_map_crc_uncompressed: section_map_result.crc_uncompressed,
+            sections_map_size_compressed: section_map_result.compressed_size,
+            sections_map2_id: section_map2_result.page_id as u64,
+            sections_map_id: section_map_result.page_id as u64,
+            sections_map_size_uncompressed: section_map_result.uncompressed_size,
+            sections_map_crc_compressed: section_map_result.crc_compressed,
+            sections_map_correction_factor: section_map_result.correction_factor,
+            ..Dwg21CompressedMetadata::default()
+        };
 
         // CRC/random fields (spec §5.2.1.1 — order is critical for RNG state)
         // §5.2.1.1.1: RandomSeed IS the CRC encoder's seed (input, not output)
@@ -1047,10 +1049,6 @@ impl DwgFileHeaderWriterAC21 {
     /// (`SECTION_MAP_ORDER`), which differs from the physical stream order.
     /// For each section: 0x40-byte header + UTF-16LE name + per-page records.
     fn build_section_map(&self) -> Result<Vec<u8>, DxfError> {
-        // AutoCAD ends the map with an entry that has no name, no length and
-        // no page. The count of entries in the metadata takes it in.
-        const NAMELESS: [u64; 8] = [0, 0xF800, 0, 0, 0, 0, 4, 0];
-
         let mut stream = Vec::new();
 
         // Build index mapping section name → position in spec section-map order.
@@ -1114,7 +1112,10 @@ impl DwgFileHeaderWriterAC21 {
             }
         }
 
-        for field in NAMELESS {
+        // The header counts one descriptor more than the named sections: an
+        // empty, unnamed one ends the map. Without it AutoCAD reads past the
+        // end and aborts on some sizes.
+        for field in [0, 0xF800, 0, 0, 0, 0, 4, 0] {
             stream.write_u64::<LittleEndian>(field)?;
         }
 
@@ -1624,8 +1625,13 @@ mod tests {
         // Should have: 0x40 header + UTF-16LE name + null term + page records
         // "AcDb:Header" = 11 chars → (11 + 1) × 2 = 24 bytes for name data
         // 1 page → 7 × 8 = 56 bytes
-        // The entry without a name behind it: 0x40 bytes
+        // The empty descriptor that ends the map → 0x40 bytes
         assert_eq!(map_data.len(), 0x40 + 24 + 56 + 0x40);
+        let last: Vec<u64> = map_data[0x40 + 24 + 56..]
+            .as_chunks::<8>().0.iter()
+            .map(|field| u64::from_le_bytes(*field))
+            .collect();
+        assert_eq!(last, [0, 0xF800, 0, 0, 0, 0, 4, 0]);
 
         // Verify hash code at offset 0x18
         let hash = u64::from_le_bytes(map_data[0x18..0x20].try_into().unwrap());

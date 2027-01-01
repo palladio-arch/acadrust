@@ -586,6 +586,7 @@ impl DwgObjectWriter<'_> {
     ///
     /// Field order must match the C# reference exactly because both the
     /// main-stream and handle-stream are order-sensitive.
+    #[expect(clippy::too_many_arguments, reason = "public API: one argument per common entity field it writes; grouping them would break callers")]
     pub fn write_common_entity_data(
         &mut self,
         type_code: i16,
@@ -1313,6 +1314,7 @@ impl DwgObjectWriter<'_> {
     /// present choice, the absolute soft pointer. The civil rewrite keeps
     /// the records it touches on their captured owner chunks.
     #[cfg(feature = "civil")]
+    #[expect(clippy::too_many_arguments, reason = "one argument per field of the common object data it writes")]
     pub(super) fn write_common_non_entity_data_owner_formed(
         &mut self,
         type_code: i16,
@@ -1424,6 +1426,7 @@ impl DwgObjectWriter<'_> {
     /// `owner_form` is the reference form the record's own bytes used for the
     /// owner (see [`HandleRefForm`]); `None` keeps the crate's present
     /// choice, the absolute soft pointer.
+    #[expect(clippy::too_many_arguments, reason = "one argument per field of the common object data it writes")]
     pub(super) fn write_complete_non_entity_data(
         &mut self,
         type_code: i16,
@@ -1451,6 +1454,7 @@ impl DwgObjectWriter<'_> {
         );
     }
 
+    #[expect(clippy::too_many_arguments, reason = "the shared body of the common object data writers, which pass their fields and options through")]
     fn write_common_non_entity_data_eed_internal(
         &mut self,
         type_code: i16,

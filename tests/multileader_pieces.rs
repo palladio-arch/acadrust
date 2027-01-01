@@ -57,7 +57,7 @@ fn block(doc: &mut CadDocument, name: &str, base: Vector3, entities: Vec<EntityT
     doc.block_records.add(record).unwrap();
     let mut marker = Block::new(name, base);
     (marker.common.handle, marker.common.owner_handle) = (begin, owner);
-    doc.add_entity(EntityType::Block(marker)).unwrap();
+    doc.add_entity(EntityType::Block(Box::new(marker))).unwrap();
     for mut entity in entities {
         entity.common_mut().owner_handle = owner;
         doc.add_entity(entity).unwrap();
@@ -83,12 +83,12 @@ fn balloon(doc: &mut CadDocument) -> Handle {
     let mut above = definition("UPP", "up", Vector3::new(0.0, 4.0, 0.0));
     above.rotation = 0.3;
     let circle = EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 3.0));
-    let values = [number, hidden, constant, above].map(EntityType::AttributeDefinition);
+    let values = [number, hidden, constant, above].map(|a| EntityType::AttributeDefinition(Box::new(a)));
     block(doc, "BALLOON", BASE, std::iter::once(circle).chain(values).collect())
 }
 
 fn definitions(doc: &CadDocument) -> Vec<AttributeDefinition> {
-    let of = |e: &EntityType| if let EntityType::AttributeDefinition(a) = e { Some(a.clone()) } else { None };
+    let of = |e: &EntityType| if let EntityType::AttributeDefinition(a) = e { Some(a.as_ref().clone()) } else { None };
     doc.entities().filter_map(of).collect()
 }
 
@@ -142,7 +142,7 @@ fn model(doc: &CadDocument) -> Vec<EntityType> {
 }
 
 fn inserts(parts: &[EntityType]) -> Vec<&Insert> {
-    parts.iter().filter_map(|part| if let EntityType::Insert(i) = part { Some(i) } else { None }).collect()
+    parts.iter().filter_map(|part| if let EntityType::Insert(i) = part { Some(i.as_ref()) } else { None }).collect()
 }
 
 /// Both ends of the lines, the leader's first.
@@ -249,6 +249,28 @@ fn a_dxf_r12_keeps_arrowheads_that_are_blocks() {
             assert!(same(end, plane.at(20.0, 15.0)), "{what}: the line ends at {end:?}");
         }
     }
+}
+
+/// A block of an external reference is named `xref|name`. The line runs through the same arrows to its point, and
+/// starts behind the others.
+#[test]
+fn a_line_meets_an_xrefs_arrowhead_as_it_meets_its_own() {
+    let plane = Plane::new(X, UP);
+    let mut wrong = Vec::new();
+    for (own, to_the_point) in ARROWS {
+        let name = format!("XR|{own}");
+        let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+        let mut leader = leader(&plane);
+        leader.arrowhead_handle = Some(arrow_block(&mut doc, &name));
+        let parts = doc.explode_entity(&EntityType::MultiLeader(Box::new(leader)));
+        assert_arrow(&parts, &name, &plane, &name);
+        let start = lines(&parts)[0].0;
+        let expected = if to_the_point { plane.at(0.0, 0.0) } else { plane.at(2.0, 1.5) };
+        if !same(start, expected) {
+            wrong.push(format!("{name}: the line starts at {start:?}, not {expected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// An arrowhead longer than the first segment is left out, whatever it is, and the line then reaches the point.

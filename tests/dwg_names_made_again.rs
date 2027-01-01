@@ -213,17 +213,17 @@ fn source(version: DxfVersion) -> Source {
     let mut made = vec![
         ("line", on_layer(EntityType::Line(plain))),
         ("circle", on_layer(EntityType::Circle(circle))),
-        ("text", on_layer(EntityType::Text(text))),
+        ("text", on_layer(EntityType::Text(Box::new(text)))),
         ("multiline text", on_layer(EntityType::MText(Box::new(multiline)))),
-        ("attribute definition", on_layer(EntityType::AttributeDefinition(definition))),
+        ("attribute definition", on_layer(EntityType::AttributeDefinition(Box::new(definition)))),
         (
             "light polyline",
             on_layer(EntityType::LwPolyline(LwPolyline::from_points(vec![Vector2::new(0.0, 0.0), Vector2::new(4.0, 3.0)]))),
         ),
-        ("block reference", on_layer(EntityType::Insert(Insert::new(BLOCK, at(7.0, 8.0))))),
+        ("block reference", on_layer(EntityType::Insert(Box::new(Insert::new(BLOCK, at(7.0, 8.0)))))),
         ("dimension", on_layer(EntityType::Dimension(Box::new(Dimension::Aligned(dimension))))),
-        ("leader", on_layer(EntityType::Leader(leader))),
-        ("tolerance", on_layer(EntityType::Tolerance(tolerance))),
+        ("leader", on_layer(EntityType::Leader(Box::new(leader)))),
+        ("tolerance", on_layer(EntityType::Tolerance(Box::new(tolerance)))),
         ("line that names none", EntityType::Line(line(50.0))),
     ];
     if let Some(material) = of(Thing::Material) {

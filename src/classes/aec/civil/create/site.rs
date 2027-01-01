@@ -154,6 +154,7 @@ pub(super) fn write_site_node(doc: &mut CadDocument, node: Handle, owner: Handle
 // ponytail: the 121 zero bits and the cache run are written as the
 // application writes them for an empty site (WT01, kavsak); name their
 // fields once a writer needs them.
+#[expect(clippy::too_many_arguments, reason = "one argument per field of the record it writes")]
 pub(super) fn write_site(doc: &mut CadDocument, common: EntityCommon, tag: u32, name: &str, description: &str, layer: u64, node: Handle, container: Handle, style: u64) -> Result<Handle, DxfError> {
     let byte = |w: &mut crate::io::dwg::dwg_stream_writers::DwgMergedWriter, v: u8| bits(w, &format!("{v:08b}"));
     let refs = vec![
@@ -293,6 +294,15 @@ pub(super) struct NextIds {
     /// removed members left (a lone `BL 2` each): written back where they
     /// were while the members stay the ones read.
     vacant: Vec<usize>,
+    /// The buckets of the node table read (0 for a new container).
+    node_buckets: usize,
+    /// The edge and node ids in the order the container read lists them:
+    /// within a bucket the table keeps the order its entries came in, a
+    /// bucket split or merged again its entries' order kept (measured: a
+    /// site whose erased gradings' slots went lists 32 48 24 40 56 in its
+    /// first bucket); entries the change adds follow in their buckets.
+    edge_listed: Vec<i32>,
+    node_listed: Vec<i32>,
     next_edge: i32,
     /// The lot lines the layout tools attached and the next free id of
     /// their records (see [`crate::classes::aec::civil::LotLineAttachment`]).
@@ -511,7 +521,10 @@ fn piece_order(a: &Arrangement, before: &Arrangement, k: usize, new: &[usize]) -
     let at = |n: i32| a.nodes[n as usize - 1].0;
     // ponytail: the segments before are taken as chords; arcs' crossings
     // are not measured.
-    let touch: Vec<(Vec<i32>, Option<(i32, i32)>)> = line
+    /// The faces a line's vertex touches, and the (entered, left) faces
+    /// where it crosses a line before.
+    type Touch = (Vec<i32>, Option<(i32, i32)>);
+    let touch: Vec<Touch> = line
         .iter()
         .enumerate()
         .map(|(i, v)| {
@@ -707,10 +720,33 @@ impl Member {
 /// elevation points and 132 nodes in 17 buckets, 32 64 96 128 first and
 /// 16 48 80 112 last).
 fn hash_order(count: usize) -> impl Fn(i32) -> i32 {
+    hash_order_of(hash_buckets(count))
+}
+
+/// The buckets of a table holding `count` entries.
+fn hash_buckets(count: usize) -> usize {
     let mut buckets = 8;
     while count > 8 * buckets {
         buckets += 1;
     }
+    buckets
+}
+
+/// The buckets of the table that lists `ids` in this order: a table keeps
+/// the size it grew to (measured: gradings erased from a site, its nodes
+/// listed in the buckets of the table before).
+fn read_buckets(ids: &[i32]) -> usize {
+    let base = hash_buckets(ids.len());
+    (base..base + 64)
+        .find(|b| {
+            let bucket = hash_order_of(*b);
+            ids.windows(2).all(|w| bucket(w[0]) <= bucket(w[1]))
+        })
+        .unwrap_or(base)
+}
+
+/// The order of a table of `buckets` buckets.
+fn hash_order_of(buckets: usize) -> impl Fn(i32) -> i32 {
     let level = 1 << buckets.ilog2();
     let split = (buckets - level) as i32;
     let level = level as i32;
@@ -1025,9 +1061,9 @@ fn arrangement_keeping(members: &[Member], outside: i32, keep: &[(usize, Vector2
 }
 
 /// The positions of the faces with these ids in the hash order a
-/// container lists them in ([`hash_order`]).
-fn id_slot_order(ids: &[i32]) -> Vec<usize> {
-    let bucket = hash_order(ids.len());
+/// container lists them in ([`hash_order`]), its table holding `slots`.
+fn id_slot_order(ids: &[i32], slots: usize) -> Vec<usize> {
+    let bucket = hash_order(slots);
     let mut order: Vec<usize> = (0..ids.len()).collect();
     order.sort_by_key(|i| (bucket(ids[*i]), ids[*i]));
     order
@@ -1359,7 +1395,16 @@ pub(super) fn write_container_arranged(doc: &mut CadDocument, handle: Handle, si
     if let Some((_, carried, _)) = &next.elements {
         refs.extend(carried.iter().copied());
     }
-    let edge_slots = id_slot_order(&edge_ids);
+    // The table keeps the size it grew to: the removed members' slots
+    // count (measured: gradings erased from a site, its members listed
+    // in the buckets of the table before).
+    let edge_slots = {
+        let bucket = hash_order(edge_ids.len() + next.vacant.len());
+        let rank = |id: i32| next.edge_listed.iter().position(|x| *x == id).unwrap_or(usize::MAX);
+        let mut order: Vec<usize> = (0..edge_ids.len()).collect();
+        order.sort_by_key(|i| (bucket(edge_ids[*i]), rank(edge_ids[*i]), edge_ids[*i]));
+        order
+    };
     let face_slots = {
         let bucket = hash_order(arrangement.face_ids.len());
         let ids = &arrangement.face_ids;
@@ -1540,7 +1585,10 @@ pub(super) fn write_container_arranged(doc: &mut CadDocument, handle: Handle, si
             // The attached lot lines' entries (form 15) share the table.
             let attached: Vec<&crate::classes::aec::civil::LotLineAttachment> = next.attachments.iter().filter(|a| edge_ids.contains(&a.edge)).collect();
             let order = hash_order(table.len() + attached.len());
-            let mut entries: Vec<(i32, Option<(usize, f64)>, Option<&crate::classes::aec::civil::LotLineAttachment>)> = table.iter().map(|&(key, index, z)| (key, Some((index, z)), None)).collect();
+            /// A table entry: its key, then an elevation point (index, z)
+            /// or an attached lot line.
+            type Entry<'a> = (i32, Option<(usize, f64)>, Option<&'a crate::classes::aec::civil::LotLineAttachment>);
+            let mut entries: Vec<Entry<'_>> = table.iter().map(|&(key, index, z)| (key, Some((index, z)), None)).collect();
             entries.extend(attached.iter().map(|a| (a.key, None, Some(*a))));
             entries.sort_by_key(|t| (order(t.0), t.0));
             let next_key = next_key.max(attached.iter().map(|a| a.key + 1).max().unwrap_or(0));
@@ -1589,9 +1637,10 @@ pub(super) fn write_container_arranged(doc: &mut CadDocument, handle: Handle, si
             // The node records in the application's hash order: eight
             // buckets by id mod 8, each in id order.
             let nodes = a.nodes.len();
-            let bucket = hash_order(nodes);
+            let bucket = hash_order_of(hash_buckets(nodes).max(next.node_buckets));
             let mut order: Vec<usize> = (0..nodes).collect();
-            order.sort_by_key(|i| (bucket(node_ids[*i]), node_ids[*i]));
+            let rank = |id: i32| next.node_listed.iter().position(|x| *x == id).unwrap_or(usize::MAX);
+            order.sort_by_key(|i| (bucket(node_ids[*i]), rank(node_ids[*i]), node_ids[*i]));
             let ids: Vec<i32> = order.iter().map(|i| node_ids[*i]).collect();
             w.write_bit_long(next_node);
             w.write_bit_long(nodes as i32);
@@ -2162,7 +2211,7 @@ pub(super) fn write_container_arranged(doc: &mut CadDocument, handle: Handle, si
             // with the automatic counter at 12 is listed as 12).
             let (manual, auto) = next.counters.unwrap_or((1, p + 1));
             let numbers: Vec<i32> = if next.numbers.len() == p as usize { next.numbers.clone() } else { (1..=p).collect() };
-            let listed = id_slot_order(&numbers).into_iter().map(|i| numbers[i]);
+            let listed = id_slot_order(&numbers, numbers.len()).into_iter().map(|i| numbers[i]);
             if next.companion.is_some() {
                 // A siteless feature line's container ends as the siteless
                 // alignments' companions do (FW02, FW03: `BL 0, 6 x {BL 1,
@@ -2300,10 +2349,14 @@ fn ungraded(next: &NextIds) -> Result<(), DxfError> {
     Ok(())
 }
 
+/// What [`members_of`] reads of a site: its container, its members, the
+/// parcels of its faces, its feature line style and its next ids.
+type SiteMembers = (Handle, Vec<Member>, Vec<u64>, u64, NextIds);
+
 /// A site's container, the members it lists and the parcels of its faces
 /// (face 2 on), when the container is one this crate writes: writing it
 /// from what is read gives back its record.
-fn members_of(doc: &mut CadDocument, site: Handle) -> Result<(Handle, Vec<Member>, Vec<u64>, u64, NextIds), DxfError> {
+fn members_of(doc: &mut CadDocument, site: Handle) -> Result<SiteMembers, DxfError> {
     let refused = || invalid("the site is not one this crate writes");
     let Some(EntityType::Extended(x)) = doc.get_entity(site) else { return Err(invalid("site not found")) };
     let ExtendedEntityData::Civil(a) = &x.data else { return Err(refused()) };
@@ -2332,7 +2385,7 @@ fn members_of(doc: &mut CadDocument, site: Handle) -> Result<(Handle, Vec<Member
         let degree = |id: i32| t.edges.iter().map(|e| e.windows(2).filter(|w| w[0].node != w[1].node && (w[0].node == id || w[1].node == id)).count()).sum::<usize>();
         let outside_entries = t.outside_entries.iter().map(|&(n, k)| (n, k, degree(n))).collect();
         let face_entries: Vec<(i32, Vec<(i32, i32)>)> = t.face_ids.iter().copied().zip(t.face_entries.iter().cloned()).collect();
-        let face_rank = if doc.civil_session_edges.iter().any(|(c, _)| *c == container.value()) {
+        let face_rank = if doc.civil_session_edges.iter().any(|(c, _)| *c == container.value()) || doc.civil_session_faces.contains(&container.value()) {
             t.face_ids.clone()
         } else {
             let mut seen: Vec<i32> = Vec::new();
@@ -2344,7 +2397,7 @@ fn members_of(doc: &mut CadDocument, site: Handle) -> Result<(Handle, Vec<Member
             seen
         };
         let closing = t.edge_ids.iter().copied().zip(t.closing_lists).collect();
-        (t.edges, t.edge_flags, t.edge_ids, t.face_ids, NextIds { vacant: t.vacant_slots, elements: None, closing, companion: None, node: t.next_node, key: t.next_key, edited, outside, styles: Vec::new(), gradings: Vec::new(), unstyled: false, outside_entries, face_entries, edge_ids: Vec::new(), next_edge: t.next_edge, attachments: t.attachments, attachment_next: t.attachment_next, counters: None, numbers: Vec::new(), head: 0, counter_words: Vec::new(), next_face: 0, actor: None, marks: Marks::Created, face_map: Vec::new(), face_next: (0, 0), face_keep: Vec::new(), face_read: Vec::new(), face_rank, drawn: None, split_faces: Vec::new(), split_kept: Vec::new() })
+        (t.edges, t.edge_flags, t.edge_ids.clone(), t.face_ids, NextIds { vacant: t.vacant_slots, node_buckets: read_buckets(&t.node_order), edge_listed: t.edge_ids, node_listed: t.node_order.clone(), elements: None, closing, companion: None, node: t.next_node, key: t.next_key, edited, outside, styles: Vec::new(), gradings: Vec::new(), unstyled: false, outside_entries, face_entries, edge_ids: Vec::new(), next_edge: t.next_edge, attachments: t.attachments, attachment_next: t.attachment_next, counters: None, numbers: Vec::new(), head: 0, counter_words: Vec::new(), next_face: 0, actor: None, marks: Marks::Created, face_map: Vec::new(), face_next: (0, 0), face_keep: Vec::new(), face_read: Vec::new(), face_rank, drawn: None, split_faces: Vec::new(), split_kept: Vec::new() })
     };
     // The table's entries each keep a reference (elevation points and
     // attached lot lines alike), and an attached line's record two more
@@ -2860,6 +2913,14 @@ pub fn site_grading_faces(doc: &CadDocument, container: Handle) -> Vec<SiteGradi
         .collect()
 }
 
+/// `grading`'s first face in the gradings site container `container`:
+/// its footprint edge and its opening key (the face's first word), `None`
+/// when the container does not list the grading.
+pub(super) fn grading_face_key(doc: &CadDocument, container: Handle, grading: Handle) -> Option<(i32, i32)> {
+    let (_, faces) = grading_faces(doc, container).into_iter().find(|(g, _)| g.grading == grading)?;
+    faces.first().map(|f| (f.words[3], f.words[0]))
+}
+
 /// Each grading of a site (its edges left 0) with its faces' heads.
 fn grading_faces(doc: &CadDocument, container: Handle) -> Vec<(SiteGrading, Vec<crate::classes::aec::civil::ElementHead>)> {
     let Some(crate::objects::ObjectType::Civil(o)) = doc.objects.get(&container) else { return Vec::new() };
@@ -2904,7 +2965,7 @@ fn grading_faces(doc: &CadDocument, container: Handle) -> Vec<(SiteGrading, Vec<
 // ponytail: a face beside the daylight line that also meets another
 // record's edge (other than lying on one of its own) is left out; walk
 // the face elements if those faces need to reach a surface.
-pub fn grading_face_rings(doc: &CadDocument, grading: Handle) -> Option<Vec<Vec<([f64; 3], f64)>>> {
+pub fn grading_face_rings(doc: &CadDocument, grading: Handle) -> Option<Vec<FaceRing>> {
     let (container, site) = doc.objects.iter().filter(|(_, o)| matches!(o, crate::objects::ObjectType::Civil(a) if a.dxf_name == "AECC_FEATURE_STYLE")).find_map(|(h, _)| {
         site_gradings(doc, *h).into_iter().find(|x| x.grading == grading).map(|x| (*h, x))
     })?;
@@ -2972,6 +3033,10 @@ pub fn grading_face_rings(doc: &CadDocument, grading: Handle) -> Option<Vec<Vec<
 
 /// A node of a face's boundary and its point.
 type FaceNode = (i32, [f64; 3]);
+
+/// A face ring of [`grading_face_rings`]: its nodes, each with the bulge of
+/// the segment that starts there.
+type FaceRing = Vec<([f64; 3], f64)>;
 
 /// The rings `sides` make, end to start by their nodes: each side from a
 /// node to a node with its bulge, each ring's nodes with the bulge of the
@@ -3587,6 +3652,11 @@ fn add_feature_line_on(doc: &mut CadDocument, site: Handle, name: &str, vertices
     Ok(line)
 }
 
+/// What [`split_keepers`] finds: the faces (index, point) whose id goes
+/// with the part at their westmost corner, and the faces whose grading
+/// goes to the part holding their old label (id, label, face).
+type SplitKeepers = (Vec<(usize, Vector2)>, Vec<(i32, Vector2, i32)>);
+
 /// For each face of `old` no parcel covers that the new line splits
 /// (`was`: the face of `old` each part of `new` lies in; `graded`: the
 /// parts no parcel covers): the faces (index, point) whose id goes with
@@ -3600,7 +3670,7 @@ fn add_feature_line_on(doc: &mut CadDocument, site: Handle, name: &str, vertices
 /// and through its corners): (id, label, face).
 // ponytail: a westmost corner on the new line itself leaves the id where
 // the arrangement put it.
-fn split_keepers(old: &Arrangement, new: &Arrangement, was: &[Option<i32>], graded: &[usize]) -> (Vec<(usize, Vector2)>, Vec<(i32, Vector2, i32)>) {
+fn split_keepers(old: &Arrangement, new: &Arrangement, was: &[Option<i32>], graded: &[usize]) -> SplitKeepers {
     let (mut keeps, mut moves) = (Vec::new(), Vec::new());
     let mut faces: Vec<i32> = graded.iter().filter_map(|i| was[*i]).collect();
     faces.sort_unstable();
@@ -3781,6 +3851,7 @@ pub fn set_feature_line_vertices(doc: &mut CadDocument, feature_line: Handle, ve
         return Err(invalid("the record is not a feature line"));
     }
     let container = a.typed_handles().get(1).map(|r| Handle::new(r.0)).ok_or_else(|| invalid("the feature line has no container"))?;
+    let edge = a.feature_line_edge();
     let site = object(doc, container).map(|o| o.owner).ok_or_else(|| invalid("the feature line's container is missing"))?;
     let (container, mut members, parcels, line_style, next) = members_of(doc, site)?;
     let i = members.iter().position(|m| m.handle == feature_line.value()).ok_or_else(|| invalid("the site does not list the feature line"))?;
@@ -3798,6 +3869,15 @@ pub fn set_feature_line_vertices(doc: &mut CadDocument, feature_line: Handle, ve
         a
     });
     let old = &members[i];
+    // A closed line's inside face grading lies over the line as it was.
+    let old_points: Vec<(Vector3, f64)> = old.path.iter().zip(&old.elevations).map(|(p, z)| (Vector3::new(p.0.x, p.0.y, *z), p.1.unwrap_or(0.0))).collect();
+    let inside = match closed {
+        true => {
+            let (lo, hi) = super::box_graphic::feature_line_box(&old_points, true, false);
+            super::box_graphic::face_gradings_over(doc, site, lo, hi)
+        }
+        false => Vec::new(),
+    };
     // A line keeping its number of points keeps their ids in order (a
     // moved line: measured), else a point at the place of one keeps its.
     let same_count = old.path.len() == vertices.len();
@@ -3931,6 +4011,24 @@ pub fn set_feature_line_vertices(doc: &mut CadDocument, feature_line: Handle, ve
         next.gradings = gradings;
     }
     write_container(doc, container, site, &members, &parcels, line_style, next)?;
+    // Its drawn box, and that of each grading on it (its daylight's
+    // points with its own), are drawn again (measured: a footprint's new
+    // elevations redraw the line's box and its face grading's).
+    let points: Vec<(Vector3, f64)> = vertices.iter().map(|v| (v.point, v.bulge)).collect();
+    let (lo, hi) = super::box_graphic::feature_line_box(&points, closed, true);
+    super::box_graphic::draw_box(doc, feature_line, lo, hi);
+    let (lo, hi) = super::box_graphic::feature_line_box(&points, closed, false);
+    for g in site_gradings(doc, container).into_iter().filter(|g| g.grading != Handle::NULL && Some(g.footprint_edge) == edge) {
+        let daylight = super::grading_add::grade_to_distance_of(doc, g.grading).map(|x| x.daylight).unwrap_or_default();
+        if let Some((lo, hi)) = super::box_graphic::extents(daylight.iter().map(|p| Vector3::new(p[0], p[1], p[2])).chain([lo, hi])) {
+            super::box_graphic::draw_box(doc, g.grading, lo, hi);
+        }
+    }
+    // Its inside face's grading takes the line's box (measured: a closed
+    // footprint's PI raised 2, its face grading's box 100..102).
+    for h in inside {
+        super::box_graphic::draw_box(doc, h, lo, hi);
+    }
     Ok(())
 }
 
@@ -4003,6 +4101,7 @@ fn write_lot_line(
 const PARCEL_GRAPHIC_KIND: u32 = 3;
 const PARCEL_GRAPHIC_WORD: &str = "AeccDbFace (AeccLand130)";
 
+#[expect(clippy::too_many_arguments, reason = "one argument per field of the record it writes")]
 fn write_parcel(doc: &mut CadDocument, common: EntityCommon, site: Handle, number: i32, face: i32, outline: &[Vec<Vector3>], label: Vector2, style: u64, label_style: u64) -> Result<Handle, DxfError> {
     write_parcel_over(doc, common, site, number, &[face], outline, label, 0.0, style, label_style)
 }
@@ -5654,9 +5753,12 @@ pub struct SiteSettings {
     pub next_auto: i32,
 }
 
+/// A record's keys as (key, value) pairs.
+type RecordKeys = Vec<(u32, crate::classes::aec::civil::alignment::KeyValue)>;
+
 /// The site record's keys: where they start (after their count), the
 /// keys, and where they end.
-fn site_keys(data: &[u8], start: usize, end: usize) -> Option<(usize, Vec<(u32, crate::classes::aec::civil::alignment::KeyValue)>, usize)> {
+fn site_keys(data: &[u8], start: usize, end: usize) -> Option<(usize, RecordKeys, usize)> {
     let mut b = crate::classes::aec::civil::bits::Bits::new(data, start, end);
     for _ in 0..6 {
         b.bit_long()?;

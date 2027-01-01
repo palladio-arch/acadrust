@@ -199,7 +199,7 @@ fn with_hidden_names(version: DxfVersion) -> Vec<u8> {
         }
         for x in [0.0, 5.0] {
             let place = Vector3::new(x, at as f64, 0.0);
-            doc.add_entity(EntityType::Insert(Insert::new(name, place))).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(Insert::new(name, place)))).unwrap();
         }
     }
     write(&doc)

@@ -110,7 +110,7 @@ fn template_viewports(doc: &CadDocument, block: &str) -> HashSet<Handle> {
     let borders: Vec<&crate::entities::ViewBorder> = entities
         .iter()
         .filter_map(|entity| match entity {
-            EntityType::ViewBorder(border) => Some(border),
+            EntityType::ViewBorder(border) => Some(border.as_ref()),
             _ => None,
         })
         .collect();
@@ -2155,10 +2155,12 @@ impl Compiler<'_> {
             });
             return;
         };
+        // Found here, in the insert's own drawing: its layer is not one of an xref's.
+        let child = Frame::from_insert(insert_doc, frame, &insert.common);
         if is_unresolved_xref(record) {
             let reason = match self.xrefs.link(self.doc_id, &insert.block_name) {
                 Some(super::xref::XrefLink::Loaded(id)) => {
-                    self.draw_xref(insert, *id, frame, transform, path);
+                    self.draw_xref(insert, *id, &child, transform, path);
                     return;
                 }
                 Some(super::xref::XrefLink::Failed(reason)) => reason.clone(),
@@ -2175,15 +2177,15 @@ impl Compiler<'_> {
             return;
         }
         let base = Transform::from_translation(record.base_point * -1.0);
-        if !self.draw_block_cells(insert_doc, insert, record, &base, frame, transform, path) {
+        if !self.draw_block_cells(insert_doc, insert, record, &base, &child, transform, path) {
             return;
         }
         for attribute in &insert.attributes {
             if attribute.flags.invisible {
                 continue;
             }
-            let attribute = EntityType::AttributeEntity(attribute.clone());
-            self.draw(&attribute, frame, transform, path);
+            let attribute = EntityType::AttributeEntity(Box::new(attribute.clone()));
+            self.draw(&attribute, &child, transform, path);
         }
     }
 
@@ -2193,7 +2195,7 @@ impl Compiler<'_> {
         &mut self,
         insert: &Insert,
         id: usize,
-        frame: &Frame,
+        child: &Frame,
         transform: &Transform,
         path: &[Handle],
     ) {
@@ -2202,7 +2204,7 @@ impl Compiler<'_> {
         let doc = self.doc;
         if let Some(record) = doc.block_records.get("*Model_Space") {
             let base = Transform::from_translation(doc.header.model_space_insertion_base * -1.0);
-            self.draw_block_cells(insert_doc, insert, record, &base, frame, transform, path);
+            self.draw_block_cells(insert_doc, insert, record, &base, child, transform, path);
         } else {
             self.scene.skipped.push(SkippedEntity {
                 kind: "Insert".to_string(),
@@ -2218,7 +2220,8 @@ impl Compiler<'_> {
 
     /// The block of `insert`, `record`, drawn at each cell of the insert's
     /// array and clipped by the insert's clip boundary. The insert is in
-    /// `insert_doc`, the block in [`Self::doc`]: they differ for an xref.
+    /// `insert_doc`, the block in [`Self::doc`]: they differ for an xref. `child` is
+    /// the look the insert hands down.
     /// `false` when the block is not drawn (a cycle, or too many cells).
     #[expect(clippy::too_many_arguments, reason = "the insert, its block and the walk state it is drawn in")]
     fn draw_block_cells(
@@ -2227,7 +2230,7 @@ impl Compiler<'_> {
         insert: &Insert,
         record: &crate::tables::BlockRecord,
         base: &Transform,
-        frame: &Frame,
+        child: &Frame,
         transform: &Transform,
         path: &[Handle],
     ) -> bool {
@@ -2255,7 +2258,6 @@ impl Compiler<'_> {
             });
             return false;
         }
-        let child = Frame::from_insert(frame, &insert.common);
         let mut child_path = path.to_vec();
         child_path.push(insert.common.handle);
         self.stack.insert(key.clone());
@@ -2275,7 +2277,7 @@ impl Compiler<'_> {
                 let Some(entity) = self.doc.get_entity(*handle) else {
                     continue;
                 };
-                self.draw(entity, &child, &to_world, &child_path);
+                self.draw(entity, child, &to_world, &child_path);
             }
             if let Some(polygon) = clip_polygon_world(insert_doc, insert, &to_world) {
                 clip_recent_geometry(
@@ -2309,6 +2311,7 @@ impl Compiler<'_> {
         );
     }
 
+    #[expect(clippy::too_many_arguments, reason = "the label, the entity it belongs to, and the frame and the two transforms it is drawn with")]
     fn draw_label_with_transforms(
         &mut self,
         label: &super::text_draw::GlyphLabel<'_>,
@@ -2933,7 +2936,7 @@ impl Compiler<'_> {
             ],
         })
         .then(transform);
-        let child = Frame::from_insert(frame, &table.common);
+        let child = Frame::from_insert(self.doc, frame, &table.common);
         let mut child_path = path.to_vec();
         child_path.push(table.common.handle);
         let handles = self.ordered_handles(record);
@@ -2978,7 +2981,7 @@ impl Compiler<'_> {
         if self.stack.contains(&key) {
             return false;
         }
-        let child = Frame::from_insert(frame, &base.common);
+        let child = Frame::from_insert(self.doc, frame, &base.common);
         // Group 12 places the block (in the dimension's OCS); it is zero for a dimension
         // drawn in place, not for one inside a block definition (#1074).
         let offset = Matrix3::arbitrary_axis(base.normal) * base.insertion_point;
@@ -4134,6 +4137,7 @@ impl Compiler<'_> {
         );
     }
 
+    #[expect(clippy::too_many_arguments, reason = "the line's geometry, the entity it belongs to and the frame and transform it is drawn in")]
     fn draw_infinite(
         &mut self,
         origin: Vector3,
@@ -4169,6 +4173,7 @@ impl Compiler<'_> {
         );
     }
 
+    #[expect(clippy::too_many_arguments, reason = "the box's geometry and clips, the entity it belongs to and the frame and transform it is drawn in")]
     fn draw_point_cloud_box(
         &mut self,
         min: Vector3,
@@ -4551,7 +4556,7 @@ impl Compiler<'_> {
         let final_transform = local.then(transform);
         let mut path = source.insert_path.to_vec();
         path.push(entity.common().handle);
-        let child_frame = Frame::from_insert(frame, entity.common());
+        let child_frame = Frame::from_insert(self.doc, frame, entity.common());
         let saved_block_scale = self.block_scale;
         self.block_scale *= plane_block_scale(scale.x, scale.y);
         self.walk_block(name, &child_frame, &final_transform, &path);
@@ -5622,6 +5627,7 @@ fn has_drawable_pattern_line(hatch: &crate::entities::Hatch) -> bool {
     })
 }
 
+#[expect(clippy::too_many_arguments, reason = "the scene, the marks where the viewport's geometry starts in each of its lists, and the viewport's clip settings")]
 fn clip_viewport_depth(
     scene: &mut Scene,
     stroke_from: usize,
@@ -7025,6 +7031,7 @@ fn spatial_filter<'a>(
 /// Clips what was drawn since the given marks to `polygon`. A concave boundary
 /// (an L shaped viewport) is cut into convex pieces and the geometry clipped to
 /// each.
+#[expect(clippy::too_many_arguments, reason = "the scene and the marks where the clipped geometry starts in each of its lists, the polygon and the sampling setting")]
 fn clip_recent_geometry(
     scene: &mut Scene,
     patterns: &[Vec<f64>],
@@ -7172,6 +7179,7 @@ fn convex_pieces(polygon: &[Vector2]) -> Vec<Vec<Vector2>> {
 
 /// [`clip_recent_geometry`] for a convex `polygon`.
 /// Without `curve_samples`, a clipped piece of a curve keeps only its ends.
+#[expect(clippy::too_many_arguments, reason = "the scene and the marks where the clipped geometry starts in each of its lists, the polygon and the sampling setting")]
 fn clip_recent_convex(
     scene: &mut Scene,
     patterns: &[Vec<f64>],

@@ -1552,7 +1552,7 @@ mod object_api_targets {
         doc.block_records.add(block).unwrap();
         let mut definition = AttributeDefinition::new("TEST_TAG".into(), "Test attribute".into(), String::new());
         definition.common.owner_handle = result.0;
-        doc.add_entity(EntityType::AttributeDefinition(definition)).unwrap();
+        doc.add_entity(EntityType::AttributeDefinition(Box::new(definition))).unwrap();
         result
     }
 
@@ -1563,7 +1563,7 @@ mod object_api_targets {
         let h = attribute.common.handle;
         insert.attributes.push(attribute);
         insert.seqend_handle = end;
-        (doc.add_entity(EntityType::Insert(insert)).unwrap(), h)
+        (doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap(), h)
     }
 
     fn make(target: Target) -> (CadDocument, Handle) {
@@ -1589,7 +1589,7 @@ mod object_api_targets {
                     Target::Seqend => { mesh.seqend_handle = Some(h); OBJ_SEQEND }
                     _ => panic!("expected a mesh corner, face, or end marker, got {target:?}"),
                 };
-                let owner = doc.add_entity(EntityType::PolyfaceMesh(mesh)).unwrap();
+                let owner = doc.add_entity(EntityType::PolyfaceMesh(Box::new(mesh))).unwrap();
                 (h, Some(kind), Some(owner))
             }
             Target::Block => {
@@ -1744,7 +1744,7 @@ mod object_api_targets {
 
     fn folded_source() -> (CadDocument, Handle, Handle, Handle) {
         let mut doc = CadDocument::with_version(DxfVersion::AC1018);
-        let solid = doc.add_entity(EntityType::Solid3D(Solid3D::new())).unwrap();
+        let solid = doc.add_entity(EntityType::Solid3D(Box::new(Solid3D::new()))).unwrap();
         let history = doc.create_solid_history(solid, SolidHistoryOperation::Box(Box::new(SolidHistoryBox {
             base: SolidHistoryNodeBase::new(1),
             length: 2.0, width: 3.0, height: 4.0, ..Default::default()
@@ -2620,7 +2620,7 @@ mod stored_entities {
                 x.raw_dwg_data = Some(raw.data.clone());
                 x.dwg_handle_bits = raw.handle_bits;
                 x.dwg_source_version = Some(raw.version);
-                EntityType::Unknown(x)
+                EntityType::Unknown(Box::new(x))
             }
             Kind::Format => EntityType::Extended(Box::new(ExtendedEntity {
                 common,
@@ -4231,7 +4231,7 @@ mod kept_entities {
                 entity.raw_dwg_data = Some(raw.data.clone());
                 entity.dwg_handle_bits = raw.handle_bits;
                 entity.dwg_source_version = Some(raw.version);
-                EntityType::Unknown(entity)
+                EntityType::Unknown(Box::new(entity))
             }
             Kind::Format => extended(common, ExtendedEntityData::Format(FormatData {
                 raw_dwg_data: Some(raw.data.clone()),

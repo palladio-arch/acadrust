@@ -67,3 +67,107 @@ fn skip_roundtrip_data_keeps_the_model_and_drops_the_verbatim_bytes() {
         );
     }
 }
+
+#[test]
+fn stored_fixture_dwgs_always_decode_object_xdata_and_save_the_same_bytes() {
+    use std::{fs, path::Path};
+
+    fn compare(dir: &Path, differences: &mut Vec<String>) -> usize {
+        let mut count_with_xdata = 0;
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                count_with_xdata += compare(&path, differences);
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "dwg") {
+                let bytes = fs::read(&path).unwrap();
+                let save = |options| -> Result<_, (&'static str, String)> {
+                    let doc = DwgReader::from_stream_with_options(Cursor::new(&bytes), options)
+                        .with_stored_form().read().map_err(|error| ("read", error.to_string()))?;
+                    let saved = DwgWriter::write_to_vec(&doc)
+                        .map_err(|error| ("save", error.to_string()))?;
+                    Ok((saved, doc.object_xdata.len()))
+                };
+                let full = save(DwgReadOptions::default());
+                let lean = save(DwgReadOptions::default().without_object_xdata());
+                let problem = match (full, lean) {
+                    (Ok((full, entries)), Ok((lean, skipped_entries))) => {
+                        count_with_xdata += usize::from(entries != 0);
+                        if full == lean && entries == skipped_entries {
+                            continue;
+                        }
+                        format!("the option changed the saved bytes or the object XDATA count ({entries} vs {skipped_entries})")
+                    }
+                    (Err(full), Err(lean)) if full == lean => continue,
+                    (full, lean) => format!(
+                        "default read/save: {:?}; skip option: {:?}",
+                        full.as_ref().err(), lean.as_ref().err(),
+                    ),
+                };
+                differences.push(format!("{}: {problem}", path.display()));
+            }
+        }
+        count_with_xdata
+    }
+
+    let mut differences = Vec::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let count_with_xdata = compare(&root, &mut differences);
+    differences.sort_unstable();
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+    assert!(count_with_xdata > 0, "no fixture DWGs with object XDATA were saved");
+}
+
+/// `without_object_xdata` is for consumers that never write the document
+/// back: it does not decode the object EED into `object_xdata`, which can be
+/// seconds on a drawing whose non-entity objects carry large XDATA. The raw
+/// EED stays, so a DWG written from the lean document still carries the
+/// object XDATA. `without_roundtrip_data` alone keeps the map.
+#[test]
+fn without_object_xdata_leaves_the_map_empty_and_keeps_raw_eed_for_saving() {
+    use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+
+    for version in [DxfVersion::AC1018, DxfVersion::AC1032] {
+        let mut source = CadDocument::with_version(version);
+        let layer = source.layers.get("0").unwrap().handle;
+        let mut record = ExtendedDataRecord::new("AcCmTransparency");
+        record.add_value(XDataValue::Integer32(0));
+        source.set_object_xdata_record(layer, record);
+        let dwg = DwgWriter::write_to_vec(&source).unwrap();
+
+        let full = read(&dwg, DwgReadOptions::default());
+        assert!(
+            full.object_xdata(layer).is_some(),
+            "default read should decode object XDATA {version:?}"
+        );
+        let expected = full.object_xdata(layer).unwrap().clone();
+
+        let roundtrip = read(&dwg, DwgReadOptions::default().without_roundtrip_data());
+        assert_eq!(
+            roundtrip.object_xdata(layer),
+            Some(&expected),
+            "without_roundtrip_data alone keeps the object XDATA {version:?}"
+        );
+
+        let no_object = read(
+            &dwg,
+            DwgReadOptions::default()
+                .without_roundtrip_data()
+                .without_object_xdata(),
+        );
+        assert!(
+            no_object.object_xdata.is_empty(),
+            "without_object_xdata should leave the map empty {version:?}"
+        );
+        assert_eq!(no_object.layers.iter().count(), full.layers.iter().count(), "{version:?}");
+        assert_eq!(no_object.entities().count(), full.entities().count(), "{version:?}");
+
+        let resaved = read(&DwgWriter::write_to_vec(&no_object).unwrap(), DwgReadOptions::default());
+        assert_eq!(
+            resaved.object_xdata(layer),
+            Some(&expected),
+            "DWG written from the no-object-XDATA document keeps the object XDATA {version:?}"
+        );
+    }
+}

@@ -1384,6 +1384,22 @@ pub struct DwgReadOptions {
     /// byte for byte.
     #[cfg_attr(feature = "serde", serde(default))]
     pub skip_roundtrip_data: bool,
+    /// When `true`, the decoded XDATA of non-entity objects and table records
+    /// is not built: `CadDocument::object_xdata` stays empty. That saves the
+    /// decode time and memory on drawings whose objects carry large EED (for
+    /// example `DgnLineStyle` ACAD records), for readers that only draw or
+    /// query the document and never save it.
+    ///
+    /// The map is also where readers find some records: an annotative block's
+    /// `AcadAnnotative` and `AcDbBlockRepBTag` records in its block record,
+    /// and an annotative layout's `AcadAnnoAV` record. A DWG written from the
+    /// document still carries the object XDATA (the raw EED is kept), while a
+    /// DXF written from it leaves the object XDATA out.
+    ///
+    /// The default (`false`) decodes the map, as a DXF read does.
+    /// A read [as stored](DwgReader::with_stored_form) always decodes it for the save check.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub skip_object_xdata: bool,
 }
 
 
@@ -1450,6 +1466,13 @@ impl DwgReadOptions {
     /// it is written anew: a save then refuses the drawing and names the record.
     pub fn without_roundtrip_data(mut self) -> Self {
         self.skip_roundtrip_data = true;
+        self
+    }
+
+    /// Read without decoding the object XDATA map
+    /// (see [`Self::skip_object_xdata`]).
+    pub fn without_object_xdata(mut self) -> Self {
+        self.skip_object_xdata = true;
         self
     }
 
@@ -2462,6 +2485,7 @@ impl<R: Read + Seek> DwgReader<R> {
         }
     }
 
+    #[expect(clippy::type_complexity, reason = "an optional borrowed entity-visitor closure; an alias for the `dyn FnMut` would need a lifetime parameter to keep the borrow's object lifetime and would hide the closure's signature")]
     fn read_with_optional_visitor(
         &mut self,
         visit: Option<
@@ -2487,6 +2511,7 @@ impl<R: Read + Seek> DwgReader<R> {
         }
     }
 
+    #[expect(clippy::type_complexity, reason = "an optional borrowed entity-visitor closure; an alias for the `dyn FnMut` would need a lifetime parameter to keep the borrow's object lifetime and would hide the closure's signature")]
     fn read_drawing(
         &mut self,
         visit: Option<
@@ -3060,6 +3085,7 @@ impl<R: Read + Seek> DwgReader<R> {
                         builder.set_failsafe(failsafe);
                         builder.set_skip_roundtrip_data(self.options.skip_roundtrip_data);
                         builder.set_stored_form(stored, whole_drawing);
+                        builder.set_skip_object_xdata(self.options.skip_object_xdata && !stored);
                         if let Some(progress) = &self.progress {
                             builder.set_progress_callback(std::sync::Arc::clone(progress));
                         }
@@ -6292,8 +6318,10 @@ mod field_xdata_tests {
             apps.push(handle.value());
         }
         let handle = doc.allocate_handle();
-        let mut field = Field::default();
-        field.handle = handle;
+        let mut field = Field {
+            handle,
+            ..Field::default()
+        };
         let mut class = crate::classes::DxfClass::new("FIELD", "AcDbField");
         class.proxy_flags = crate::classes::ProxyFlags(1152);
         doc.classes.add_or_update(class);
@@ -6349,7 +6377,7 @@ mod dwg_reader_tests {
         assert_eq!(section_name_from_field(&[0u8; 64]), "");
     }
 
-    use crate::entities::{Body, EntityType, Region, Solid3D};
+    use crate::entities::{EntityType, Solid3D};
     use crate::types::{Transform, Vector3};
 
     /// The SAB of a body whose two vertex points have the bounding-box centre
@@ -6374,12 +6402,12 @@ mod dwg_reader_tests {
         let sab = centred_sab();
         let mut document = crate::document::CadDocument::new();
         let solid = document
-            .add_entity(EntityType::Solid3D(Solid3D::new()))
+            .add_entity(EntityType::Solid3D(Box::default()))
             .unwrap();
         let region = document
-            .add_entity(EntityType::Region(Region::new()))
+            .add_entity(EntityType::Region(Box::default()))
             .unwrap();
-        let body = document.add_entity(EntityType::Body(Body::new())).unwrap();
+        let body = document.add_entity(EntityType::Body(Box::default())).unwrap();
         let handles = [solid, region, body];
         let blobs = handles.iter().map(|h| (h.value(), sab.clone())).collect();
         assert_eq!(
@@ -6445,7 +6473,7 @@ mod dwg_reader_tests {
         let mut document = crate::document::CadDocument::new();
         let mut solid = Solid3D::new();
         solid.point_of_reference = Vector3::new(1.0, 2.0, 3.0);
-        let handle = document.add_entity(EntityType::Solid3D(solid)).unwrap();
+        let handle = document.add_entity(EntityType::Solid3D(Box::new(solid))).unwrap();
         let blobs = vec![(handle.value(), centred_sab())];
         assert_eq!(
             super::attach_acds_record_blobs(&mut document, blobs, true),

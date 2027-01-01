@@ -193,7 +193,7 @@ fn plain(version: DxfVersion, closed: bool) -> CadDocument {
         .into();
     polyline.seqend_handle = Some(Handle::new(first.end));
     polyline.seqend_data = given_data(first.end);
-    doc.add_entity(EntityType::Polyline2D(polyline)).unwrap();
+    doc.add_entity(EntityType::Polyline2D(Box::new(polyline))).unwrap();
 
     let mut polyline = Polyline3D::new();
     owner(&mut polyline.common, second.owner);
@@ -208,7 +208,7 @@ fn plain(version: DxfVersion, closed: bool) -> CadDocument {
         .into();
     polyline.seqend_handle = Some(Handle::new(second.end));
     polyline.seqend_data = given_data(second.end);
-    doc.add_entity(EntityType::Polyline3D(polyline)).unwrap();
+    doc.add_entity(EntityType::Polyline3D(Box::new(polyline))).unwrap();
 
     let mut mesh = PolygonMeshEntity::new();
     owner(&mut mesh.common, third.owner);
@@ -238,7 +238,7 @@ fn plain(version: DxfVersion, closed: bool) -> CadDocument {
     }
     faces.seqend_handle = Some(Handle::new(fourth.end));
     faces.seqend_data = given_data(fourth.end);
-    doc.add_entity(EntityType::PolyfaceMesh(faces)).unwrap();
+    doc.add_entity(EntityType::PolyfaceMesh(Box::new(faces))).unwrap();
 
     let mut reference = Insert::new("Tagged", Vector3::new(3.0, 4.0, 0.0));
     owner(&mut reference.common, last.owner);
@@ -250,7 +250,7 @@ fn plain(version: DxfVersion, closed: bool) -> CadDocument {
     }
     reference.seqend_handle = Some(Handle::new(last.end));
     reference.seqend_data = given_data(last.end);
-    doc.add_entity(EntityType::Insert(reference)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(reference))).unwrap();
     doc
 }
 

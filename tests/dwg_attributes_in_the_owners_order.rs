@@ -61,7 +61,7 @@ fn drawing(version: DxfVersion) -> CadDocument {
             reference.attributes.push(attribute);
         }
         reference.seqend_handle = Some(Handle::new(owner + 0x880));
-        doc.add_entity(EntityType::Insert(reference)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(reference))).unwrap();
     }
     doc
 }

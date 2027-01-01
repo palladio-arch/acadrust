@@ -2964,7 +2964,7 @@ fn stored_entity_changes(
                 dwg_handle_bits,
                 raw_dxf_codes,
                 dwg_source_version,
-            } = read;
+            } = read.as_ref();
             hold(
                 *dxf_name == now.dxf_name
                     && *dwg_type_code == now.dwg_type_code
@@ -3489,6 +3489,19 @@ pub struct CadDocument {
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) civil_session_crossed: HashSet<(u64, i32)>,
 
+    /// The site containers a grading was taken back from in this session:
+    /// the application holds their faces in the order they are listed
+    /// (as it held them before the grading went), not as opening the
+    /// drawing rebuilds them from the edges.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) civil_session_faces: HashSet<u64>,
+
+    /// The grading records taken back in this session, as they were: one
+    /// written again from the same record is put back so.
+    #[cfg(feature = "civil")]
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) civil_kept_records: Vec<crate::classes::aec::civil::create::KeptRecord>,
+
     /// Section-view style (`AcDbSectionViewStyle`) display fields, decoded from
     /// the DWG for rendering section marks (arrow size, label height, …). A file
     /// normally has one; the first decoded is kept. `None` for new/DXF documents
@@ -3589,15 +3602,14 @@ impl CadDocument {
         surface: &crate::entities::Surface,
         version: DxfVersion,
     ) -> crate::entities::SurfaceKind {
-        use crate::entities::SurfaceKind;
-        let was_read_so = || {
-            let form = self.as_read.formed.get(&surface.common.handle);
-            self.is_format_read(version) && form.is_some_and(|form| form.kind == Some(surface.kind))
-        };
-        if surface.kind == SurfaceKind::Nurb && version < DxfVersion::AC1027 && !was_read_so() {
-            SurfaceKind::Generic
-        } else {
+        let kind = surface.kind.for_version(version);
+        if kind != surface.kind && self.is_format_read(version)
+            && self.as_read.formed.get(&surface.common.handle)
+                .is_some_and(|form| form.kind == Some(surface.kind))
+        {
             surface.kind
+        } else {
+            kind
         }
     }
 
@@ -3911,6 +3923,9 @@ impl CadDocument {
             civil_session_edges: HashSet::new(),
             civil_session_graded: HashSet::new(),
             civil_session_crossed: HashSet::new(),
+            civil_session_faces: HashSet::new(),
+            #[cfg(feature = "civil")]
+            civil_kept_records: Vec::new(),
             section_view_style: None,
             view_rep_refs: HashMap::new(),
             section_view_reps: Vec::new(),

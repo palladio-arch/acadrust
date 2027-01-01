@@ -1215,7 +1215,7 @@ fn a_copied_solid_history_node_keeps_first_write_order() {
     let mut seed = CadDocument::with_version(DxfVersion::AC1032);
     register(&mut seed, "ZEBRA");
     register(&mut seed, VENDOR);
-    let solid = seed.add_entity(EntityType::Solid3D(Solid3D::new())).unwrap();
+    let solid = seed.add_entity(EntityType::Solid3D(Box::new(Solid3D::new()))).unwrap();
     let operation = SolidHistoryOperation::Box(Box::new(SolidHistoryBox {
         base: SolidHistoryNodeBase::new(1),
         length: 2.0,
@@ -1231,7 +1231,7 @@ fn a_copied_solid_history_node_keeps_first_write_order() {
     let node = source.solid_history_graph(solid).unwrap().nodes[0];
     assert_eq!(applications(records(&source, node)), ["ZEBRA", VENDOR]);
 
-    let target = source.add_entity(EntityType::Solid3D(Solid3D::new())).unwrap();
+    let target = source.add_entity(EntityType::Solid3D(Box::new(Solid3D::new()))).unwrap();
     let copied = source.copy_solid_history(solid, target).unwrap().nodes[0];
     let mut edited = ExtendedDataRecord::new("ZEBRA");
     edited.add_value(XDataValue::Integer16(61));

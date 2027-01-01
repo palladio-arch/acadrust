@@ -243,9 +243,9 @@ pub(crate) struct ClassRecords {
 /// own, the number of records of each class and whether all were encoded.
 pub(crate) type WrittenRecords = (
     Vec<u8>,
-    Vec<(u64, u32)>,
+    HandleOffsets,
     Option<BoundingBox3D>,
-    Vec<(Handle, Vec<u8>)>,
+    SabEntries,
     HashMap<i16, ClassRecords>,
     bool,
 );
@@ -427,6 +427,11 @@ pub struct DwgObjectWriter<'a> {
 /// What [`DwgObjectWriter::written_xdata`] finds: the blocks of each record,
 /// each with the handle of its application.
 pub(crate) type WrittenXData = HashMap<Handle, Vec<(u64, Vec<u8>)>>;
+/// Each written object's handle and the byte offset of its record.
+type HandleOffsets = Vec<(u64, u32)>;
+
+/// The SAB data of the ACIS entities written: (entity handle, SAB bytes).
+type SabEntries = Vec<(Handle, Vec<u8>)>;
 
 struct ParallelEntityBatch {
     output: Vec<u8>,
@@ -877,9 +882,9 @@ impl<'a> DwgObjectWriter<'a> {
         self,
     ) -> (
         Vec<u8>,
-        Vec<(u64, u32)>,
+        HandleOffsets,
         Option<BoundingBox3D>,
-        Vec<(Handle, Vec<u8>)>,
+        SabEntries,
     ) {
         let ((output, handles, extents, sab_entries, _, _), _) = self.write_records();
         (output, handles, extents, sab_entries)
@@ -1603,22 +1608,15 @@ impl<'a> DwgObjectWriter<'a> {
         let holding = stored
             .iter()
             .find(|values| library_eed::description_in(values).is_some());
-        let stored_description =
-            holding.and_then(|values| library_eed::description_in(values));
-        let is_changed = stored_description.unwrap_or_default() != layer.description;
-        // The text before it stays.
-        let first = holding.and_then(|values| library_eed::texts(values).next());
-        let changed = is_changed.then(|| {
-            vec![
-                crate::xdata::XDataValue::String(first.unwrap_or_default().to_string()),
-                crate::xdata::XDataValue::String(layer.description.clone()),
-            ]
-        });
+        let changed = crate::tables::layer::changed_description(
+            holding.map_or(&[], AsRef::as_ref),
+            &layer.description,
+        );
         let app = app.handle.value();
-        if stored.iter().map(AsRef::as_ref).chain(changed.as_deref()).any(|values| {
-            self.has_text_too_long(values)
-        }) {
-            return (None, self.layer_description_stretches(layer, app, changed));
+        if stored.iter().map(AsRef::as_ref).chain(changed.as_ref().map(|values| values.as_slice()))
+            .any(|values| self.has_text_too_long(values))
+        {
+            return (None, self.layer_description_stretches(layer, app, changed.map(Vec::from)));
         }
         let description = changed.map(|values| {
             let code_page = crate::io::dxf::code_page::dwg_code_page_index(
@@ -2715,6 +2713,9 @@ impl<'a> DwgObjectWriter<'a> {
     /// leaving only the BLOCK/ENDBLK markers. This matches the reader, which
     /// writes/reads no owned-object count for an xref block (see the
     /// `is_xref` guards in the header).
+    ///
+    /// The reader keeps the order of the source in `entity_handles`, so this
+    /// is that order unless the caller changed it.
     fn listed_entities(&self, record: &BlockRecord) -> Vec<Handle> {
         if record.flags.is_xref || record.flags.is_xref_overlay {
             return Vec::new();
@@ -3669,7 +3670,7 @@ mod tests {
     fn object_writer_allocates_above_an_existing_polyface_end() {
         let mut doc = CadDocument::with_version(DxfVersion::AC1032);
         let owner = doc
-            .add_entity(EntityType::PolyfaceMesh(crate::entities::PolyfaceMesh::new()))
+            .add_entity(EntityType::PolyfaceMesh(Box::default()))
             .unwrap();
         let marker = Handle::new(doc.next_handle());
         let Some(EntityType::PolyfaceMesh(mesh)) = doc.get_entity_mut(owner) else {

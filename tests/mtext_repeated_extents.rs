@@ -317,7 +317,7 @@ fn hosts(is_annotative: bool) -> Hosts {
     definition.is_multiline = true;
     definition.mtext_flag = MTextFlag::MultiLine;
     definition.embedded_mtext = inside(INSIDE[0]);
-    let definition = doc.add_entity(EntityType::AttributeDefinition(definition)).unwrap();
+    let definition = doc.add_entity(EntityType::AttributeDefinition(Box::new(definition))).unwrap();
     let mut held = AttributeEntity::new("NOTES".into(), "one line".into());
     held.is_multiline = true;
     held.mtext_flag = MTextFlag::MultiLine;
@@ -326,7 +326,7 @@ fn hosts(is_annotative: bool) -> Hosts {
     let attribute = held.common.handle;
     let mut insert = Insert::new("Title", Vector3::ZERO);
     insert.attributes.push(held);
-    let insert = doc.add_entity(EntityType::Insert(insert)).unwrap();
+    let insert = doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     let marker = add_marker(&mut doc, inside(INSIDE[2]).map(|text| *text));
     Hosts { doc, definition, insert, attribute, marker }
 }

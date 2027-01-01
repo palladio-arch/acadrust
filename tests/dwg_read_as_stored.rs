@@ -145,6 +145,66 @@ fn rewrite_ordinary(source: &[u8]) -> Vec<u8> {
     write(&read_ordinary(source))
 }
 
+#[test]
+fn an_r2000_table_keeps_the_content_that_is_not_in_its_entity() {
+    use acadrust::entities::{BreakOptionFlags, Table, TableCell};
+
+    let mut source = CadDocument::with_version(DxfVersion::AC1015);
+    let mut table = Table::new(Vector3::ZERO, 1, 1);
+    table.rows[0].cells[0] = TableCell::text("Cell");
+    table.name = "Content name".into();
+    table.break_options = BreakOptionFlags::ENABLE_BREAKS | BreakOptionFlags::REPEAT_TOP_LABELS;
+    table.break_spacing = 2.0;
+    let handle = source.add_entity(EntityType::Table(Box::new(table))).unwrap();
+    let first = write(&source);
+    let before = RawDrawing::read(&first);
+    let content = |doc: &CadDocument| {
+        doc.objects.iter().find_map(|(&handle, object)| match object {
+            ObjectType::TableContent(table) if table.name == "Content name" => Some(handle),
+            _ => None,
+        }).expect("table content with its original name")
+    };
+    for (mut doc, mode) in [
+        (read_ordinary(&first), "ordinary"),
+        (read_as_stored(&first, ReadMode::Ordinary).expect("read R2000 as stored"), "stored"),
+    ] {
+        let Some(EntityType::Table(table)) = doc.get_entity(handle) else {
+            panic!("{mode}: missing table");
+        };
+        assert!(table.name.is_empty(), "{mode}: the flat table does not carry the content name");
+        let content_handle = content(&doc);
+        let roundtrip = doc.xrecord(handle, "ACAD_XREC_ROUNDTRIP").expect("table roundtrip record").handle;
+        assert!(before.xrecord(roundtrip.value()).windows(2).any(|pair| {
+            pair == [
+                XRecordEntry::int16(70, 1),
+                XRecordEntry::int32(90, (BreakOptionFlags::ENABLE_BREAKS | BreakOptionFlags::REPEAT_TOP_LABELS).bits() as i32),
+            ]
+        }), "the source roundtrip record has the break options");
+
+        let mut new = Table::new(Vector3::ZERO, 1, 1);
+        new.rows[0].cells[0] = TableCell::text("New cell");
+        let new_handle = doc.add_entity(EntityType::Table(Box::new(new))).unwrap();
+        let second = write(&doc);
+        let after = RawDrawing::read(&second);
+        for record in [content_handle, roundtrip] {
+            let original = before.record(record.value()).1.raw_merged_data();
+            let saved = after.record(record.value()).1.raw_merged_data();
+            assert!(original == saved, "{mode}: existing table record {record} changed");
+        }
+
+        let read = read_ordinary(&second);
+        assert_eq!(content(&read), content_handle);
+        let record = read.named_objects_dictionary().unwrap().get("ACDB_RECOMPOSE_DATA").unwrap();
+        let Some(ObjectType::XRecord(record)) = read.objects.get(&record) else {
+            panic!("{mode}: missing recompose record");
+        };
+        let mut listed: Vec<_> = record.entries.iter().filter(|entry| entry.code == 330)
+            .filter_map(|entry| entry.value.as_handle()).filter(|h| [handle, new_handle].contains(h)).collect();
+        listed.sort_unstable();
+        assert_eq!(listed, [handle, new_handle], "{mode}");
+    }
+}
+
 const HANDLES: &str = "AcDb:Handles";
 const OBJECTS: &str = "AcDb:AcDbObjects";
 const CLASSES: &str = "AcDb:Classes";
@@ -828,7 +888,7 @@ fn check_r14_hatch(version: DxfVersion) {
         S(1), N(1), XDataValue::Handle(boundary), S(0), S(1), N(0),
     ];
     insert.common.extended_data.upsert_record(definition);
-    let reference = doc.add_entity(EntityType::Insert(insert)).unwrap().value();
+    let reference = doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap().value();
     let source = write(&doc);
     let raw = RawDrawing::read(&source);
     let original = raw.inventory();
@@ -993,7 +1053,7 @@ fn decomposed_block(version: DxfVersion) -> Decomposed {
         attribute.insertion_point = point;
         let attr = attribute.common.handle;
         copy.attributes.push(attribute);
-        let insert = doc.add_entity(EntityType::Insert(copy)).unwrap();
+        let insert = doc.add_entity(EntityType::Insert(Box::new(copy))).unwrap();
         copies.push(DecomposedCopy {
             insert: insert.value(),
             attribute: attr.value(),
@@ -1008,7 +1068,7 @@ fn decomposed_block(version: DxfVersion) -> Decomposed {
     let mut marker = ExtendedDataRecord::new(DECOMPOSITION);
     marker.values.push(XDataValue::Integer16(1));
     wrapper.common.extended_data.upsert_record(marker);
-    let wrapper = doc.add_entity(EntityType::Insert(wrapper)).unwrap().value();
+    let wrapper = doc.add_entity(EntityType::Insert(Box::new(wrapper))).unwrap().value();
     let mut list = XRecord::named(RECOMPOSE);
     list.handle = doc.allocate_handle();
     list.owner = doc.header.named_objects_dict_handle;
@@ -1557,7 +1617,7 @@ fn add_masked_definition(doc: &mut CadDocument, name: &str, text: &str) -> u64 {
     def.insertion_point = Vector3::new(2.0, 3.0, 0.0);
     def.height = 2.5;
     make_masked(&mut def, text);
-    doc.add_entity(EntityType::AttributeDefinition(def)).unwrap().value()
+    doc.add_entity(EntityType::AttributeDefinition(Box::new(def))).unwrap().value()
 }
 
 /// Let a definition hold `text` of two lines, with a mask behind it.
@@ -1671,7 +1731,7 @@ fn a_stored_attribute_made_multiline_is_split_beside_an_untouched_one() {
     let untouched = add_masked_definition(&mut doc, "UNTOUCHED", "Source first line\\PSource second line");
     let mut single = AttributeDefinition::new("CHANGED".into(), "Prompt".into(), "One line".into());
     single.height = 2.5;
-    let handle = doc.add_entity(EntityType::AttributeDefinition(single)).unwrap();
+    let handle = doc.add_entity(EntityType::AttributeDefinition(Box::new(single))).unwrap();
     let source = write(&doc);
     let raw = RawDrawing::read(&source);
     assert_masked_attribute(&raw, untouched, "Source first line\\PSource second line");
@@ -1757,7 +1817,7 @@ fn lines_of_a_multiline_attribute_keep_their_own_dictionaries() {
     let handles = lines.each_ref().map(|line| line.common.handle);
     let mut insert = Insert::new("Tagged", Vector3::ZERO);
     insert.attributes.extend(lines);
-    let insert = doc.add_entity(EntityType::Insert(insert)).unwrap();
+    let insert = doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     let mut held = Vec::new();
     for (n, line) in handles.into_iter().enumerate() {
         let mut dictionary = Dictionary::new();
@@ -2322,7 +2382,7 @@ impl RawRecord {
             unknown.raw_dwg_data = Some(self.bytes.clone());
             unknown.dwg_handle_bits = self.handle_bits;
             unknown.dwg_source_version = Some(self.version);
-            doc.add_entity(EntityType::Unknown(unknown)).unwrap();
+            doc.add_entity(EntityType::Unknown(Box::new(unknown))).unwrap();
         } else {
             doc.objects.insert(handle, ObjectType::Unknown {
                 type_name: name.into(),
@@ -2505,7 +2565,7 @@ fn an_embedded_image_is_held_as_the_kind_the_file_stores() {
         tail: vec![true, false, true],
         online_map: None,
     }));
-    let handle = doc.add_entity(EntityType::RasterImage(image)).unwrap();
+    let handle = doc.add_entity(EntityType::RasterImage(Box::new(image))).unwrap();
     let source = write(&doc);
     let kind = format!("{}/{}", class.0, class.1);
     assert_eq!(RawDrawing::read(&source).inventory()[&handle.value()], kind);
@@ -2692,14 +2752,14 @@ fn structured_source(version: DxfVersion) -> Vec<u8> {
         vertex.handle = Handle::new(handle);
         vertex
     }).into();
-    doc.add_entity(EntityType::Polyline2D(polyline)).unwrap();
+    doc.add_entity(EntityType::Polyline2D(Box::new(polyline))).unwrap();
     let mut insert = Insert::new("Tagged", Vector3::ZERO);
     insert.common.handle = Handle::new(INSERT);
     insert.seqend_handle = Some(Handle::new(INSERT_END));
     let mut attribute = AttributeEntity::simple("TAG", "text");
     attribute.common.handle = Handle::new(ATTRIBUTE);
     insert.attributes.push(attribute);
-    doc.add_entity(EntityType::Insert(insert)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     let mut circle = Circle::new();
     circle.common.handle = Handle::new(CIRCLE);
     doc.add_entity(EntityType::Circle(circle)).unwrap();
@@ -2711,7 +2771,7 @@ fn structured_source(version: DxfVersion) -> Vec<u8> {
         vertex.handle = Handle::new(handle);
         vertex
     }).into();
-    doc.add_entity(EntityType::Polyline3D(polyline)).unwrap();
+    doc.add_entity(EntityType::Polyline3D(Box::new(polyline))).unwrap();
     let mut mesh = PolygonMeshEntity::new();
     mesh.common.handle = Handle::new(MESH);
     (mesh.m_vertex_count, mesh.n_vertex_count) = (1, 2);
@@ -2732,7 +2792,7 @@ fn structured_source(version: DxfVersion) -> Vec<u8> {
     let mut face = PolyfaceFace::triangle(1, 2, 1);
     face.common.handle = Handle::new(FACE);
     faces.add_face(face);
-    doc.add_entity(EntityType::PolyfaceMesh(faces)).unwrap();
+    doc.add_entity(EntityType::PolyfaceMesh(Box::new(faces))).unwrap();
     let source = write(&doc);
     let inventory = RawDrawing::read(&source).inventory();
     for (handle, kind) in [
@@ -3901,7 +3961,7 @@ mod added {
             S(1), N(0), S(0), S(1), N(0),
         ];
         insert.common.extended_data.upsert_record(definition);
-        doc.add_entity(EntityType::Insert(insert)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
         write(&doc)
     }
 
@@ -4268,7 +4328,7 @@ mod added {
                 doc.dwg_source_version = Some(version);
                 doc.summary_info.title = "Title".into();
                 let body = acadrust::entities::acis::primitives::build_box([0.0; 3], 2.0, 3.0, 4.0).to_sat_string();
-                doc.add_entity(EntityType::Solid3D(acadrust::entities::Solid3D::from_sat(&body))).unwrap();
+                doc.add_entity(EntityType::Solid3D(Box::new(acadrust::entities::Solid3D::from_sat(&body)))).unwrap();
                 let record = raw_record(&doc, 81, false, 0, |w| {
                     w.write_bit_long(project.len() as i32);
                     w.write_bytes(project);
@@ -5716,7 +5776,7 @@ mod added {
             let mut value = AttributeEntity::simple("TAG", "text");
             value.common.handle = Handle::new(ATTRIBUTE);
             insert.attributes.push(value);
-            doc.add_entity(EntityType::Insert(insert)).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
         }
         let record = raw_record(&doc, RAW_CLASS, true, 0, |w| {
             w.write_3bit_double(Vector3::new(1.0, 2.0, 0.0));
@@ -5960,7 +6020,7 @@ mod added {
             SolidHistoryLoft, SolidHistoryLoftParameters, SolidHistoryNodeBase, SolidHistoryOperation,
         };
         let mut doc = CadDocument::with_version(AC1032);
-        let solid = doc.add_entity(EntityType::Solid3D(Solid3D::new())).unwrap();
+        let solid = doc.add_entity(EntityType::Solid3D(Box::new(Solid3D::new()))).unwrap();
         doc.create_solid_history(solid, SolidHistoryOperation::Loft(Box::new(SolidHistoryLoft {
             base: SolidHistoryNodeBase::new(1),
             parameters: Some(SolidHistoryLoftParameters { start_magnitude: 2.5, ..Default::default() }),
@@ -6001,7 +6061,7 @@ mod added {
         // A solid that names its history by the record of the older formats. The
         // library writes such a file only with the record put in as bytes.
         let mut doc = CadDocument::with_version(AC1032);
-        let solid = doc.add_entity(EntityType::Solid3D(Solid3D::new())).unwrap();
+        let solid = doc.add_entity(EntityType::Solid3D(Box::new(Solid3D::new()))).unwrap();
         let operation = SolidHistoryOperation::Box(Box::new(SolidHistoryBox {
             base: SolidHistoryNodeBase::new(1), length: 2.0, width: 3.0, height: 4.0, ..Default::default()
         }));
@@ -7297,8 +7357,8 @@ mod one_of_two_forms {
             block.block_entity_handle = at(BEGIN_AT);
             block.block_end_handle = at(END_AT);
             doc.block_records.add(block).unwrap();
-            doc.add_entity(EntityType::Polyline2D(polyline(set))).unwrap();
-            doc.add_entity(EntityType::Insert(reference(set, &name))).unwrap();
+            doc.add_entity(EntityType::Polyline2D(Box::new(polyline(set)))).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(reference(set, &name)))).unwrap();
             doc.add_entity(EntityType::Line(line(set))).unwrap();
             let mut polyline = Polyline3D::new();
             polyline.common.handle = at(POLYLINE_3D_AT);
@@ -7307,7 +7367,7 @@ mod one_of_two_forms {
                 vertex.handle = at(place);
                 vertex
             }).into();
-            doc.add_entity(EntityType::Polyline3D(polyline)).unwrap();
+            doc.add_entity(EntityType::Polyline3D(Box::new(polyline))).unwrap();
             let mut mesh = PolygonMeshEntity::new();
             mesh.common.handle = at(MESH_AT);
             (mesh.m_vertex_count, mesh.n_vertex_count) = (1, 2);
@@ -7328,7 +7388,7 @@ mod one_of_two_forms {
             let mut face = PolyfaceFace::triangle(1, 2, 1);
             face.common.handle = at(FACE_AT);
             faces.add_face(face);
-            doc.add_entity(EntityType::PolyfaceMesh(faces)).unwrap();
+            doc.add_entity(EntityType::PolyfaceMesh(Box::new(faces))).unwrap();
         }
         doc
     }
@@ -7627,8 +7687,8 @@ mod one_of_two_forms {
             block.block_entity_handle = doc.allocate_handle();
             block.block_end_handle = doc.allocate_handle();
             doc.block_records.add(block).unwrap();
-            vec![EntityType::Line(line(set)), EntityType::Polyline2D(polyline(set)),
-                EntityType::Insert(reference(set, "New"))]
+            vec![EntityType::Line(line(set)), EntityType::Polyline2D(Box::new(polyline(set))),
+                EntityType::Insert(Box::new(reference(set, "New")))]
         };
         let copy = |doc: &mut CadDocument| -> Vec<EntityType> {
             [LINE_AT, POLYLINE_AT, INSERT_AT].map(|at| doc.get_entity(Handle::new(set + at)).unwrap().clone()).into()
@@ -7724,7 +7784,7 @@ mod one_of_two_forms {
         check_numbers("the number of a line's weight beside a corner under its handle", &wanted, |source| {
             let files = saves_after(source, |doc| {
                 doc.get_entity_mut(Handle::new(line)).unwrap().common_mut().color = Color::Index(3);
-                let mut added = EntityType::Polyline2D(polyline(SETS[0]));
+                let mut added = EntityType::Polyline2D(Box::new(polyline(SETS[0])));
                 without_handles(&mut added);
                 if let EntityType::Polyline2D(added) = &mut added {
                     added.vertices[0].handle = Handle::new(line);
@@ -7809,8 +7869,8 @@ mod one_of_two_forms {
         check_numbers(&format!("new records of the same kinds, {removal:?}"), &wanted, |source| {
             saves_after(source, |doc| {
                 take_all_out(doc);
-                for entity in [EntityType::Line(line(set)), EntityType::Polyline2D(polyline(set)),
-                    EntityType::Insert(reference(set, &format!("Tagged{set:X}")))] {
+                for entity in [EntityType::Line(line(set)), EntityType::Polyline2D(Box::new(polyline(set))),
+                    EntityType::Insert(Box::new(reference(set, &format!("Tagged{set:X}"))))] {
                     doc.add_entity(entity).unwrap();
                 }
             })
@@ -7935,7 +7995,7 @@ mod one_of_two_forms {
     fn boxed(handle: u64) -> EntityType {
         let mut solid = Solid3D::from_sat(&build_box([0.0; 3], 2.0, 3.0, 4.0).to_sat_string());
         solid.common.handle = Handle::new(handle);
-        EntityType::Solid3D(solid)
+        EntityType::Solid3D(Box::new(solid))
     }
 
     fn make_history(doc: &mut CadDocument, solid: u64) -> u64 {
@@ -8719,9 +8779,9 @@ mod points_beside_bodies {
     fn entity(kind: Kind, at: f64) -> EntityType {
         let body = build_box([10.0 * at + 1.0, 2.0, 3.0], 2.0, 3.0, 4.0).to_sat_string();
         let mut entity = match kind {
-            Kind::Solid => EntityType::Solid3D(Solid3D::from_sat(&body)),
-            Kind::Region => EntityType::Region(Region::from_sat(&body)),
-            Kind::Body => EntityType::Body(Body::from_sat(&body)),
+            Kind::Solid => EntityType::Solid3D(Box::new(Solid3D::from_sat(&body))),
+            Kind::Region => EntityType::Region(Box::new(Region::from_sat(&body))),
+            Kind::Body => EntityType::Body(Box::new(Body::from_sat(&body))),
             Kind::Surface => {
                 let mut surface = Surface::new(SurfaceKind::Plane);
                 surface.acis_data = AcisData::from_sat(&body);
@@ -10214,7 +10274,7 @@ mod names_nothing {
     fn reference(handle: u64) -> EntityType {
         let mut insert = Insert::new("Part", Vector3::new((handle & 0xffff) as f64, 2.0, 0.0));
         insert.common.handle = Handle::new(handle);
-        EntityType::Insert(insert)
+        EntityType::Insert(Box::new(insert))
     }
 
     /// Let a block reference stand for another block.
@@ -10393,7 +10453,7 @@ mod names_nothing {
             vertex.handle = Handle::new(handle);
             vertex
         }).into();
-        doc.add_entity(EntityType::Polyline2D(path)).unwrap();
+        doc.add_entity(EntityType::Polyline2D(Box::new(path))).unwrap();
         let mut watching = circle(WATCHING);
         let EntityType::Circle(shape) = &mut watching else { panic!("a circle was made") };
         (shape.radius, shape.common.reactors) = (RADIUS, form_before(LIVE));
@@ -10944,14 +11004,14 @@ mod names_nothing {
         }).into();
         space.vertices[0].subentity = data();
         (space.seqend_handle, space.seqend_data) = (Some(Handle::new(SPACE_END)), data());
-        doc.add_entity(EntityType::Polyline3D(space)).unwrap();
+        doc.add_entity(EntityType::Polyline3D(Box::new(space))).unwrap();
         let mut tagged = Insert::new("Elsewhere", Vector3::ZERO);
         tagged.common.handle = Handle::new(TAGGED);
         let mut attribute = AttributeEntity::simple("TAG", "text");
         (attribute.common.handle, attribute.common.reactors) = (Handle::new(TAG), two());
         tagged.attributes.push(attribute);
         (tagged.seqend_handle, tagged.seqend_data) = (Some(Handle::new(TAGGED_END)), data());
-        doc.add_entity(EntityType::Insert(tagged)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(tagged))).unwrap();
         let mut file = write(&doc);
         for record in OWNED {
             rename(&mut file, record, &[(STANDS_IN[0], NOTHING[0])]);
@@ -11368,7 +11428,7 @@ mod names_nothing {
             let mut attribute = AttributeEntity::simple("TAG", "text");
             attribute.common.handle = handle;
             insert.attributes.push(attribute);
-            doc.add_entity(EntityType::Insert(insert)).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
         }),
         ("VERTEX", |doc, handle| add_faces(doc, handle, Handle::NULL)),
         ("VERTEX", |doc, handle| add_faces(doc, Handle::NULL, handle)),
@@ -11382,7 +11442,7 @@ mod names_nothing {
         let mut triangle = PolyfaceFace::triangle(1, 2, 3);
         triangle.common.handle = face;
         faces.add_face(triangle);
-        doc.add_entity(EntityType::PolyfaceMesh(faces)).unwrap();
+        doc.add_entity(EntityType::PolyfaceMesh(Box::new(faces))).unwrap();
     }
 
     #[test]
@@ -12077,7 +12137,7 @@ mod names_nothing {
         }
         let mut reference = Insert::new("Outer", Vector3::ZERO);
         reference.common.handle = Handle::new(OUTER_REFERENCE);
-        doc.add_entity(EntityType::Insert(reference)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(reference))).unwrap();
         write(&doc)
     }
 
@@ -12217,7 +12277,7 @@ mod names_nothing {
         fresh.common.handle = Handle::new(FRESH);
         fresh.attributes.push(AttributeEntity::simple("TAG", "text"));
         fresh.seqend_handle = Some(Handle::new(INSERT_END));
-        doc.add_entity(EntityType::Insert(fresh)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(fresh))).unwrap();
     }
 
     /// Those of the owners that nobody touched.
@@ -13039,7 +13099,7 @@ mod native_loft {
             SolidHistoryOperation,
         };
         let mut doc = CadDocument::with_version(DxfVersion::AC1032);
-        let handle = doc.add_entity(EntityType::Solid3D(Solid3D::new())).unwrap();
+        let handle = doc.add_entity(EntityType::Solid3D(Box::new(Solid3D::new()))).unwrap();
         doc.create_solid_history(handle, SolidHistoryOperation::Loft(Box::new(SolidHistoryLoft {
             base: SolidHistoryNodeBase::new(1),
             parameters: Some(SolidHistoryLoftParameters {
@@ -14082,9 +14142,9 @@ mod ends_of_solid_records {
     fn entity(kind: Kind, at: f64) -> EntityType {
         let body = build_box([10.0 * at + 1.0, 2.0, 3.0], 2.0, 3.0, 4.0).to_sat_string();
         let mut entity = match kind {
-            Kind::Solid => EntityType::Solid3D(Solid3D::from_sat(&body)),
-            Kind::Region => EntityType::Region(Region::from_sat(&body)),
-            Kind::Body => EntityType::Body(Body::from_sat(&body)),
+            Kind::Solid => EntityType::Solid3D(Box::new(Solid3D::from_sat(&body))),
+            Kind::Region => EntityType::Region(Box::new(Region::from_sat(&body))),
+            Kind::Body => EntityType::Body(Box::new(Body::from_sat(&body))),
             Kind::Surface(kind) => {
                 let mut surface = surface(kind);
                 surface.acis_data = AcisData::from_sat(&body);
@@ -15809,7 +15869,7 @@ mod untouched {
             polyline.vertices.push(corner);
         }
         let mut doc = CadDocument::with_version(version);
-        doc.add_entity(EntityType::Polyline2D(polyline)).unwrap();
+        doc.add_entity(EntityType::Polyline2D(Box::new(polyline))).unwrap();
         let source = write(&doc);
         assert_eq!(stored_widths(&source), (DEFAULTS, widths.to_vec()), "{version:?}: the source");
         source
@@ -16030,7 +16090,7 @@ mod untouched {
             line.vertices.push(corner);
         }
         let mut doc = CadDocument::with_version(AC1009);
-        doc.add_entity(EntityType::Polyline2D(line)).unwrap();
+        doc.add_entity(EntityType::Polyline2D(Box::new(line))).unwrap();
         let source = write(&doc);
         let holds = |file: &[u8], real: f64| file.windows(8).any(|bytes| bytes == real.to_le_bytes());
         assert!(holds(&source, defaults.0) && holds(&source, defaults.1), "the source has the defaults");
@@ -17458,7 +17518,7 @@ mod untouched {
     fn later_solid() -> Vec<u8> {
         let mut solid = Solid3D::new();
         solid.acis_data = AcisData::from_sab(solid_data(215));
-        with_later_data(EntityType::Solid3D(solid), ["3DSOLID", ""])
+        with_later_data(EntityType::Solid3D(Box::new(solid)), ["3DSOLID", ""])
     }
 
     fn lacks(file: &[u8], handle: u64, data: &[u8], what: &str) -> Option<String> {
@@ -17484,7 +17544,7 @@ mod untouched {
         data[NUMBER].copy_from_slice(&[0; 4]);
         let mut solid = Solid3D::new();
         solid.acis_data = AcisData::from_sab(solid_data(215));
-        let source = with_solid_data(EntityType::Solid3D(solid), ["3DSOLID", ""], data.clone());
+        let source = with_solid_data(EntityType::Solid3D(Box::new(solid)), ["3DSOLID", ""], data.clone());
         assert_kept(check_own_format("a solid", &source, RAW_HANDLE, true, &ALL_WAYS, |file| {
             lacks(file, RAW_HANDLE, &data[..NUMBER.end], "the head").or_else(|| lacks(file, RAW_HANDLE, &data, "the body"))
         }));
@@ -17560,7 +17620,7 @@ mod untouched {
         let mut solid = Solid3D::new();
         solid.acis_data = AcisData::from_sab(given.clone());
         let mut doc = CadDocument::with_version(AC1021);
-        let handle = doc.add_entity(EntityType::Solid3D(solid)).unwrap().value();
+        let handle = doc.add_entity(EntityType::Solid3D(Box::new(solid))).unwrap().value();
         match DwgWriter::write_to_vec(&doc) {
             Ok(written) => assert_eq!(lacks(&written, handle, &given[..19], "the release"), None),
             Err(error) => assert!(says(&error.to_string(), &[&hex(handle)]), "{error}"),
@@ -17712,7 +17772,7 @@ mod untouched {
         text.dwg_x_direction = Some(Vector3::new(1.2345678, 2.7654321, 0.0));
         text.rotation = 2.7654321_f64.atan2(1.2345678);
         let mut doc = CadDocument::with_version(AC1032);
-        let handle = doc.add_entity(EntityType::AttributeDefinition(definition)).unwrap().value();
+        let handle = doc.add_entity(EntityType::AttributeDefinition(Box::new(definition))).unwrap().value();
         let mut source = write(&doc);
         clear_direction(&mut source, handle);
         assert_kept(check_own_format("a definition", &source, handle, true, &ALL_WAYS, |file| {
@@ -18142,7 +18202,7 @@ mod untouched {
     fn new_later_solid() -> EntityType {
         let mut solid = Solid3D::new();
         solid.acis_data = AcisData::from_sab(solid_data(LATER));
-        EntityType::Solid3D(solid)
+        EntityType::Solid3D(Box::new(solid))
     }
 
     fn new_light() -> EntityType { EntityType::Light(Box::new(Light::new())) }
@@ -18579,7 +18639,7 @@ mod untouched {
             }
             if !with_reference { doc.remove_entity(reference.expect("the block's reference")).unwrap(); }
             let ellipse = acadrust::Ellipse::from_center_axes(Vector3::ZERO, Vector3::new(4.0, 0.0, 0.0), 0.5);
-            doc.add_entity(EntityType::Ellipse(ellipse)).unwrap();
+            doc.add_entity(EntityType::Ellipse(Box::new(ellipse))).unwrap();
             match DwgWriter::write_to_vec(&doc) {
                 Ok(written) => {
                     let (_, definition, attribute) = stated(&written);
@@ -18745,7 +18805,7 @@ mod untouched {
         let mut solid = Solid3D::new();
         solid.common.handle = Handle::new(RAW_HANDLE);
         solid.acis_data = AcisData::from_sab(own.clone());
-        let solid = doc.add_entity(EntityType::Solid3D(solid)).unwrap();
+        let solid = doc.add_entity(EntityType::Solid3D(Box::new(solid))).unwrap();
         let step = SolidHistoryBrep { base: SolidHistoryNodeBase::new(1), acis_data: AcisData::from_sab(own.clone()), ..Default::default() };
         let step = doc.create_solid_history(solid, SolidHistoryOperation::Brep(Box::new(step))).expect("a history").nodes[0].value();
         let mut file = write(&doc);
@@ -19415,7 +19475,7 @@ mod untouched {
         let handle = doc.allocate_handle();
         line.vertices[1].handle = handle;
         line.vertices[1].subentity = Some(Box::new(acadrust::entities::SubentityData { extended_data: data, ..Default::default() }));
-        doc.add_entity(EntityType::Polyline2D(line)).unwrap();
+        doc.add_entity(EntityType::Polyline2D(Box::new(line))).unwrap();
         handle
     }
 
@@ -19425,7 +19485,7 @@ mod untouched {
         let handle = doc.allocate_handle();
         line.seqend_handle = Some(handle);
         line.seqend_data = Some(Box::new(acadrust::entities::SubentityData { extended_data: data, ..Default::default() }));
-        doc.add_entity(EntityType::Polyline2D(line)).unwrap();
+        doc.add_entity(EntityType::Polyline2D(Box::new(line))).unwrap();
         handle
     }
 
@@ -19440,7 +19500,7 @@ mod untouched {
         attribute.common.extended_data = data;
         let mut insert = Insert::new("Tagged", Vector3::ZERO);
         insert.attributes.push(attribute);
-        doc.add_entity(EntityType::Insert(insert)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
         handle
     }
 
@@ -20003,7 +20063,7 @@ mod untouched {
         let own = || {
             let mut solid = Solid3D::new();
             solid.acis_data = AcisData::from_sab(solid_data(215));
-            EntityType::Solid3D(solid)
+            EntityType::Solid3D(Box::new(solid))
         };
         let later = solid_data(LATER);
         let both = with_added(&later_solid(), read_ordinary, own());
@@ -20338,7 +20398,7 @@ mod untouched {
             definition.common.handle = freed;
             definition.insertion_point = Vector3::new(70.0, 80.0, 0.0);
             definition.alignment_point = Vector3::new(7.0, 8.0, 0.0);
-            doc.add_entity(EntityType::AttributeDefinition(definition)).unwrap();
+            doc.add_entity(EntityType::AttributeDefinition(Box::new(definition))).unwrap();
             let written = read_ordinary(&write(&doc));
             let point = written.entities().find_map(|entity| match entity {
                 EntityType::AttributeDefinition(definition) if definition.tag == "ADDED" => Some(definition.alignment_point),
@@ -20676,7 +20736,7 @@ mod untouched {
                 doc.add_object_reactor(Handle::new(RAW_HANDLE), Handle::new(NO_ONES));
                 let mut line = Polyline2D::new();
                 line.vertices = [0.0, 5.0].map(|x| Vertex2D::new(Vector3::new(x, 0.0, 0.0))).into();
-                let line = doc.add_entity(EntityType::Polyline2D(line)).unwrap();
+                let line = doc.add_entity(EntityType::Polyline2D(Box::new(line))).unwrap();
                 let Some(EntityType::Polyline2D(held)) = doc.get_entity_mut(line) else { panic!("the polyline") };
                 held.seqend_handle = Some(Handle::new(NO_ONES));
                 doc.remove_entity(line).expect("the polyline");

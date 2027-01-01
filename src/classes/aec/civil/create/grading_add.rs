@@ -233,7 +233,96 @@ const UNUSED: u32 = 0x40_0000;
 /// Adds a grading by Grade to Distance from `g.feature_line` (see the
 /// module) and returns the grading's handle.
 pub fn add_grading_to_distance(doc: &mut CadDocument, g: &GradeToDistance) -> Result<Handle, DxfError> {
+    add_grading_to_distance_as(doc, g, None)
+}
+
+/// A grading record as it was taken back (see
+/// [`remove_grading_to_distance_keeping`]): its record, its feature lines
+/// and grading, and its criteria copy.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeptRecord {
+    record: GradeToDistance,
+    entities: Vec<EntityType>,
+    copy: (Handle, ObjectType),
+    /// Where its block listed each of its entities: the handle listed
+    /// before it.
+    listed: Vec<(Handle, Option<Handle>)>,
+    /// Its criteria copy's place in its criteria.
+    slot: CopySlot,
+    /// The records its taking back rewrote (its site's container, its
+    /// criteria, the face it held): each as it was and as it was left.
+    objects: Vec<(Handle, ObjectType, ObjectType)>,
+    held: Option<(Handle, EntityType, EntityType)>,
+}
+
+/// A criteria copy's id and name, and where its criteria listed them and
+/// its reference.
+#[derive(Debug, Clone, PartialEq)]
+struct CopySlot {
+    id: i32,
+    name: String,
+    first_at: usize,
+    ref_at: usize,
+    string_at: usize,
+}
+
+/// Whether `a` and `b` write the same grading: alike but for who writes it
+/// and when, their points within a thousandth (a record made elsewhere
+/// solves its daylight to a few millionths), a closed daylight's start
+/// given again at its end or not.
+fn same_record(a: &GradeToDistance, b: &GradeToDistance) -> bool {
+    let near = |p: &[f64; 3], q: &[f64; 3]| p.iter().zip(q).all(|(x, y)| (x - y).abs() <= 1e-3);
+    let plain = |g: &GradeToDistance| GradeToDistance { daylight: Vec::new(), anchor: [0.0; 3], second_anchor: None, user: String::new(), now: 0.0, utc_offset: 0, product: String::new(), ..g.clone() };
+    let open = |d: &[[f64; 3]]| match d {
+        [first, .., last] if near(first, last) => d.len() - 1,
+        _ => d.len(),
+    };
+    let (n, m) = (open(&a.daylight), open(&b.daylight));
+    plain(a) == plain(b)
+        && n == m
+        && a.daylight[..n].iter().zip(&b.daylight[..m]).all(|(p, q)| near(p, q))
+        && near(&a.anchor, &b.anchor)
+        && match (&a.second_anchor, &b.second_anchor) {
+            (Some(p), Some(q)) => near(p, q),
+            (p, q) => p.is_none() && q.is_none(),
+        }
+}
+
+/// The handles a grading to distance takes of its own: its criteria copy,
+/// its new feature lines (the daylight's, then the start's and end's
+/// projections) and the grading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GradingHandles {
+    pub copy: Handle,
+    pub lines: Vec<Handle>,
+    pub grading: Handle,
+}
+
+/// [`add_grading_to_distance`], the grading taking `handles` (those
+/// [`remove_grading_to_distance_keeping`] gave back) when they are all free
+/// and as many feature lines as it makes; new handles otherwise.
+pub fn add_grading_to_distance_as(doc: &mut CadDocument, g: &GradeToDistance, handles: Option<&GradingHandles>) -> Result<Handle, DxfError> {
     g.target.check()?;
+    // The same record taken back is written from its own digits (its
+    // daylight as it was solved), who writes it and when the caller's.
+    let same = handles
+        .and_then(|k| doc.civil_kept_records.iter().find(|r| r.copy.0 == k.copy))
+        .filter(|r| same_record(&r.record, g))
+        .map(|r| GradeToDistance { user: g.user.clone(), now: g.now, utc_offset: g.utc_offset, product: g.product.clone(), ..r.record.clone() });
+    let g = same.as_ref().unwrap_or(g);
+    // Written back as it was onto the records as its taking back left them
+    // (nothing changed them since), those records go back as they were:
+    // their own digits and stamps.
+    let mut restore: Vec<(Handle, Result<ObjectType, EntityType>)> = match (same.is_some(), handles.and_then(|k| doc.civil_kept_records.iter().find(|r| r.copy.0 == k.copy))) {
+        (true, Some(r)) => r
+            .objects
+            .iter()
+            .filter(|(h, _, after)| doc.objects.get(h) == Some(after))
+            .map(|(h, was, _)| (*h, Ok(was.clone())))
+            .chain(r.held.iter().filter(|(h, _, after)| doc.get_entity(*h).is_some_and(|e| same_but_image(e, after))).map(|(h, was, _)| (*h, Err(was.clone()))))
+            .collect(),
+        _ => Vec::new(),
+    };
     // The footprint and its site.
     let (container, edge) = match doc.get_entity(g.feature_line) {
         Some(EntityType::Extended(x)) => match &x.data {
@@ -278,9 +367,38 @@ pub fn add_grading_to_distance(doc: &mut CadDocument, g: &GradeToDistance) -> Re
     // The handles, in the application's order: the copy, the daylight,
     // start and end feature lines (a closed footprint's daylight alone),
     // the grading.
-    let copy = doc.allocate_handle();
-    let lines: Vec<Handle> = new.new_edges().iter().map(|_| doc.allocate_handle()).collect();
-    let grading = doc.allocate_handle();
+    let free = |h: &Handle| *h != Handle::NULL && !doc.objects.contains_key(h) && doc.get_entity(*h).is_none();
+    let kept = handles.filter(|k| {
+        let mut all: Vec<Handle> = k.lines.iter().copied().chain([k.copy, k.grading]).collect();
+        let n = all.len();
+        all.sort_by_key(|h| h.value());
+        all.dedup();
+        k.lines.len() == new.new_edges().len() && all.len() == n && all.iter().all(free)
+    });
+    // The record as it was taken back, when written again from the same.
+    let taken = kept.and_then(|k| doc.civil_kept_records.iter().find(|r| r.copy.0 == k.copy).cloned());
+    let as_was = taken.clone().filter(|r| same_record(&r.record, g));
+    // Written again under its handles with its criteria and target as
+    // they were (its footprint or daylight changed): its criteria copy
+    // goes back as it was, and so does the criteria listing it while
+    // nothing changed it since (measured: a footprint's new elevations
+    // leave both records as they were).
+    let criteria_as_was = taken.clone().filter(|r| as_was.is_none() && r.record.criteria == g.criteria && r.record.target == g.target);
+    let criteria_back = criteria_as_was.as_ref().and_then(|r| r.objects.iter().find(|(h, _, after)| *h == g.criteria && doc.objects.get(h) == Some(after))).map(|(h, was, _)| (*h, was.clone()));
+    let (copy, lines, grading) = match kept {
+        Some(k) => (k.copy, k.lines.clone(), k.grading),
+        None => {
+            let copy = doc.allocate_handle();
+            let lines: Vec<Handle> = new.new_edges().iter().map(|_| doc.allocate_handle()).collect();
+            (copy, lines, doc.allocate_handle())
+        }
+    };
+    // The feature lines, the grading and the face it held name edges and
+    // faces by the container's ids. Those come out as they were only while
+    // the container is the one the taking back left: a feature line drawn
+    // since, or a neighbour not written again, shifts them.
+    let ids_kept = as_was.is_some() && restore.iter().any(|(h, _)| *h == container);
+    restore.retain(|(h, _)| ids_kept || as_was.is_some() && *h == g.criteria);
     // The container's references.
     let refs = refs_of(&c).ok_or_else(|| invalid("the container's references do not read"))?;
     // A closed footprint's inside face: the grading it holds (its graph
@@ -323,7 +441,7 @@ pub fn add_grading_to_distance(doc: &mut CadDocument, g: &GradeToDistance) -> Re
     let strings = c.decode().strings;
     let bits = s.write(&new, g);
     // The criteria copy and its criteria.
-    write_copy(doc, &source, &body, copy, g)?;
+    write_copy(doc, &source, &body, copy, g, taken.as_ref().map(|t| &t.slot), as_was.is_none())?;
     // The feature lines and the grading.
     let layer_handle = doc.layers.get(&g.layer).map(|l| l.handle).ok_or_else(|| invalid("the layer does not exist"))?;
     let space = doc.header.model_space_block_handle;
@@ -361,6 +479,81 @@ pub fn add_grading_to_distance(doc: &mut CadDocument, g: &GradeToDistance) -> Re
         return Err(invalid("the graded container does not read back with the new grading"));
     }
     doc.civil_session_graded.extend(new.new_edges().into_iter().map(|e| (container.value(), e)));
+    if let Some(as_was) = as_was {
+        for e in as_was.entities {
+            if let Some(at) = doc.get_entity_mut(e.common().handle) {
+                // On a container changed since, its ids are written anew,
+                // its drawn image (the same lines) kept.
+                match ids_kept {
+                    true => *at = e,
+                    false => at.common_mut().graphic_data.clone_from(&e.common().graphic_data),
+                }
+            }
+        }
+        doc.objects.insert(as_was.copy.0, as_was.copy.1);
+    }
+    if let Some(r) = criteria_as_was {
+        doc.objects.insert(r.copy.0, r.copy.1);
+        if let Some((h, was)) = criteria_back {
+            doc.objects.insert(h, was);
+        }
+    }
+    // The drawn boxes of the lines and the grading written: each line's
+    // own, the grading's over its footprint and its daylight (measured).
+    // Written back onto the container as the taking back left it, they
+    // are as they were.
+    if !ids_kept {
+        let points = |doc: &CadDocument, h: Handle| super::site::feature_line_vertices(doc, h).map(|v| v.iter().map(|x| (x.point, x.bulge)).collect::<Vec<_>>());
+        for h in &lines {
+            if let Some(p) = points(doc, *h) {
+                let (lo, hi) = super::box_graphic::feature_line_box(&p, false, true);
+                super::box_graphic::draw_box(doc, *h, lo, hi);
+            }
+        }
+        if let Some(p) = points(doc, g.feature_line) {
+            // The footprint's box, its lines' (their arcs) and its daylight.
+            let mut corners = vec![];
+            for p in std::iter::once(p).chain(lines.iter().filter_map(|h| points(doc, *h))) {
+                let (lo, hi) = super::box_graphic::feature_line_box(&p, false, false);
+                corners.extend([lo, hi]);
+            }
+            if let Some((lo, hi)) = super::box_graphic::extents(g.daylight.iter().map(|p| crate::types::Vector3::new(p[0], p[1], p[2])).chain(corners)) {
+                super::box_graphic::draw_box(doc, grading, lo, hi);
+            }
+        }
+    }
+    for (h, was) in restore {
+        match was {
+            Ok(o) => {
+                doc.objects.insert(h, o);
+            }
+            Err(e) => {
+                if let Some(at) = doc.get_entity_mut(h) {
+                    // Its box as the footprint's edit drew it.
+                    let image = at.common().graphic_data.clone();
+                    *at = e;
+                    at.common_mut().graphic_data = image;
+                }
+            }
+        }
+    }
+    // Written again under its handles: its entities go back where its
+    // block listed them, so the drawing order stays.
+    if let Some(taken) = taken {
+        if let Some(r) = doc.block_records.iter_mut().find(|r| r.handle == space) {
+            for (h, before) in taken.listed {
+                let Some(from) = r.entity_handles.iter().position(|x| *x == h) else { continue };
+                r.entity_handles.remove(from);
+                // First in the listing, after the one before it, or (that
+                // one gone) where it was.
+                let to = match before {
+                    None => 0,
+                    Some(b) => r.entity_handles.iter().position(|x| *x == b).map_or(from, |i| i + 1),
+                };
+                r.entity_handles.insert(to, h);
+            }
+        }
+    }
     Ok(grading)
 }
 
@@ -372,6 +565,38 @@ struct Marks {
     drawn: Vec<i32>,
     graded: Vec<i32>,
     ends: Vec<i32>,
+}
+
+/// The criteria a site's grading was made with (the set's criteria its
+/// criteria copy was taken from), whatever the grading's form. The copy
+/// is the second reference of a key (the references the container's keys
+/// take, in key order): of its first face's opening key when that key is
+/// of the plain form, so a grading that shares its footprint with others
+/// (each along a range of it) gives its own; otherwise (a face opening on
+/// a cut/fill crossing's key) of its footprint's first key. `None` when
+/// `grading` is not a site's grading or neither key holds a criteria
+/// copy.
+pub fn grading_criteria_of(doc: &CadDocument, grading: Handle) -> Option<Handle> {
+    let (container, (footprint, opening)) = doc.objects.iter().filter(|(_, o)| matches!(o, ObjectType::Civil(a) if a.dxf_name == "AECC_FEATURE_STYLE")).find_map(|(h, _)| {
+        super::site::grading_face_key(doc, *h, grading).map(|k| (*h, k))
+    })?;
+    let c = object(doc, container)?;
+    let (data, start, end) = fields_of(c)?;
+    let parsed = Container::parse(data, start, end)?;
+    let refs = refs_of(c)?;
+    let copy_of = |key: i32| {
+        let mut at = 0;
+        for k in &parsed.keys {
+            if k.key == key {
+                return object(doc, Handle::new(refs.get(at + 1)?.1)).filter(|o| o.dxf_name == "AECC_GRADING_CRITERIA");
+            }
+            at += key_refs(k.form)?;
+        }
+        None
+    };
+    let plain = parsed.keys.iter().any(|k| k.key == opening && k.form == 22);
+    let first = parsed.edges.iter().find(|e| e.id == footprint).and_then(|e| e.lists[0].first().copied());
+    plain.then(|| copy_of(opening)).flatten().or_else(|| first.and_then(copy_of)).map(|copy| copy.owner)
 }
 
 /// The form a grading by Grade to Distance of a lone feature line was
@@ -476,19 +701,26 @@ fn shared_daylight(doc: &CadDocument, container: Handle, grading: Handle, topolo
     let shared = |d: i32| all.iter().any(|f| f.grading != grading && f.daylight_edge == d);
     let mut pieces: Vec<Vec<&crate::classes::aec::civil::TopologyVertex>> = Vec::new();
     let mut reached = Vec::new();
+    let mut taken = Vec::new();
     for f in &faces {
         for p in [f.start_edge, f.end_edge] {
             if let Some(v) = edge(p).and_then(|e| e.last()) {
                 reached.push(v.node);
             }
         }
-        if f.daylight_edge != 0 && !shared(f.daylight_edge) {
+        // Its faces round a crossing keep one daylight line: taken once.
+        if f.daylight_edge != 0 && !shared(f.daylight_edge) && !taken.contains(&f.daylight_edge) {
+            taken.push(f.daylight_edge);
             let e = edge(f.daylight_edge)?;
             reached.extend([e.first()?.node, e.last()?.node]);
             pieces.push(e.iter().collect());
         }
     }
     for f in faces.iter().filter(|f| f.daylight_edge != 0 && shared(f.daylight_edge)) {
+        if taken.contains(&f.daylight_edge) {
+            continue;
+        }
+        taken.push(f.daylight_edge);
         let e = edge(f.daylight_edge)?;
         let at: Vec<usize> = e.iter().enumerate().filter(|(_, v)| reached.contains(&v.node)).map(|(i, _)| i).collect();
         let (from, to) = (*at.iter().min()?, *at.iter().max()?);
@@ -584,6 +816,12 @@ pub fn set_grading_styles(doc: &mut CadDocument, grading: Handle, style: Handle,
 /// carries its writing time), and nothing may have been added to the lists
 /// after it. Refused, by name, otherwise, with the drawing unchanged.
 pub fn remove_grading_to_distance(doc: &mut CadDocument, grading: Handle, g: &GradeToDistance) -> Result<(), DxfError> {
+    remove_grading_to_distance_keeping(doc, grading, g).map(|_| ())
+}
+
+/// [`remove_grading_to_distance`], giving back the handles the grading
+/// held, for [`add_grading_to_distance_as`] to write it again under them.
+pub fn remove_grading_to_distance_keeping(doc: &mut CadDocument, grading: Handle, g: &GradeToDistance) -> Result<GradingHandles, DxfError> {
     let (container, edge) = match doc.get_entity(g.feature_line) {
         Some(EntityType::Extended(x)) => match &x.data {
             ExtendedEntityData::Civil(a) if a.dxf_name == "AECC_FEATURE_LINE" => (
@@ -944,25 +1182,47 @@ pub fn remove_grading_to_distance(doc: &mut CadDocument, grading: Handle, g: &Gr
     let copy_id = CriteriaBody::parse(d, s0, e0).ok_or_else(|| invalid("the criteria copy does not read"))?.head;
     let (d, s0, e0) = fields_of(&source).ok_or_else(|| invalid("the criteria does not read"))?;
     let mut body = CriteriaBody::parse(d, s0, e0).ok_or_else(|| invalid("the criteria does not read"))?;
+    let first_at = body.first.iter().position(|v| *v == copy_id).unwrap_or(0);
     body.first.retain(|v| *v != copy_id);
     let mut source_refs = refs_of(&source).ok_or_else(|| invalid("the criteria's references do not read"))?;
+    let ref_at = source_refs.iter().position(|r| r.1 == copy.value()).unwrap_or(0);
     source_refs.retain(|r| r.1 != copy.value());
     let mut strings = source.decode().strings;
     let name = copied.decode().strings.first().cloned().unwrap_or_default();
+    let string_at = strings.iter().skip(2).position(|t| *t == name).map_or(2, |i| i + 2);
     if let Some(i) = strings.iter().skip(2).position(|t| *t == name) {
         strings.remove(i + 2);
     }
+    let slot = CopySlot { id: copy_id, name, first_at, ref_at, string_at };
     // The changes: the grading and its membership first (refused whole),
     // then the rest.
+    let owner = doc.get_entity(grading).map(|e| e.common().owner_handle);
+    let listing: Vec<Handle> = doc.block_records.iter().find(|r| Some(r.handle) == owner).map(|r| r.entity_handles.clone()).unwrap_or_default();
+    // In the listing's order, so each goes back after the one before it.
+    let listed = listing.iter().enumerate().filter(|(_, h)| lines.contains(h) || **h == grading).map(|(i, h)| (*h, i.checked_sub(1).map(|j| listing[j]))).collect();
+    let kept = KeptRecord {
+        record: g.clone(),
+        entities: lines.iter().chain([&grading]).filter_map(|h| doc.get_entity(*h).cloned()).collect(),
+        copy: (copy, doc.objects.get(&copy).cloned().ok_or_else(|| invalid("the keys' criteria copy is gone"))?),
+        listed,
+        slot,
+        objects: Vec::new(),
+        held: None,
+    };
+    let objects_was: Vec<(Handle, ObjectType)> = [container, source.handle].into_iter().filter_map(|h| doc.objects.get(&h).map(|o| (h, o.clone()))).collect();
+    let held_was = held.and_then(|h| doc.get_entity(h).map(|e| (h, e.clone())));
     super::grading_edit::remove_grading(doc, grading)?;
-    for h in lines {
-        doc.remove_entity(h);
+    doc.civil_kept_records.retain(|r| r.copy.0 != copy);
+    doc.civil_kept_records.push(kept);
+    for h in &lines {
+        doc.remove_entity(*h);
     }
     doc.objects.remove(&copy);
     rewrite_object(doc, source.handle, |w| body.write(w), Body { refs: source_refs, strings })?;
     let bits = back.emit();
     let strings = c.decode().strings;
     rewrite_object(doc, container, |w| bits.iter().for_each(|b| w.write_bit(*b)), Body { refs: refs_back, strings })?;
+    doc.civil_session_faces.insert(container.value());
     // The inside face's grading names its id again, and, graded inside, it
     // takes the footprint's shape again.
     if let Some(held) = held {
@@ -979,7 +1239,13 @@ pub fn remove_grading_to_distance(doc: &mut CadDocument, grading: Handle, g: &Gr
         };
         super::grading_entity::refit_face_grading(doc, held, Some(inside), restored, shape.as_ref())?;
     }
-    Ok(())
+    let objects: Vec<_> = objects_was.into_iter().filter_map(|(h, was)| doc.objects.get(&h).map(|now| (h, was, now.clone()))).collect();
+    let held = held_was.and_then(|(h, was)| doc.get_entity(h).map(|now| (h, was, now.clone())));
+    if let Some(r) = doc.civil_kept_records.iter_mut().find(|r| r.copy.0 == copy) {
+        r.objects = objects;
+        r.held = held;
+    }
+    Ok(GradingHandles { copy, lines, grading })
 }
 
 /// The label point, extents and mean elevation of the face a closed ring
@@ -1014,7 +1280,10 @@ fn sibling_refs(doc: &CadDocument, site: Handle) -> (Handle, Handle) {
 }
 
 /// The criteria copy at `copy` and the criteria's record listing it.
-fn write_copy(doc: &mut CadDocument, source: &crate::classes::ToolsetObject, body: &CriteriaBody, copy: Handle, g: &GradeToDistance) -> Result<(), DxfError> {
+/// One written again under its handle (`slot`) keeps its id, name and
+/// places; one written back as it was (not `typed`) leaves the criteria's
+/// typed values.
+fn write_copy(doc: &mut CadDocument, source: &crate::classes::ToolsetObject, body: &CriteriaBody, copy: Handle, g: &GradeToDistance, slot: Option<&CopySlot>, typed: bool) -> Result<(), DxfError> {
     // The copy's id: a derived id no criteria uses yet.
     let mut top = 0_i32;
     let mut names = 0_u64;
@@ -1036,8 +1305,10 @@ fn write_copy(doc: &mut CadDocument, source: &crate::classes::ToolsetObject, bod
             }
         }
     }
-    let id = (top + 1) | i32::MIN;
-    let name = (names + 1).to_string();
+    let (id, name) = match slot {
+        Some(s) => (s.id, s.name.clone()),
+        None => ((top + 1) | i32::MIN, (names + 1).to_string()),
+    };
     let stamp = ((g.now + 11_644_473_600.0) * 1.0e7).round() as u64;
     let mut keys = Vec::new();
     let values = g.target.values();
@@ -1074,17 +1345,17 @@ fn write_copy(doc: &mut CadDocument, source: &crate::classes::ToolsetObject, bod
     // names; the typed values its own (the stages' criteria keep the last
     // typed values).
     let mut b = body.clone();
-    for (ks, x) in values {
+    for (ks, x) in values.into_iter().filter(|_| typed) {
         b.set_value_keys(ks, x);
     }
-    b.first.insert(0, id);
+    b.first.insert(slot.map_or(0, |s| s.first_at.min(b.first.len())), id);
     let mut refs = refs_of(source).ok_or_else(|| invalid("the criteria's references do not read"))?;
-    refs.insert(0, soft_owner(copy.value()));
+    refs.insert(slot.map_or(0, |s| s.ref_at.min(refs.len())), soft_owner(copy.value()));
     let mut strings = source.decode().strings;
     if strings.len() < 2 {
         return Err(invalid("the criteria's names do not read"));
     }
-    strings.insert(2, name);
+    strings.insert(slot.map_or(2, |s| s.string_at.clamp(2, strings.len())), name);
     rewrite_object(doc, source.handle, |w| b.write(w), Body { refs, strings })
 }
 
@@ -1430,6 +1701,14 @@ fn move_refs(refs: &[Ref], from: &Orders, to: &Orders) -> Option<Vec<Ref>> {
     out.extend(moved(&refs[elements_end..edges_end], &from.edges, &to.edges)?);
     out.extend(moved(&refs[edges_end..], &from.faces, &to.faces)?);
     Some(out)
+}
+
+/// `a` and `b` the same but for their drawn image.
+fn same_but_image(a: &EntityType, b: &EntityType) -> bool {
+    let (mut a, mut b) = (a.clone(), b.clone());
+    a.common_mut().graphic_data = None;
+    b.common_mut().graphic_data = None;
+    a == b
 }
 
 /// A site's face grading no graph face of its container holds, if it is
@@ -2036,7 +2315,7 @@ impl Container {
                 // The daylight's point strictly inside the straight segment
                 // from the point to its neighbour `k`.
                 let lies = |k: Option<usize>, from: usize| {
-                    k.and_then(&at).is_some_and(|q| {
+                    k.and_then(at).is_some_and(|q| {
                         let (u, w) = ([q[0] - p[0], q[1] - p[1]], [day[0] - p[0], day[1] - p[1]]);
                         let len2 = u[0] * u[0] + u[1] * u[1];
                         let t = (u[0] * w[0] + u[1] * w[1]) / len2;
@@ -3031,6 +3310,8 @@ fn face_solid(n: &Graded, g: &GradeToDistance, quads: &[[P3; 4]]) -> Vec<u8> {
 }
 
 type P3 = [f64; 3];
+/// A graph face's ring as `face_ring` builds it: its points and its segments.
+type FaceRing = (Vec<P3>, Vec<[P3; 2]>);
 
 fn sub(p: P3, q: P3) -> P3 {
     [p[0] - q[0], p[1] - q[1], p[2] - q[2]]
@@ -3183,6 +3464,7 @@ impl Solid {
 
     /// An outside corner's cone lump: about the corner `at`, the daylight's
     /// arc from `q1` to `q2` sweeping `sweep` counter-clockwise.
+    #[expect(clippy::too_many_arguments, reason = "the lump ids and the corner geometry of the cone lump it writes")]
     fn cone(&mut self, lump: i32, next_lump: i32, at: P3, q1: P3, q2: P3, sweep: f64, up: f64) {
         let centre = [at[0], at[1], q1[2]];
         let major = sub(q2, centre);
@@ -3379,8 +3661,8 @@ pub struct GradeInfill {
 /// inside face whose edge a feature line runs into):
 ///
 /// - The container: a group element (kind 2, word 0x300, its seventh word
-///   the face element) and a face element (kind 1, word 0x300, last word
-///   1) whose solid is the face cut in triangles between its nodes (a line
+///   the face element) and a face element (kind 1, word 0x300, last
+///   word 1) whose solid is the face cut in triangles between its nodes (a line
 ///   into the face among them), its tail the group element's; no keys,
 ///   nodes, edges or graph faces change.
 /// - The references: the group's block (two nulls, the style, a null, the
@@ -3411,7 +3693,7 @@ pub fn add_grading_infill(doc: &mut CadDocument, g: &GradeInfill) -> Result<Hand
         _ => 10.0,
     };
     // The face round the pick: the smallest ring holding it.
-    let mut best: Option<(f64, usize, (Vec<P3>, Vec<[P3; 2]>))> = None;
+    let mut best: Option<(f64, usize, FaceRing)> = None;
     for (k, f) in s.faces.iter().enumerate().skip(1) {
         let Some(ring) = face_ring(&s, f.id, spacing) else { continue };
         let area = ring_area(&ring.0);
@@ -3628,7 +3910,7 @@ fn head_words(bits: &[bool]) -> Option<[i32; 7]> {
 /// out and back, and each other ring of the face (a line inside it
 /// touching no edge, an island) joined to it by a line there and back to
 /// its nearest point in sight. `None` for a face whose sides do not close.
-fn face_ring(s: &Container, face: i32, spacing: f64) -> Option<(Vec<P3>, Vec<[P3; 2]>)> {
+fn face_ring(s: &Container, face: i32, spacing: f64) -> Option<FaceRing> {
     let mut sides: Vec<(i32, i32, f64)> = Vec::new();
     for e in &s.edges {
         // A closed edge's last point runs to its first.
@@ -4017,5 +4299,95 @@ mod tests {
         assert_eq!(count(|c| matches!(c, AsmClass::Coedge { partner, .. } if *partner >= 0)), shared);
         // Nothing to fill in a sliver.
         assert!(ear_clip(&[p(0.0, 0.0), p(1.0, 0.0), p(2.0, 0.0)]).is_none());
+    }
+
+    /// A grading taken back when a drawing is opened and written again on
+    /// save: as it was onto the same site, and with its new edges once a
+    /// feature line drawn in between took its old ones.
+    #[test]
+    fn a_grading_written_again_names_its_own_edges() {
+        use super::super::site::{add_feature_line, add_site};
+        use crate::types::Vector3;
+        let mut doc = CadDocument::new();
+        // The group's record is edited in place in the form the stages show:
+        // its class numbered below 0x2F0, its handles of two bytes.
+        doc.classes = Default::default();
+        while doc.allocate_handle().value() < 0x1000 {}
+        let site = add_site(&mut doc, "Site", "").unwrap();
+        let line = |doc: &mut CadDocument, name: &str, y: f64| add_feature_line(doc, site, name, &[Vector3::new(0.0, y, 10.0), Vector3::new(100.0, y, 10.0)], None).unwrap();
+        line(&mut doc, "First", -500.0);
+        let footprint = line(&mut doc, "Footprint", 0.0);
+        let [tree, group, style, criteria] = [0; 4].map(|_| doc.allocate_handle());
+        // The empty group as the application saves it.
+        put_object(&mut doc, "AECC_GRADING_GROUP", group, tree, Vec::new(), |w| {
+            for v in [0x8000_0007_u32 as i32, 0, 0, 0x40] {
+                w.write_bit_long(v);
+            }
+            bits(w, &"0".repeat(52));
+            bits(w, "10001000000001101011011101011011110111111001111101001110011101010101000111111");
+        }, Body { refs: vec![soft_pointer(site.value())], strings: vec!["Group".into(), String::new()] }).unwrap();
+        // No writer makes these two from nothing: their classes are the
+        // drawing's.
+        doc.classes.add_or_update(crate::classes::DxfClass::new("AECC_GRADING_STYLE", "AeccDbGradingStyle"));
+        doc.classes.add_or_update(crate::classes::DxfClass::new("AECC_GRADING_CRITERIA", "AeccDbGradingCriteria"));
+        put_object(&mut doc, "AECC_GRADING_STYLE", style, tree, Vec::new(), |w| w.write_bit_long(0), Body { refs: Vec::new(), strings: vec!["Style".into()] }).unwrap();
+        let target = GradeTarget::Distance { distance: 20.0, slope: 0.5 };
+        let mut keys = vec![(0x0D03_3001, KeyValue::Long(target.code()))];
+        keys.extend(target.copy_keys().iter().map(|&id| match id {
+            0x3004 | 0x3121 | 0x3122 => (0x0203_0000 | u32::from(id), KeyValue::Double(1.0)),
+            0x101E | 0x101F => (0x1303_0000 | u32::from(id), KeyValue::Raw(0)),
+            _ => (0x0D03_0000 | u32::from(id), KeyValue::Long(0)),
+        }));
+        let body = CriteriaBody { head: 1, first: Vec::new(), second: Vec::new(), tail_bit: true, tail: Vec::new(), keys };
+        put_object(&mut doc, "AECC_GRADING_CRITERIA", criteria, tree, Vec::new(), |w| body.write(w), Body { refs: vec![soft_pointer(0)], strings: vec!["Criteria".into(), String::new()] }).unwrap();
+        let g = GradeToDistance {
+            feature_line: footprint,
+            group,
+            criteria,
+            style,
+            fill_style: Handle::NULL,
+            left: true,
+            target,
+            daylight: vec![[0.0, 20.0, 20.0], [100.0, 20.0, 20.0]],
+            layer: "0".into(),
+            user: String::new(),
+            now: 1.7e9,
+            utc_offset: 0,
+            product: "acadrust".into(),
+            anchor: [50.0, 10.0, 15.0],
+            second_anchor: None,
+            range: None,
+        };
+        let grading = add_grading_to_distance(&mut doc, &g).unwrap();
+        assert_eq!(grading_criteria_of(&doc, grading), Some(criteria));
+        assert_eq!(grading_criteria_of(&doc, footprint), None, "a feature line is no grading");
+        let written = doc.clone();
+        let kept = remove_grading_to_distance_keeping(&mut doc, grading, &g).unwrap();
+        let civil = |doc: &CadDocument, h: Handle| match doc.get_entity(h) {
+            Some(EntityType::Extended(x)) => match &x.data {
+                ExtendedEntityData::Civil(a) => Some(a.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let edge = |doc: &CadDocument, h: Handle| -> Option<i32> { civil(doc, h)?.feature_line_edge() };
+
+        let mut same = doc.clone();
+        assert_eq!(add_grading_to_distance_as(&mut same, &GradeToDistance { now: 1.8e9, ..g.clone() }, Some(&kept)).unwrap(), grading);
+        for h in kept.lines.iter().chain([&grading]) {
+            assert_eq!(same.get_entity(*h), written.get_entity(*h));
+        }
+        let container = Handle::new(civil(&written, footprint).and_then(|a| a.feature_line_container()).unwrap());
+        for h in [container, criteria, kept.copy] {
+            assert_eq!(same.objects.get(&h), written.objects.get(&h));
+        }
+
+        let drawn = line(&mut doc, "Drawn since", 900.0);
+        assert_eq!(edge(&doc, drawn), edge(&written, kept.lines[0]), "the new line takes the edge id that came free");
+        assert_eq!(add_grading_to_distance_as(&mut doc, &g, Some(&kept)).unwrap(), grading);
+        let site_grading = super::super::site::site_gradings(&doc, container).into_iter().find(|x| x.grading == grading).unwrap();
+        let edges: Vec<_> = kept.lines.iter().map(|h| edge(&doc, *h).unwrap()).collect();
+        assert_eq!(edges, [site_grading.daylight_edge, site_grading.start_edge, site_grading.end_edge]);
+        assert!(!edges.contains(&edge(&doc, drawn).unwrap()));
     }
 }
