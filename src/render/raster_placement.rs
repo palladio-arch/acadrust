@@ -47,7 +47,7 @@ impl RasterCache {
         };
         self.0.entry(key).or_insert_with(|| {
             let bytes = resources.and_then(|resources| resources.image(definition)).ok_or(ImageFailure::Missing)?;
-            let mut decoded = super::bitmap::decode(bytes).map_err(|_| ImageFailure::Unreadable)?;
+            let mut decoded = super::bitmap::decode(bytes).map_err(|_decode_error| ImageFailure::Unreadable)?;
             appearance.apply(decoded.pixels.as_chunks_mut::<4>().0);
             Ok(decoded)
         }).clone()
