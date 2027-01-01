@@ -186,6 +186,7 @@ fn compile_scene<'a>(
         stroke_cuts: Vec::new(),
         pending_strokes: Vec::new(),
         segment_stops: Vec::new(),
+        block_depth: 0,
     };
     compiler.walk_block(&block, &Frame::model(), &Transform::identity(), &[]);
     if compiler.text_halted {
@@ -195,7 +196,7 @@ fn compile_scene<'a>(
     scene.patterns = compiler.patterns.elements;
     if let Some(state) = &mut compiler.sheet_walk {
         if let Some(budget) = &mut compiler.budget {
-            if budget.spent(&scene) && state.limit.is_none() {
+            if budget.spent(&scene, &state.fills) && state.limit.is_none() {
                 state.limit = Some(CompileLimit::Vertices { limit: budget.max });
             }
         }
@@ -329,10 +330,7 @@ fn translate_boundary(path: &mut crate::entities::BoundaryPath, offset: Vector2)
 /// still names an xref file (a bound or detached reference keeps its path)
 /// but holds its own entities is ordinary content and is drawn.
 pub(crate) fn is_unresolved_xref(record: &crate::tables::BlockRecord) -> bool {
-    (record.flags.is_xref
-        || record.flags.is_xref_overlay
-        || record.flags.is_external
-        || !record.xref_path.is_empty())
+    (record.is_external_reference() || !record.xref_path.is_empty())
         && record.entity_handles.is_empty()
 }
 
@@ -563,6 +561,7 @@ struct Compiler<'a> {
     stroke_cuts: Vec<StrokeCut>,
     pending_strokes: Vec<Stroke>,
     segment_stops: Vec<f64>,
+    block_depth: usize,
 }
 
 /// [`Scene::patterns`] being built, each element list stored once.
@@ -622,6 +621,7 @@ struct VertexBudget {
     counted: usize,
     strokes: usize,
     fills: usize,
+    outlines: usize,
     pictures: usize,
     exceeded: bool,
 }
@@ -633,18 +633,20 @@ impl VertexBudget {
             counted: 0,
             strokes: 0,
             fills: 0,
+            outlines: 0,
             pictures: 0,
             exceeded: false,
         }
     }
 
     /// `true` once `scene` holds more than `max` vertices.
-    fn spent(&mut self, scene: &Scene) -> bool {
+    fn spent(&mut self, scene: &Scene, outlines: &[OutlineFill]) -> bool {
         if self.exceeded {
             return true;
         }
         self.strokes = self.strokes.min(scene.strokes.len());
         self.fills = self.fills.min(scene.fills.len());
+        self.outlines = self.outlines.min(outlines.len());
         self.pictures = self.pictures.min(scene.pictures.len());
         self.counted += scene.strokes[self.strokes..]
             .iter()
@@ -654,12 +656,14 @@ impl VertexBudget {
                 .iter()
                 .map(|fill| fill.triangles.len())
                 .sum::<usize>()
+            + outlines[self.outlines..].iter().flat_map(|fill| &fill.rings).map(Vec::len).sum::<usize>()
             + scene.pictures[self.pictures..]
                 .iter()
                 .map(|picture| picture.triangles.len())
                 .sum::<usize>();
         self.strokes = scene.strokes.len();
         self.fills = scene.fills.len();
+        self.outlines = outlines.len();
         self.pictures = scene.pictures.len();
         self.exceeded = self.counted > self.max;
         self.exceeded
@@ -1140,7 +1144,8 @@ impl<'doc> Compiler<'doc> {
             return false;
         };
         let reported = budget.exceeded;
-        if !budget.spent(&self.scene) {
+        let outlines = self.sheet_walk.as_ref().map_or(&[][..], |state| state.fills.as_slice());
+        if !budget.spent(&self.scene, outlines) {
             return false;
         }
         if let Some(state) = &mut self.sheet_walk {
@@ -1457,6 +1462,7 @@ impl<'doc> Compiler<'doc> {
     fn drawable_marks(
         &mut self,
         mut marks: Vec<super::style::PatternMark>,
+        entity: &EntityType,
     ) -> Vec<super::style::PatternMark> {
         let mut dropped = false;
         for mark in &mut marks {
@@ -1473,8 +1479,11 @@ impl<'doc> Compiler<'doc> {
         let visible = marks
             .iter()
             .any(|mark| mark.length > 1e-12 || is_complex_mark(mark));
-        if dropped && !visible {
-            return Vec::new();
+        if dropped {
+            self.diagnostic(entity.common().handle, kind_of(entity), DiagnosticKind::FontStandIn);
+            if !visible {
+                return Vec::new();
+            }
         }
         marks
     }
@@ -2525,6 +2534,7 @@ impl<'doc> Compiler<'doc> {
         let fill_from = self.scene.fills.len();
         let glyph_from = self.scene.glyphs.len();
         let picture_from = self.scene.pictures.len();
+        let outline_from = self.sheet_walk.as_ref().map_or(0, |state| state.fills.len());
         let cut_from = self.cut_mark();
         let budget_before = self.budget.clone();
         let mut low = Vector2::new(f64::INFINITY, f64::INFINITY);
@@ -2560,7 +2570,7 @@ impl<'doc> Compiler<'doc> {
         let clips = sheet_boundary.and_then(|boundary| self.push_clip(boundary));
         let streamed_strokes = self.sheet_walk.is_some() && clip.len() >= 3;
         if streamed_strokes {
-            self.stroke_cuts.push(StrokeCut::new(&clip, ClipSense::KeepInside));
+            self.stroke_cuts.push(StrokeCut::new(&clip, ClipSense::KeepInside, true));
         }
         self.walk_block("*Model_Space", &Frame::model(), &to_paper, &[]);
         if streamed_strokes {
@@ -2579,16 +2589,23 @@ impl<'doc> Compiler<'doc> {
         self.viewport_frozen = saved_frozen;
         self.visual = saved_visual;
         self.scene.visual_style = self.visual.clone();
-        clip_viewport_depth(
-            &mut self.scene,
-            stroke_from,
-            fill_from,
-            glyph_from,
-            picture_from,
-            viewport,
-            &to_paper,
-            self.curve_samples,
-        );
+        if viewport.status.front_clipping || viewport.status.back_clipping {
+            let mut no_outlines = Vec::new();
+            let outlines = self.sheet_walk.as_mut().map_or(&mut no_outlines, |state| &mut state.fills);
+            let stand_in = clip_viewport_depth(
+                &mut self.scene,
+                &self.patterns.elements,
+                [stroke_from, fill_from, glyph_from, picture_from, outline_from],
+                outlines,
+                viewport,
+                &to_paper,
+                self.curve_samples,
+            );
+            if stand_in {
+                self.omit_at(entity, &source.insert_path, DiagnosticKind::ClipStandIn,
+                    || "viewport depth crosses a filled surface or picture".into());
+            }
+        }
         let planar_stroke_from = if streamed_strokes { self.scene.strokes.len() } else { stroke_from };
         clip_recent_geometry(
             &mut self.scene,
@@ -2597,7 +2614,7 @@ impl<'doc> Compiler<'doc> {
             fill_from,
             glyph_from,
             picture_from,
-            &clip,
+            (ClipSense::KeepInside, &clip),
             self.curve_samples,
         );
         self.compact_cut_sources(cut_from);
@@ -2606,7 +2623,8 @@ impl<'doc> Compiler<'doc> {
         if let (Some(budget), Some(before)) = (self.budget.as_mut(), budget_before) {
             if !budget.exceeded {
                 *budget = before;
-                budget.spent(&self.scene);
+                let outlines = self.sheet_walk.as_ref().map_or(&[][..], |state| state.fills.as_slice());
+                budget.spent(&self.scene, outlines);
             }
         }
         if let Some(rect) = border {
@@ -2858,6 +2876,21 @@ impl<'doc> Compiler<'doc> {
         transform: &Transform,
         path: &[Handle],
     ) {
+        const MAX_BLOCK_DEPTH: usize = 64;
+        if self.block_depth >= MAX_BLOCK_DEPTH {
+            let record = self.record_id(insert.common.handle);
+            if let Some(state) = &mut self.sheet_walk {
+                if !self.measuring {
+                    state.limit = Some(CompileLimit::BlockDepth { record, limit: MAX_BLOCK_DEPTH });
+                }
+            } else {
+                self.omit(
+                    EntityRef { handle: insert.common.handle, insert_path: path.into() },
+                    "Insert", DiagnosticKind::Unsupported, || "insert nesting is too deep".into(),
+                );
+            }
+            return;
+        }
         let insert_doc = self.doc;
         let Some(record) = insert_doc.block_records.get(&insert.block_name) else {
             self.omit(
@@ -2872,8 +2905,14 @@ impl<'doc> Compiler<'doc> {
             self.diagnostic(insert.common.handle, "Insert", DiagnosticKind::XrefUnloaded);
             return;
         }
-        if is_unresolved_xref(record) {
-            if self.sheet_walk.is_some() {
+        let bound = self.sheet_walk.is_some();
+        let unresolved = if bound {
+            record.is_external_reference() && record.entity_handles.is_empty()
+        } else {
+            is_unresolved_xref(record)
+        };
+        if unresolved {
+            if bound {
                 self.draw_bound_xref(insert, record, &child, transform, path);
                 return;
             }
@@ -2899,11 +2938,12 @@ impl<'doc> Compiler<'doc> {
             });
             return;
         }
+        let Some(cells) = self.insert_cells(insert, path) else { return; };
         let base = Transform::from_translation(record.base_point * -1.0);
-        if !self.draw_block_cells(insert_doc, insert, record, None, &base, &child, transform, path) {
+        if !self.draw_block_cells((self.doc_id, insert_doc), insert, record, None, &base, &child, transform, path, cells) {
             return;
         }
-        if insert.attributes.is_empty() {
+        if bound || insert.attributes.is_empty() {
             return;
         }
         let insert_id = self.record_id(insert.common.handle);
@@ -2914,13 +2954,19 @@ impl<'doc> Compiler<'doc> {
             kind: InstanceKind::Block,
             cell: ArrayCell { row: 0, column: 0 },
         });
+        self.draw_insert_attributes(insert, &child, transform, path, insert_id);
+        self.restore_instances(previous);
+    }
+
+    fn draw_insert_attributes(
+        &mut self, insert: &Insert, child: &Frame, transform: &Transform, path: &[Handle], insert_id: RecordId,
+    ) {
         let owner = self.replace_owner(Some(insert_id));
         for attribute in &insert.attributes {
             let attribute = EntityType::AttributeEntity(Box::new(attribute.clone()));
-            self.draw(&attribute, &child, transform, path);
+            self.draw(&attribute, child, transform, path);
         }
         self.replace_owner(owner);
-        self.restore_instances(previous);
     }
 
     fn draw_bound_xref(
@@ -2998,11 +3044,12 @@ impl<'doc> Compiler<'doc> {
         transform: &Transform,
         path: &[Handle],
     ) {
-        let insert_doc = self.doc;
+        let Some(cells) = self.insert_cells(insert, path) else { return; };
+        let insert_doc = (self.doc_id, self.doc);
         let saved = self.enter_doc(id, doc);
         if let Some(record) = doc.block_records.get("*Model_Space") {
             let base = Transform::from_translation(doc.header.model_space_insertion_base * -1.0);
-            self.draw_block_cells(insert_doc, insert, record, binding, &base, child, transform, path);
+            self.draw_block_cells(insert_doc, insert, record, binding, &base, child, transform, path, cells);
         } else {
             self.leave_doc(saved);
             self.omit(
@@ -3014,15 +3061,28 @@ impl<'doc> Compiler<'doc> {
         self.leave_doc(saved);
     }
 
+    fn insert_cells(&mut self, insert: &Insert, path: &[Handle]) -> Option<Vec<Transform>> {
+        let cells = cell_transforms(insert);
+        if cells.is_empty() {
+            self.omit(
+                EntityRef { handle: insert.common.handle, insert_path: path.into() },
+                "Insert", DiagnosticKind::Unsupported, || "insert array is too large".into(),
+            );
+            None
+        } else {
+            Some(cells)
+        }
+    }
+
     /// The block of `insert`, `record`, drawn at each cell of the insert's
     /// array and clipped by the insert's clip boundary. The insert is in
     /// `insert_doc`, the block in [`Self::doc`]: they differ for an xref. `child` is
     /// the look the insert hands down.
-    /// `false` when the block is not drawn (a cycle, or too many cells).
+    /// `false` when the block is not drawn because it closes a cycle.
     #[expect(clippy::too_many_arguments, reason = "the insert, its block and the walk state it is drawn in")]
     fn draw_block_cells(
         &mut self,
-        insert_doc: &CadDocument,
+        (insert_doc_id, insert_doc): (DocId, &'doc CadDocument),
         insert: &Insert,
         record: &crate::tables::BlockRecord,
         binding: Option<RecordId>,
@@ -3030,6 +3090,7 @@ impl<'doc> Compiler<'doc> {
         child: &Frame,
         transform: &Transform,
         path: &[Handle],
+        cells: Vec<Transform>,
     ) -> bool {
         let key = record.name.to_ascii_lowercase();
         if self.stack.contains(&key) {
@@ -3039,20 +3100,13 @@ impl<'doc> Compiler<'doc> {
             );
             return false;
         }
-        let cells = cell_transforms(insert);
-        if cells.is_empty() {
-            self.omit(
-                EntityRef { handle: insert.common.handle, insert_path: path.into() },
-                "Insert", DiagnosticKind::Unsupported, || "insert array is too large".into(),
-            );
-            return false;
-        }
         let mut child_path = path.to_vec();
         let generated_insert = self.sheet_walk.as_ref().is_some_and(|state| state.generated);
         if !generated_insert {
             child_path.push(insert.common.handle);
         }
         self.stack.insert(key.clone());
+        self.block_depth += 1;
         let handles = self.ordered_handles(record);
         let saved_block_scale = self.block_scale;
         self.block_scale *= insert_block_scale(insert);
@@ -3093,13 +3147,18 @@ impl<'doc> Compiler<'doc> {
                             logical = Some((ClipSense::KeepOutside, hole));
                         }
                     }
-                    if polygon.is_none() {
-                        self.diagnostic(insert.common.handle, "Insert", DiagnosticKind::ClipStandIn);
-                    }
                 }
             }
             let terms = logical.as_ref().map(|(sense, ring)| (*sense, ring.as_slice()))
                 .or_else(|| polygon.as_deref().map(|ring| (ClipSense::KeepInside, ring)));
+            if filter.is_some() && terms.is_none() && !self.measuring {
+                if let Some(mut source) = self.provenance(insert.common.handle) {
+                    source.object = insert_id;
+                    source.record = Some(insert_id);
+                    let state = self.sheet_walk.as_mut().unwrap();
+                    state.diagnostics.push(Diagnostic { source, entity_kind: "Insert", kind: DiagnosticKind::ClipStandIn });
+                }
+            }
             let previous_window = self.active_window;
             if let Some((ClipSense::KeepInside, ring)) = terms {
                 let bounds = Bounds::from_points(ring.iter().copied());
@@ -3124,7 +3183,7 @@ impl<'doc> Compiler<'doc> {
             let picture_from = self.scene.pictures.len();
             let cut_from = self.cut_mark();
             let streamed_strokes = if let Some((sense, ring)) = terms.filter(|_| self.sheet_walk.is_some() && !self.measuring) {
-                self.stroke_cuts.push(StrokeCut::new(ring, sense));
+                self.stroke_cuts.push(StrokeCut::new(ring, sense, true));
                 true
             } else {
                 false
@@ -3144,6 +3203,19 @@ impl<'doc> Compiler<'doc> {
                 };
                 self.draw(entity, child, &to_world, &child_path);
             }
+            if self.sheet_walk.is_some() && index == 0 && !insert.attributes.is_empty() {
+                // Attributes are already positioned in the insert's parent
+                // space and resolve their records and styles in that drawing.
+                if binding.is_some() {
+                    let attachment = self.attachments.pop();
+                    let saved = self.enter_doc(insert_doc_id, insert_doc);
+                    self.draw_insert_attributes(insert, child, transform, path, insert_id);
+                    self.leave_doc(saved);
+                    self.attachments.extend(attachment);
+                } else {
+                    self.draw_insert_attributes(insert, child, transform, path, insert_id);
+                }
+            }
             if generated_insert {
                 self.sheet_walk.as_mut().expect("generated insert has sheet state").generated = true;
             }
@@ -3152,7 +3224,7 @@ impl<'doc> Compiler<'doc> {
             if streamed_strokes {
                 self.stroke_cuts.pop();
             }
-            if let Some(polygon) = polygon {
+            if let Some(boundary) = terms {
                 let planar_stroke_from = if streamed_strokes { self.scene.strokes.len() } else { stroke_from };
                 clip_recent_geometry(
                     &mut self.scene,
@@ -3161,7 +3233,7 @@ impl<'doc> Compiler<'doc> {
                     fill_from,
                     glyph_from,
                     picture_from,
-                    &polygon,
+                    boundary,
                     self.curve_samples,
                 );
                 self.compact_cut_sources(cut_from);
@@ -3169,6 +3241,7 @@ impl<'doc> Compiler<'doc> {
             self.restore_instances(previous);
         }
         self.block_scale = saved_block_scale;
+        self.block_depth -= 1;
         self.stack.remove(&key);
         true
     }
@@ -4336,7 +4409,7 @@ impl<'doc> Compiler<'doc> {
             self.pattern_scale,
             self.block_scale,
         );
-        let marks = self.drawable_marks(marks);
+        let marks = self.drawable_marks(marks, entity);
         let marks = self.measured_marks(marks, || points.to_vec(), entity, frame, &source);
         let lengths: Vec<f64> = marks.iter().map(|mark| mark.length).collect();
         let whole = self.keeps_pattern(&marks);
@@ -4540,7 +4613,7 @@ impl<'doc> Compiler<'doc> {
             self.pattern_scale,
             self.block_scale,
         );
-        let marks = self.drawable_marks(marks);
+        let marks = self.drawable_marks(marks, entity);
         let marks = self.measured_marks(
             marks,
             || curve_polyline(curves, samples),
@@ -4588,7 +4661,7 @@ impl<'doc> Compiler<'doc> {
             self.pattern_scale,
             self.block_scale,
         );
-        let marks = self.drawable_marks(marks);
+        let marks = self.drawable_marks(marks, entity);
         let marks = self.measured_marks(marks, || points.to_vec(), entity, frame, &source);
         let lengths: Vec<f64> = marks.iter().map(|mark| mark.length).collect();
         let has_width = widths.iter().any(|&(from, to)| from > 1e-9 || to > 1e-9);
@@ -5965,7 +6038,7 @@ impl<'doc> Compiler<'doc> {
                         fill_from,
                         glyph_from,
                         picture_from,
-                        &boundary,
+                        (ClipSense::KeepInside, &boundary),
                         self.curve_samples,
                     );
                 }
@@ -6091,11 +6164,16 @@ impl<'doc> Compiler<'doc> {
             let pixels = state.raster_cache.pixels(definition, image, state.options.resources);
             match pixels {
                 Ok(pixels) if state.options.pictures == super::PictureMode::Placements && !self.measuring => {
-                    let clips = match entity_clip(image, record, transform) {
+                    let boundary = entity_clip(image, record, transform);
+                    let stand_in = boundary.is_none() && super::raster_placement::rasters_clip(image);
+                    let clips = match boundary {
                         Some(boundary) => state.clips.iter().cloned().chain([boundary]).collect(),
                         None => std::sync::Arc::clone(&state.clips),
                     };
                     state.pictures.push(placement(image, definition, pixels, transform, clips));
+                    if stand_in {
+                        self.diagnostic(source.handle, "RasterImage", DiagnosticKind::ClipStandIn);
+                    }
                 }
                 Ok(pixels) => {
                     let opacity = 1.0 - (f32::from(image.fade) / 100.0).clamp(0.0, 1.0);
@@ -6263,7 +6341,7 @@ impl<'doc> Compiler<'doc> {
                         fill_from,
                         glyph_from,
                         picture_from,
-                        &boundary,
+                        (ClipSense::KeepInside, &boundary),
                         self.curve_samples,
                     );
                 }
@@ -6554,11 +6632,20 @@ impl<'doc> Compiler<'doc> {
                 .flags
                 .contains(crate::entities::ImageDisplayFlags::USE_CLIPPING_BOUNDARY)
             && image.clip_boundary.vertices.len() >= 2;
-        let (triangles, uvs) = if clipped {
+        let uncut = || quad_triangles(image.corners(), image.size.x as f32, image.size.y as f32);
+        let (triangles, uvs) = if !clipped {
+            uncut()
+        } else if self.sheet_walk.is_none() {
             clip_triangles(image)
+        } else if let Some(boundary) = super::raster_placement::local_boundary(image) {
+            bound_raster_triangles(image, &boundary)
         } else {
-            quad_triangles(image.corners(), image.size.x as f32, image.size.y as f32)
+            self.diagnostic(source.handle, "RasterImage", DiagnosticKind::ClipStandIn);
+            uncut()
         };
+        if triangles.is_empty() {
+            return;
+        }
         self.scene.pictures.push(super::scene::Picture {
             triangles: world(transform, triangles),
             uvs,
@@ -6884,20 +6971,15 @@ fn has_drawable_pattern_line(hatch: &crate::entities::Hatch) -> bool {
     })
 }
 
-#[expect(clippy::too_many_arguments, reason = "the scene, the marks where the viewport's geometry starts in each of its lists, and the viewport's clip settings")]
 fn clip_viewport_depth(
     scene: &mut Scene,
-    stroke_from: usize,
-    fill_from: usize,
-    glyph_from: usize,
-    picture_from: usize,
+    patterns: &[Vec<f64>],
+    [stroke_from, fill_from, glyph_from, picture_from, outline_from]: [usize; 5],
+    outlines: &mut Vec<OutlineFill>,
     viewport: &crate::entities::Viewport,
     paper_transform: &Transform,
     curve_samples: bool,
-) {
-    if !viewport.status.front_clipping && !viewport.status.back_clipping {
-        return;
-    }
+) -> bool {
     let linear = Matrix3::from_rows(
         [
             paper_transform.matrix.m[0][0],
@@ -6928,43 +7010,48 @@ fn clip_viewport_depth(
             .unwrap_or(point);
         (model - viewport.view_target).dot(&viewport.view_direction)
     };
-    let visible = |point: Vector3| {
-        let value = depth(point);
-        (!viewport.status.front_clipping || value <= viewport.front_clip_z)
-            && (!viewport.status.back_clipping || value >= viewport.back_clip_z)
+    let low = if viewport.status.back_clipping { viewport.back_clip_z } else { f64::NEG_INFINITY };
+    let high = if viewport.status.front_clipping { viewport.front_clip_z } else { f64::INFINITY };
+    let visible = |point| (low..=high).contains(&depth(point));
+    for stroke in scene.strokes.split_off(stroke_from) {
+        if stroke.curves.iter().all(|curve| matches!(curve, Curve::Line { .. })) {
+            if stroke.points.iter().copied().all(visible) {
+                scene.strokes.push(stroke);
+            } else if !stroke.dot {
+                clip_linear_stroke(&mut scene.strokes, &stroke, patterns, |a, b, keep| {
+                    if let Some((start, end)) = super::curves::depth_interval(depth(a), depth(b), [low, high]) {
+                        let at = |t| if t == 1.0 { b } else { a + (b - a) * t };
+                        keep(at(start), at(end));
+                    }
+                });
+            }
+        } else {
+            let pieces = super::curves::clip_curves_to_depth(&stroke.curves, depth, [low, high], stroke.pattern.is_some());
+            emit_clipped_curves(&mut scene.strokes, &stroke, patterns, pieces, curve_samples);
+        }
+    }
+    let keep_fill = |points: &mut dyn Iterator<Item = &Vector3>, stand_in: &mut bool| {
+        let (min, max) = points.copied().map(depth).fold((f64::INFINITY, f64::NEG_INFINITY),
+            |(min, max), value| (min.min(value), max.max(value)));
+        if max < low || min > high {
+            return false;
+        }
+        if min < low || max > high {
+            *stand_in = true;
+            return false;
+        }
+        true
     };
-    let strokes = scene
-        .strokes
-        .split_off(stroke_from.min(scene.strokes.len()));
-    // Without chord samples the points of a curved stroke are only the ends
-    // of its curves: test the curves between them too.
-    let kept = |stroke: &Stroke| {
-        stroke.points.iter().any(|point| visible(*point))
-            || (!curve_samples
-                && stroke
-                    .curves
-                    .iter()
-                    .any(|curve| sample_curve(curve, 12).into_iter().any(visible)))
-    };
-    scene.strokes.extend(strokes.into_iter().filter(kept));
-    let fills = scene.fills.split_off(fill_from.min(scene.fills.len()));
-    scene.fills.extend(
-        fills
-            .into_iter()
-            .filter(|fill| fill.triangles.iter().any(|point| visible(*point))),
-    );
-    let pictures = scene
-        .pictures
-        .split_off(picture_from.min(scene.pictures.len()));
-    scene.pictures.extend(
-        pictures
-            .into_iter()
-            .filter(|picture| picture.triangles.iter().any(|point| visible(*point))),
-    );
-    let glyphs = scene.glyphs.split_off(glyph_from.min(scene.glyphs.len()));
-    scene
-        .glyphs
-        .extend(glyphs.into_iter().filter(|glyph| visible(glyph.anchor)));
+    let mut stand_in = false;
+    let fills = scene.fills.split_off(fill_from);
+    scene.fills.extend(fills.into_iter().filter(|fill| keep_fill(&mut fill.triangles.iter(), &mut stand_in)));
+    let rings = outlines.split_off(outline_from);
+    outlines.extend(rings.into_iter().filter(|fill| keep_fill(&mut fill.rings.iter().flatten(), &mut stand_in)));
+    let pictures = scene.pictures.split_off(picture_from);
+    scene.pictures.extend(pictures.into_iter().filter(|picture| keep_fill(&mut picture.triangles.iter(), &mut stand_in)));
+    let glyphs = scene.glyphs.split_off(glyph_from);
+    scene.glyphs.extend(glyphs.into_iter().filter(|glyph| visible(glyph.anchor)));
+    stand_in
 }
 
 /// Pattern of a curve of `length` kept whole, or `None` when `fit_runs`
@@ -7413,6 +7500,31 @@ fn quad_triangles(
         corners[0], corners[1], corners[2], corners[0], corners[2], corners[3],
     ];
     (triangles, uvs.to_vec())
+}
+
+#[cfg(feature = "render")]
+fn bound_raster_triangles(image: &crate::entities::RasterImage, ring: &[Vector2]) -> (Vec<Vector3>, Vec<[f32; 2]>) {
+    let sense = if image.clip_boundary.clip_mode == crate::entities::ClipMode::Inside {
+        ClipSense::KeepOutside
+    } else {
+        ClipSense::KeepInside
+    };
+    let a = Vector3::ZERO;
+    let b = Vector3::new(image.size.x, 0.0, 0.0);
+    let c = Vector3::new(image.size.x, image.size.y, 0.0);
+    let d = Vector3::new(0.0, image.size.y, 0.0);
+    let pieces = convex_pieces(ring);
+    let mut triangles = Vec::new();
+    let mut uvs = Vec::new();
+    for subject in [[a, b, c], [a, c, d]] {
+        for_each_clipped_triangle(&subject, &pieces, sense, |triangle| {
+            for point in triangle {
+                triangles.push(image.insertion_point + image.u_vector * point.x + image.v_vector * point.y);
+                uvs.push([(point.x / image.size.x) as f32, 1.0 - (point.y / image.size.y) as f32]);
+            }
+        });
+    }
+    (triangles, uvs)
 }
 
 #[cfg(feature = "render")]
@@ -8283,13 +8395,13 @@ fn clip_recent_geometry(
     fill_from: usize,
     glyph_from: usize,
     picture_from: usize,
-    polygon: &[Vector2],
+    (sense, polygon): (ClipSense, &[Vector2]),
     curve_samples: bool,
 ) {
     if polygon.len() < 3 {
         return;
     }
-    let cut = StrokeCut::new(polygon, ClipSense::KeepInside);
+    let cut = StrokeCut::new(polygon, sense, sense == ClipSense::KeepOutside);
     let clip = &cut.polygon;
     let convex = || cut.convex();
     let mut stops = Vec::new();
@@ -8301,7 +8413,7 @@ fn clip_recent_geometry(
             Cut::Keep => scene.fills.push(fill),
             Cut::Drop => {}
             Cut::Crosses => {
-                if let Some(fill) = clip_fill(fill, convex()) {
+                if let Some(fill) = clip_fill(fill, convex(), sense) {
                     scene.fills.push(fill);
                 }
             }
@@ -8312,7 +8424,7 @@ fn clip_recent_geometry(
             Cut::Keep => scene.pictures.push(picture),
             Cut::Drop => {}
             Cut::Crosses => {
-                if let Some(picture) = clip_picture(picture, convex()) {
+                if let Some(picture) = clip_picture(picture, convex(), sense) {
                     scene.pictures.push(picture);
                 }
             }
@@ -8328,20 +8440,23 @@ fn clip_recent_geometry(
         match clip.classify(Bounds::from_points(ink.iter().copied().map(xy))) {
             Cut::Keep => true,
             Cut::Drop => false,
-            Cut::Crosses => convex().iter().any(|piece| !super::clip::clip_polygon(&ink, piece).is_empty()),
+            Cut::Crosses => sense == ClipSense::KeepOutside
+                || convex().iter().any(|piece| !super::clip::clip_polygon(&ink, piece).is_empty()),
         }
     });
 }
 
 struct StrokeCut {
     polygon: PolygonCut,
+    logical: bool,
     pieces: std::cell::OnceCell<Vec<Vec<Vector2>>>,
 }
 
 impl StrokeCut {
-    fn new(ring: &[Vector2], sense: ClipSense) -> Self {
+    fn new(ring: &[Vector2], sense: ClipSense, logical: bool) -> Self {
         Self {
             polygon: PolygonCut::new(ring, sense),
+            logical,
             pieces: std::cell::OnceCell::new(),
         }
     }
@@ -8367,18 +8482,13 @@ impl StrokeCut {
                 }
             }
             Cut::Crosses if stroke.curves.iter().all(|curve| matches!(curve, Curve::Line { .. })) => {
-                clip_linear_stroke(strokes, &stroke, patterns, &self.polygon, stops);
+                clip_linear_stroke(strokes, &stroke, patterns, |a, b, keep| {
+                    self.polygon.segments(a, b, stops, keep);
+                });
             }
-            Cut::Crosses if self.polygon.sense == ClipSense::KeepOutside => {
-                let patterned = stroke.pattern.is_some();
-                let offset_pieces = super::curves::clip_curves_outside(&stroke.curves, &self.polygon, patterned, stops);
-                if let Some(pattern) = stroke.pattern.as_deref().copied() {
-                    clip_patterned_pieces(strokes, &stroke, pattern, patterns, offset_pieces);
-                } else {
-                    for (curve, _) in offset_pieces {
-                        strokes.push(clipped_curve(&stroke, curve, curve_samples));
-                    }
-                }
+            Cut::Crosses if self.logical => {
+                let pieces = super::curves::clip_curves_to_boundary(&stroke.curves, &self.polygon, stroke.pattern.is_some(), stops);
+                emit_clipped_curves(strokes, &stroke, patterns, pieces, curve_samples);
             }
             Cut::Crosses => {
                 for piece in self.convex() {
@@ -8392,6 +8502,53 @@ impl StrokeCut {
                 }
             }
         }
+    }
+}
+
+fn emit_clipped_curves(
+    strokes: &mut Vec<Stroke>,
+    stroke: &Stroke,
+    patterns: &[Vec<f64>],
+    pieces: Vec<(Curve, f64)>,
+    curve_samples: bool,
+) {
+    let period = stroke.pattern.as_ref().map_or(0.0, |pattern| {
+        pattern.stretch * patterns[pattern.pattern as usize].iter().map(|element| element.abs()).sum::<f64>()
+    });
+    let mut current: Option<Stroke> = None;
+    let mut expected = 0.0;
+    for (curve, offset) in pieces {
+        let points = if curve_samples || stroke.pattern.is_some() {
+            sample_curve(&curve, 12)
+        } else {
+            curve_ends(std::slice::from_ref(&curve))
+        };
+        let joins = current.as_ref().is_some_and(|piece| {
+            (stroke.pattern.is_none() || (offset - expected).abs() < 1e-7)
+                && piece.points.last().zip(points.first()).is_some_and(|(a, b)| (*a - *b).length_squared() < 1e-14)
+        });
+        expected = offset + if stroke.pattern.is_some() { super::curves::curve_length(&curve) } else { 0.0 };
+        if joins {
+            let piece = current.as_mut().unwrap();
+            piece.points.extend(points.into_iter().skip(1));
+            piece.curves.push(curve);
+        } else {
+            if let Some(piece) = current.take() {
+                strokes.push(piece);
+            }
+            let pattern = stroke.pattern.as_ref().map(|pattern| {
+                let phase = pattern.phase + offset;
+                let phase = if period > 0.0 && period.is_finite() { phase.rem_euclid(period) } else { phase };
+                Box::new(StrokePattern { phase, ..**pattern })
+            });
+            current = Some(Stroke {
+                points, closed: false, dot: false, style: std::sync::Arc::clone(&stroke.style),
+                source: stroke.source.clone(), path: stroke.path, curves: vec![curve], pattern, order: stroke.order,
+            });
+        }
+    }
+    if let Some(piece) = current {
+        strokes.push(piece);
     }
 }
 
@@ -8426,8 +8583,7 @@ fn clip_linear_stroke(
     strokes: &mut Vec<Stroke>,
     stroke: &Stroke,
     patterns: &[Vec<f64>],
-    clip: &PolygonCut,
-    stops: &mut Vec<f64>,
+    mut cut: impl FnMut(Vector3, Vector3, &mut dyn FnMut(Vector3, Vector3)),
 ) {
     let mut points = Vec::new();
     let mut along = 0.0;
@@ -8456,7 +8612,7 @@ fn clip_linear_stroke(
         });
     };
     for pair in stroke.points.windows(2).filter(|pair| pair[0] != pair[1]) {
-        clip.segments(pair[0], pair[1], stops, |start, end| {
+        cut(pair[0], pair[1], &mut |start, end| {
             if points.last() != Some(&start) {
                 emit(std::mem::take(&mut points), run_start);
                 run_start = along + (start - pair[0]).length();
@@ -8527,22 +8683,37 @@ fn convex_pieces(polygon: &[Vector2]) -> Vec<Vec<Vector2>> {
     pieces
 }
 
-fn clip_fill(mut fill: super::Fill, pieces: &[Vec<Vector2>]) -> Option<super::Fill> {
+fn for_each_clipped_triangle(
+    triangle: &[Vector3; 3], pieces: &[Vec<Vector2>], sense: ClipSense, mut visit: impl FnMut([Vector3; 3]),
+) {
+    let mut fan = |polygon: &[Vector3]| {
+        for index in 1..polygon.len().saturating_sub(1) {
+            visit([polygon[0], polygon[index], polygon[index + 1]]);
+        }
+    };
+    if sense == ClipSense::KeepOutside {
+        for polygon in super::polygon_cut::subtract_convex(triangle, pieces) {
+            fan(&polygon);
+        }
+    } else {
+        for polygon in pieces {
+            fan(&super::clip::clip_polygon(triangle, polygon));
+        }
+    }
+}
+
+fn clip_fill(mut fill: super::Fill, pieces: &[Vec<Vector2>], sense: ClipSense) -> Option<super::Fill> {
         let mut triangles = Vec::new();
         let mut colours = Vec::new();
         let shaded = fill.vertex_rgb.len() == fill.triangles.len();
         for (number, corner) in fill.triangles.as_chunks::<3>().0.iter().enumerate() {
-            for polygon in pieces {
-                let clipped = super::clip::clip_polygon(corner, polygon);
-                for index in 1..clipped.len().saturating_sub(1) {
-                    let part = [clipped[0], clipped[index], clipped[index + 1]];
-                    triangles.extend(part);
-                    if shaded {
-                        let rgb = &fill.vertex_rgb[number * 3..number * 3 + 3];
-                        colours.extend(part.map(|point| colour_at(point, corner, rgb)));
-                    }
+            for_each_clipped_triangle(corner, pieces, sense, |part| {
+                triangles.extend(part);
+                if shaded {
+                    let rgb = &fill.vertex_rgb[number * 3..number * 3 + 3];
+                    colours.extend(part.map(|point| colour_at(point, corner, rgb)));
                 }
-            }
+            });
         }
         fill.triangles = triangles;
         // A clipped face is no longer the whole analytic surface descriptor.
@@ -8562,7 +8733,7 @@ fn clip_fill(mut fill: super::Fill, pieces: &[Vec<Vector2>]) -> Option<super::Fi
         (!fill.triangles.is_empty()).then_some(fill)
 }
 
-fn clip_picture(mut picture: super::Picture, pieces: &[Vec<Vector2>]) -> Option<super::Picture> {
+fn clip_picture(mut picture: super::Picture, pieces: &[Vec<Vector2>], sense: ClipSense) -> Option<super::Picture> {
         let mut triangles = Vec::new();
         let mut uvs = Vec::new();
         for (triangle, uv) in picture
@@ -8570,11 +8741,21 @@ fn clip_picture(mut picture: super::Picture, pieces: &[Vec<Vector2>]) -> Option<
             .as_chunks::<3>().0.iter()
             .zip(picture.uvs.as_chunks::<3>().0.iter())
         {
-            for polygon in pieces {
-                for (points, coords) in clip_picture_triangle(triangle, uv, polygon) {
-                    triangles.extend(points);
-                    uvs.extend(coords);
+            if sense == ClipSense::KeepInside {
+                for polygon in pieces {
+                    for (points, coords) in clip_picture_triangle(triangle, uv, polygon) {
+                        triangles.extend(points);
+                        uvs.extend(coords);
+                    }
                 }
+            } else {
+                for_each_clipped_triangle(triangle, pieces, sense, |part| {
+                    triangles.extend(part);
+                    uvs.extend(part.map(|point| {
+                        let weights = triangle_weights(point, triangle);
+                        std::array::from_fn(|axis| (0..3).map(|i| weights[i] * f64::from(uv[i][axis])).sum::<f64>() as f32)
+                    }));
+                });
             }
         }
         picture.triangles = triangles;
@@ -9545,21 +9726,25 @@ pub fn glyph_run_strokes(run: &super::scene::GlyphRun) -> Vec<Stroke> {
 
 /// The colour a shaded triangle has at a point of it.
 fn colour_at(point: Vector3, corner: &[Vector3], rgb: &[[u8; 3]]) -> [u8; 3] {
+    let weight = triangle_weights(point, corner);
+    std::array::from_fn(|channel| {
+        let value: f64 = (0..3).map(|i| weight[i] * f64::from(rgb[i][channel])).sum();
+        value.round().clamp(0.0, 255.0) as u8
+    })
+}
+
+fn triangle_weights(point: Vector3, corner: &[Vector3]) -> [f64; 3] {
     let (a, b) = (corner[1] - corner[0], corner[2] - corner[0]);
     let p = point - corner[0];
     let (aa, ab, bb) = (a.dot(&a), a.dot(&b), b.dot(&b));
     let (pa, pb) = (p.dot(&a), p.dot(&b));
     let det = aa * bb - ab * ab;
     if det.abs() <= aa * bb * 1e-12 {
-        return rgb[0];
+        return [1.0, 0.0, 0.0];
     }
     let v = (bb * pa - ab * pb) / det;
     let w = (aa * pb - ab * pa) / det;
-    let weight = [1.0 - v - w, v, w];
-    std::array::from_fn(|channel| {
-        let value: f64 = (0..3).map(|i| weight[i] * f64::from(rgb[i][channel])).sum();
-        value.round().clamp(0.0, 255.0) as u8
-    })
+    [1.0 - v - w, v, w]
 }
 
 #[cfg(test)]

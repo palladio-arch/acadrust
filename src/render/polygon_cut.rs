@@ -138,6 +138,55 @@ impl PolygonCut {
     }
 }
 
+/// Subtract the union of counterclockwise convex pieces from a triangle.
+/// Each surviving polygon is convex and has the source winding.
+pub(super) fn subtract_convex(
+    triangle: &[Vector3; 3],
+    pieces: &[Vec<Vector2>],
+) -> Vec<Vec<Vector3>> {
+    let mut fragments = vec![triangle.to_vec()];
+    let mut next = Vec::new();
+    for piece in pieces {
+        for mut fragment in fragments.drain(..) {
+            for (a, b) in piece.iter().copied().zip(piece.iter().copied().cycle().skip(1)) {
+                if fragment.is_empty() {
+                    break;
+                }
+                let side = |p: Vector3| cross(b - a, xy(p) - a);
+                if fragment.iter().all(|p| side(*p) >= 0.0) {
+                    continue;
+                }
+                if fragment.iter().all(|p| side(*p) <= 0.0) {
+                    next.push(std::mem::take(&mut fragment));
+                    break;
+                }
+                let mut inside = Vec::new();
+                let mut outside = Vec::new();
+                let mut previous = fragment[fragment.len() - 1];
+                let mut d0 = side(previous);
+                for point in fragment {
+                    let d1 = side(point);
+                    if (d0 < 0.0 && d1 > 0.0) || (d0 > 0.0 && d1 < 0.0) {
+                        let hit = previous + (point - previous) * (d0 / (d0 - d1));
+                        inside.push(hit);
+                        outside.push(hit);
+                    }
+                    if d1 >= 0.0 { inside.push(point); }
+                    if d1 <= 0.0 { outside.push(point); }
+                    previous = point;
+                    d0 = d1;
+                }
+                if outside.len() >= 3 {
+                    next.push(outside);
+                }
+                fragment = inside;
+            }
+        }
+        std::mem::swap(&mut fragments, &mut next);
+    }
+    fragments
+}
+
 pub(super) fn xy(point: Vector3) -> Vector2 {
     Vector2::new(point.x, point.y)
 }

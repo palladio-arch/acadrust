@@ -94,6 +94,7 @@ impl Default for SheetOptions<'_> {
 pub enum CompileLimit {
     XrefDrawings { record: RecordId, limit: usize },
     XrefDepth { record: RecordId, limit: usize },
+    BlockDepth { record: RecordId, limit: usize },
     Vertices { limit: usize },
 }
 

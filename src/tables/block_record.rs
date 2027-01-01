@@ -83,6 +83,12 @@ pub struct BlockRecord {
 }
 
 impl BlockRecord {
+    /// Whether the record is marked as an external reference or overlay.
+    /// A saved path alone does not make a local block external.
+    pub fn is_external_reference(&self) -> bool {
+        self.flags.is_xref || self.flags.is_xref_overlay || self.flags.is_external
+    }
+
     /// Create a new block record
     pub fn new(name: impl Into<String>) -> Self {
         BlockRecord {

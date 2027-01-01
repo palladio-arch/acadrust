@@ -1022,9 +1022,9 @@ pub(crate) fn clip_curves_along(curves: &[Curve], polygon: &[Vector2]) -> Vec<(C
     out
 }
 
-/// The complement of a clip polygon has no finite outside boundary. Split at
-/// crossings, keeping the original curve parameterization and dash distance.
-pub(super) fn clip_curves_outside(
+/// Clip to the actual boundary, without splitting along tessellation edges.
+/// Preserve the source parameterization and dash distance.
+pub(super) fn clip_curves_to_boundary(
     curves: &[Curve],
     clip: &super::polygon_cut::PolygonCut,
     patterned: bool,
@@ -1061,22 +1061,33 @@ pub(super) fn clip_curves_outside(
                 }
                 stops.sort_unstable_by(f64::total_cmp);
                 stops.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+                ranges.clear();
                 for interval in stops.windows(2) {
-                    let step = sweep * interval[0];
-                    let piece_start = start + step;
-                    let piece_sweep = sweep * (interval[1] - interval[0]);
-                    if clip.keeps(xy(elliptic_point(*center, *u, *v, piece_start + piece_sweep * 0.5))) {
-                        out.push((Curve::Elliptic {
-                            center: *center, u: *u, v: *v, start: piece_start, sweep: piece_sweep,
-                        }, if patterned { origin + elliptic_length(*u, *v, *start, step) } else { 0.0 }));
+                    let midpoint = start + sweep * (0.5 * (interval[0] + interval[1]));
+                    if clip.keeps(xy(elliptic_point(*center, *u, *v, midpoint))) {
+                        append_kept_range(&mut ranges, interval[0], interval[1]);
                     }
+                }
+                // A closed ellipse has no visible break at its parameter seam.
+                // Keep the seam for patterned strokes, whose phase can reset there.
+                if !patterned && ranges.len() > 1 && (sweep.abs() - TAU).abs() < 1e-8
+                    && ranges[0].0 == 0.0 && ranges.last().is_some_and(|range| range.1 == 1.0)
+                {
+                    let end = ranges.remove(0).1;
+                    ranges.last_mut().unwrap().1 += end;
+                }
+                for &(a, b) in &ranges {
+                    let step = sweep * a;
+                    out.push((Curve::Elliptic {
+                        center: *center, u: *u, v: *v, start: start + step, sweep: sweep * (b - a),
+                    }, if patterned { origin + elliptic_length(*u, *v, *start, step) } else { 0.0 }));
                 }
             }
             Curve::Cubic { p0, p1, p2, p3, weights } => {
                 let points = [*p0, *p1, *p2, *p3];
                 let hom = cubic_hom(points, weights);
                 ranges.clear();
-                outside_cubic_ranges(&hom, clip, 0.0, 1.0, &mut ranges);
+                clipped_cubic_ranges(&hom, clip, 0.0, 1.0, &mut ranges);
                 for &(a, b) in &ranges {
                     let piece = if a == 0.0 && b == 1.0 {
                         curve.clone()
@@ -1098,7 +1109,7 @@ pub(super) fn clip_curves_outside(
     out
 }
 
-fn outside_cubic_ranges(
+fn clipped_cubic_ranges(
     points: &[[f64; 4]],
     clip: &super::polygon_cut::PolygonCut,
     start: f64,
@@ -1117,17 +1128,140 @@ fn outside_cubic_ranges(
         Cut::Crosses => {
             let mid = (start + end) * 0.5;
             let (left, right) = split_hom(points, 0.5);
-            outside_cubic_ranges(&left, clip, start, mid, ranges);
-            outside_cubic_ranges(&right, clip, mid, end, ranges);
+            clipped_cubic_ranges(&left, clip, start, mid, ranges);
+            clipped_cubic_ranges(&right, clip, mid, end, ranges);
             return;
         }
     };
     if keep {
-        if let Some(last) = ranges.last_mut().filter(|last| last.1 == start) {
-            last.1 = end;
-        } else {
-            ranges.push((start, end));
+        append_kept_range(ranges, start, end);
+    }
+}
+
+pub(super) fn depth_interval(a: f64, b: f64, bounds: [f64; 2]) -> Option<(f64, f64)> {
+    if a == b {
+        return (bounds[0] <= a && a <= bounds[1]).then_some((0.0, 1.0));
+    }
+    let start = (bounds[0] - a) / (b - a);
+    let end = (bounds[1] - a) / (b - a);
+    let low = start.min(end).max(0.0);
+    let high = start.max(end).min(1.0);
+    (low < high).then_some((low, high))
+}
+
+pub(super) fn clip_curves_to_depth(
+    curves: &[Curve],
+    depth: impl Fn(Vector3) -> f64,
+    bounds: [f64; 2],
+    patterned: bool,
+) -> Vec<(Curve, f64)> {
+    let visible = |value| bounds[0] <= value && value <= bounds[1];
+    let mut out = Vec::new();
+    let mut stops = Vec::new();
+    let mut ranges = Vec::new();
+    let mut origin = 0.0;
+    for curve in curves {
+        match *curve {
+            Curve::Line { start, end } => {
+                if let Some((a, b)) = depth_interval(depth(start), depth(end), bounds) {
+                    let d = end - start;
+                    out.push((Curve::Line { start: start + d * a, end: start + d * b },
+                        if patterned { origin + d.length() * a } else { 0.0 }));
+                }
+            }
+            Curve::Elliptic { center, u, v, start, sweep } => {
+                let offset = depth(center);
+                let a = depth(center + u) - offset;
+                let b = depth(center + v) - offset;
+                let radius = a.hypot(b);
+                stops.clear();
+                stops.extend([0.0, 1.0]);
+                if radius > 0.0 && sweep != 0.0 {
+                    for boundary in bounds {
+                        let relative = (boundary - offset) / radius;
+                        if (-1.0..=1.0).contains(&relative) {
+                            let angle = relative.acos();
+                            for hit in [b.atan2(a) - angle, b.atan2(a) + angle] {
+                                let distance = ((hit - start) * sweep.signum()).rem_euclid(TAU);
+                                if distance < sweep.abs() {
+                                    stops.push(distance / sweep.abs());
+                                }
+                            }
+                        }
+                    }
+                }
+                stops.sort_unstable_by(f64::total_cmp);
+                stops.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+                ranges.clear();
+                for interval in stops.windows(2) {
+                    let (sin, cos) = (start + sweep * (0.5 * (interval[0] + interval[1]))).sin_cos();
+                    if visible(offset + a * cos + b * sin) {
+                        append_kept_range(&mut ranges, interval[0], interval[1]);
+                    }
+                }
+                for &(a, b) in &ranges {
+                    let step = sweep * a;
+                    out.push((Curve::Elliptic { center, u, v, start: start + step, sweep: sweep * (b - a) },
+                        if patterned { origin + elliptic_length(u, v, start, step) } else { 0.0 }));
+                }
+            }
+            Curve::Cubic { p0, p1, p2, p3, weights } => {
+                let points = [p0, p1, p2, p3];
+                let hom = cubic_hom(points, &weights);
+                ranges.clear();
+                cubic_depth_ranges(&hom, &depth, bounds, 0.0, 1.0, &mut ranges);
+                for &(a, b) in &ranges {
+                    let piece = if a == 0.0 && b == 1.0 {
+                        curve.clone()
+                    } else {
+                        cubic_from_hom(&split_range(&hom, a, b))
+                    };
+                    out.push((piece, if patterned { origin + cubic_length(&points, &weights, 0.0, a) } else { 0.0 }));
+                }
+            }
         }
+        if patterned {
+            origin += curve_length(curve);
+        }
+    }
+    out
+}
+
+fn cubic_depth_ranges(
+    points: &[[f64; 4]],
+    depth: &impl Fn(Vector3) -> f64,
+    bounds: [f64; 2],
+    start: f64,
+    end: f64,
+    ranges: &mut Vec<(f64, f64)>,
+) {
+    let depths = points.iter().map(|point| depth(cartesian(*point)));
+    let low = depths.clone().fold(f64::INFINITY, f64::min);
+    let high = depths.fold(f64::NEG_INFINITY, f64::max);
+    if high < bounds[0] || low > bounds[1] {
+        return;
+    }
+    if low >= bounds[0] && high <= bounds[1] {
+        append_kept_range(ranges, start, end);
+    } else if end - start <= 1.0 / 1024.0 {
+        let a = depth(cartesian(points[0]));
+        let b = depth(cartesian(points[points.len() - 1]));
+        if let Some((a, b)) = depth_interval(a, b, bounds) {
+            append_kept_range(ranges, start + (end - start) * a, start + (end - start) * b);
+        }
+    } else {
+        let mid = (start + end) * 0.5;
+        let (left, right) = split_hom(points, 0.5);
+        cubic_depth_ranges(&left, depth, bounds, start, mid, ranges);
+        cubic_depth_ranges(&right, depth, bounds, mid, end, ranges);
+    }
+}
+
+fn append_kept_range(ranges: &mut Vec<(f64, f64)>, start: f64, end: f64) {
+    if let Some(last) = ranges.last_mut().filter(|last| last.1 == start) {
+        last.1 = end;
+    } else {
+        ranges.push((start, end));
     }
 }
 

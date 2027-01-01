@@ -72,30 +72,28 @@ pub(super) fn rasters_clip(image: &RasterImage) -> bool {
         && image.clip_boundary.vertices.len() >= 2
 }
 
+pub(super) fn local_boundary(image: &RasterImage) -> Option<std::borrow::Cow<'_, [Vector2]>> {
+    let boundary = &image.clip_boundary;
+    let ring = match boundary.vertices.as_slice() {
+        [min, max] => std::borrow::Cow::Owned(super::clip::rectangle(*min, *max)),
+        [first, .., last] if first == last => std::borrow::Cow::Borrowed(&boundary.vertices[..boundary.vertices.len() - 1]),
+        others => std::borrow::Cow::Borrowed(others),
+    };
+    let area: f64 = ring.iter().zip(ring.iter().cycle().skip(1)).map(|(a, b)| a.x * b.y - a.y * b.x).sum();
+    (ring.len() >= 3 && area.is_finite() && area.abs() > 1e-12).then_some(ring)
+}
+
 pub(super) fn entity_clip(image: &RasterImage, record: RecordId, transform: &Transform) -> Option<ClipBoundary> {
     if !rasters_clip(image) {
         return None;
     }
-    let boundary = &image.clip_boundary;
-    let rectangle;
-    let vertices = if let [min, max] = &boundary.vertices[..] {
-        rectangle = super::clip::rectangle(*min, *max);
-        &rectangle
-    } else {
-        &boundary.vertices
-    };
-    let vertices = if vertices.first() == vertices.last() {
-        &vertices[..vertices.len() - 1]
-    } else {
-        vertices
-    };
-    let polygon = vertices.iter().map(|point| {
+    let polygon = local_boundary(image)?.iter().map(|point| {
         let mapped = transform.apply(image.insertion_point + image.u_vector * point.x + image.v_vector * point.y);
         Vector2::new(mapped.x, mapped.y)
     }).collect();
     Some(ClipBoundary {
         source: ClipSource::Entity(record),
-        sense: if boundary.clip_mode == ClipMode::Inside { ClipSense::KeepOutside } else { ClipSense::KeepInside },
+        sense: if image.clip_boundary.clip_mode == ClipMode::Inside { ClipSense::KeepOutside } else { ClipSense::KeepInside },
         polygon,
     })
 }

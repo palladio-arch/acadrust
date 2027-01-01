@@ -199,6 +199,23 @@ fn decoded_image_resources_keep_their_alpha_and_are_adjusted_per_placement() {
 }
 
 #[test]
+fn a_raster_inverted_around_its_entire_extent_has_no_ink() {
+    use acadrust::entities::ClipMode;
+    let mut doc = CadDocument::new();
+    let definition = image_definition(&mut doc, "crop.png");
+    let handle = image(&mut doc, "crop.png", definition, 0.0);
+    let Some(EntityType::RasterImage(raster)) = doc.get_entity_mut(handle) else { panic!("raster"); };
+    raster.set_clip_rect(Vector2::new(0.0, 0.0), Vector2::new(2.0, 2.0));
+    raster.clip_boundary.clip_mode = ClipMode::Inside;
+    let pixels = png([100, 20, 10]);
+    let mut files = Files::default();
+    files.images.insert(root(definition), &pixels);
+    let result = compile_with(&doc, &CompileOptions::default(), &settings(&files)).unwrap();
+    assert!(result.scene.pictures.is_empty());
+    assert!(!result.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ClipStandIn));
+}
+
+#[test]
 fn xref_records_can_share_a_file_or_resolve_differently_and_cycles_include_the_root() {
     let mut shared = CadDocument::new();
     shared.layers.add(Layer::new("INK")).unwrap();

@@ -3,13 +3,13 @@
 #![cfg(feature = "render")]
 
 use acadrust::entities::{
-    Circle, Dimension, DimensionAligned, EntityType, Insert, Line, MText, MultiLeader, Table, Text,
-    TextHorizontalAlignment, Tolerance, Viewport,
+    AttributeEntity, Circle, Dimension, DimensionAligned, EntityType, Insert, Line, MText,
+    MultiLeader, Solid, Table, Text, TextHorizontalAlignment, Tolerance, Viewport,
 };
 use acadrust::objects::{Dictionary, ObjectType, SpatialFilter};
 use acadrust::render::{
     compile_with, compile_with_text, ClipSense, ClipSource, CompileOptions, CompileTextError,
-    DisplaySpace, DrawingId, DrawingInput, RecordId, SheetOptions, SheetResources, Showing,
+    DisplaySpace, DrawingId, DrawingInput, FillMode, RecordId, SheetOptions, SheetResources, Showing,
     TextContent, TextContentRef, TextMode,
 };
 use acadrust::tables::{BlockRecord, LineType, LineTypeComplexContent, LineTypeComplexData, LineTypeElement};
@@ -127,7 +127,15 @@ fn inverted_xclip_removes_only_its_hole_from_local_and_referred_strokes() {
     let mut circle = Circle::from_coords(0.0, 0.0, 0.0, 2.5);
     circle.common.owner_handle = owner;
     let circle = part.add_entity(EntityType::Circle(circle)).unwrap();
-    let insert = part.add_entity(EntityType::Insert(Box::new(Insert::new("PART", Vector3::ZERO)))).unwrap();
+    let mut fill = Solid::new(Vector3::new(45.0, 0.0, 0.0), Vector3::new(50.0, 0.0, 0.0),
+        Vector3::new(50.0, 5.0, 0.0), Vector3::new(50.0, 5.0, 0.0));
+    fill.common.owner_handle = owner;
+    let fill = part.add_entity(EntityType::Solid(Box::new(fill))).unwrap();
+    let mut part_insert = Insert::new("PART", Vector3::ZERO);
+    let mut attribute = AttributeEntity::simple("LABEL", "ink");
+    attribute.insertion_point = Vector3::new(45.0, 0.0, 0.0);
+    part_insert.attributes.push(attribute);
+    let insert = part.add_entity(EntityType::Insert(Box::new(part_insert))).unwrap();
     inverted_clip(&mut part, insert);
     window(&mut part, 120.0, 120.0);
 
@@ -137,7 +145,14 @@ fn inverted_xclip_removes_only_its_hole_from_local_and_referred_strokes() {
     reference.flags.is_xref = true;
     let definition = reference.handle;
     host.block_records.add(reference).unwrap();
-    host.add_entity(EntityType::Insert(Box::new(Insert::new("REFER", Vector3::ZERO)))).unwrap();
+    let mut outer = Insert::new("REFER", Vector3::ZERO);
+    let mut attribute = AttributeEntity::simple("OUTER", "parent");
+    attribute.common.handle = host.allocate_handle();
+    let outer_attribute = attribute.common.handle;
+    attribute.insertion_point = Vector3::new(50.0, 0.0, 0.0);
+    outer.attributes.push(attribute);
+    let outer = host.add_entity(EntityType::Insert(Box::new(outer))).unwrap();
+    inverted_clip(&mut host, outer);
     window(&mut host, 120.0, 120.0);
     let resources = Part(&part, definition);
     for (doc, drawing, options) in [
@@ -156,6 +171,21 @@ fn inverted_xclip_removes_only_its_hole_from_local_and_referred_strokes() {
         assert!(arcs.iter().any(|arc| arc.points.iter().any(|point| point.x > 2.4)));
         assert!(arcs.iter().all(|arc| !arc.curves.is_empty()));
         assert!(arcs.iter().flat_map(|arc| &arc.points).all(|point| point.x.abs() >= 2.0 - 1e-7));
+        let owns = |order| result.source(order).is_some_and(|source| source.object == RecordId { drawing, handle: fill });
+        assert!(result.scene.fills.iter().any(|f| owns(f.order) && f.triangles.iter().any(|p| p.x == 50.0)));
+        let outlines = compile_with(doc, &layout(), &SheetOptions { fills: FillMode::Outlines, text: TextMode::Defer, ..options }).unwrap();
+        let fill = RecordId { drawing, handle: fill };
+        assert!(outlines.fills.iter().any(|f| outlines.source(f.order).unwrap().object == fill
+            && f.rings.iter().flatten().any(|p| p.x == 50.0)));
+        let attr = outlines.text.iter().find(|item| outlines.source(item.order).unwrap().object == RecordId { drawing, handle: insert }).unwrap();
+        assert!(attr.clips.iter().any(|cut| cut.sense == ClipSense::KeepOutside
+            && cut.source == ClipSource::Insert(RecordId { drawing, handle: insert })));
+        if drawing == DrawingId(1) {
+            let owner = RecordId { drawing: DrawingId(0), handle: outer };
+            let attached = outlines.text.iter().find(|item| outlines.source(item.order).unwrap().object == owner).unwrap();
+            assert_eq!(attached.record, Some(RecordId { drawing: DrawingId(0), handle: outer_attribute }));
+            assert!(attached.clips.iter().any(|cut| cut.source == ClipSource::Insert(owner) && cut.sense == ClipSense::KeepOutside));
+        }
     }
 }
 
