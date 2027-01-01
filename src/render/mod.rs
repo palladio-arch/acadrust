@@ -33,6 +33,7 @@ mod metafile;
 mod pdf_page;
 mod scene;
 mod sheet;
+mod sheet_output;
 mod shx;
 mod stroke_font;
 mod style;
@@ -65,6 +66,14 @@ pub use dash::{pattern_runs, Run};
 pub use scene::{
     Curve, CurvedSurface, DrawPath, EntityRef, FallbackEntry, Fill, GlyphRun, Picture, Scene, SkippedEntity, Stroke,
     StrokePattern, Style,
+};
+pub use sheet_output::{
+    ArrayCell, ClipBoundary, ClipSense, ClipSource, CompileLimit, CompiledSheet, Diagnostic,
+    DiagnosticKind, DrawingId, DrawingInput, FillMode, FillRule, InstanceKind, InstanceStep,
+    OutlineFill, ParagraphText, PictureMode, PicturePixels, PicturePlacement, Provenance, RecordId,
+    ResourceKind, SheetOptions, SheetResources, Showing, SingleLineText, TextBackground,
+    TextContent, TextFont, TextItem, TextMode, TextTransform, ViewportProjection, ViewportShowing,
+    XrefLimits,
 };
 pub use stroke_font::{acadrust_shp, acadrust_shx};
 pub use visual_style::{
@@ -474,6 +483,18 @@ fn rotate_around(vector: Vector3, axis: Vector3, angle: f64) -> Vector3 {
 /// Each viewport window receives model space, scaled, twisted, and clipped.
 pub fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
     compile::compile(doc, options)
+}
+
+/// Compile with record-bound external resources and provenance.
+///
+/// Unlike [`compile`], this entry point never searches saved paths or resource
+/// directories. Resource bindings and requested output forms come from `sheet`.
+pub fn compile_with(
+    doc: &CadDocument,
+    options: &CompileOptions,
+    sheet: &SheetOptions<'_>,
+) -> Result<CompiledSheet, CompileLimit> {
+    compile::compile_with(doc, options, sheet)
 }
 
 #[cfg(test)]

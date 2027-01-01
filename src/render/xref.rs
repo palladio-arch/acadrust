@@ -15,6 +15,7 @@
 //! from the host, and when the host retains xref layer settings (`VISRETAIN`),
 //! the host's rows of the renamed layers override the xref's own.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::io::Cursor;
 
@@ -22,6 +23,63 @@ use crate::document::CadDocument;
 use crate::entities::EntityType;
 use crate::tables::{Layer, LineType};
 use crate::types::Handle;
+
+use super::{DrawingId, DrawingInput, SheetResources};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundFailure {
+    Missing,
+    Unreadable,
+}
+
+/// A lazy binary trie. A slot, once filled, cannot move, so the walk can
+/// borrow a drawing while loading another. Lookup takes at most 32 steps
+/// even for consecutive ids; there is one node per attempted drawing.
+#[derive(Default)]
+pub(crate) struct BoundDrawings<'a>(OnceCell<Box<BoundDrawing<'a>>>);
+
+struct BoundDrawing<'a> {
+    id: DrawingId,
+    doc: Result<CachedDrawing<'a>, BoundFailure>,
+    next: [BoundDrawings<'a>; 2],
+}
+
+enum CachedDrawing<'a> {
+    Borrowed(&'a CadDocument),
+    Owned(Box<CadDocument>),
+}
+
+impl<'a> BoundDrawings<'a> {
+    pub(crate) fn get(
+        &self,
+        id: DrawingId,
+        resources: &'a dyn SheetResources,
+    ) -> Result<&CadDocument, BoundFailure> {
+        let mut here = self;
+        let mut bits = id.0;
+        loop {
+            let node = here.0.get_or_init(|| {
+                let doc = match resources.drawing(id) {
+                    Some(DrawingInput::Document(doc)) => Ok(CachedDrawing::Borrowed(doc)),
+                    Some(DrawingInput::Bytes(bytes)) => read(bytes)
+                        .map(|doc| CachedDrawing::Owned(Box::new(doc)))
+                        .map_err(|_| BoundFailure::Unreadable),
+                    None => Err(BoundFailure::Missing),
+                };
+                Box::new(BoundDrawing { id, doc, next: Default::default() })
+            });
+            if node.id == id {
+                return match &node.doc {
+                    Ok(CachedDrawing::Borrowed(doc)) => Ok(doc),
+                    Ok(CachedDrawing::Owned(doc)) => Ok(doc),
+                    Err(reason) => Err(*reason),
+                };
+            }
+            here = &node.next[(bits & 1) as usize];
+            bits >>= 1;
+        }
+    }
+}
 
 /// Longest chain of nested attachments that is loaded.
 pub(crate) const MAX_DEPTH: usize = 16;

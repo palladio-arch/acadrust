@@ -17,9 +17,30 @@ use super::scene::{
 };
 use super::style::{layer_is_hidden, layer_is_not_plotted, pattern_elements, resolve_style, Frame, StyleCache};
 use super::visual_style;
-use super::CompileOptions;
+use super::xref::{BoundDrawings, BoundFailure, XrefLink};
+use super::{
+    ArrayCell, ClipBoundary, ClipSense, ClipSource, CompileLimit, CompileOptions, CompiledSheet,
+    Diagnostic, DiagnosticKind, DrawingId, InstanceKind, InstanceStep, Provenance, RecordId,
+    ResourceKind, SheetOptions, Showing, ViewportProjection, ViewportShowing,
+};
 
 pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
+    compile_scene(doc, options, None).expect("legacy compilation returns a scene").scene
+}
+
+pub(crate) fn compile_with(
+    doc: &CadDocument,
+    options: &CompileOptions,
+    sheet: &SheetOptions<'_>,
+) -> Result<CompiledSheet, CompileLimit> {
+    compile_scene(doc, options, Some(sheet))
+}
+
+fn compile_scene<'a>(
+    doc: &'a CadDocument,
+    options: &'a CompileOptions,
+    sheet_options: Option<&'a SheetOptions<'a>>,
+) -> Result<CompiledSheet, CompileLimit> {
     let mut visual = visual_style::resolve(doc, &options.visual_style);
     if let Some(linetypes) = options.linetypes {
         visual.linetypes = linetypes;
@@ -42,7 +63,7 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
                 insert_path: std::sync::Arc::from([]),
             },
         });
-        return scene;
+        return Ok(CompiledSheet::new(scene));
     };
     let sheet = super::sheet::is_sheet_block(&block);
     let viewports_first = match &options.space {
@@ -51,18 +72,25 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
     };
     let scene = blank_scene(doc, options, visual, sheet);
     let visual = scene.visual_style.clone();
-    let xrefs = super::xref::load(doc, &options.xref_files);
+    let xrefs = if sheet_options.is_none() {
+        super::xref::load(doc, &options.xref_files)
+    } else {
+        Default::default()
+    };
+    let bound_drawings = BoundDrawings::default();
     let mut compiler = Compiler {
         doc,
-        doc_id: 0,
+        doc_id: DocId::Legacy(0),
         xrefs: &xrefs,
+        bound_drawings: &bound_drawings,
+        sheet_walk: sheet_options.map(SheetWalk::new),
         other_docs: HashMap::new(),
         scene,
         visual,
         stack: HashSet::new(),
-        font_dirs: &options.font_dirs,
+        font_dirs: if sheet_options.is_some() { &[] } else { &options.font_dirs },
         font_files: &options.font_files,
-        resource_dirs: &options.resource_dirs,
+        resource_dirs: if sheet_options.is_some() { &[] } else { &options.resource_dirs },
         fonts: HashMap::new(),
         #[cfg(feature = "render")]
         ttf_fonts: HashMap::new(),
@@ -98,7 +126,20 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
     compiler.walk_block(&block, &Frame::model(), &Transform::identity(), &[]);
     let mut scene = compiler.scene;
     scene.patterns = compiler.patterns.elements;
-    scene
+    if let Some(state) = &mut compiler.sheet_walk {
+        if let Some(budget) = &mut compiler.budget {
+            if budget.spent(&scene) && state.limit.is_none() {
+                state.limit = Some(CompileLimit::Vertices { limit: budget.max });
+            }
+        }
+    }
+    match compiler.sheet_walk {
+        Some(state) => match state.limit {
+            Some(limit) => Err(limit),
+            None => Ok(state.finish(scene)),
+        },
+        None => Ok(CompiledSheet::new(scene)),
+    }
 }
 
 /// Template viewports of the drawing views on sheet `block`. A drawing view
@@ -255,15 +296,59 @@ fn blank_scene(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum DocId {
+    Legacy(usize),
+    Bound(DrawingId),
+}
+
+struct SheetWalk<'a> {
+    options: &'a SheetOptions<'a>,
+    loaded: HashSet<DrawingId>,
+    ancestors: Vec<DrawingId>,
+    instances: std::sync::Arc<[InstanceStep]>,
+    owner: Option<RecordId>,
+    sources: Vec<(u32, Provenance)>,
+    diagnostics: Vec<Diagnostic>,
+    viewports: Vec<ViewportShowing>,
+    limit: Option<CompileLimit>,
+}
+
+impl<'a> SheetWalk<'a> {
+    fn new(options: &'a SheetOptions<'a>) -> Self {
+        Self {
+            options,
+            loaded: HashSet::new(),
+            ancestors: vec![options.root],
+            instances: std::sync::Arc::from([]),
+            owner: None,
+            sources: Vec::new(),
+            diagnostics: Vec::new(),
+            viewports: Vec::new(),
+            limit: None,
+        }
+    }
+
+    fn finish(mut self, scene: Scene) -> CompiledSheet {
+        self.sources.sort_unstable_by_key(|(order, _)| *order);
+        let mut result = CompiledSheet::new(scene);
+        result.diagnostics = self.diagnostics;
+        result.viewports = self.viewports;
+        result.sources = self.sources;
+        result
+    }
+}
+
 struct Compiler<'a> {
     /// Drawing being walked: the host, or a loaded xref while its insert is drawn.
     doc: &'a CadDocument,
-    /// Id of `doc` in `xrefs`, 0 for the host.
-    doc_id: usize,
+    doc_id: DocId,
     /// Drawings of [`CompileOptions::xref_files`](super::CompileOptions::xref_files).
     xrefs: &'a super::xref::XrefSet,
+    bound_drawings: &'a BoundDrawings<'a>,
+    sheet_walk: Option<SheetWalk<'a>>,
     /// Per-drawing caches of the drawings not being walked, by id.
-    other_docs: HashMap<usize, DocCaches<'a>>,
+    other_docs: HashMap<DocId, DocCaches<'a>>,
     /// Draw order tables by the block that owns them, for blocks without an
     /// extension dictionary: asked for every insert.
     sort_tables: HashMap<Handle, &'a crate::objects::SortEntitiesTable>,
@@ -559,8 +644,7 @@ fn lower_file_name(name: &str) -> String {
 impl<'a> Compiler<'a> {
     /// Walk drawing `id` of `xrefs` from now on, until [`Self::leave_doc`]
     /// gets back the caches this returns.
-    fn enter_doc(&mut self, id: usize) -> (&'a CadDocument, usize, DocCaches<'a>) {
-        let doc = self.xrefs.doc(id);
+    fn enter_doc(&mut self, id: DocId, doc: &'a CadDocument) -> (&'a CadDocument, DocId, DocCaches<'a>) {
         let caches = self.other_docs.remove(&id).unwrap_or_default();
         let sort_tables = caches.sort_tables.unwrap_or_else(|| sort_tables_by_owner(doc));
         let saved = DocCaches {
@@ -572,7 +656,7 @@ impl<'a> Compiler<'a> {
         (previous.0, previous.1, saved)
     }
 
-    fn leave_doc(&mut self, (doc, id, saved): (&'a CadDocument, usize, DocCaches<'a>)) {
+    fn leave_doc(&mut self, (doc, id, saved): (&'a CadDocument, DocId, DocCaches<'a>)) {
         let caches = DocCaches {
             sort_tables: Some(std::mem::replace(&mut self.sort_tables, saved.sort_tables.unwrap_or_default())),
             fonts: std::mem::replace(&mut self.fonts, saved.fonts),
@@ -594,11 +678,13 @@ impl<'a> Compiler<'a> {
         let Some(record) = self.doc.block_records.get(&insert.block_name) else {
             return (HashMap::new(), Vec::new());
         };
-        if is_unresolved_xref(record) {
-            if let Some(super::xref::XrefLink::Loaded(id)) = self.xrefs.link(self.doc_id, &insert.block_name) {
-                let doc = self.xrefs.doc(*id);
-                if let Some(model) = doc.block_records.get("*Model_Space") {
-                    return attribute_owners(doc, model);
+        if let DocId::Legacy(parent) = self.doc_id {
+            if is_unresolved_xref(record) {
+                if let Some(XrefLink::Loaded(id)) = self.xrefs.link(parent, &insert.block_name) {
+                    let doc = self.xrefs.doc(*id);
+                    if let Some(model) = doc.block_records.get("*Model_Space") {
+                        return attribute_owners(doc, model);
+                    }
                 }
             }
         }
@@ -606,7 +692,60 @@ impl<'a> Compiler<'a> {
     }
 }
 
-impl Compiler<'_> {
+impl<'doc> Compiler<'doc> {
+    fn record_id(&self, handle: Handle) -> RecordId {
+        let drawing = match self.doc_id {
+            DocId::Bound(drawing) => drawing,
+            DocId::Legacy(_) => self.sheet_walk.as_ref().map_or(DrawingId(0), |s| s.options.root),
+        };
+        RecordId { drawing, handle }
+    }
+
+    fn provenance(&self, handle: Handle) -> Option<Provenance> {
+        let state = self.sheet_walk.as_ref()?;
+        let record = self.record_id(handle);
+        let showing = match self.current_viewport {
+            Some(handle) => Showing::Viewport(RecordId { drawing: state.options.root, handle }),
+            None if self.sheet => Showing::Paper,
+            None => Showing::Model,
+        };
+        Some(Provenance {
+            showing,
+            instances: std::sync::Arc::clone(&state.instances),
+            object: state.owner.unwrap_or(record),
+            record: (!handle.is_null()).then_some(record),
+        })
+    }
+
+    fn replace_owner(&mut self, owner: Option<RecordId>) -> Option<RecordId> {
+        self.sheet_walk.as_mut().and_then(|state| std::mem::replace(&mut state.owner, owner))
+    }
+
+    fn diagnostic(&mut self, handle: Handle, entity_kind: &'static str, kind: DiagnosticKind) {
+        if !self.measuring {
+            if let Some(source) = self.provenance(handle) {
+                if let Some(state) = &mut self.sheet_walk {
+                    state.diagnostics.push(Diagnostic { source, entity_kind, kind });
+                }
+            }
+        }
+    }
+
+    fn push_instance(&mut self, step: InstanceStep) -> Option<std::sync::Arc<[InstanceStep]>> {
+        let state = self.sheet_walk.as_mut()?;
+        if self.measuring {
+            return None;
+        }
+        let instances = state.instances.iter().copied().chain([step]).collect();
+        Some(std::mem::replace(&mut state.instances, instances))
+    }
+
+    fn restore_instances(&mut self, previous: Option<std::sync::Arc<[InstanceStep]>>) {
+        if let (Some(previous), Some(state)) = (previous, &mut self.sheet_walk) {
+            state.instances = previous;
+        }
+    }
+
     fn walk_block(
         &mut self,
         name: &str,
@@ -841,7 +980,7 @@ impl Compiler<'_> {
         let known_fonts: HashSet<String> = self.fonts.keys().cloned().collect();
         // Fonts looked up inside xrefs while measuring, like the drawing's own,
         // are looked up again when drawn, so their misses reach the scene.
-        let known_xref_fonts: HashMap<usize, HashSet<String>> = self
+        let known_xref_fonts: HashMap<DocId, HashSet<String>> = self
             .other_docs
             .iter()
             .map(|(id, caches)| (*id, caches.fonts.keys().cloned().collect()))
@@ -1040,6 +1179,9 @@ impl Compiler<'_> {
         transform: &Transform,
         path: &[Handle],
     ) {
+        if !self.measuring && self.sheet_walk.as_ref().is_some_and(|state| state.limit.is_some()) {
+            return;
+        }
         let saved = self.active_transform;
         self.active_transform = *transform;
         let rank = (!self.measuring).then(|| {
@@ -1072,7 +1214,7 @@ impl Compiler<'_> {
             }
         }
         if let Some(rank) = rank {
-            self.stamp_order(rank, from);
+            self.stamp_order(rank, from, entity.common().handle);
         }
         self.active_transform = saved;
     }
@@ -1090,20 +1232,27 @@ impl Compiler<'_> {
     /// Gives `rank` to the primitives pushed since `from` that have none yet.
     /// Entities drawn inside this one (the children of an INSERT, the model
     /// seen through a viewport) stamped theirs already and keep them.
-    fn stamp_order(&mut self, rank: u32, from: (usize, usize, usize, usize)) {
+    fn stamp_order(&mut self, rank: u32, from: (usize, usize, usize, usize), handle: Handle) {
+        fn stamp<'a>(orders: impl Iterator<Item = &'a mut u32>, rank: u32) -> bool {
+            let mut wrote = false;
+            for order in orders.filter(|order| **order == 0) {
+                *order = rank;
+                wrote = true;
+            }
+            wrote
+        }
         let scene = &mut self.scene;
         let (strokes, fills, glyphs, pictures) = from;
-        for item in scene.strokes.iter_mut().skip(strokes).filter(|i| i.order == 0) {
-            item.order = rank;
-        }
-        for item in scene.fills.iter_mut().skip(fills).filter(|i| i.order == 0) {
-            item.order = rank;
-        }
-        for item in scene.glyphs.iter_mut().skip(glyphs).filter(|i| i.order == 0) {
-            item.order = rank;
-        }
-        for item in scene.pictures.iter_mut().skip(pictures).filter(|i| i.order == 0) {
-            item.order = rank;
+        let wrote = stamp(scene.strokes.iter_mut().skip(strokes).map(|i| &mut i.order), rank)
+            | stamp(scene.fills.iter_mut().skip(fills).map(|i| &mut i.order), rank)
+            | stamp(scene.glyphs.iter_mut().skip(glyphs).map(|i| &mut i.order), rank)
+            | stamp(scene.pictures.iter_mut().skip(pictures).map(|i| &mut i.order), rank);
+        if wrote {
+            if let Some(source) = self.provenance(handle) {
+                if let Some(state) = &mut self.sheet_walk {
+                    state.sources.push((rank, source));
+                }
+            }
         }
     }
 
@@ -1809,6 +1958,38 @@ impl Compiler<'_> {
         let border = (custom.is_none() && !viewport.common.invisible && !unplotted).then_some(rect);
         let center_z = viewport.center.z;
         let to_paper = super::sheet::model_to_paper(viewport).then(transform);
+        let record = self.record_id(viewport.common.handle);
+        if !self.measuring {
+            if let Some(state) = &mut self.sheet_walk {
+                let direction = viewport.view_direction;
+                let projection = if direction.length_squared() <= 1e-18
+                    || (direction.z > 0.0 && direction.x.hypot(direction.y) <= direction.z * 1e-9)
+                {
+                    ViewportProjection::Plan {
+                        origin: to_paper.apply(Vector3::ZERO),
+                        axis_x: to_paper.apply_rotation(Vector3::UNIT_X),
+                        axis_y: to_paper.apply_rotation(Vector3::UNIT_Y),
+                        axis_z: to_paper.apply_rotation(Vector3::UNIT_Z),
+                    }
+                } else {
+                    ViewportProjection::NonPlan
+                };
+                let ring = if clip.len() > 1 && clip.first() == clip.last() {
+                    &clip[..clip.len() - 1]
+                } else {
+                    &clip[..]
+                };
+                state.viewports.push(ViewportShowing {
+                    record,
+                    boundary: ClipBoundary {
+                        source: ClipSource::Viewport(record),
+                        sense: ClipSense::KeepInside,
+                        polygon: std::sync::Arc::from(ring),
+                    },
+                    projection,
+                });
+            }
+        }
         let saved_scale = self.pattern_scale;
         let saved_frozen = std::mem::replace(&mut self.viewport_frozen, frozen);
         let saved_visual = self.visual.clone();
@@ -1863,7 +2044,11 @@ impl Compiler<'_> {
         let saved_viewport = self.current_viewport.replace(viewport.common.handle);
         // Model space starts outside any insert, whatever holds the viewport.
         let saved_block_scale = std::mem::replace(&mut self.block_scale, 1.0);
+        let owner = self.replace_owner(None);
+        let instances = self.sheet_walk.as_mut().map(|state| std::mem::take(&mut state.instances));
         self.walk_block("*Model_Space", &Frame::model(), &to_paper, &[]);
+        self.restore_instances(instances);
+        self.replace_owner(owner);
         self.block_scale = saved_block_scale;
         self.current_viewport = saved_viewport;
         self.annotation = saved_annotation;
@@ -1915,7 +2100,7 @@ impl Compiler<'_> {
             self.emit_dedicated(&points, entity, frame, source);
             if !self.measuring {
                 self.order += 1;
-                self.stamp_order(self.order, from);
+                self.stamp_order(self.order, from, viewport.common.handle);
             }
         }
     }
@@ -2157,13 +2342,22 @@ impl Compiler<'_> {
         };
         // Found here, in the insert's own drawing: its layer is not one of an xref's.
         let child = Frame::from_insert(insert_doc, frame, &insert.common);
+        if self.sheet_walk.is_some() && record.flags.is_xref_unloaded {
+            self.diagnostic(insert.common.handle, "Insert", DiagnosticKind::XrefUnloaded);
+            return;
+        }
         if is_unresolved_xref(record) {
-            let reason = match self.xrefs.link(self.doc_id, &insert.block_name) {
-                Some(super::xref::XrefLink::Loaded(id)) => {
-                    self.draw_xref(insert, *id, &child, transform, path);
+            if self.sheet_walk.is_some() {
+                self.draw_bound_xref(insert, record, &child, transform, path);
+                return;
+            }
+            let DocId::Legacy(parent) = self.doc_id else { unreachable!("legacy xref walk") };
+            let reason = match self.xrefs.link(parent, &insert.block_name) {
+                Some(XrefLink::Loaded(id)) => {
+                    self.draw_xref(insert, (DocId::Legacy(*id), self.xrefs.doc(*id)), None, &child, transform, path);
                     return;
                 }
-                Some(super::xref::XrefLink::Failed(reason)) => reason.clone(),
+                Some(XrefLink::Failed(reason)) => reason.clone(),
                 None => "unresolved xref".to_string(),
             };
             self.scene.skipped.push(SkippedEntity {
@@ -2177,9 +2371,21 @@ impl Compiler<'_> {
             return;
         }
         let base = Transform::from_translation(record.base_point * -1.0);
-        if !self.draw_block_cells(insert_doc, insert, record, &base, &child, transform, path) {
+        if !self.draw_block_cells(insert_doc, insert, record, None, &base, &child, transform, path) {
             return;
         }
+        if insert.attributes.is_empty() {
+            return;
+        }
+        let insert_id = self.record_id(insert.common.handle);
+        let block_id = self.record_id(record.handle);
+        let previous = self.push_instance(InstanceStep {
+            insert: insert_id,
+            block: block_id,
+            kind: InstanceKind::Block,
+            cell: ArrayCell { row: 0, column: 0 },
+        });
+        let owner = self.replace_owner(Some(insert_id));
         for attribute in &insert.attributes {
             if attribute.flags.invisible {
                 continue;
@@ -2187,6 +2393,63 @@ impl Compiler<'_> {
             let attribute = EntityType::AttributeEntity(Box::new(attribute.clone()));
             self.draw(&attribute, &child, transform, path);
         }
+        self.replace_owner(owner);
+        self.restore_instances(previous);
+    }
+
+    fn draw_bound_xref(
+        &mut self,
+        insert: &Insert,
+        block: &crate::tables::BlockRecord,
+        child: &Frame,
+        transform: &Transform,
+        path: &[Handle],
+    ) {
+        let record = self.record_id(block.handle);
+        let state = self.sheet_walk.as_mut().expect("record-bound compilation");
+        if state.ancestors.len() > 1 && block.flags.is_xref_overlay {
+            self.diagnostic(insert.common.handle, "Insert", DiagnosticKind::XrefOverlay);
+            return;
+        }
+        let resources = state.options.resources;
+        let missing = DiagnosticKind::MissingResource { kind: ResourceKind::Xref, record };
+        let Some((resources, id)) = resources.and_then(|r| r.xref(record).map(|id| (r, id))) else {
+            self.diagnostic(insert.common.handle, "Insert", missing);
+            return;
+        };
+        if state.ancestors.contains(&id) {
+            self.diagnostic(insert.common.handle, "Insert", DiagnosticKind::XrefCycle);
+            return;
+        }
+        let limits = state.options.xref_limits;
+        let depth_exceeded = state.ancestors.len() > limits.max_depth;
+        let drawings_exceeded = state.loaded.len() >= limits.max_drawings && !state.loaded.contains(&id);
+        if depth_exceeded || drawings_exceeded {
+            if !self.measuring {
+                state.limit = Some(if depth_exceeded {
+                    CompileLimit::XrefDepth { record, limit: limits.max_depth }
+                } else {
+                    CompileLimit::XrefDrawings { record, limit: limits.max_drawings }
+                });
+            }
+            return;
+        }
+        let doc = match self.bound_drawings.get(id, resources) {
+            Ok(doc) => doc,
+            Err(failure) => {
+                let kind = match failure {
+                    BoundFailure::Missing => missing,
+                    BoundFailure::Unreadable => DiagnosticKind::UnreadableResource { kind: ResourceKind::Xref, record },
+                };
+                self.diagnostic(insert.common.handle, "Insert", kind);
+                return;
+            }
+        };
+        let state = self.sheet_walk.as_mut().expect("record-bound compilation");
+        state.loaded.insert(id);
+        state.ancestors.push(id);
+        self.draw_xref(insert, (DocId::Bound(id), doc), Some(record), child, transform, path);
+        self.sheet_walk.as_mut().expect("record-bound compilation").ancestors.pop();
     }
 
     /// An insert of an xref drawn with the model space of drawing `id` of
@@ -2194,17 +2457,17 @@ impl Compiler<'_> {
     fn draw_xref(
         &mut self,
         insert: &Insert,
-        id: usize,
+        (id, doc): (DocId, &'doc CadDocument),
+        binding: Option<RecordId>,
         child: &Frame,
         transform: &Transform,
         path: &[Handle],
     ) {
         let insert_doc = self.doc;
-        let saved = self.enter_doc(id);
-        let doc = self.doc;
+        let saved = self.enter_doc(id, doc);
         if let Some(record) = doc.block_records.get("*Model_Space") {
             let base = Transform::from_translation(doc.header.model_space_insertion_base * -1.0);
-            self.draw_block_cells(insert_doc, insert, record, &base, child, transform, path);
+            self.draw_block_cells(insert_doc, insert, record, binding, &base, child, transform, path);
         } else {
             self.scene.skipped.push(SkippedEntity {
                 kind: "Insert".to_string(),
@@ -2229,6 +2492,7 @@ impl Compiler<'_> {
         insert_doc: &CadDocument,
         insert: &Insert,
         record: &crate::tables::BlockRecord,
+        binding: Option<RecordId>,
         base: &Transform,
         child: &Frame,
         transform: &Transform,
@@ -2264,7 +2528,21 @@ impl Compiler<'_> {
         let handles = self.ordered_handles(record);
         let saved_block_scale = self.block_scale;
         self.block_scale *= insert_block_scale(insert);
-        for cell in cells {
+        let block = binding.unwrap_or_else(|| self.record_id(record.handle));
+        let insert_id = RecordId { drawing: block.drawing, handle: insert.common.handle };
+        let kind = match (binding, self.doc_id) {
+            (Some(_), DocId::Bound(drawing)) => InstanceKind::Xref { drawing },
+            _ => InstanceKind::Block,
+        };
+        let columns = u32::from(insert.column_count.max(1));
+        for (index, cell) in cells.into_iter().enumerate() {
+            let index = index as u32;
+            let previous = self.push_instance(InstanceStep {
+                insert: insert_id,
+                block,
+                kind,
+                cell: ArrayCell { row: index / columns, column: index % columns },
+            });
             let to_world = base.then(&cell).then(transform);
             let stroke_from = self.scene.strokes.len();
             let fill_from = self.scene.fills.len();
@@ -2291,6 +2569,7 @@ impl Compiler<'_> {
                     self.curve_samples,
                 );
             }
+            self.restore_instances(previous);
         }
         self.block_scale = saved_block_scale;
         self.stack.remove(&key);
@@ -2630,7 +2909,7 @@ impl Compiler<'_> {
                         return Some(FaceFont::Shape(font));
                     }
                 }
-                if let Some(path) = find_font_file(self.font_dirs, name, &["shp", "shx", ""]) {
+                if let Some(path) = self.find_font_on_disk(name, &["shp", "shx", ""]) {
                     if let Some(font) = super::shx::ShapeFont::load(&path) {
                         return Some(FaceFont::Shape(font));
                     }
@@ -2644,7 +2923,7 @@ impl Compiler<'_> {
                     path: std::path::PathBuf::new(),
                 }));
             }
-            if let Some(path) = find_font_file(self.font_dirs, name, &["ttf", ""]) {
+            if let Some(path) = self.find_font_on_disk(name, &["ttf", ""]) {
                 if is_ttf_name(&path.to_string_lossy()) || is_ttf_name(name) {
                     return Some(FaceFont::TrueType(TtfRef {
                         name: lower_file_name(&path.to_string_lossy()),
@@ -2654,6 +2933,13 @@ impl Compiler<'_> {
             }
         }
         None
+    }
+
+    fn find_font_on_disk(&self, name: &str, extensions: &[&str]) -> Option<std::path::PathBuf> {
+        if self.sheet_walk.is_some() {
+            return None;
+        }
+        find_font_file(self.font_dirs, name, extensions)
     }
 
     fn font_data(&self, requested: &str) -> Option<&[u8]> {
@@ -2937,6 +3223,9 @@ impl Compiler<'_> {
         })
         .then(transform);
         let child = Frame::from_insert(self.doc, frame, &table.common);
+        let picture_owner = self.sheet_walk.as_ref().and_then(|state| state.owner)
+            .unwrap_or_else(|| self.record_id(table.common.handle));
+        let owner = self.replace_owner(Some(picture_owner));
         let mut child_path = path.to_vec();
         child_path.push(table.common.handle);
         let handles = self.ordered_handles(record);
@@ -2947,6 +3236,7 @@ impl Compiler<'_> {
             }
         }
         self.stack.remove(&key);
+        self.replace_owner(owner);
         true
     }
 
@@ -2982,6 +3272,9 @@ impl Compiler<'_> {
             return false;
         }
         let child = Frame::from_insert(self.doc, frame, &base.common);
+        let picture_owner = self.sheet_walk.as_ref().and_then(|state| state.owner)
+            .unwrap_or_else(|| self.record_id(base.common.handle));
+        let owner = self.replace_owner(Some(picture_owner));
         // Group 12 places the block (in the dimension's OCS); it is zero for a dimension
         // drawn in place, not for one inside a block definition (#1074).
         let offset = Matrix3::arbitrary_axis(base.normal) * base.insertion_point;
@@ -2996,6 +3289,7 @@ impl Compiler<'_> {
             }
         }
         self.stack.remove(&key);
+        self.replace_owner(owner);
         true
     }
 
@@ -5366,7 +5660,7 @@ impl Compiler<'_> {
     }
 
     fn read_resource(&self, path: &str) -> Option<Vec<u8>> {
-        if path.is_empty() {
+        if path.is_empty() || self.sheet_walk.is_some() {
             return None;
         }
         let direct = std::path::Path::new(path);
