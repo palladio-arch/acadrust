@@ -563,8 +563,12 @@ pub(crate) fn prepare_active_viewport_elevation(document: &mut std::borrow::Cow<
 /// and its view would be lost. AutoCAD adds the overall viewport when it
 /// loads such a DXF; this does the same before the DWG is written (#1644).
 ///
-/// A layout that the file of a drawing read as it is stored held, with the
-/// viewports it has now, is written without a viewport the file does not hold.
+/// A layout that was never opened lists no viewport and links none, whatever
+/// viewports its author put on it. In a drawing read as it is stored it gets no
+/// overall one for a change of it or of them: the program that opens it gives it
+/// one. A viewport that a caller puts into its list would be the first there, so
+/// then the overall one goes before it. So it does on a layout that had no
+/// viewport at all.
 fn prepare_overall_viewports(
     document: &mut std::borrow::Cow<'_, CadDocument>,
     held: &HeldRecords,
@@ -584,7 +588,7 @@ fn prepare_overall_viewports(
             .collect();
         // Only explicit IDs tell: an ID of 0 is unnumbered and may well be
         // the overall viewport.
-        if ids.is_empty() || ids.iter().any(|id| *id <= 1) || held.paper(block.handle) {
+        if ids.is_empty() || ids.iter().any(|id| *id <= 1) {
             continue;
         }
         let layout = document.objects.iter().find_map(|(handle, object)| match object {
@@ -596,6 +600,9 @@ fn prepare_overall_viewports(
         let Some((layout_handle, layout)) = layout else {
             continue;
         };
+        if held.had_no_overall(block.handle) && layout.viewports.is_empty() && layout.viewport.is_null() {
+            continue;
+        }
         missing.push((block.handle, layout_handle, paper_area(layout)));
     }
     if missing.is_empty() {

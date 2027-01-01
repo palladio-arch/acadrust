@@ -2135,8 +2135,9 @@ pub(crate) struct DwgStoredForm {
     /// the version of their record, a plain dictionary of plot style names,
     /// and the suns of a format that has none.
     records: HashMap<Handle, Vec<StoredRecord>>,
-    /// What is on the paper, by the block record of the paper space.
-    papers: HashMap<Handle, StoredPaper>,
+    /// The block records of the paper spaces that have viewports of their author
+    /// and no overall one.
+    without_overall: HashSet<Handle>,
     /// Entries of dictionaries under the name that the reader and the writer
     /// use between them for the dictionary of a later line of an attribute.
     lines: HashMap<LineEntry, Vec<StoredRecord>>,
@@ -2205,39 +2206,6 @@ impl StoredRecord {
     }
 }
 
-/// The layouts of a paper space and its viewports, in their order.
-#[derive(Debug, Clone, PartialEq)]
-struct StoredPaper {
-    layouts: Vec<Vec<StoredRecord>>,
-    /// Copies, which leave out the bytes that a record was read from: a caller
-    /// who asks for an entity to change it loses those at once.
-    viewports: Vec<EntityType>,
-}
-
-impl StoredPaper {
-    fn of(document: &CadDocument, record: &BlockRecord, owned: &HashMap<Handle, Handle>) -> Self {
-        let mut layouts: Vec<_> = document
-            .objects
-            .iter()
-            .filter(|(_, object)| {
-                matches!(object, ObjectType::Layout(layout) if layout.block_record == record.handle)
-            })
-            .map(|(handle, _)| *handle)
-            .collect();
-        layouts.sort_unstable();
-        let viewports = record
-            .entity_handles
-            .iter()
-            .filter_map(|handle| document.get_entity(*handle))
-            .filter(|entity| matches!(entity, EntityType::Viewport(_)))
-            .cloned()
-            .collect();
-        let layouts =
-            layouts.into_iter().map(|layout| StoredRecord::tree(document, layout, owned)).collect();
-        Self { layouts, viewports }
-    }
-}
-
 /// Whether nothing of a record changed. A number that is no number is not
 /// equal to itself, and reads the same all the same.
 pub(crate) fn is_unchanged<T: PartialEq + std::fmt::Debug>(stored: &T, now: &T) -> bool {
@@ -2278,26 +2246,16 @@ impl DwgStoredForm {
         if let Some(plot_styles) = document.plain_plot_style_dictionary() {
             records.insert(plot_styles, tree(plot_styles));
         }
-        let papers = document
-            .block_records
-            .iter()
-            .filter(|record| record.is_paper_space())
-            .map(|record| (record.handle, StoredPaper::of(document, record, &owned)))
-            .collect();
-        Self { version: document.version, records, papers, lines, lofts: HashSet::new() }
-    }
-
-    /// Follow a new tab number that the library gave to a layout of the paper
-    /// space `record`, where the file's layout had the former number as well.
-    fn renumber_tab(&mut self, layout: Handle, record: Handle, former: i16, tab: i16) {
-        let layouts = self.papers.get_mut(&record).into_iter().flat_map(|paper| &mut paper.layouts);
-        for stored in layouts.flatten().filter(|stored| stored.handle == layout) {
-            if let Some(ObjectType::Layout(layout)) = &mut stored.object {
-                if layout.tab_order == former {
-                    layout.tab_order = tab;
-                }
-            }
-        }
+        let has_no_overall = |record: &&BlockRecord| {
+            let mut ids = record.entity_handles.iter().filter_map(|handle| match document.get_entity(*handle) {
+                Some(EntityType::Viewport(viewport)) => Some(viewport.id),
+                _ => None,
+            });
+            ids.next().is_some_and(|first| first > 1) && ids.all(|id| id > 1)
+        };
+        let papers = document.block_records.iter().filter(|record| record.is_paper_space());
+        let without_overall = papers.filter(has_no_overall).map(|record| record.handle).collect();
+        Self { version: document.version, records, without_overall, lines, lofts: HashSet::new() }
     }
 }
 
@@ -2308,7 +2266,7 @@ impl DwgStoredForm {
 #[derive(Debug, Default)]
 pub(crate) struct HeldRecords {
     records: HashSet<Handle>,
-    papers: HashSet<Handle>,
+    without_overall: HashSet<Handle>,
     lines: HashSet<LineEntry>,
     /// Whether there is a stored form at all.
     pub stored: bool,
@@ -2338,17 +2296,7 @@ impl HeldRecords {
             .filter(|((_, _, line), tree)| unchanged(*line, tree))
             .map(|(entry, _)| entry.clone())
             .collect();
-        let papers = document
-            .block_records
-            .iter()
-            .filter(|record| {
-                stored.papers.get(&record.handle).is_some_and(|paper| {
-                    is_unchanged(paper, &StoredPaper::of(document, record, &owned))
-                })
-            })
-            .map(|record| record.handle)
-            .collect();
-        Self { records, papers, lines, stored: true }
+        Self { records, without_overall: stored.without_overall.clone(), lines, stored: true }
     }
 
     /// Whether the file held this style, this dictionary of plot style names,
@@ -2357,10 +2305,10 @@ impl HeldRecords {
         self.records.contains(&handle)
     }
 
-    /// Whether the file held the paper space of this block record with the
-    /// layout and the viewports that it has now.
-    pub(crate) fn paper(&self, block_record: Handle) -> bool {
-        self.papers.contains(&block_record)
+    /// Whether the file held the paper space of this block record with viewports
+    /// of its author alone, and no overall one.
+    pub(crate) fn had_no_overall(&self, block_record: Handle) -> bool {
+        self.without_overall.contains(&block_record)
     }
 
     /// Whether the file held this entry of a dictionary, and the record that
@@ -7198,23 +7146,9 @@ impl CadDocument {
                 }
             }
         }
-        let mut renumbered = Vec::new();
-        for (n, (_, handle, record)) in rest.iter().enumerate() {
+        for (n, (_, handle, _)) in rest.iter().enumerate() {
             if let Some(ObjectType::Layout(layout)) = self.objects.get_mut(handle) {
-                let tab = (n + 1) as i16;
-                if layout.tab_order != tab {
-                    renumbered.push((*handle, *record, layout.tab_order, tab));
-                    layout.tab_order = tab;
-                }
-            }
-        }
-        // That is no change to a layout that the file of the drawing held.
-        let read = self.dwg_read.as_mut().filter(|read| read.stored.is_some());
-        if let Some(read) = read.filter(|_| !renumbered.is_empty()) {
-            if let Some(stored) = &mut Arc::make_mut(read).stored {
-                for (layout, record, former, tab) in renumbered {
-                    stored.renumber_tab(layout, record, former, tab);
-                }
+                layout.tab_order = (n + 1) as i16;
             }
         }
         Ok(removed)

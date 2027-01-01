@@ -1949,7 +1949,7 @@ fn a_layout_whose_overall_viewport_is_taken_out_gets_another_beside_an_untouched
 }
 
 #[test]
-fn a_stored_layout_that_is_changed_gets_its_overall_viewport_beside_an_untouched_one() {
+fn a_stored_layout_without_an_overall_viewport_gets_none_when_it_is_changed() {
     let mut doc = CadDocument::with_version(DxfVersion::AC1032);
     let (untouched, untouched_block, only) = authored_viewport_only(&mut doc, "Untouched", 0);
     let (layout, block, authored) = authored_viewport_only(&mut doc, "Changed", 0);
@@ -1975,12 +1975,41 @@ fn a_stored_layout_that_is_changed_gets_its_overall_viewport_beside_an_untouched
             let (_, _, viewports) = raw_layout_viewports(&raw, layout, block);
             assert_eq!(viewport_dimensions(&raw, authored), (90.0, 100.0), "{way}");
             let others: Vec<_> = viewports.into_keys().filter(|handle| *handle != authored).collect();
-            assert_eq!(others.len(), 1, "{way}: the changed layout gets one overall viewport: {others:X?}");
-            assert_eq!(viewport_dimensions(&raw, others[0]), (210.0, 148.0), "{way}");
+            if way.starts_with("stored") {
+                assert!(others.is_empty(), "{way}: the sheet has a viewport that its file had not: {others:X?}");
+            } else {
+                assert_eq!(others.len(), 1, "{way}: the changed layout gets one overall viewport: {others:X?}");
+                assert_eq!(viewport_dimensions(&raw, others[0]), (210.0, 148.0), "{way}");
+            }
         },
         &[],
-        &["VIEWPORT"],
+        &[],
     );
+}
+
+/// A reader takes the first viewport of a layout's list for the overall one. One
+/// that a program adds to a layout that listed none would be the first.
+#[test]
+fn a_viewport_added_to_a_stored_layout_that_lists_none_keeps_its_view() {
+    use acadrust::entities::Viewport;
+    for version in [DxfVersion::AC1018, DxfVersion::AC1032] {
+        let mut doc = CadDocument::with_version(version);
+        let (layout, block, authored) = authored_viewport_only(&mut doc, "Unopened", 0);
+        let mut doc = read_as_stored(&write(&doc), ReadMode::Ordinary).unwrap();
+        let mut viewport = Viewport::new();
+        (viewport.id, viewport.width, viewport.height, viewport.view_height) = (3, 60.0, 40.0, 77.0);
+        let added = doc.add_entity_to_layout(EntityType::Viewport(Box::new(viewport)), "Unopened").unwrap();
+        let written = write(&doc);
+        let raw = RawDrawing::read(&written);
+        let (_, listed, held) = raw_layout_viewports(&raw, layout, block);
+        assert_eq!(held.len(), 3, "{version:?}: the two and an overall one: {held:X?}");
+        assert!(![added.value(), authored].contains(&listed[0]), "{version:?}: the overall one is the first: {listed:X?}");
+        for doc in [read_ordinary(&written), read_as_stored(&written, ReadMode::Ordinary).unwrap()] {
+            let Some(EntityType::Viewport(viewport)) = doc.get_entity(added) else { panic!("the added viewport") };
+            assert_ne!(viewport.id, 1, "{version:?}: the added viewport is not the overall one");
+            assert_eq!((viewport.width, viewport.height, viewport.view_height), (60.0, 40.0, 77.0), "{version:?}");
+        }
+    }
 }
 
 fn viewport_dimensions(raw: &RawDrawing, h: u64) -> (f64, f64) {
@@ -5605,10 +5634,10 @@ mod added {
         check_index_is_kept(&source);
     }
 
-    /// Removing another layout gives those behind it new numbers, which is no
-    /// change of theirs. A caller's own move is one.
+    /// Removing another layout gives those behind it new numbers, and a caller
+    /// can move one. Neither gives it a viewport that its file had not.
     #[test]
-    fn a_stored_layout_is_changed_by_a_callers_move_and_not_by_renumbering() {
+    fn a_stored_layout_without_an_overall_viewport_gets_none_by_another_number() {
         let mut doc = CadDocument::with_version(AC1032);
         doc.add_layout("Before").unwrap();
         let (layout, block, authored) = authored_viewport_only(&mut doc, "Unopened", 0);
@@ -5631,7 +5660,7 @@ mod added {
         for mut moved in [read_stored(&source).unwrap(), doc] {
             let Some(ObjectType::Layout(values)) = moved.objects.get_mut(&Handle::new(layout)) else { panic!("layout") };
             values.tab_order += 1;
-            assert_eq!(viewports(&moved), 2, "moved by the caller");
+            assert_eq!(viewports(&moved), 1, "moved by the caller");
         }
         assert_eq!(viewports(&read_ordinary(&source)), 2);
     }
