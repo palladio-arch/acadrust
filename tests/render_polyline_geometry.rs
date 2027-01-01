@@ -1,6 +1,6 @@
 #![cfg(feature = "render")]
 
-use acadrust::entities::{EntityType, Line, LwPolyline, Polyline2D, Polyline3D, PolylineFlags, Spline, Vertex2D, VertexFlags};
+use acadrust::entities::{EntityType, Line, LwPolyline, Point, Polyline2D, Polyline3D, PolylineFlags, Spline, Vertex2D, VertexFlags};
 use acadrust::render::{compile, compile_with, CompileLimit, CompileOptions, Curve, LinetypeMode, Scene, SheetOptions};
 use acadrust::tables::{LineType, LineTypeElement};
 use acadrust::types::{Handle, Vector2, Vector3};
@@ -60,6 +60,50 @@ fn a_fit_point_spline_uses_the_cubic_between_the_points() {
     let midpoint = (*p0 + *p1 * 3.0 + *p2 * 3.0 + *p3) / 8.0;
     assert!((midpoint - Vector3::new(0.5, 0.6875, 0.0)).length() < 1e-9, "{midpoint:?}");
     assert!(stroke.points.iter().any(|point| point.x > 0.25 && point.x < 0.75 && point.y > point.x + 0.1));
+}
+
+#[test]
+#[expect(clippy::iter_over_hash_type, reason = "independent layout flag changes do not depend on iteration order")]
+fn the_plotted_cross_and_circle_of_a_point_use_hairlines() {
+    let mut doc = CadDocument::new();
+    for object in doc.objects.values_mut() {
+        if let acadrust::objects::ObjectType::Layout(layout) = object {
+            layout.plot_flags.print_lineweights = true;
+        }
+    }
+    doc.header.point_display_mode = 35;
+    doc.header.point_display_size = 18.0;
+    let mut mark = Point::at(Vector3::ZERO);
+    mark.common.line_weight = acadrust::types::LineWeight::Value(70);
+    let handle = doc.add_entity(EntityType::Point(mark)).unwrap();
+    let options = CompileOptions { skip_non_plot_layers: true, ..Default::default() };
+    let scene = compile(&doc, &options);
+    let marks: Vec<_> = scene.strokes.iter().filter(|stroke| stroke.source.handle == handle).collect();
+    assert_eq!(marks.len(), 3);
+    assert!(marks.iter().all(|stroke| stroke.style.lineweight_mm == 0.0));
+    assert!(marks.iter().filter(|stroke| stroke.points.len() == 2).all(|stroke| {
+        ((stroke.points[1] - stroke.points[0]).length() - 36.0).abs() < 1e-9
+    }));
+    assert_eq!(marks.iter().filter(|stroke| stroke.points.len() == 2).count(), 2);
+    assert!(marks.iter().any(|stroke| matches!(stroke.curves.as_slice(),
+        [Curve::Elliptic { u, .. }] if (u.length() - 9.0).abs() < 1e-9)));
+}
+
+#[test]
+fn a_thick_line_plots_the_four_edges_of_its_extrusion() {
+    let mut doc = CadDocument::new();
+    let start = Vector3::new(0.0, 1.0, 0.0);
+    let end = Vector3::new(8.0, 3.0, 0.0);
+    let mut line = Line::from_points(start, end);
+    line.thickness = 5.0;
+    line.normal = Vector3::new(0.0, 0.6, 0.8);
+    let offset = line.normal * line.thickness;
+    let handle = doc.add_entity(EntityType::Line(line)).unwrap();
+    let options = CompileOptions { skip_non_plot_layers: true, ..Default::default() };
+    let scene = compile(&doc, &options);
+    assert!(scene.fills.is_empty());
+    let outline = scene.strokes.iter().find(|stroke| stroke.source.handle == handle).unwrap();
+    assert_eq!(outline.points, [start, end, end + offset, start + offset, start]);
 }
 
 #[test]

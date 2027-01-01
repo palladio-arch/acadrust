@@ -85,7 +85,7 @@ pub(crate) fn spline_points(spline: &Spline) -> Vec<Vector3> {
 }
 
 /// PDMODE glyph in world space. `size` is the symbol size in drawing units.
-pub(crate) fn point_chains(point: &Point, mode: i16, size: f64) -> Vec<Vec<Vector3>> {
+pub(crate) fn point_chains(point: &Point, mode: i16, size: f64, plot: bool) -> Vec<Vec<Vector3>> {
     let shape = mode & 7;
     let circle = mode & 32 != 0;
     let square = mode & 64 != 0;
@@ -104,8 +104,11 @@ pub(crate) fn point_chains(point: &Point, mode: i16, size: f64) -> Vec<Vec<Vecto
             chains.push(vec![map(0.0, -half), map(0.0, half)]);
         }
         3 => {
-            chains.push(vec![map(-half, -half), map(half, half)]);
-            chains.push(vec![map(-half, half), map(half, -half)]);
+            // Where the plot also has a circle, each arm of the X is one
+            // circle diameter, measured from its center to the tip.
+            let reach = if plot && circle { half * std::f64::consts::SQRT_2 } else { half };
+            chains.push(vec![map(-reach, -reach), map(reach, reach)]);
+            chains.push(vec![map(-reach, reach), map(reach, -reach)]);
         }
         4 => chains.push(vec![map(0.0, -half), map(0.0, half)]),
         _ => {}

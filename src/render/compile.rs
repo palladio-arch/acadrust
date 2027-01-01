@@ -1819,7 +1819,14 @@ impl<'doc> Compiler<'doc> {
         }
         match entity {
             EntityType::Line(line) => {
-                let points = world(transform, vec![line.start, line.end]);
+                if self.skip_non_plot_layers && line.thickness != 0.0 {
+                    let offset = line.normal.normalize() * line.thickness;
+                    let edge = [line.start, line.end, line.end + offset, line.start + offset, line.start]
+                        .map(|point| transform.apply(point));
+                    self.emit_dedicated(&edge, entity, frame, source);
+                    return;
+                }
+                let points = [line.start, line.end].map(|point| transform.apply(point));
                 if (points[1] - points[0]).length_squared() <= 1e-18 {
                     // Both ends coincide: AutoCAD shows a dot, like a POINT.
                     self.emit_dot(&points[..1], entity, frame, source);
@@ -1909,10 +1916,19 @@ impl<'doc> Compiler<'doc> {
                     size = 1.0;
                 }
                 let mode = self.look().header().point_display_mode;
-                for chain in point_chains(point, mode, size) {
+                let plotted = self.skip_non_plot_layers;
+                let hairline = plotted.then(|| {
+                    let mut style = resolve_style(self.look(), entity.common(), frame, &self.visual,
+                        self.sheet, self.plot_weight_scale);
+                    style.lineweight_mm = 0.0;
+                    self.styles.share(style)
+                });
+                for chain in point_chains(point, mode, size, plotted) {
                     let points = world(transform, chain);
                     if points.len() >= 2 && (points[1] - points[0]).length_squared() <= 1e-18 {
                         self.emit_dot(&points, entity, frame, source.clone());
+                    } else if let Some(style) = &hairline {
+                        self.emit_plain(&points, &[], std::sync::Arc::clone(style), source.clone());
                     } else {
                         self.emit_dedicated(&points, entity, frame, source.clone());
                     }
@@ -1927,15 +1943,14 @@ impl<'doc> Compiler<'doc> {
                         start: 0.0,
                         sweep: std::f64::consts::TAU,
                     };
-                    let samples = sample_curve(&curve, 16);
+                    let samples = world(transform, sample_curve(&curve, 16));
                     let curve = transform_curve(transform, curve);
-                    self.emit_analytic(
-                        &[curve],
-                        &world(transform, samples),
-                        entity,
-                        frame,
-                        source.clone(),
-                    );
+                    if let Some(style) = hairline {
+                        let paint = StrokePaint { style, marks: Vec::new(), lengths: Vec::new() };
+                        self.emit_analytic_painted(&[curve], &samples, entity, frame, source.clone(), &paint);
+                    } else {
+                        self.emit_analytic(&[curve], &samples, entity, frame, source.clone());
+                    }
                 }
             }
             EntityType::Polyline2D(poly) => {
@@ -4677,19 +4692,22 @@ impl<'doc> Compiler<'doc> {
         frame: &Frame,
         source: EntityRef,
     ) {
-        let style = self.styles.share(resolve_style(
+        let mut style = resolve_style(
             self.look(),
             entity.common(),
             frame,
             &self.visual,
             self.sheet,
             self.plot_weight_scale,
-        ));
+        );
+        if self.skip_non_plot_layers && matches!(entity, EntityType::Point(_)) {
+            style.lineweight_mm = 0.0;
+        }
         self.scene.strokes.push(Stroke {
             points: points.to_vec(),
             closed: false,
             dot: true,
-            style,
+            style: self.styles.share(style),
             source,
             path: DrawPath::Dedicated,
             curves: Vec::new(),
