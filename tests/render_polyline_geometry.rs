@@ -35,7 +35,12 @@ fn splframe_plots_only_the_spline_fit_3d_polyline_control_polygon() {
     let options = CompileOptions { skip_non_plot_layers: true, ..Default::default() };
     for enabled in [false, true] {
         doc.header.spline_frame = enabled;
-        let scene = compile(&doc, &options);
+        let sheet = compile_with(&doc, &options, &SheetOptions::default()).unwrap();
+        let stand_in = |handle| sheet.diagnostics.iter().any(|entry| {
+            entry.source.object.handle == handle && entry.kind == acadrust::render::DiagnosticKind::GeometryStandIn
+        });
+        assert!(stand_in(flat) && stand_in(spatial) && !stand_in(spline));
+        let scene = sheet.scene;
         for handle in [flat, spatial, spline] {
             let points: Vec<_> = scene.strokes.iter().filter(|s| s.source.handle == handle)
                 .flat_map(|s| &s.points).collect();

@@ -1954,6 +1954,9 @@ impl<'doc> Compiler<'doc> {
                 }
             }
             EntityType::Polyline2D(poly) => {
+                if self.skip_non_plot_layers && poly.flags.is_spline_fit() {
+                    self.diagnostic(source.handle, kind_of(entity), DiagnosticKind::GeometryStandIn);
+                }
                 if !self.skip_non_plot_layers && poly.flags.is_spline_fit() && self.look().header().spline_frame {
                     let ocs = Matrix3::arbitrary_axis(poly.normal);
                     let controls = poly.vertices.iter().filter(|v| spline_control(v.flags.bits()))
@@ -1978,6 +1981,9 @@ impl<'doc> Compiler<'doc> {
             }
             EntityType::Polyline(poly) => {
                 let fitted = poly.flags.is_spline_fit();
+                if self.skip_non_plot_layers && fitted {
+                    self.diagnostic(source.handle, kind_of(entity), DiagnosticKind::GeometryStandIn);
+                }
                 if fitted && self.look().header().spline_frame && (!self.skip_non_plot_layers || poly.flags.is_3d()) {
                     let controls = poly.vertices.iter().filter(|v| spline_control(v.flags.bits())).map(|v| v.location);
                     self.emit_spline_frame(controls, poly.flags.is_closed(), entity, frame, transform, source.clone());
@@ -1993,6 +1999,9 @@ impl<'doc> Compiler<'doc> {
             }
             EntityType::Polyline3D(poly) => {
                 let fitted = poly.flags.spline_fit;
+                if self.skip_non_plot_layers && fitted {
+                    self.diagnostic(source.handle, kind_of(entity), DiagnosticKind::GeometryStandIn);
+                }
                 if fitted && self.look().header().spline_frame {
                     let controls = poly.vertices.iter().filter(|v| spline_control(v.flags as u8)).map(|v| v.position);
                     self.emit_spline_frame(controls, poly.flags.closed, entity, frame, transform, source.clone());
@@ -3879,6 +3888,9 @@ impl<'doc> Compiler<'doc> {
         if let EntityType::Dimension(dimension) = entity {
             if self.draw_dimension_block(dimension, frame, transform, path) {
                 return;
+            }
+            if self.skip_non_plot_layers {
+                self.diagnostic(source.handle, kind_of(entity), DiagnosticKind::GeometryStandIn);
             }
         }
         let mut parts = match entity {
