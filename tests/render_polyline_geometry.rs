@@ -1,6 +1,6 @@
 #![cfg(feature = "render")]
 
-use acadrust::entities::{EntityType, Line, LwPolyline, Polyline2D, Polyline3D, PolylineFlags, Vertex2D, VertexFlags};
+use acadrust::entities::{EntityType, Line, LwPolyline, Polyline2D, Polyline3D, PolylineFlags, Spline, Vertex2D, VertexFlags};
 use acadrust::render::{compile, compile_with, CompileLimit, CompileOptions, LinetypeMode, Scene, SheetOptions};
 use acadrust::tables::{LineType, LineTypeElement};
 use acadrust::types::{Handle, Vector2, Vector3};
@@ -11,13 +11,13 @@ fn point(x: f64, y: f64) -> Vector2 {
 }
 
 #[test]
-fn a_spline_fit_polyline_does_not_plot_its_control_polygon() {
+fn splframe_plots_only_the_spline_fit_3d_polyline_control_polygon() {
     let mut doc = CadDocument::new();
-    doc.header.spline_frame = false;
     let mut flat = Polyline2D::new();
     flat.flags = PolylineFlags::SPLINE_FIT;
     for (x, y, flag) in [(0.0, 0.0, VertexFlags::SPLINE_VERTEX), (4.0, 1.0, VertexFlags::SPLINE_VERTEX),
-        (8.0, 0.0, VertexFlags::SPLINE_VERTEX), (4.0, 30.0, VertexFlags::SPLINE_CONTROL)] {
+        (8.0, 0.0, VertexFlags::SPLINE_VERTEX), (2.0, 30.0, VertexFlags::SPLINE_CONTROL),
+        (6.0, 30.0, VertexFlags::SPLINE_CONTROL)] {
         let mut vertex = Vertex2D::new(Vector3::new(x, y, 0.0));
         vertex.flags = flag;
         flat.vertices.push(vertex);
@@ -29,11 +29,21 @@ fn a_spline_fit_polyline_does_not_plot_its_control_polygon() {
     }
     let flat = doc.add_entity(EntityType::Polyline2D(Box::new(flat))).unwrap();
     let spatial = doc.add_entity(EntityType::Polyline3D(Box::new(spatial))).unwrap();
-    let scene = compile(&doc, &CompileOptions::default());
-    for handle in [flat, spatial] {
-        let points: Vec<_> = scene.strokes.iter().filter(|s| s.source.handle == handle).flat_map(|s| &s.points).collect();
-        assert!(points.iter().any(|p| (p.x - 4.0).abs() < 1e-9 && (p.y - 1.0).abs() < 1e-9), "missing stored spline vertex of {handle:?}");
-        assert!(points.iter().all(|p| p.y < 2.0), "control polygon leaked into spline {handle:?}: {points:?}");
+    let spline = doc.add_entity(EntityType::Spline(Box::new(Spline::from_control_points(2, vec![
+        Vector3::ZERO, Vector3::new(4.0, 20.0, 0.0), Vector3::new(8.0, 0.0, 0.0),
+    ])))).unwrap();
+    let options = CompileOptions { skip_non_plot_layers: true, ..Default::default() };
+    for enabled in [false, true] {
+        doc.header.spline_frame = enabled;
+        let scene = compile(&doc, &options);
+        for handle in [flat, spatial, spline] {
+            let points: Vec<_> = scene.strokes.iter().filter(|s| s.source.handle == handle)
+                .flat_map(|s| &s.points).collect();
+            assert!(!points.is_empty(), "missing curve for {handle:?}");
+            let frame_y = if handle == spline { 20.0 } else { 30.0 };
+            let has_frame = points.iter().any(|p| (p.y - frame_y).abs() < 1e-9);
+            assert_eq!(has_frame, enabled && handle == spatial, "control polygon for {handle:?}");
+        }
     }
 }
 

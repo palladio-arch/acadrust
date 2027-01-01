@@ -1857,7 +1857,7 @@ impl<'doc> Compiler<'doc> {
                 self.emit_analytic(&[curve], &points, entity, frame, source);
             }
             EntityType::Spline(spline) => {
-                if self.look().header().spline_frame && spline.control_points.len() >= 2 {
+                if !self.skip_non_plot_layers && self.look().header().spline_frame && spline.control_points.len() >= 2 {
                     let frame_points = world(transform, spline.control_points.clone());
                     self.emit_dedicated(&frame_points, entity, frame, source.clone());
                 }
@@ -1933,7 +1933,7 @@ impl<'doc> Compiler<'doc> {
                 }
             }
             EntityType::Polyline2D(poly) => {
-                if poly.flags.is_spline_fit() && self.look().header().spline_frame {
+                if !self.skip_non_plot_layers && poly.flags.is_spline_fit() && self.look().header().spline_frame {
                     let ocs = Matrix3::arbitrary_axis(poly.normal);
                     let controls = poly.vertices.iter().filter(|v| spline_control(v.flags.bits()))
                         .map(|v| ocs * Vector3::new(v.location.x, v.location.y, poly.elevation));
@@ -1955,7 +1955,7 @@ impl<'doc> Compiler<'doc> {
             }
             EntityType::Polyline(poly) => {
                 let fitted = poly.flags.is_spline_fit();
-                if fitted && self.look().header().spline_frame {
+                if fitted && self.look().header().spline_frame && (!self.skip_non_plot_layers || poly.flags.is_3d()) {
                     let controls = poly.vertices.iter().filter(|v| spline_control(v.flags.bits())).map(|v| v.location);
                     self.emit_spline_frame(controls, poly.flags.is_closed(), entity, frame, transform, source.clone());
                 }
