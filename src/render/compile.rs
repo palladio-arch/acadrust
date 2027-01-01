@@ -4055,8 +4055,24 @@ impl<'doc> Compiler<'doc> {
         } else {
             leader
         };
-        let gap = self.skip_non_plot_layers.then(|| (style.dimgap * ex::dimension_scale(style)).abs());
-        let mut parts = ex::explode_leader_for_display(leader, size, block.map(|record| record.name.as_str()), gap);
+        // Beside a text that stands above the line, the line goes on to the
+        // far end of the text; a text centred on it starts after it.
+        let under_text = self.skip_non_plot_layers.then(|| {
+            if style.dimtad == 0 || leader.creation_type != crate::entities::LeaderCreationType::WithText {
+                return 0.0;
+            }
+            let (scale, width) = if self.annotation_resolved && style.dimasz != 0.0 {
+                (leader.arrow_size / style.dimasz, leader.text_width)
+            } else {
+                let width = match self.doc.get_entity(leader.annotation_handle) {
+                    Some(EntityType::MText(text)) => text.extents_width,
+                    _ => leader.text_width,
+                };
+                (ex::dimension_scale(style), width)
+            };
+            (style.dimgap * scale).abs() + width.max(0.0)
+        });
+        let mut parts = ex::explode_leader_for_display(leader, size, block.map(|record| record.name.as_str()), under_text);
         let color = style.dimclrd_true_color
             .or_else(|| (self.skip_non_plot_layers || style.dimclrd != 0).then(|| crate::types::Color::from_index(style.dimclrd)));
         let weight = crate::types::LineWeight::from_value(style.dimlwd);

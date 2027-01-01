@@ -36,13 +36,13 @@ pub(crate) fn explode_leader_hooked(leader: &Leader, hook_size: f64) -> Vec<Enti
     explode_leader_for_display(leader, hook_size, None, None)
 }
 
-/// `plot_gap` supplies the effective DIMGAP for a plot; `None` keeps the
-/// detached explosion and screen representation.
+/// `under_text` is how far the line of a plot goes on, level, past its last
+/// vertex; `None` keeps the detached explosion and screen representation.
 pub(crate) fn explode_leader_for_display(
     leader: &Leader,
     hook_size: f64,
     arrow_block: Option<&str>,
-    plot_gap: Option<f64>,
+    under_text: Option<f64>,
 ) -> Vec<EntityType> {
     let n = leader.vertices.len();
     if n < 2 {
@@ -55,14 +55,15 @@ pub(crate) fn explode_leader_for_display(
     };
     let mut path = hooked_path(leader, hook_size);
     let mut result = Vec::new();
-    if leader.arrow_enabled {
+    // A plot leaves the arrow out where the first stretch cannot hold it.
+    if leader.arrow_enabled && (under_text.is_none() || (path[1] - path[0]).length() >= size) {
         if let Some(name) = arrow_block {
             if let Some((arrow, shaft_start)) = block_arrowhead(&path, size, &leader.common, leader.normal, name.to_owned()) {
                 path[0] = shaft_start;
                 result.push(arrow);
             }
         } else {
-            let draw_arrow = if plot_gap.is_some() { dimension_style_arrow } else { dimension_arrow };
+            let draw_arrow = if under_text.is_some() { dimension_style_arrow } else { dimension_arrow };
             let arrow = draw_arrow(path[0], path[1], size, &leader.common, leader.normal);
             let direction = (path[1] - path[0]).normalize();
             if direction.length_squared() > 1e-20 {
@@ -71,17 +72,27 @@ pub(crate) fn explode_leader_for_display(
             result.push(arrow);
         }
     }
-    let gap = plot_gap.filter(|gap| *gap > 0.0 && gap.is_finite()
-        && leader.creation_type == LeaderCreationType::WithText);
     let end = path[path.len() - 1];
     let tail = end - path[path.len() - 2];
+    let level = under_text.filter(|length| *length > 0.0 && length.is_finite()).map(|length| {
+        let direction = if leader.horizontal_direction.length_squared() > 1e-20 {
+            leader.horizontal_direction.normalize()
+        } else {
+            Matrix3::arbitrary_axis(leader.normal) * Vector3::UNIT_X
+        };
+        let side = tail.dot(&direction);
+        let sign = if side < -1e-9 || (side.abs() <= 1e-9
+            && leader.hookline_direction == HooklineDirection::Same) { -1.0 } else { 1.0 };
+        direction * (sign * length)
+    });
     match leader.path_type {
         LeaderPathType::Spline if path.len() >= 3 => {
-            let mut spline = if plot_gap.is_some() {
+            let mut spline = if under_text.is_some() {
                 let first = path[1] - path[0];
                 let mut spline = Spline::from_fit_points(path);
                 spline.begin_tangent = first;
-                spline.end_tangent = tail;
+                // The curve turns into the line under the text.
+                spline.end_tangent = level.unwrap_or(tail);
                 spline
             } else {
                 Spline::from_control_points((path.len().min(4) - 1) as i32, path)
@@ -100,17 +111,8 @@ pub(crate) fn explode_leader_for_display(
             result.push(EntityType::LwPolyline(polyline));
         }
     }
-    if let Some(gap) = gap {
-        let axes = Matrix3::arbitrary_axis(leader.normal);
-        let direction = if leader.horizontal_direction.length_squared() > 1e-20 {
-            leader.horizontal_direction.normalize()
-        } else {
-            axes * Vector3::UNIT_X
-        };
-        let side = tail.dot(&direction);
-        let sign = if side < -1e-9 || (side.abs() <= 1e-9
-            && leader.hookline_direction == HooklineDirection::Same) { -1.0 } else { 1.0 };
-        result.push(line_entity(end, end + direction * (sign * gap), 0.0, leader.normal, &leader.common));
+    if let Some(level) = level {
+        result.push(line_entity(end, end + level, 0.0, leader.normal, &leader.common));
     }
     result
 }

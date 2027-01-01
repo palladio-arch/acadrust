@@ -163,6 +163,9 @@ pub(crate) fn resolve(doc: &CadDocument, view: &AnnotationView, entity: &EntityT
                 let style = style.with_overrides(&l.common.extended_data).unwrap_or_else(|| style.clone());
                 l.arrow_size = style.dimasz * at;
             }
+            if let Some(EntityType::MText(text)) = doc.get_entity(l.annotation_handle) {
+                l.text_width = text.extents_width * factor;
+            }
             // No arrowhead where the first segment is shorter than two of them.
             if let [tip, next, ..] = l.vertices[..] {
                 if (next - tip).length() < 2.0 * l.arrow_size {
