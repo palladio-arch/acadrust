@@ -1,7 +1,7 @@
 #![cfg(feature = "render")]
 
 use acadrust::entities::{AttributeDefinition, AttributeEntity, Dimension, DimensionLinear, EntityType, Insert, Line, Solid, Viewport, Wipeout};
-use acadrust::objects::{ObjectType, SortEntitiesTable};
+use acadrust::objects::{Layout, ObjectType, SortEntitiesTable};
 use acadrust::render::{compile, compile_with, CompileOptions, DisplaySpace, Scene, SheetOptions};
 use acadrust::tables::{BlockRecord, Layer, LineType, LineTypeElement};
 use acadrust::types::{Color, Handle, LineWeight, Vector3};
@@ -13,6 +13,15 @@ fn plot(doc: &CadDocument) -> Scene {
         skip_non_plot_layers: true,
         ..CompileOptions::default()
     })
+}
+
+#[expect(clippy::iter_over_hash_type, reason = "sets independent layout flags; the order cannot affect the fixture")]
+fn for_layouts(doc: &mut CadDocument, mut set: impl FnMut(&mut Layout)) {
+    for object in doc.objects.values_mut() {
+        if let ObjectType::Layout(layout) = object {
+            set(layout);
+        }
+    }
 }
 
 fn line(y: f64) -> Line {
@@ -260,16 +269,14 @@ fn plotted_lineweight_does_not_follow_lwdisplay() {
         (false, true, false, true, 0.35),
     ] {
         doc.header.lineweight_display = screen;
-        for object in doc.objects.values_mut() {
-            if let ObjectType::Layout(layout) = object {
-                layout.plot_flags.print_lineweights = plotted;
-                layout.plot_flags.plot_plot_styles = plot_styles;
-                layout.plot_flags.scale_lineweights = scale;
-                layout.plot_flags.use_standard_scale = false;
-                layout.plot_scale_numerator = 1.0;
-                layout.plot_scale_denominator = 2.0;
-            }
-        }
+        for_layouts(&mut doc, |layout| {
+            layout.plot_flags.print_lineweights = plotted;
+            layout.plot_flags.plot_plot_styles = plot_styles;
+            layout.plot_flags.scale_lineweights = scale;
+            layout.plot_flags.use_standard_scale = false;
+            layout.plot_scale_numerator = 1.0;
+            layout.plot_scale_denominator = 2.0;
+        });
         let scene = plot(&doc);
         let style = &scene.strokes.iter().find(|stroke| stroke.source.handle == handle).unwrap().style;
         assert!((style.lineweight_mm - expected).abs() < 1e-9, "LWDISPLAY={screen}, plot lineweights={plotted}, plot styles={plot_styles}, scale weights={scale}: {} mm", style.lineweight_mm);
@@ -289,18 +296,16 @@ fn bound_model_fit_and_pixel_plots_keep_physical_lineweight() {
         (DisplaySpace::Layout("Layout1".into()), paper, false, 2, 0.7),
         (DisplaySpace::Layout("Layout1".into()), paper, false, 1, 0.35),
     ] {
-        for object in doc.objects.values_mut() {
-            if let ObjectType::Layout(layout) = object {
-                layout.plot_flags.print_lineweights = true;
-                layout.plot_flags.scale_lineweights = true;
-                layout.plot_flags.use_standard_scale = standard;
-                layout.plot_scale_type = 0;
-                layout.plot_scale_factor = 0.5;
-                layout.plot_scale_numerator = 1.0;
-                layout.plot_scale_denominator = 2.0;
-                layout.plot_paper_units = units;
-            }
-        }
+        for_layouts(&mut doc, |layout| {
+            layout.plot_flags.print_lineweights = true;
+            layout.plot_flags.scale_lineweights = true;
+            layout.plot_flags.use_standard_scale = standard;
+            layout.plot_scale_type = 0;
+            layout.plot_scale_factor = 0.5;
+            layout.plot_scale_numerator = 1.0;
+            layout.plot_scale_denominator = 2.0;
+            layout.plot_paper_units = units;
+        });
         let options = CompileOptions { space, skip_non_plot_layers: true, ..CompileOptions::default() };
         let result = compile_with(&doc, &options, &SheetOptions::default()).unwrap();
         let mark = result.scene.strokes.iter().find(|stroke| stroke.source.handle == handle).unwrap();
@@ -318,11 +323,7 @@ fn root_byblock_marks(configure: impl Fn(&mut acadrust::entities::EntityCommon))
     layer.line_weight = LineWeight::Value(70);
     layer.line_type = "Dashed".into();
     doc.layers.add(layer).unwrap();
-    for object in doc.objects.values_mut() {
-        if let ObjectType::Layout(layout) = object {
-            layout.plot_flags.print_lineweights = true;
-        }
-    }
+    for_layouts(&mut doc, |layout| layout.plot_flags.print_lineweights = true);
     let owner = block(&mut doc, "MARK");
     let mut member = Line::from_coords(-8.0, 0.0, 0.0, 8.0, 0.0, 0.0);
     member.common.layer = "Marks".into();
