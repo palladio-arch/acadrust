@@ -32,15 +32,16 @@ mod stored_values;
 use crate::io::dwg::dwg_reference_type::HandleRefForm;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
-use crate::document::{CadDocument, DwgList};
+use crate::document::{CadDocument, DwgList, LineTypeAsRead};
 use crate::entities::{EntityCommon, EntityType};
 use crate::error::DxfError;
 use crate::io::dwg::dwg_reference_type::DwgReferenceType;
+use crate::io::dwg::dwg_stream_readers::object_reader::tables::LinetypeSegment;
 use crate::io::dwg::dwg_stream_writers::DwgMergedWriter;
 use crate::io::dwg::dwg_version::DwgVersion;
 use crate::io::dwg::library_eed;
 use crate::objects::{ClassObject, ClassObjectData, ObjectType};
-use crate::tables::{BlockRecord, TableEntry};
+use crate::tables::{BlockRecord, LineType, TableEntry};
 use crate::types::{BoundingBox3D, DxfVersion, Handle};
 
 // ── Helpers ─────────────────────────────────────────────────────────
@@ -1852,7 +1853,7 @@ impl<'a> DwgObjectWriter<'a> {
         }
     }
 
-    fn write_line_type(&mut self, ltype: &crate::tables::LineType) {
+    fn write_line_type(&mut self, ltype: &LineType) {
         self.write_common_non_entity_data(
             common::OBJ_LTYPE,
             ltype.handle,
@@ -1871,11 +1872,60 @@ impl<'a> DwgObjectWriter<'a> {
         self.writer.write_variable_text(&ltype.description);
         // Pattern length
         self.writer.write_bit_double(self.document.line_types.written_length(ltype));
+        let read = self.document.dwg_read_notes.line_types.get(&ltype.handle).filter(|_| self.is_format_read());
         // Alignment
-        self.writer.write_byte(b'A');
+        self.writer.write_byte(read.map_or(b'A', |read| read.record.alignment));
         // Num dashes
         self.writer.write_byte(ltype.elements.len() as u8);
 
+        let encoded;
+        // The texts read are written while they say the same in the drawing's code page.
+        let is_as_read = |read: &&LineTypeAsRead| {
+            read.elements == ltype.elements
+                && (self.version.r2007_plus() || read.record.says_its_texts_in(self.writer.legacy_encoding()))
+        };
+        let (segments, text_area) = match read.filter(is_as_read) {
+            Some(read) => (&read.record.segments, &read.record.text_area),
+            None => {
+                encoded = self.encoded_dashes(ltype, read);
+                (&encoded.0, &encoded.1)
+            }
+        };
+        for segment in segments {
+            self.writer.write_bit_double(segment.length);
+            self.writer.write_bit_short(segment.shape_number);
+            self.writer.write_raw_double(segment.offset_x);
+            self.writer.write_raw_double(segment.offset_y);
+            self.writer.write_bit_double(segment.scale);
+            self.writer.write_bit_double(segment.rotation);
+            self.writer.write_bit_short(segment.dwg_flags);
+        }
+
+        // R2004- always carries 256 encoded bytes. R2007+ carries 512
+        // UTF-16LE bytes only when at least one text segment exists.
+        for byte in text_area.iter().flatten() {
+            self.writer.write_byte(*byte);
+        }
+
+        // External reference block handle
+        self.writer.write_handle(
+            DwgReferenceType::HardPointer,
+            ltype.xref_block_record_handle.value(),
+        );
+
+        // Shape file handles for each segment
+        for seg in &ltype.elements {
+            let sh = seg.complex.as_ref().map_or(0, |cx| cx.style_handle.value());
+            self.writer.write_handle(DwgReferenceType::HardPointer, sh);
+        }
+
+        self.register_object(ltype.handle);
+    }
+
+    /// The elements of a line type as a record holds them, and the area for their
+    /// texts where it has one. One without a text that is where it was `read` and
+    /// as it was keeps the record's own numbers.
+    fn encoded_dashes(&self, ltype: &LineType, read: Option<&LineTypeAsRead>) -> (Vec<LinetypeSegment>, Option<Vec<u8>>) {
         let unicode_text = self.version.r2007_plus();
         let mut text_area = if unicode_text {
             ltype
@@ -1891,8 +1941,7 @@ impl<'a> DwgObjectWriter<'a> {
         } else {
             0usize
         };
-        let mut shape_numbers = Vec::with_capacity(ltype.elements.len());
-        let mut shape_flags = Vec::with_capacity(ltype.elements.len());
+        let mut segments = Vec::with_capacity(ltype.elements.len());
 
         for seg in &ltype.elements {
             let c = seg.complex.as_ref();
@@ -1915,7 +1964,6 @@ impl<'a> DwgObjectWriter<'a> {
             } else {
                 0
             };
-            shape_flags.push(flags);
 
             let mut shape_number = c.and_then(|cx| cx.shape_number()).unwrap_or(0);
             if let (Some(cx), Some(area)) = (c, text_area.as_mut()) {
@@ -1938,46 +1986,26 @@ impl<'a> DwgObjectWriter<'a> {
                     }
                 }
             }
-            shape_numbers.push(shape_number);
+            segments.push(LinetypeSegment {
+                length: seg.length,
+                shape_number,
+                offset_x: c.map_or(0.0, |cx| cx.offset[0]),
+                offset_y: c.map_or(0.0, |cx| cx.offset[1]),
+                scale: c.map_or(1.0, |cx| cx.scale),
+                rotation: c.map_or(0.0, |cx| cx.rotation),
+                dwg_flags: flags,
+                text: String::new(),
+            });
         }
-
-        for ((seg, shape_number), flags) in
-            ltype.elements.iter().zip(shape_numbers).zip(shape_flags)
-        {
-            let c = seg.complex.as_ref();
-            self.writer.write_bit_double(seg.length);
-            self.writer.write_bit_short(shape_number);
-            self.writer
-                .write_raw_double(c.map_or(0.0, |cx| cx.offset[0]));
-            self.writer
-                .write_raw_double(c.map_or(0.0, |cx| cx.offset[1]));
-            self.writer.write_bit_double(c.map_or(1.0, |cx| cx.scale));
-            self.writer
-                .write_bit_double(c.map_or(0.0, |cx| cx.rotation));
-            self.writer.write_bit_short(flags);
-        }
-
-        // R2004- always carries 256 encoded bytes. R2007+ carries 512
-        // UTF-16LE bytes only when at least one text segment exists.
-        if let Some(area) = text_area {
-            for byte in area {
-                self.writer.write_byte(byte);
+        if let Some(read) = read {
+            let stated = read.elements.iter().zip(&read.record.segments);
+            for ((segment, element), (was, stated)) in segments.iter_mut().zip(&ltype.elements).zip(stated) {
+                if element == was && !element.complex.as_ref().is_some_and(|complex| complex.is_text()) {
+                    segment.clone_from(stated);
+                }
             }
         }
-
-        // External reference block handle
-        self.writer.write_handle(
-            DwgReferenceType::HardPointer,
-            ltype.xref_block_record_handle.value(),
-        );
-
-        // Shape file handles for each segment
-        for seg in &ltype.elements {
-            let sh = seg.complex.as_ref().map_or(0, |cx| cx.style_handle.value());
-            self.writer.write_handle(DwgReferenceType::HardPointer, sh);
-        }
-
-        self.register_object(ltype.handle);
+        (segments, text_area)
     }
 
     fn write_view_entries(&mut self) {

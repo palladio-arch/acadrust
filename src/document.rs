@@ -25,6 +25,7 @@ use crate::entities::{
 };
 use crate::io::dwg::dwg_document_builder::{viewport_override_base_layer, DECOMPOSITION_APP};
 use crate::io::dwg::dwg_reference_type::DwgReferenceType;
+use crate::io::dwg::dwg_stream_readers::object_reader::tables::LinetypeData;
 use crate::io::dwg::dwg_stream_readers::object_reader::OwnData;
 use crate::io::dwg::dwg_stream_writers::object_writer::{are_same_items, paper_space_block_handle};
 use crate::io::dwg::dwg_stream_writers::object_writer::common::is_of_class;
@@ -3060,6 +3061,18 @@ pub(crate) struct DwgReadNotes {
     pub doubled_keys: HashMap<Handle, Vec<crate::objects::SortEntsEntry>>,
     /// See [`CadDocument::note_remade`]. It is noted on the copy of a save alone.
     pub remade: HashSet<Handle>,
+    /// The line types by their handles.
+    pub line_types: HashMap<Handle, LineTypeAsRead>,
+}
+
+/// What the record of a line type stated, and the elements that were read from
+/// it. They have no place for what a dash without a shape and a text stores
+/// beside its length, so the record's own numbers are written for the elements
+/// that are the same.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LineTypeAsRead {
+    pub elements: Vec<LineTypeElement>,
+    pub record: LinetypeData,
 }
 
 impl DwgReadNotes {

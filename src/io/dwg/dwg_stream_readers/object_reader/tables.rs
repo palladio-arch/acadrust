@@ -108,7 +108,7 @@ pub struct TextStyleData {
 }
 
 /// Parsed LTYPE data.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LinetypeData {
     pub name: String,
@@ -119,10 +119,14 @@ pub struct LinetypeData {
     pub xref_dependent: bool,
     pub xref_handle: u64,
     pub shape_handles: Vec<u64>,
+    /// The area that holds the texts of the segments, whole: before R2007 each
+    /// record has one, and behind the texts anything can stand in it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub text_area: Option<Vec<u8>>,
 }
 
 /// A single dash/dot/space segment in a linetype.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LinetypeSegment {
     pub length: f64,
@@ -654,6 +658,26 @@ pub fn read_text_style(reader: &mut DwgMergedReader, version: DwgVersion) -> Tex
     }
 }
 
+impl LinetypeSegment {
+    /// The bytes of a text segment's text in the area of a format before R2007.
+    fn legacy_text<'a>(&self, area: &'a [u8]) -> &'a [u8] {
+        let start = (self.shape_number.max(0) as usize).min(area.len().saturating_sub(1));
+        let rest = &area[start..];
+        &rest[..rest.iter().position(|&byte| byte == 0).unwrap_or(rest.len())]
+    }
+}
+
+impl LinetypeData {
+    /// Whether the area for the texts still says them in this code page.
+    pub(crate) fn says_its_texts_in(&self, encoding: crate::io::dxf::code_page::LegacyEncoding) -> bool {
+        let area = self.text_area.as_deref().unwrap_or_default();
+        self.segments.iter().filter(|segment| segment.dwg_flags & 0x02 != 0).all(|segment| {
+            let (text, _, _) = encoding.decode(segment.legacy_text(area));
+            crate::io::dxf::code_page::decode_legacy_escapes_in(&text, encoding) == segment.text
+        })
+    }
+}
+
 /// Extract text from a linetype text area buffer into segments.
 /// For text-type elements (DWG 0x02 bit), shape_number is a byte offset into
 /// the text area pointing at a null-terminated string.
@@ -674,9 +698,8 @@ fn extract_text_strings(
         // DWG convention: bit 0x02 = text element (0x04 = shape)
         if seg.dwg_flags & 0x02 != 0 {
             // R2007+ counts the offset in UTF-16 code units, earlier versions in bytes
-            let unit = if unicode { 2 } else { 1 };
-            let start = (seg.shape_number.max(0) as usize).saturating_mul(unit).min(cap.saturating_sub(1));
             if unicode {
+                let start = (seg.shape_number.max(0) as usize).saturating_mul(2).min(cap.saturating_sub(1));
                 // UTF-16LE: read 2-byte code units until the [0x00, 0x00] null.
                 let mut code_units: Vec<u16> = Vec::new();
                 let mut i = start;
@@ -691,12 +714,7 @@ fn extract_text_strings(
                 }
                 seg.text = String::from_utf16_lossy(&code_units);
             } else {
-                let end = area[start..]
-                    .iter()
-                    .position(|&b| b == 0)
-                    .map(|i| start + i)
-                    .unwrap_or(cap);
-                seg.text = decode_legacy(&area[start..end]);
+                seg.text = decode_legacy(seg.legacy_text(area));
             }
         }
     }
@@ -737,15 +755,16 @@ pub fn read_linetype(reader: &mut DwgMergedReader, version: DwgVersion) -> Linet
     //   R2004 and earlier: 256-byte text area (always present).
     //   R2007+: 512-byte text area ONLY if the 0x02 text bit is set on any
     //   ShapeFlag entry. Shape-only elements do not carry this area.
-    if version.r2007_plus() {
+    let text_area = if version.r2007_plus() {
         let has_text = segments.iter().any(|s| s.dwg_flags & 0x02 != 0);
-        if has_text {
+        has_text.then(|| {
             let mut text_area = [0u8; 512];
             for b in text_area.iter_mut() {
                 *b = reader.read_byte();
             }
             extract_text_strings(&mut segments, &text_area, true, |_| String::new());
-        }
+            text_area.to_vec()
+        })
     } else {
         // R2004 and earlier: unconditional 256-byte text area.
         let mut text_area = [0u8; 256];
@@ -755,7 +774,8 @@ pub fn read_linetype(reader: &mut DwgMergedReader, version: DwgVersion) -> Linet
         extract_text_strings(&mut segments, &text_area, false, |bytes| {
             reader.decode_legacy_text(bytes)
         });
-    }
+        Some(text_area.to_vec())
+    };
 
     // Xref handle
     let xref_handle = reader.read_handle();
@@ -775,6 +795,7 @@ pub fn read_linetype(reader: &mut DwgMergedReader, version: DwgVersion) -> Linet
         xref_dependent,
         xref_handle,
         shape_handles,
+        text_area,
     }
 }
 

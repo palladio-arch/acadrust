@@ -14,8 +14,8 @@
 //! block name) using the maps built in Pass 1.
 
 use crate::document::{
-    second_body_sum, CadDocument, DwgList, DwgReadNotes, DwgStatedForms, GivenPoint, PartRecord,
-    SolidLists, StoredParts,
+    second_body_sum, CadDocument, DwgList, DwgReadNotes, DwgStatedForms, GivenPoint, LineTypeAsRead,
+    PartRecord, SolidLists, StoredParts,
 };
 use crate::entities::*;
 use crate::entities::mtext::{ReadFrameForm, ReadTextBytes};
@@ -2521,6 +2521,7 @@ impl DwgDocumentBuilder {
             ..Default::default()
         };
         let mut imported_linetypes = HashSet::new();
+        let mut line_types_read = std::collections::HashMap::new();
         if parsed_entries
             .iter()
             .any(|entry| matches!(entry, ParsedEntry::Layer(..)))
@@ -2727,6 +2728,10 @@ impl DwgDocumentBuilder {
                             }
                         })
                         .collect();
+                    if self.stored_form {
+                        let read = LineTypeAsRead { elements: lt.elements.clone(), record: data.clone() };
+                        line_types_read.insert(lt.handle, read);
+                    }
                     // Replace the generated default once. Subsequent records
                     // with the same name still have their own DWG handles.
                     if imported_linetypes.insert(crate::tables::normalize_name(&lt.name)) {
@@ -5192,6 +5197,7 @@ impl DwgDocumentBuilder {
                 .collect();
             refusal = UnplacedRecords { records, sequences: insert_sequences, faults: Vec::new() }
                 .fault_of(document);
+            read_notes.line_types = line_types_read;
             document.keep_read_notes(read_notes, |h| handles.binary_search(&h.value()).is_ok());
         }
 
