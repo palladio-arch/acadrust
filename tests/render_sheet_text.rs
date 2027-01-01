@@ -181,6 +181,71 @@ fn the_outline_of_a_clip_plots_in_the_paint_of_its_insert_when_the_drawing_says_
     }
 }
 
+/// An insert on a layer that is off, or on Defpoints, still shows what its
+/// block has on other layers, cut; the outline is on the insert's layer.
+#[test]
+fn a_clip_outline_does_not_plot_on_a_layer_that_hides_its_ink() {
+    struct Part<'a>(&'a CadDocument);
+    impl SheetResources for Part<'_> {
+        fn xref(&self, _: RecordId) -> Option<DrawingId> { Some(DrawingId(1)) }
+        fn drawing(&self, _: DrawingId) -> Option<DrawingInput<'_>> { Some(DrawingInput::Document(self.0)) }
+        fn image(&self, _: RecordId) -> Option<&[u8]> { None }
+    }
+
+    let off = || {
+        let mut layer = Layer::new("PARTS");
+        layer.flags.off = true;
+        layer
+    };
+    // The attached drawing has the layer on; the insert is in the host.
+    let mut part = CadDocument::new();
+    part.layers.add(Layer::new("PARTS")).unwrap();
+    part.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 8.0, 0.0, 0.0))).unwrap();
+    for (name, attached, nested, outlined) in [
+        ("PARTS", false, false, false), ("Defpoints", false, false, false), ("PARTS", true, false, false),
+        ("PARTS", false, true, false), ("SHOWN", false, false, true), ("SHOWN", true, false, true),
+    ] {
+        let mut doc = CadDocument::new();
+        doc.header.xclip_frame = 1;
+        doc.layers.add(off()).unwrap();
+        doc.layers.add(Layer::new("SHOWN")).unwrap();
+        doc.layers.add(Layer::new("Defpoints")).ok();
+        let owner = block(&mut doc, "PART");
+        if attached {
+            doc.block_records.get_mut("PART").unwrap().flags.is_xref = true;
+        } else {
+            let mut line = Line::from_coords(0.0, 0.0, 0.0, 8.0, 0.0, 0.0);
+            line.common.layer = "SHOWN".into();
+            line.common.owner_handle = owner;
+            doc.add_entity(EntityType::Line(line)).unwrap();
+        }
+        let mut insert = Insert::new("PART", Vector3::ZERO);
+        // On layer 0 in a block the insert is on the layer of the one around it.
+        if nested {
+            let group = block(&mut doc, "GROUP");
+            insert.common.owner_handle = group;
+            let mut around = Insert::new("GROUP", Vector3::ZERO);
+            around.common.layer = name.into();
+            doc.add_entity(EntityType::Insert(Box::new(around))).unwrap();
+        } else {
+            insert.common.layer = name.into();
+        }
+        let insert = doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
+        inverted_clip(&mut doc, insert);
+        let options = CompileOptions { skip_non_plot_layers: true, ..Default::default() };
+        let result = compile_with(&doc, &options, &SheetOptions { resources: Some(&Part(&part)), ..Default::default() }).unwrap();
+        let (outline, contents): (Vec<_>, Vec<_>) = result.scene.strokes.iter()
+            .partition(|stroke| stroke.source.handle == insert);
+        let case = format!("{name}, attached {attached}, nested {nested}");
+        assert_eq!(outline.len(), usize::from(outlined), "{case}");
+        // The line on layer 0 of an attached drawing is on the insert's layer.
+        if !attached || outlined {
+            assert!(!contents.is_empty(), "{case}");
+            assert!(contents.iter().flat_map(|stroke| &stroke.points).all(|point| point.x > 2.0 - 1e-9), "{case}");
+        }
+    }
+}
+
 #[test]
 fn each_clip_outline_lies_over_its_own_contents_and_inside_the_clip_around_it() {
     struct Part<'a>(&'a CadDocument);
