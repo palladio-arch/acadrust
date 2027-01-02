@@ -164,6 +164,7 @@ impl DwgWriter {
         let held = HeldRecords::of(document);
         let mut prepared = crate::io::loft_parameters::prepared_for_dwg(document);
         document.note_gone_names(&mut prepared);
+        drop_layer_index_buffers(&mut prepared);
         prepare_multiline_attributes(&mut prepared, &held);
         prepare_surface_classes(&mut prepared);
         prepare_map_image_class(&mut prepared);
@@ -277,10 +278,19 @@ fn keep_standing(prepared: &mut std::borrow::Cow<'_, CadDocument>, document: &Ca
     }
 }
 
+/// Take out what a layer index lists, which no save writes.
+pub(crate) fn drop_layer_index_buffers(document: &mut std::borrow::Cow<'_, CadDocument>) {
+    let buffers = document.layer_index_buffers();
+    if !buffers.is_empty() {
+        document.to_mut().objects.retain(|handle, _| !buffers.contains(handle));
+    }
+}
+
 fn with_steps_of_save(document: &CadDocument) -> Result<std::borrow::Cow<'_, CadDocument>> {
     let held = HeldRecords::of(document);
     let mut prepared = crate::io::loft_parameters::prepared_for_dwg(document);
     document.note_gone_names(&mut prepared);
+    drop_layer_index_buffers(&mut prepared);
     prepare_multiline_attributes(&mut prepared, &held);
     prepare_surface_classes(&mut prepared);
     prepare_map_image_class(&mut prepared);
@@ -400,6 +410,7 @@ pub(crate) fn records_changed_by_a_save(
     let mut written_kinds = RecordKinds::new(&prepared);
     let mut changes = Vec::new();
     let mut folded = None;
+    let mut index_buffers = None;
     // An added record, and the first record up its line of owners that the file
     // holds: that one is known to a user, the added one is not.
     let owner = |handle: Handle| {
@@ -441,6 +452,7 @@ pub(crate) fn records_changed_by_a_save(
             .objects
             .get(&Handle::new(handle))
             .is_some_and(|object| document.is_unwritten_object(object))
+            || index_buffers.get_or_insert_with(|| document.layer_index_buffers()).contains(&Handle::new(handle))
             || folded
                 .get_or_insert_with(|| solid_history::folded_records(document))
                 .contains(&Handle::new(handle));
@@ -4123,6 +4135,27 @@ mod tests {
         stored.push((0x61000, 19));
         let changes = records_changed_by_a_save(&document, stored.clone()).unwrap();
         assert_eq!(changes, ["a save would leave out the LINE record 0x61000"]);
+
+        // What a layer index names goes with it, and nothing else of its kind.
+        use crate::objects::{DataObjectData, LayerIndex, ObjectType};
+        let mut indexed = document.clone();
+        let mut add = |data| {
+            let object = crate::objects::DataObject { handle: indexed.allocate_handle(), data, ..Default::default() };
+            let handle = object.handle;
+            indexed.objects.insert(handle, ObjectType::DataObject(object));
+            handle
+        };
+        let buffer = add(DataObjectData::IdBuffer(Default::default()));
+        let entry = crate::objects::LayerIndexEntry { layer_count: 1, name: "0".into(), id_buffer: buffer };
+        let entries = vec![entry];
+        let index = add(DataObjectData::LayerIndex(LayerIndex { entries, ..Default::default() }));
+        let mut with_index = stored.clone();
+        with_index.extend([(buffer.value(), 19), (index.value(), 19)]);
+        with_index.sort_unstable();
+        assert_eq!(records_changed_by_a_save(&indexed, with_index.clone()).unwrap(), changes);
+        indexed.objects.remove(&index);
+        with_index.retain(|&(handle, _)| handle != index.value());
+        assert_eq!(records_changed_by_a_save(&indexed, with_index).unwrap().len(), changes.len() + 1);
 
         let mut line = Line::new();
         line.common.color_name = Some("RAL 3020".into());

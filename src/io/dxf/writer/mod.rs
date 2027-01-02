@@ -536,6 +536,7 @@ impl<'a> DxfWriter<'a> {
         output_version: crate::types::DxfVersion,
     ) -> Result<()> {
         let mut prepared = crate::io::loft_parameters::prepared(self.document);
+        crate::io::dwg::dwg_writer::drop_layer_index_buffers(&mut prepared);
         // DXF and DWG share the same ownership graph. Repair table-backed
         // entities before either writer snapshots handles, otherwise an
         // ACAD_TABLE can emit a null/nonexistent block-record pointer.

@@ -8788,7 +8788,8 @@ impl CadDocument {
     /// Whether the writers leave `object` out: an orphan dimension association
     /// (see [`Self::is_orphan_dimension_association`]) or a spatial or layer
     /// index cache, which AutoCAD rebuilds (it discards a DXF one and crashes
-    /// on a DWG one without its acceleration data).
+    /// on a DWG one without its acceleration data). What a layer index lists goes
+    /// with it: see [`Self::layer_index_buffers`].
     pub fn is_unwritten_object(&self, object: &ObjectType) -> bool {
         match object {
             ObjectType::ClassObject(object)
@@ -8807,6 +8808,26 @@ impl CadDocument {
             }
             _ => self.is_orphan_dimension_association(object),
         }
+    }
+
+    /// The `IDBUFFER`s that a layer index names, one for each layer with the
+    /// objects on it. They have no owner and nothing else leads to them, so the
+    /// writers leave them out with the index. Looks at every object once.
+    pub fn layer_index_buffers(&self) -> HashSet<Handle> {
+        let indexes = self.objects.values().filter_map(|object| match object {
+            ObjectType::DataObject(object) => match &object.data {
+                DataObjectData::LayerIndex(index) => Some(index),
+                _ => None,
+            },
+            _ => None,
+        });
+        let named = indexes.flat_map(|index| index.entries.iter().map(|entry| entry.id_buffer));
+        named
+            .filter(|handle| {
+                matches!(self.objects.get(handle), Some(ObjectType::DataObject(object))
+                    if matches!(object.data, DataObjectData::IdBuffer(_)))
+            })
+            .collect()
     }
 
     /// Ensure an extension dictionary exists for `owner`.
