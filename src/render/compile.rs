@@ -3877,97 +3877,25 @@ impl<'doc> Compiler<'doc> {
         }
     }
 
-    /// A multileader as it is shown rather than as EXPLODE leaves it: filled arrowheads and the landing,
-    /// with an insert for its block content and for each arrowhead that is a block.
-    fn multileader_parts(&mut self, leader: &crate::entities::MultiLeader) -> Vec<EntityType> {
-        let mut parts = self.doc.flatten_multileader_with_context(leader);
-        if leader.path_type == crate::entities::MultiLeaderPathType::Invisible {
-            return parts;
-        }
-        if leader.extend_leader_to_text {
-            let extensions = self.leader_extensions(leader, &parts);
-            parts.extend(extensions);
-        }
-        parts
-    }
-
-    /// "Extend leader to text": the landing runs on past its own length to the
-    /// end of the line of text it is attached to, a landing gap short of it,
-    /// where that line stops short of the text's box.
-    fn leader_extensions(&mut self, leader: &crate::entities::MultiLeader, parts: &[EntityType]) -> Vec<EntityType> {
-        use crate::entities::modification::explode as ex;
-        use crate::entities::TextAttachmentType as At;
-        let Some(mtext) = parts.iter().find_map(|part| match part {
-            EntityType::MText(mtext) => Some(mtext),
-            _ => None,
-        }) else {
-            return Vec::new();
-        };
-        if !leader.enable_dogleg {
-            return Vec::new();
-        }
+    /// Where each line of a multileader's text runs, laid out as it is drawn.
+    fn text_line_extents(&mut self, mtext: &crate::entities::MText) -> Vec<super::multileader::TextLineExtent> {
         let mut laid = crate::entities::modification::explode::explode_mtext_for_display(mtext);
         self.layout_mtext_parts(mtext, &mut laid);
         let (u, v) = mtext_text_axes(mtext);
-        // Each run: how far up the text it sits, and where it starts and ends along it.
-        let mut runs: Vec<(f64, f64, f64)> = Vec::new();
-        for part in &laid {
-            let EntityType::Text(text) = part else {
+        let mut lines = Vec::new();
+        for part in laid {
+            let EntityType::Text(mut ink) = part else {
                 continue;
             };
-            let mut ink = text.clone();
-            ink.value = ink.value.trim_end().to_string();
+            ink.value.truncate(ink.value.trim_end().len());
             if ink.value.is_empty() {
                 continue;
             }
-            let face = self.cap_ratio(&ink.style);
             let start = ink.insertion_point.dot(&u);
-            runs.push((ink.insertion_point.dot(&v), start, start + self.text_advance(&ink) / face));
+            let end = start + self.text_advance(&ink) / self.cap_ratio(&ink.style);
+            lines.push(super::multileader::TextLineExtent { up: ink.insertion_point.dot(&v), start, end });
         }
-        let top = runs.iter().map(|r| r.0).fold(f64::NEG_INFINITY, f64::max);
-        let bottom = runs.iter().map(|r| r.0).fold(f64::INFINITY, f64::min);
-        let slack = 0.5 * mtext.height.abs();
-        let context = &leader.context;
-        let mut extensions = Vec::new();
-        for root in &context.leader_roots {
-            let length = root.direction.length();
-            if length <= f64::EPSILON || root.landing_distance <= 0.0 {
-                continue;
-            }
-            let direction = root.direction * (1.0 / length);
-            // Negative where the landing runs back into the text, from its right.
-            let along = direction.dot(&u);
-            if along.abs() < 0.5 {
-                continue;
-            }
-            let attached = if along < 0.0 { context.text_right_attachment } else { context.text_left_attachment };
-            let line = match attached {
-                At::TopOfTopLine
-                | At::MiddleOfTopLine
-                | At::BottomOfTopLineUnderlineBottomLine
-                | At::BottomOfTopLineUnderlineTopLine
-                | At::BottomOfTopLineUnderlineAll => top,
-                At::MiddleOfBottomLine | At::BottomOfBottomLine | At::BottomLine => bottom,
-                At::MiddleOfText | At::CenterOfText | At::CenterOfTextOverline => continue,
-            };
-            let on_line = runs.iter().filter(|r| (r.0 - line).abs() < slack);
-            let edge = if along < 0.0 {
-                on_line.map(|r| r.2).fold(f64::NEG_INFINITY, f64::max) + context.landing_gap
-            } else {
-                on_line.map(|r| r.1).fold(f64::INFINITY, f64::min) - context.landing_gap
-            };
-            let reach = (edge - root.connection_point.dot(&u)) / along;
-            if reach.is_finite() && reach > root.landing_distance {
-                let mut rule = crate::entities::Line::from_points(
-                    root.connection_point + direction * root.landing_distance,
-                    root.connection_point + direction * reach,
-                );
-                rule.common = ex::leader_common(leader, None);
-                rule.common.handle = Handle::NULL;
-                extensions.push(EntityType::Line(rule));
-            }
-        }
-        extensions
+        lines
     }
 
     fn draw_exploded(
@@ -4009,42 +3937,13 @@ impl<'doc> Compiler<'doc> {
                 doc.name_linetypes(&mut parts, Some(&base.common));
                 parts
             }
-            EntityType::MultiLeader(leader) => self.multileader_parts(leader),
+            EntityType::MultiLeader(leader) => {
+                super::multileader::multileader_parts(self.doc, leader, &mut |mtext| self.text_line_extents(mtext))
+            }
             EntityType::Leader(leader) => self.leader_parts(leader),
             EntityType::MText(mtext) => crate::entities::modification::explode::explode_mtext_for_display(mtext),
             _ => entity.explode(),
         };
-        // A multileader's text is written in the style the multileader names, not the "Standard" explode leaves.
-        if let EntityType::MultiLeader(leader) = entity {
-            let style = leader
-                .context
-                .text_style_handle
-                .or(leader.text_style_handle)
-                .filter(|handle| !handle.is_null())
-                .and_then(|handle| self.doc.text_styles.iter().find(|style| style.handle == handle))
-                .map(|style| style.name.clone());
-            if let Some(name) = style {
-                for part in &mut parts {
-                    if let EntityType::MText(mtext) = part {
-                        mtext.style = name.clone();
-                    }
-                }
-            }
-        }
-        // A multileader keeps its text's mask on itself, not on the text it shows.
-        if let EntityType::MultiLeader(leader) = entity {
-            let context = &leader.context;
-            if context.background_fill_enabled || context.background_mask_fill_on {
-                for part in &mut parts {
-                    if let EntityType::MText(mtext) = part {
-                        // 291 asks for the window colour, 292 says there is a fill.
-                        mtext.background_fill_flags = if context.background_fill_enabled { 3 } else { 1 };
-                        mtext.background_scale = context.background_scale_factor;
-                        mtext.background_color = context.background_fill_color;
-                    }
-                }
-            }
-        }
         if let EntityType::MText(mtext) = entity {
             self.layout_mtext_parts(mtext, &mut parts);
             self.draw_mtext_background(mtext, &parts, entity, frame, transform, &source);
@@ -10236,7 +10135,7 @@ pub const FALLBACK_KINDS: &[&str] = &[];
 /// `true` when the MTEXT holds no visible character once its formatting
 /// codes are removed.
 /// The MTEXT's line direction and up direction in its plane.
-fn mtext_text_axes(mtext: &crate::entities::MText) -> (Vector3, Vector3) {
+pub(super) fn mtext_text_axes(mtext: &crate::entities::MText) -> (Vector3, Vector3) {
     let normal = if mtext.normal.length_squared() > 1e-20 {
         mtext.normal.normalize()
     } else {

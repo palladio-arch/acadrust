@@ -33,6 +33,7 @@ mod gpu;
 mod hatch_fill;
 mod hatch_window;
 mod metafile;
+mod multileader;
 mod outline;
 mod pdf_page;
 mod polygon_cut;
@@ -71,6 +72,7 @@ pub use gpu::{
     render_rgba, render_rgba_with, RenderError, Renderer, RendererConfig, RgbaImage, HIGHLIGHT_RGB,
 };
 pub use dash::{pattern_runs, Run};
+pub use multileader::{multileader_parts, TextLineExtent};
 pub use scene::{
     Curve, CurvedSurface, DrawPath, EntityRef, FallbackEntry, Fill, GlyphRun, Picture, Scene, SkippedEntity, Stroke,
     StrokePattern, Style,
