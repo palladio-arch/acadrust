@@ -410,6 +410,30 @@ fn a_line_on_an_edge_of_two_corners_stays_in_a_small_drawing() {
     }
 }
 
+/// A clip stands at any scale of its insert, and a line on its edge is on it.
+#[test]
+fn a_clip_stands_at_any_scale_of_its_insert() {
+    for scale in [2000.0, 5000.0, 1e7, 0.0002] {
+        let mut doc = CadDocument::new();
+        let owner = block(&mut doc, "PART");
+        let over = line(&mut doc, Some(owner), (1.0, 4.0), (20.0, 4.0));
+        let edge = line(&mut doc, Some(owner), (5.0, HIGH.1), (9.0, HIGH.1));
+        let mut insert = Insert::new("PART", Vector3::ZERO);
+        insert.set_scale_unchecked(scale, scale, scale);
+        let insert = doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
+        clip(&mut doc, insert, corners().iter().map(|p| *p * scale).collect(), false);
+        for object in doc.objects.values_mut() {
+            if let ObjectType::SpatialFilter(filter) = object {
+                filter.inverse_block_transform = Matrix4::scaling(1.0 / scale, 1.0 / scale, 1.0 / scale);
+            }
+        }
+        for scene in plot(&doc, DisplaySpace::Model) {
+            assert!((length(&scene, over) / scale - 9.0).abs() < 1e-6, "scale {scale}: {}", length(&scene, over) / scale);
+            assert_eq!(length(&scene, edge), 0.0, "scale {scale}");
+        }
+    }
+}
+
 /// Where a program asks for the scene alone, a clip turned inside out cuts by
 /// the frame as it is stored, and a wall along the hole loses its part there.
 /// By the hole itself the wall stays whole, as its one end lies apart.

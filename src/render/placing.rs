@@ -123,19 +123,30 @@ fn linear(matrix: &Matrix4) -> Matrix3 {
     Matrix3::from_rows([m[0][0], m[0][1], m[0][2]], [m[1][0], m[1][1], m[1][2]], [m[2][0], m[2][1], m[2][2]])
 }
 
+/// The inverse at any scale: [`Matrix3::inverse`] takes a block that is
+/// inserted some thousand times as large for one without a volume.
+fn inverse(matrix: &Matrix3) -> Option<Matrix3> {
+    let [a, b, c] = matrix.m.map(|[x, y, z]| Vector3::new(x, y, z));
+    let volume = a.dot(&b.cross(&c));
+    let [x, y, z] = [b.cross(&c), c.cross(&a), a.cross(&b)].map(|column| column / volume);
+    let inverse = Matrix3::from_rows([x.x, y.x, z.x], [x.y, y.y, z.y], [x.z, y.z, z.z]);
+    inverse.m.iter().flatten().all(|value| value.is_finite()).then_some(inverse)
+}
+
 impl ClipAxes {
     /// A point in the plane, where `to_block` leads from it to the content of
-    /// the clipped block.
-    pub(super) fn from_block(&self, to_block: &Transform, point: Vector3) -> Vector2 {
+    /// the clipped block. `None` where there is no way back from that.
+    pub(super) fn from_block(&self, to_block: &Transform, point: Vector3) -> Option<Vector2> {
+        let to_original = self.to_original.as_ref()?;
         let point = [point.x, point.y, point.z].map(Precise::from);
         let moved = [self.moved.x, self.moved.y, self.moved.z];
         let block = [0, 1, 2].map(|row| across(&to_block.matrix.m[row], point).plus((-moved[row]).into()));
         let original = [0, 1, 2].map(|row| {
-            let [x, y, z] = self.to_original.m[row];
+            let [x, y, z] = to_original.m[row];
             across(&[x, y, z, 0.0], block)
         });
         let at = |row: usize, stored: f64| across(&self.to_clip[row], original).plus((-stored).into()).rounded();
-        Vector2::new(at(0, self.stored.x), at(1, self.stored.y))
+        Some(Vector2::new(at(0, self.stored.x), at(1, self.stored.y)))
     }
 }
 
@@ -160,7 +171,7 @@ impl<'a> ClipPlane<'a> {
         // before placing the boundary in the current block instance.
         let m = &filter.clip_bound_transform.m;
         let to_clip = linear(&filter.clip_bound_transform);
-        let to_original = to_clip.inverse()?;
+        let to_original = inverse(&to_clip)?;
         let offset = [m[0][3], m[1][3], m[2][3]];
         let to_block = filter.inverse_block_transform;
         let square = to_clip.m.iter().flatten().all(|v| [0.0, 1.0, -1.0].contains(v))
@@ -196,7 +207,8 @@ impl<'a> ClipPlane<'a> {
             back: [Vector2::new(y.y, -y.x) / area, Vector2::new(-x.y, x.x) / area],
             axes: self.axes,
             moved: Vector3::new(self.to_block.m[0][3], self.to_block.m[1][3], self.to_block.m[2][3]),
-            to_original: linear(&self.to_block).inverse()?,
+            to_original: inverse(&linear(&self.to_block)),
+            to_scene: self.to_scene.clone(),
             to_clip: self.to_clip,
             stored: points[0],
         };

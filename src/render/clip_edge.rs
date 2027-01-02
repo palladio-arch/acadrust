@@ -3,7 +3,8 @@
 
 use crate::types::{Matrix3, Transform, Vector2, Vector3};
 
-use super::polygon_cut::PolygonCut;
+use super::placing::{place_point, place_within};
+use super::polygon_cut::{xy, PolygonCut};
 use super::ClipSense;
 
 /// A piece is on a level or an upright edge up to this far off it, in units of
@@ -72,9 +73,11 @@ pub(super) struct ClipAxes {
     /// the scene: less `moved`, by `to_original`, then by the rows of `to_clip`
     /// and less the first corner as it is stored.
     pub moved: Vector3,
-    pub to_original: Matrix3,
+    pub to_original: Option<Matrix3>,
     pub to_clip: [[f64; 4]; 2],
     pub stored: Vector2,
+    /// From the content of the clipped block to the scene.
+    pub to_scene: Transform,
 }
 
 /// A straight piece in the plane of a clip, from the first corner.
@@ -107,9 +110,10 @@ impl ClipCorners {
             back: [Vector2::UNIT_X, Vector2::UNIT_Y],
             axes: [Vector2::UNIT_X, Vector2::UNIT_Y],
             moved: Vector3::ZERO,
-            to_original: Matrix3::identity(),
+            to_original: Some(Matrix3::identity()),
             to_clip: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
             stored: first,
+            to_scene: Transform::identity(),
         };
         Self { kind, corners, unit: 1.0, noise: 0.0, plane }
     }
@@ -141,7 +145,10 @@ impl ClipCorners {
     /// The piece between two points of a drawing, as it holds them. `to_block`
     /// leads from where they stand to the content of the clipped block.
     pub(super) fn piece(&self, to_block: &Transform, start: Vector3, end: Vector3) -> Piece {
-        let (from, to) = (self.plane.from_block(to_block, start), self.plane.from_block(to_block, end));
+        let Some((from, to)) = self.plane.from_block(to_block, start).zip(self.plane.from_block(to_block, end)) else {
+            let [a, b] = [start, end].map(|point| xy(place_point(&place_within(to_block, &self.plane.to_scene), point)));
+            return self.scene_piece(a, b);
+        };
         let m = &to_block.matrix.m;
         let nested = if *to_block == Transform::identity() { 0.0 } else { m[0][3].abs().max(m[1][3].abs()) };
         let mut level_noise = self.noise / self.unit + 2.0 * f64::EPSILON * nested;
