@@ -357,7 +357,7 @@ pub struct ParagraphText {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextBackground {
     pub use_sheet_background: bool,
-    /// The color number, as in [`Style::aci`](super::scene::Style::aci).
+    /// The color number, as in [`Style::aci`].
     pub aci: Option<u8>,
     pub rgb: [u8; 3],
     pub opacity: f32,

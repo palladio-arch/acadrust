@@ -178,8 +178,9 @@ fn wide_polyline_ink_connects_across_outer_corners_and_the_closing_seam() {
 }
 
 #[test]
-fn a_wide_straight_run_reaches_the_radial_end_of_the_arc_it_meets() {
+fn a_wide_straight_run_ends_on_the_radius_of_the_arc_it_runs_into() {
     // The arc leaves (10, 0) at 45 degrees and arrives at (10, 10) at 135.
+    // Walked the other way the run leaves the arc, and starts square.
     let bulge = std::f64::consts::FRAC_PI_8.tan();
     for reversed in [false, true] {
         let mut doc = CadDocument::new();
@@ -191,12 +192,30 @@ fn a_wide_straight_run_reaches_the_radial_end_of_the_arc_it_meets() {
         let handle = doc.add_entity(EntityType::LwPolyline(polyline)).unwrap();
         let scene = compile(&doc, &CompileOptions::default());
         // The outer edge runs on to (11, -1), on the radius through the corner.
-        assert!(paint_covers(&scene, handle, point(10.85, -0.95)), "reversed {reversed}: open joint");
+        assert_eq!(paint_covers(&scene, handle, point(10.85, -0.95)), !reversed, "reversed {reversed}");
         assert!(!paint_covers(&scene, handle, point(11.05, -0.95)));
         // The free end of the arc is square to its tangent, not to a chord.
         assert!(paint_covers(&scene, handle, point(10.68, 10.67)), "reversed {reversed}: skewed arc end");
         assert!(!paint_covers(&scene, handle, point(10.67, 10.69)));
     }
+}
+
+#[test]
+fn a_wide_run_is_cut_back_and_drawn_out_along_the_radius_at_a_sharp_turn() {
+    let mut polyline = LwPolyline::from_points(vec![point(0.0, 0.0), point(5.0, 1.0), point(10.0, 0.0), point(11.0, 4.0)]);
+    polyline.vertices[0].bulge = 0.5;
+    polyline.constant_width = 1.5;
+    polyline.is_closed = true;
+    let mut doc = CadDocument::new();
+    let open = LwPolyline { is_closed: false, ..polyline.clone() };
+    let handle = doc.add_entity(EntityType::LwPolyline(polyline)).unwrap();
+    let open = doc.add_entity(EntityType::LwPolyline(open)).unwrap();
+    let scene = compile(&doc, &CompileOptions::default());
+    // The closing run ends from (1.058, 1.183) to (-1.058, -1.183).
+    assert!(paint_covers(&scene, handle, point(-0.94, -1.10)), "drawn out to a point");
+    assert!(!paint_covers(&scene, handle, point(0.058, 0.66)), "cut back on the other side");
+    // The run after the arc starts square; its edge is not drawn back.
+    assert!(!paint_covers(&scene, open, point(4.14, 1.68)));
 }
 
 #[test]

@@ -4850,7 +4850,7 @@ impl<'doc> Compiler<'doc> {
         frame: &Frame,
         source: EntityRef,
     ) {
-        let WidePolyline { points, widths, breaks, segments, joins, ocs, placement } = band;
+        let WidePolyline { points, widths, breaks, mut segments, joins, ocs, placement } = band;
         let world = |point| placement.apply(ocs * point);
         let points = points.as_slice();
         let steps = breaks.as_slice();
@@ -4950,6 +4950,11 @@ impl<'doc> Compiler<'doc> {
         // the line comes out unbroken.
         let open = self.skip_non_plot_layers && self.visual.linetypes
             && super::style::broken_linetype(self.look(), entity.common(), frame).is_some();
+        if open {
+            for segment in &mut segments {
+                segment.end_radius = None;
+            }
+        }
         let triangles = if continuous {
             let mut solid = Vec::new();
             for band in segments.iter().filter(|segment| segment.has_band())
@@ -9429,6 +9434,9 @@ struct WideSegment {
     samples: Vec<Vector3>,
     widths: [f64; 2],
     bulge: f64,
+    /// Where an arc follows a straight run, the direction of its radius: the
+    /// run ends along it, not square.
+    end_radius: Option<Vector3>,
 }
 
 impl WideSegment {
@@ -9437,6 +9445,22 @@ impl WideSegment {
             samples: tessellate_bulge(start, end, bulge),
             widths: [start_width.abs(), end_width.abs()],
             bulge,
+            end_radius: None,
+        }
+    }
+
+    /// Ends a straight run along the radius at which the arc `next` starts.
+    fn end_on(&mut self, next: WideEnd) {
+        let Some(last) = self.end(true) else { return; };
+        if last.curved || !next.curved || (last.point - next.point).length_squared() > 1e-18 {
+            return;
+        }
+        // The ends of a run that meets the radius almost lengthwise would
+        // reach far away; where AutoCAD stops is not measured.
+        let reach = last.tangent.dot(&next.tangent).abs();
+        let shift = last.offset.length() * (1.0 - reach * reach).max(0.0).sqrt() / reach.max(1e-12);
+        if reach >= 0.1 && shift < self.chord().length() {
+            self.end_radius = Some(Vector3::UNIT_Z.cross(&next.tangent));
         }
     }
 
@@ -9491,7 +9515,14 @@ impl WideSegment {
         let [from, to] = self.widths;
         let point = self.samples[0] + point;
         let side = Vector3::UNIT_Z.cross(&tangent.normalize()) * ((from + (to - from) * at) * 0.5);
-        [point + side, point - side]
+        let edge = [point + side, point - side];
+        let Some(radius) = self.end_radius.filter(|_| at >= 1.0 - 1e-12) else { return edge; };
+        let start = self.edge(0.0);
+        [0, 1].map(|i| {
+            let along = edge[i] - start[i];
+            let cross = along.cross(&radius).z;
+            if cross.abs() <= 1e-12 { edge[i] } else { edge[i] + along * ((point - edge[i]).cross(&radius).z / cross) }
+        })
     }
 
     /// Triangle pairs between two fractions of the segment. The outer edge
@@ -9527,19 +9558,17 @@ struct WideEnd {
     curved: bool,
 }
 
-/// The outer wedge where two pieces meet. Two straight runs are mitred. An
-/// arc ends on its radius, and a straight run goes on to that radius. Two
-/// arcs stay as they are.
+/// The outer wedge where two straight runs meet: they are mitred. An arc
+/// starts and ends on its radius, and joins nothing (but see
+/// [`WideSegment::end_on`]).
 fn wide_corner(last: WideEnd, next: WideEnd) -> ([Vector3; 6], usize) {
     let mut triangles = [Vector3::ZERO; 6];
     if (last.point - next.point).length_squared() > 1e-18 {
         return (triangles, 0);
     }
-    let dot = last.tangent.dot(&next.tangent);
     // No wedge longer than about ten half widths: where AutoCAD gives up on
     // a tight turn is not measured.
-    let arc = last.curved || next.curved;
-    if dot < if arc { 0.1 } else { -0.98 } || (last.curved && next.curved) {
+    if last.curved || next.curved || last.tangent.dot(&next.tangent) < -0.98 {
         return (triangles, 0);
     }
     let turn = last.offset.cross(&next.offset).z;
@@ -9549,21 +9578,6 @@ fn wide_corner(last: WideEnd, next: WideEnd) -> ([Vector3; 6], usize) {
     let side = -turn.signum();
     let a = last.point + last.offset * side;
     let b = next.point + next.offset * side;
-    if arc {
-        let (edge, along, radius) = if next.curved {
-            (a, last.tangent + last.taper * side, b - last.point)
-        } else {
-            (b, -(next.tangent + next.taper * side), a - last.point)
-        };
-        let cross = along.cross(&radius).z;
-        if cross.abs() <= 1e-12 {
-            return (triangles, 0);
-        }
-        let tip = edge + along * ((last.point - edge).cross(&radius).z / cross);
-        let [left, right] = if next.curved == (turn > 0.0) { [edge, tip] } else { [tip, edge] };
-        triangles[..3].copy_from_slice(&[last.point, left, right]);
-        return (triangles, 3);
-    }
     let [left, right] = if turn > 0.0 { [a, b] } else { [b, a] };
     triangles[..3].copy_from_slice(&[last.point, left, right]);
     // Join the two actual outside edges, not the segment centerlines.
@@ -9647,6 +9661,9 @@ fn wide_polyline(
         }
         if let (Some(last), Some(next)) = (previous, start) {
             band.joins.push((band.widths.len() - steps, last, next));
+            if let Some(run) = band.segments.last_mut() {
+                run.end_on(next);
+            }
         }
         previous = segment.end(true);
         let skip = usize::from(!band.points.is_empty());
@@ -9656,6 +9673,9 @@ fn wide_polyline(
     if closed {
         if let (Some(last), Some(next)) = (previous, first) {
             band.joins.push((band.widths.len(), last, next));
+            if let Some(run) = band.segments.last_mut() {
+                run.end_on(next);
+            }
         }
     }
     band
