@@ -2046,6 +2046,9 @@ fn validate_version(version: DxfVersion) -> Result<()> {
 /// one that the drawing was read with and without an instance stays as it was
 /// in the format of the read.
 ///
+/// Nor does the writer's leaving out of the index caches say anything of their
+/// programs: their classes keep the mark that they have.
+///
 /// A class states how many records of it the file holds, encoded or copied. If
 /// none was encoded and there are as many as the drawing was read with, the
 /// number that its file states stays in that file's format, whatever it is.
@@ -2096,6 +2099,7 @@ fn reconciled_classes(
                 if class.dwg_version == 0
                     && class.maintenance_version == 0
                     && !(document.is_format_read(document.version) && document.was_unused(&class))
+                    && !is_class_left_out(document, &class.dxf_name)
                     && !FIXED_CLASSES
                         .iter()
                         .any(|name| class.dxf_name.eq_ignore_ascii_case(name))
@@ -2106,6 +2110,27 @@ fn reconciled_classes(
             class
         })
         .collect()
+}
+
+/// Whether the class is one of the index caches, or of what they list, and the
+/// document has such a cache, which a save leaves out.
+fn is_class_left_out(document: &CadDocument, class: &str) -> bool {
+    use crate::objects::{ClassObjectData, DataObjectData, ObjectType};
+    let has = |index: &str| {
+        document.objects.values().any(|object| match object {
+            ObjectType::ClassObject(object) => {
+                index == "SPATIAL_INDEX" && matches!(object.data, ClassObjectData::SpatialIndex(_))
+            }
+            ObjectType::DataObject(object) => {
+                index == "LAYER_INDEX" && matches!(object.data, DataObjectData::LayerIndex(_))
+            }
+            ObjectType::Unknown { type_name, .. } => type_name == index,
+            _ => false,
+        })
+    };
+    let is = |name: &str| class.eq_ignore_ascii_case(name);
+    (is("SPATIAL_INDEX") && has("SPATIAL_INDEX"))
+        || ((is("LAYER_INDEX") || is("IDBUFFER")) && has("LAYER_INDEX"))
 }
 
 /// Whether a save of `document` has the data store it was read with for its

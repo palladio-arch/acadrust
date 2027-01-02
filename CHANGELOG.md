@@ -19,6 +19,7 @@
 - **DWG: the bits behind the last value of a curve in a surface stay in every format** - from R2004 on a save wrote zeros there when it encoded the surface anew.
 - **DWG: the program that writes a file can be named** - `CadDocument::written_by` takes a `WritingProgram` with a name and a version, which the application information of a file from R2004 on then states. The first 32 characters of each are written. Without it the file names this library, as before.
 - **DWG/DXF: the `IDBUFFER`s that a `LAYER_INDEX` names go with it** - a save leaves the index out, and they stayed behind with every object of their layer. `CadDocument::layer_index_buffers` gives them.
+- **DWG: the classes of the index caches that a save leaves out are not marked as not loaded** - one that stated no version got that mark with its last record gone.
 - **DWG/DXF: a table's cell keeps the order of its borders, and a merged range of one cell stays** - the borders were written by their sides, with the inner ones last, and such a range was left out. `CellStyle::border_order` holds an order that is not that of the borders' numbers; new borders are listed by these.
 - **DWG: TDINDWG and TDUSRTIMER keep their numbers** - a span of less than nothing has days below 0 and milliseconds above, and was written with 0 days and milliseconds below 0.
 - **DWG: a sheet's block keeps the letters of its name** - a save wrote `*PAPER_SPACE` as `*Paper_Space`. The block's record and its beginning can have other letters, and each keeps its own.

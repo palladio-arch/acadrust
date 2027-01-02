@@ -14,7 +14,10 @@ mod stored_records;
 
 use acadrust::classes::DxfClass;
 use acadrust::entities::{AttributeEntity, EntityType, Insert, Wipeout};
-use acadrust::objects::{Dictionary, DictionaryVariable, ObjectType};
+use acadrust::objects::{
+    ClassObject, ClassObjectData, DataObject, DataObjectData, Dictionary, DictionaryVariable, IdBuffer, LayerIndex,
+    LayerIndexEntry, ObjectType, SpatialIndex,
+};
 use acadrust::tables::BlockRecord;
 use acadrust::types::DxfVersion::{self, AC1018, AC1021, AC1024, AC1027, AC1032};
 use acadrust::types::{Color, Vector3};
@@ -438,4 +441,76 @@ fn a_class_whose_block_reference_is_copied_with_its_attributes_keeps_the_sources
         }
     }
     assert_none(&faults);
+}
+
+/// The index caches and what the one of the layers lists.
+const INDEXES: [(&str, &str); 3] =
+    [("SPATIAL_INDEX", "AcDbSpatialIndex"), ("LAYER_INDEX", "AcDbLayerIndex"), ("IDBUFFER", "AcDbIdBuffer")];
+
+/// Two lists of objects, which no index names yet, and the classes of `INDEXES`
+/// with this bit and no version.
+fn with_buffers(version: DxfVersion, not_loaded: bool) -> (Vec<u8>, [Handle; 2]) {
+    let mut document = CadDocument::with_version(version);
+    let buffers = [(); 2].map(|()| {
+        let handle = document.allocate_handle();
+        let data = DataObjectData::IdBuffer(IdBuffer::default());
+        document.objects.insert(handle, ObjectType::DataObject(DataObject { handle, data, ..Default::default() }));
+        handle
+    });
+    let mut file = write(&document);
+    for (dxf, name) in INDEXES {
+        let held = if dxf == "IDBUFFER" { 2 } else { 0 };
+        file = stating(&file, (dxf, name), held, not_loaded);
+    }
+    let stored = Stored::open(&file);
+    let mut classes = stored.classes();
+    for class in classes.iter_mut().filter(|class| INDEXES.iter().any(|(dxf, _)| class.dxf_name == *dxf)) {
+        (class.dwg_version, class.maintenance_version) = (0, 0);
+    }
+    (stored.with_classes(&classes), buffers)
+}
+
+/// A save leaves the index caches out. That says nothing of their programs.
+#[test]
+fn the_classes_of_the_indexes_that_a_save_leaves_out_keep_their_mark() {
+    let mut faults = Vec::new();
+    // A save to one of the formats before AC1027 keeps no class without a record.
+    let formats = FORMATS.map(|version| (version, version)).into_iter().chain([(AC1018, AC1027), (AC1027, AC1032)]);
+    for (version, to) in formats {
+        for not_loaded in [false, true] {
+            let (source, buffers) = with_buffers(version, not_loaded);
+            for way in WAYS {
+                let mut document = read(&source, way);
+                document.version = to;
+                let handle = document.allocate_handle();
+                let data = ClassObjectData::SpatialIndex(SpatialIndex::default());
+                let spatial = ClassObject { handle, data, ..Default::default() };
+                document.objects.insert(handle, ObjectType::ClassObject(spatial));
+                let entries = buffers
+                    .map(|id_buffer| LayerIndexEntry { layer_count: 1, name: "0".into(), id_buffer })
+                    .to_vec();
+                let handle = document.allocate_handle();
+                let data = DataObjectData::LayerIndex(LayerIndex { entries, ..Default::default() });
+                document.objects.insert(handle, ObjectType::DataObject(DataObject { handle, data, ..Default::default() }));
+                let written = write(&document);
+                for (dxf, name) in INDEXES {
+                    let now = class(&written, name);
+                    if now != (Class { stated: 0, held: 0, not_loaded }) {
+                        faults.push(format!("{version:?} as {to:?}, {way:?}, {not_loaded}: {dxf}: {now:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert_none(&faults);
+}
+
+/// Where a caller took the records out, their class is as any without one.
+#[test]
+fn the_class_of_lists_that_are_taken_out_is_marked() {
+    let (source, buffers) = with_buffers(AC1032, false);
+    let mut document = read(&source, Way::Ordinary);
+    document.objects.retain(|handle, _| !buffers.contains(handle));
+    let now = class(&write(&document), "AcDbIdBuffer");
+    assert_eq!(now, Class { stated: 0, held: 0, not_loaded: true });
 }
