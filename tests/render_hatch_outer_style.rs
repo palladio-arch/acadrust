@@ -110,6 +110,22 @@ fn normal_style_still_alternates() {
     assert!(mids.iter().all(|&p| !(inside(p, 2.0, 2.0, 6.0) && !inside(p, 4.0, 4.0, 2.0))));
 }
 
+#[test]
+fn the_area_of_overlapping_loops_is_what_is_filled() {
+    for (second, style, expected) in [
+        (square(6.0, -4.0, 10.0), HatchStyleType::Normal, 152.0),
+        (square(6.0, -4.0, 10.0), HatchStyleType::Outer, 176.0),
+        (square(6.0, -4.0, 10.0), HatchStyleType::Ignore, 176.0),
+        // Crossing at corners alone, beside each other, and nested.
+        (square(5.0, 0.0, 10.0), HatchStyleType::Normal, 100.0),
+        (square(10.0, 0.0, 10.0), HatchStyleType::Normal, 200.0),
+        (square(2.0, 2.0, 6.0), HatchStyleType::Normal, 64.0),
+    ] {
+        let area = hatch(vec![square(0.0, 0.0, 10.0), second], style).area().unwrap();
+        assert!((area - expected).abs() < 1e-9, "{style:?}: {area}, expected {expected}");
+    }
+}
+
 /// Two outer loops that overlap without nesting are both outermost, as the
 /// solid fill nests them: the overlap is hatched, like the solid fill fills
 /// it.

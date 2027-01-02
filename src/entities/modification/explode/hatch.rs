@@ -798,16 +798,7 @@ fn bulge_arc(
 /// Nesting of the loops, as the solid fill computes it: the parent of a loop
 /// is the smallest loop that contains its first vertex.
 fn loop_parents(loops: &[LoopGeometry]) -> Vec<Option<usize>> {
-    let area = |l: &LoopGeometry| {
-        l.polygon
-            .iter()
-            .zip(l.polygon.iter().cycle().skip(1))
-            .take(l.polygon.len())
-            .map(|(a, b)| a.cross(b))
-            .sum::<f64>()
-            .abs()
-            * 0.5
-    };
+    let area = |l: &LoopGeometry| polygon_area(&l.polygon);
     loops
         .iter()
         .enumerate()
@@ -828,17 +819,23 @@ fn inside_fill(point: Vector2, loops: &[LoopGeometry], parents: &[Option<usize>]
         .iter()
         .map(|l| l.contains(point))
         .collect();
+    fills(&contains, parents, style)
+}
+
+/// Whether the hatch fills a place that lies in the loops marked in
+/// `contains`.
+fn fills(contains: &[bool], parents: &[Option<usize>], style: HatchStyleType) -> bool {
     match style {
         HatchStyleType::Ignore => contains.iter().any(|v| *v),
         // OUTER fills every outermost area and stops at its first island,
         // with the nesting of the solid fill of the same hatch: inside an
         // outermost loop and inside none of its islands.
-        HatchStyleType::Outer => (0..loops.len()).any(|outer| {
+        HatchStyleType::Outer => (0..contains.len()).any(|outer| {
             parents[outer].is_none()
                 && contains[outer]
-                && !(0..loops.len()).any(|island| parents[island] == Some(outer) && contains[island])
+                && !(0..contains.len()).any(|island| parents[island] == Some(outer) && contains[island])
         }),
-        HatchStyleType::Normal => contains.into_iter().filter(|v| *v).count() % 2 == 1,
+        HatchStyleType::Normal => contains.iter().filter(|v| **v).count() % 2 == 1,
     }
 }
 
@@ -876,7 +873,9 @@ fn point_segment_distance(p: Vector2, a: Vector2, b: Vector2) -> f64 {
 
 /// The filled area of a hatch, as its `Area` property reports it: each loop's
 /// exact area (arcs and elliptic arcs integrated, splines finely sampled),
-/// with islands subtracted according to the hatch style.
+/// with islands subtracted according to the hatch style. Where loops overlap
+/// without one inside the other it is the area that is filled, with curves
+/// finely sampled.
 pub(crate) fn hatch_area(hatch: &Hatch) -> Option<f64> {
     let loops: Vec<(f64, Vec<Vector2>)> = hatch
         .fill_paths()
@@ -888,7 +887,7 @@ pub(crate) fn hatch_area(hatch: &Hatch) -> Option<f64> {
     if loops.is_empty() {
         return None;
     }
-    let total = loops
+    let signs: Vec<f64> = loops
         .iter()
         .enumerate()
         .map(|(i, (area, polygon))| {
@@ -899,17 +898,102 @@ pub(crate) fn hatch_area(hatch: &Hatch) -> Option<f64> {
                     *j != i && *outer > *area && loop_inside(polygon, outer_polygon)
                 })
                 .count();
-            let sign = match (hatch.style, depth) {
+            match (hatch.style, depth) {
                 (_, 0) => 1.0,
                 (HatchStyleType::Ignore, _) => 0.0,
                 (HatchStyleType::Outer, d) if d > 1 => 0.0,
                 (_, d) if d % 2 == 1 => -1.0,
                 _ => 1.0,
-            };
-            sign * area
+            }
         })
-        .sum::<f64>();
-    total.is_finite().then_some(total.max(0.0))
+        .collect();
+    let total: f64 = signs.iter().zip(&loops).map(|(sign, (area, _))| sign * area).sum();
+    if !total.is_finite() {
+        return None;
+    }
+    if loops.len() > 1 {
+        let nested: f64 = signs.iter().zip(&loops).map(|(sign, (_, polygon))| sign * polygon_area(polygon)).sum();
+        let largest = loops.iter().map(|(area, _)| *area).fold(0.0, f64::max);
+        let loops: Vec<LoopGeometry> = loops.into_iter().map(|(_, polygon)| LoopGeometry::new(polygon)).collect();
+        let filled = swept_area(&loops, hatch.style);
+        if (filled - nested).abs() > largest * 1e-9 {
+            return Some(filled);
+        }
+    }
+    Some(total.max(0.0))
+}
+
+fn polygon_area(polygon: &[Vector2]) -> f64 {
+    let twice: f64 = polygon.iter().zip(polygon.iter().cycle().skip(1)).map(|(a, b)| a.cross(b)).sum();
+    twice.abs() * 0.5
+}
+
+/// The area the hatch fills, added up over level strips between the corners
+/// and crossings of the loops: in a strip no two edges cross.
+fn swept_area(loops: &[LoopGeometry], style: HatchStyleType) -> f64 {
+    struct Edge {
+        low: Vector2,
+        high: Vector2,
+        of: usize,
+    }
+    impl Edge {
+        fn x(&self, y: f64) -> f64 {
+            let along = (y - self.low.y) / (self.high.y - self.low.y);
+            self.low.x + (self.high.x - self.low.x) * along
+        }
+    }
+
+    let parents = loop_parents(loops);
+    let mut edges = Vec::new();
+    let mut levels = Vec::new();
+    for (of, one) in loops.iter().enumerate() {
+        for (a, b) in one.polygon.iter().zip(one.polygon.iter().cycle().skip(1)) {
+            levels.push(a.y);
+            if a.y != b.y {
+                let (low, high) = if a.y < b.y { (*a, *b) } else { (*b, *a) };
+                edges.push(Edge { low, high, of });
+            }
+        }
+    }
+    edges.sort_by(|a, b| a.low.y.total_cmp(&b.low.y));
+    levels.sort_by(f64::total_cmp);
+    levels.dedup();
+    let mut waiting = edges.iter().peekable();
+    let mut active: Vec<&Edge> = Vec::new();
+    let mut contains = vec![false; loops.len()];
+    let mut area = 0.0;
+    for strip in levels.windows(2) {
+        let (bottom, top) = (strip[0], strip[1]);
+        active.retain(|edge| edge.high.y > bottom);
+        while let Some(edge) = waiting.next_if(|edge| edge.low.y <= bottom) {
+            active.push(edge);
+        }
+        active.sort_by(|a, b| a.x(bottom).total_cmp(&b.x(bottom)).then(a.x(top).total_cmp(&b.x(top))));
+        let mut cuts = vec![bottom, top];
+        if !active.is_sorted_by(|a, b| a.x(top) <= b.x(top)) {
+            for (index, a) in active.iter().enumerate() {
+                for b in &active[index + 1..] {
+                    let (before, after) = (b.x(bottom) - a.x(bottom), b.x(top) - a.x(top));
+                    if before > 0.0 && after < 0.0 {
+                        cuts.push(bottom + (top - bottom) * before / (before - after));
+                    }
+                }
+            }
+            cuts.sort_by(f64::total_cmp);
+        }
+        for cut in cuts.windows(2) {
+            let middle = (cut[0] + cut[1]) * 0.5;
+            active.sort_by(|a, b| a.x(middle).total_cmp(&b.x(middle)));
+            contains.fill(false);
+            for pair in active.windows(2) {
+                contains[pair[0].of] ^= true;
+                if fills(&contains, &parents, style) {
+                    area += (pair[1].x(middle) - pair[0].x(middle)) * (cut[1] - cut[0]);
+                }
+            }
+        }
+    }
+    area
 }
 
 /// Signed area enclosed by a boundary loop (counter-clockwise positive), by
