@@ -81,54 +81,73 @@ fn the_plotted_leader_shaft_and_tip_take_the_style() {
     assert!((extent.1 - extent.0 - 95.0 / 3.0).abs() < 1e-9);
 }
 
+/// Beside its text a plotted leader goes on under the text to its far end:
+/// the gap and the saved width of the text, level, to the side it comes in
+/// from. With the text centred on the line (DIMTAD 0) it ends at its last
+/// vertex, as without a text.
 #[test]
-fn a_leader_with_text_extends_one_saved_gap_beyond_its_last_vertex() {
-    use acadrust::entities::{LeaderCreationType, LeaderPathType};
-    let mut doc = CadDocument::new();
-    let style = doc.dim_styles.get_mut("Standard").unwrap();
-    style.dimgap = 2.0;
-    style.dimscale = 1.5;
-    let mut handles = Vec::new();
-    for (path, annotation) in [
-        (LeaderPathType::StraightLine, LeaderCreationType::WithText),
-        (LeaderPathType::Spline, LeaderCreationType::WithText),
-        (LeaderPathType::StraightLine, LeaderCreationType::NoAnnotation),
-    ] {
+fn a_plotted_leader_runs_on_under_its_text() {
+    use acadrust::entities::{LeaderCreationType, LeaderPathType, MText};
+    let (straight, spline) = (LeaderPathType::StraightLine, LeaderPathType::Spline);
+    let hooked = [(7.0, 4.0), (12.0, 4.0)];
+    // Path, vertices after the tip, the text's saved width, DIMTAD, where the line ends.
+    let cases: [(_, &[(f64, f64)], _, _, _); 8] = [
+        (straight, &hooked, Some(6.0), 1, (21.0, 4.0)),
+        (straight, &[(-7.0, 4.0), (-12.0, 4.0)], Some(6.0), 1, (-21.0, 4.0)),
+        (spline, &[(5.0, 1.0), (6.0, 6.0), (9.0, 9.0)], Some(6.0), 1, (18.0, 9.0)),
+        (straight, &[(12.0, 1.0)], Some(6.0), 1, (21.0, 1.0)),
+        // The text it names is not in the drawing.
+        (straight, &hooked, Some(0.0), 1, (15.0, 4.0)),
+        (straight, &hooked, Some(6.0), 0, (12.0, 4.0)),
+        (spline, &hooked, Some(6.0), 0, (12.0, 4.0)),
+        (straight, &hooked, None, 1, (12.0, 4.0)),
+    ];
+    for (path, vertices, text, above, end) in cases {
+        let mut doc = CadDocument::new();
+        let style = doc.dim_styles.get_mut("Standard").unwrap();
+        (style.dimgap, style.dimscale, style.dimtad) = (2.0, 1.5, above);
         let mut leader = Leader::new();
         leader.arrow_enabled = false;
         leader.path_type = path;
-        leader.creation_type = annotation;
-        leader.vertices = vec![Vector3::ZERO, Vector3::new(7.0, 4.0, 0.0), Vector3::new(12.0, 4.0, 0.0)];
-        if path == LeaderPathType::Spline {
-            let mut record = ExtendedDataRecord::new("ACAD");
-            for value in [XDataValue::String("DSTYLE".into()), XDataValue::ControlString("{".into()),
-                XDataValue::Integer16(147), XDataValue::Real(3.0), XDataValue::ControlString("}".into())] {
-                record.add_value(value);
+        leader.creation_type = if text.is_some() { LeaderCreationType::WithText } else { LeaderCreationType::NoAnnotation };
+        leader.vertices = std::iter::once(Vector3::ZERO)
+            .chain(vertices.iter().map(|&(x, y)| Vector3::new(x, y, 0.0))).collect();
+        if let Some(width) = text.filter(|width| *width > 0.0) {
+            let mut text = MText::new();
+            text.extents_width = width;
+            leader.annotation_handle = doc.add_entity(EntityType::MText(Box::new(text))).unwrap();
+        }
+        // One that names a text and leaves unsaid what it is ends as it does once it is saved.
+        let unsaid = (!leader.annotation_handle.is_null()).then_some(LeaderCreationType::NoAnnotation);
+        for kind in std::iter::once(leader.creation_type).chain(unsaid) {
+            leader.creation_type = kind;
+            let handle = doc.add_entity(EntityType::Leader(Box::new(leader.clone()))).unwrap();
+            let scene = compile(&doc, &CompileOptions { skip_non_plot_layers: true, ..Default::default() });
+            let strokes: Vec<_> = scene.strokes.iter().filter(|stroke| stroke.source.handle == handle).collect();
+            let far = strokes.iter().flat_map(|stroke| &stroke.points).copied()
+                .max_by(|a, b| a.x.abs().total_cmp(&b.x.abs())).unwrap();
+            assert!((far - Vector3::new(end.0, end.1, 0.0)).length() < 1e-9, "{vertices:?} {text:?} DIMTAD {above}: ends at {far:?}");
+            if path == spline && above == 1 {
+                let level = strokes.iter().flat_map(|stroke| &stroke.curves).any(|curve| matches!(curve,
+                    acadrust::render::Curve::Cubic { p2, p3, .. } if p3.x == 9.0 && p2.x < p3.x && (p2.y - p3.y).abs() < 1e-9));
+                assert!(level, "the curve turns level into the line under the text");
             }
-            leader.common.extended_data.add_record(record);
-        }
-        handles.push(doc.add_entity(EntityType::Leader(Box::new(leader))).unwrap());
-    }
-    // One that names a text and leaves unsaid what it is ends as it does once it is saved.
-    let text = acadrust::entities::MText::with_value("a note", Vector3::new(16.0, 4.0, 0.0));
-    let text = doc.add_entity(EntityType::MText(Box::new(text))).unwrap();
-    let mut unsaid = Leader::from_vertices(vec![Vector3::ZERO, Vector3::new(7.0, 4.0, 0.0), Vector3::new(12.0, 4.0, 0.0)])
-        .with_annotation(text);
-    unsaid.arrow_enabled = false;
-    handles.push(doc.add_entity(EntityType::Leader(Box::new(unsaid))).unwrap());
-    let options = CompileOptions { skip_non_plot_layers: true, ..Default::default() };
-    let scene = compile(&doc, &options);
-    for (index, handle) in handles.into_iter().enumerate() {
-        let expected = Vector3::new([15.0, 16.5, 12.0, 15.0][index], 4.0, 0.0);
-        assert!(scene.strokes.iter().filter(|stroke| stroke.source.handle == handle)
-            .flat_map(|stroke| &stroke.points).any(|point| (*point - expected).length() < 1e-9));
-        if index == 1 {
-            let middle = Vector3::new(7.0, 4.0, 0.0);
-            assert!(scene.strokes.iter().filter(|stroke| stroke.source.handle == handle)
-                .flat_map(|stroke| &stroke.curves).any(|curve| matches!(curve,
-                    acadrust::render::Curve::Cubic { p3, .. } if (*p3 - middle).length() < 1e-9)));
         }
     }
+}
+
+#[test]
+fn a_plotted_leader_whose_first_stretch_is_shorter_than_its_arrow_has_none() {
+    let mut doc = CadDocument::new();
+    let style = doc.dim_styles.get_mut("Standard").unwrap();
+    (style.dimasz, style.dimscale) = (2.5, 1.0);
+    let mut leader = Leader::new();
+    leader.vertices = vec![Vector3::ZERO, Vector3::new(1.0, 1.0, 0.0), Vector3::new(6.0, 7.0, 0.0)];
+    let handle = doc.add_entity(EntityType::Leader(Box::new(leader))).unwrap();
+    let scene = compile(&doc, &CompileOptions { skip_non_plot_layers: true, ..Default::default() });
+    assert!(scene.fills.is_empty());
+    let line = scene.strokes.iter().find(|stroke| stroke.source.handle == handle).unwrap();
+    assert_eq!(line.points[0], Vector3::ZERO);
 }
 
 #[test]
@@ -179,7 +198,11 @@ fn plotted_constant_definitions_render_their_value_not_their_tag() {
     doc.add_entity(EntityType::Insert(Box::new(Insert::new("LABEL", Vector3::ZERO)))).unwrap();
     let scene = compile(&doc, &options);
     let value = |handle| scene.glyphs.iter().find(|g| g.source.handle == handle).map(|g| g.text.as_str());
-    assert_eq!(value(constant), Some("45%%d %%uAB%%u"));
+    assert_eq!(value(constant), Some("45° AB"));
+    assert!(scene.strokes.iter().any(|stroke| stroke.source.handle == constant), "the underline is missing");
+    let deferred = compile_with(&doc, &options, &SheetOptions { text: TextMode::Defer, ..Default::default() }).unwrap();
+    assert!(deferred.text.iter().any(|item| matches!(&item.content,
+        TextContent::SingleLine(line) if line.value == "45%%d %%uAB%%u")));
     assert_eq!(value(variable), None);
     assert_eq!(value(standalone), Some("VISIBLE TAG"));
 }

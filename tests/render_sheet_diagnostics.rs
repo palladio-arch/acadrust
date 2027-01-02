@@ -6,7 +6,7 @@ use acadrust::entities::{
     PolylineEdge, Text, Viewport,
 };
 use acadrust::render::{
-    compile_with, CompileOptions, DiagnosticKind, DisplaySpace, FillMode, FillRule, RecordId,
+    compile, compile_with, CompileOptions, DiagnosticKind, DisplaySpace, FillMode, FillRule, RecordId,
     SheetOptions, ViewportProjection,
 };
 use acadrust::types::{Handle, Vector2, Vector3};
@@ -106,6 +106,28 @@ fn a_circular_window_exposes_its_cut_ring_and_marks_a_nonplan_projection() {
     assert!(ring.len() > 4);
     assert!(ring.iter().all(|p| (p.x.hypot(p.y) - 4.0).abs() < 1e-7));
     assert!(!result.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ClipStandIn));
+}
+
+#[test]
+fn a_window_outline_cuts_on_an_off_layer_but_not_on_a_frozen_one() {
+    for frozen in [false, true] {
+        let mut doc = CadDocument::new();
+        let mut layer = Layer::new("OUTLINE");
+        if frozen { layer.freeze(); } else { layer.turn_off(); }
+        doc.layers.add(layer).unwrap();
+        let line = doc.add_entity(EntityType::Line(Line::from_coords(-20.0, 0.0, 0.0, 20.0, 0.0, 0.0))).unwrap();
+        let mut outline = Circle::from_coords(0.0, 0.0, 0.0, 4.0);
+        outline.common.layer = "OUTLINE".into();
+        let outline = doc.add_entity_to_layout(EntityType::Circle(outline), "Layout1").unwrap();
+        window(&mut doc, outline);
+        let bound = compile_with(&doc, &sheet(), &SheetOptions::default()).unwrap();
+        assert!(!bound.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ClipStandIn));
+        for scene in [compile(&doc, &sheet()), bound.scene] {
+            let reach = scene.strokes.iter().filter(|stroke| stroke.source.handle == line)
+                .flat_map(|stroke| &stroke.points).map(|p| p.x).fold(0.0, f64::max);
+            assert!((reach - if frozen { 6.0 } else { 4.0 }).abs() < 1e-6, "frozen {frozen}: ink to {reach}");
+        }
+    }
 }
 
 #[test]

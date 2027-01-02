@@ -178,6 +178,67 @@ fn wide_polyline_ink_connects_across_outer_corners_and_the_closing_seam() {
 }
 
 #[test]
+fn a_wide_straight_run_ends_on_the_radius_of_the_arc_it_runs_into() {
+    // The arc leaves (10, 0) at 45 degrees and arrives at (10, 10) at 135.
+    // Walked the other way the run leaves the arc, and starts square.
+    let bulge = std::f64::consts::FRAC_PI_8.tan();
+    for reversed in [false, true] {
+        let mut doc = CadDocument::new();
+        let mut points = vec![point(0.0, 0.0), point(10.0, 0.0), point(10.0, 10.0)];
+        if reversed { points.reverse(); }
+        let mut polyline = LwPolyline::from_points(points);
+        polyline.constant_width = 2.0;
+        polyline.vertices[usize::from(!reversed)].bulge = if reversed { -bulge } else { bulge };
+        let handle = doc.add_entity(EntityType::LwPolyline(polyline)).unwrap();
+        let scene = compile(&doc, &CompileOptions::default());
+        // The outer edge runs on to (11, -1), on the radius through the corner.
+        assert_eq!(paint_covers(&scene, handle, point(10.85, -0.95)), !reversed, "reversed {reversed}");
+        assert!(!paint_covers(&scene, handle, point(11.05, -0.95)));
+        // The free end of the arc is square to its tangent, not to a chord.
+        assert!(paint_covers(&scene, handle, point(10.68, 10.67)), "reversed {reversed}: skewed arc end");
+        assert!(!paint_covers(&scene, handle, point(10.67, 10.69)));
+    }
+}
+
+#[test]
+fn a_wide_run_is_cut_back_and_drawn_out_along_the_radius_at_a_sharp_turn() {
+    let mut polyline = LwPolyline::from_points(vec![point(0.0, 0.0), point(5.0, 1.0), point(10.0, 0.0), point(11.0, 4.0)]);
+    polyline.vertices[0].bulge = 0.5;
+    polyline.constant_width = 1.5;
+    polyline.is_closed = true;
+    let mut doc = CadDocument::new();
+    let open = LwPolyline { is_closed: false, ..polyline.clone() };
+    let handle = doc.add_entity(EntityType::LwPolyline(polyline)).unwrap();
+    let open = doc.add_entity(EntityType::LwPolyline(open)).unwrap();
+    let scene = compile(&doc, &CompileOptions::default());
+    // The closing run ends from (1.058, 1.183) to (-1.058, -1.183).
+    assert!(paint_covers(&scene, handle, point(-0.94, -1.10)), "drawn out to a point");
+    assert!(!paint_covers(&scene, handle, point(0.058, 0.66)), "cut back on the other side");
+    // The run after the arc starts square; its edge is not drawn back.
+    assert!(!paint_covers(&scene, open, point(4.14, 1.68)));
+}
+
+#[test]
+fn a_wide_arc_on_a_sheet_keeps_to_its_radius() {
+    for radius in [1.0, 70.0, 400.0] {
+        let mut doc = CadDocument::new();
+        let mut polyline = LwPolyline::from_points(vec![point(-radius, 0.0), point(radius, 0.0)]);
+        polyline.constant_width = 1.0;
+        polyline.vertices[0].bulge = -1.0;
+        let handle = doc.add_entity_to_layout(EntityType::LwPolyline(polyline), "Layout1").unwrap();
+        doc.header.measurement = 1;
+        let options = CompileOptions { space: acadrust::render::DisplaySpace::Layout("Layout1".into()), ..Default::default() };
+        let scene = compile(&doc, &options);
+        let outer = radius + 0.5;
+        for degrees in 1..180 {
+            let (sin, cos) = (f64::from(degrees) + 0.3).to_radians().sin_cos();
+            assert!(paint_covers(&scene, handle, point(cos, sin) * (outer - 0.0101)), "radius {radius} at {degrees}");
+        }
+        assert!(scene.fills.iter().map(|fill| fill.triangles.len()).sum::<usize>() < 6 * 720);
+    }
+}
+
+#[test]
 fn a_restarted_pattern_when_each_leg_is_solid_keeps_the_corner() {
     let mut doc = dashed_drawing();
     let mut polyline = LwPolyline::from_points(vec![point(0.0, 0.0), point(2.0, 0.0), point(2.0, 2.0)]);
@@ -225,6 +286,92 @@ fn plotted_wide_pattern_dots_span_the_width_as_hairlines() {
             && stroke.points.len() == 2 && stroke.points.iter().all(|p| (p.x - x).abs() < 1e-9)
             && ((stroke.points[1].y - stroke.points[0].y).abs() - 6.0).abs() < 1e-9),
             "no hairline across the band at {x}");
+    }
+}
+
+#[test]
+fn a_dashed_band_in_an_uneven_insert_is_as_wide_as_the_solid_one() {
+    use acadrust::entities::Insert;
+    use acadrust::tables::BlockRecord;
+
+    let mut doc = CadDocument::new();
+    let mut pattern = LineType::new("DOTDASH");
+    pattern.elements = vec![LineTypeElement::dash(4.0), LineTypeElement::space(2.0),
+        LineTypeElement::dot(), LineTypeElement::space(2.0)];
+    pattern.pattern_length = 8.0;
+    doc.line_types.add(pattern).unwrap();
+    let mut block = BlockRecord::new("BAND");
+    block.handle = doc.allocate_handle();
+    let owner = block.handle;
+    doc.block_records.add(block).unwrap();
+    let mut band = LwPolyline::from_points(vec![point(0.0, 0.0), point(16.0, 0.0)]);
+    band.constant_width = 2.0;
+    band.common.owner_handle = owner;
+    let solid = doc.add_entity(EntityType::LwPolyline(band.clone())).unwrap();
+    band.common.linetype = "DOTDASH".into();
+    let dashed = doc.add_entity(EntityType::LwPolyline(band)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new("BAND", Vector3::ZERO).with_scale(2.0, 4.0, 1.0)))).unwrap();
+    let options = CompileOptions { skip_non_plot_layers: true, ..Default::default() };
+    let scene = compile(&doc, &options);
+    for handle in [solid, dashed] {
+        let fills = scene.fills.iter().filter(|fill| fill.source.handle == handle).flat_map(|fill| &fill.triangles);
+        assert!(fills.clone().count() > 0);
+        assert!(fills.clone().all(|p| (p.y.abs() - 4.0).abs() < 1e-9), "band of {handle:?} is not 8 wide");
+    }
+    let dots: Vec<_> = scene.strokes.iter().filter(|stroke| stroke.source.handle == dashed).collect();
+    assert!(!dots.is_empty());
+    assert!(dots.iter().all(|dot| ((dot.points[1].y - dot.points[0].y).abs() - 8.0).abs() < 1e-9));
+}
+
+#[test]
+fn a_plotted_wide_line_has_closed_corners_only_when_its_linetype_is_continuous() {
+    let dashes = || vec![LineTypeElement::dash(3.0), LineTypeElement::space(2.0)];
+    let dots = vec![LineTypeElement::dash(3.0), LineTypeElement::space(1.0), LineTypeElement::dot(),
+        LineTypeElement::space(1.0)];
+    // Two periods of 5 on a path of 10: along the whole path the middle dash
+    // runs over the corner, and from corner to corner two dashes meet there.
+    for (elements, length, plinegen, closed) in [
+        (Vec::new(), 0.0, true, true),
+        (dashes(), 5.0, true, false),
+        (dashes(), 5.0, false, false),
+        (dots, 5.0, true, false),
+        // Without a length of its own the pattern is drawn unbroken.
+        (dashes(), 0.0, true, false),
+        // Each leg is shorter than the pattern and unbroken.
+        (vec![LineTypeElement::dash(30.0), LineTypeElement::space(20.0)], 50.0, false, false),
+    ] {
+        let mut doc = CadDocument::new();
+        let mut pattern = LineType::new("CORNER");
+        pattern.elements = elements;
+        pattern.pattern_length = length;
+        doc.line_types.add(pattern).unwrap();
+        let mut polyline = LwPolyline::from_points(vec![point(0.0, 0.0), point(5.0, 0.0), point(5.0, 5.0)]);
+        polyline.constant_width = 2.0;
+        polyline.plinegen = plinegen;
+        polyline.common.linetype = "CORNER".into();
+        let handle = doc.add_entity(EntityType::LwPolyline(polyline)).unwrap();
+        let options = CompileOptions { skip_non_plot_layers: true, ..Default::default() };
+        let scene = compile(&doc, &options);
+        assert!(paint_covers(&scene, handle, point(4.5, -0.5)) && paint_covers(&scene, handle, point(5.5, 0.5)));
+        assert_eq!(paint_covers(&scene, handle, point(5.5, -0.5)), closed, "length {length}, plinegen {plinegen}");
+    }
+}
+
+#[test]
+fn a_plotted_wide_arc_lays_its_dashes_along_its_outer_edge() {
+    // The outer edge is 6 pi = 18.85 long: three patterns of 5, and end
+    // dashes of 3.425. A radius of 5 makes those 2.854, and the gaps 1.667.
+    let mut doc = dashed_drawing();
+    let mut arc = LwPolyline::from_points(vec![point(-5.0, 0.0), point(5.0, 0.0)]);
+    arc.vertices[0].bulge = 1.0;
+    arc.constant_width = 2.0;
+    arc.common.linetype = "Dashes".into();
+    let handle = doc.add_entity(EntityType::LwPolyline(arc)).unwrap();
+    let options = CompileOptions { skip_non_plot_layers: true, ..Default::default() };
+    let scene = compile(&doc, &options);
+    for (along, ink) in [(2.8, true), (2.95, false), (4.4, false), (4.6, true)] {
+        let (sin, cos) = (std::f64::consts::PI + along / 5.0).sin_cos();
+        assert_eq!(paint_covers(&scene, handle, point(5.0 * cos, 5.0 * sin)), ink, "at {along}");
     }
 }
 

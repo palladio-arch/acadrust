@@ -295,7 +295,7 @@ fn hatch_area_leaves_out_islands_by_style() {
     let nested = || {
         vec![
             square(5.0, BoundaryPathFlags::EXTERNAL),
-            square(3.0, BoundaryPathFlags::DEFAULT),
+            square(3.0, BoundaryPathFlags::OUTERMOST),
             square(1.0, BoundaryPathFlags::DEFAULT),
         ]
     };

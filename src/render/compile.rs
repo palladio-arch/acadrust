@@ -499,7 +499,6 @@ struct Compiler<'a> {
     /// Extra multiplier for linetype lengths. Viewport contents use the
     /// viewport scale when `PSLTSCALE` is off, because the picture is already
     /// in paper units.
-    
     pattern_scale: f64,
     paper_pattern_scale: bool,
     /// Annotation scale of the viewport being drawn.
@@ -1001,13 +1000,12 @@ impl<'doc> Compiler<'doc> {
             return;
         }
         if let Some(slab) = self.depth_slab {
-            match slab.text_plane(transform.origin, transform.axis_x, transform.axis_y) {
+            let vertical = super::style::text_style(self.style_owner(), style_name).is_some_and(|style| style.is_vertical);
+            let reach = content.reach(vertical);
+            match slab.text_plane(transform.origin, [transform.axis_x, transform.axis_y], reach) {
                 Cut::Keep => {}
                 Cut::Drop => return,
-                Cut::Crosses => {
-                    self.diagnostic(entity.common().handle, kind_of(entity), DiagnosticKind::ClipStandIn);
-                    return;
-                }
+                Cut::Crosses => self.diagnostic(entity.common().handle, kind_of(entity), DiagnosticKind::ClipStandIn),
             }
         }
         let Some(mut provenance) = self.provenance(entity.common().handle) else { return; };
@@ -1102,13 +1100,14 @@ impl<'doc> Compiler<'doc> {
         let background = if flags & (1 | 16) == 0 {
             None
         } else {
-            style.rgb = match mtext.background_color {
-                crate::types::Color::Rgb { r, g, b } => [r, g, b],
-                crate::types::Color::Index(i) => crate::types::aci_table::aci_to_rgb(i).map_or(style.rgb, Into::into),
-                _ => style.rgb,
+            (style.aci, style.rgb) = match mtext.background_color {
+                crate::types::Color::Rgb { r, g, b } => (None, [r, g, b]),
+                crate::types::Color::Index(i) => (Some(i), crate::types::aci_table::aci_to_rgb(i).map_or(style.rgb, Into::into)),
+                _ => (style.aci, style.rgb),
             };
             Some(TextBackground {
                 use_sheet_background: flags & 2 != 0,
+                aci: style.aci,
                 rgb: style.rgb,
                 opacity: style.opacity,
                 scale: mtext.background_scale,
@@ -2174,6 +2173,8 @@ impl<'doc> Compiler<'doc> {
                     // nothing there either.
                     return;
                 }
+                // In a plot the lines have no dashes but those of the hatch.
+                let unbroken = self.skip_non_plot_layers.then(|| self.stroke_paint(entity, frame, Vec::new()));
                 for (index, line) in lines.into_iter().enumerate() {
                     // A hatch can hold up to a million lines: keep the budget
                     // checked while they are emitted, not only before.
@@ -2182,8 +2183,11 @@ impl<'doc> Compiler<'doc> {
                     }
                     match line {
                         EntityType::Line(segment) => {
-                            let points = world(transform, vec![segment.start, segment.end]);
-                            self.emit_dedicated(&points, entity, frame, source.clone());
+                            let points = [segment.start, segment.end].map(|point| transform.apply(point));
+                            match &unbroken {
+                                Some(paint) => self.emit_path_painted(&points, entity, frame, source.clone(), DrawPath::Dedicated, paint),
+                                None => self.emit_dedicated(&points, entity, frame, source.clone()),
+                            }
                         }
                         // The zero-length dashes of a dotted pattern.
                         EntityType::Point(dot) => {
@@ -2239,9 +2243,18 @@ impl<'doc> Compiler<'doc> {
                 } {
                     return;
                 }
+                let decoded;
+                let (text, lines) = if !frame.in_insert {
+                    (attribute.tag.as_str(), &[][..])
+                } else if self.defer_text() {
+                    (attribute.default_value.as_str(), &[][..])
+                } else {
+                    decoded = crate::entities::mtext_format::decode_single_line(&attribute.default_value);
+                    (decoded.text.as_str(), decoded.lines.as_slice())
+                };
                 self.draw_label(
                     &super::text_draw::GlyphLabel {
-                        text: if frame.in_insert { &attribute.default_value } else { &attribute.tag },
+                        text,
                         shape_number: None,
                         insertion: attribute.insertion_point,
                         alignment: attribute.alignment_point,
@@ -2256,7 +2269,7 @@ impl<'doc> Compiler<'doc> {
                         normal: attribute.normal,
                         backward: attribute.text_generation_flags & 2 != 0,
                         upside_down: attribute.text_generation_flags & 4 != 0,
-                        lines: &[],
+                        lines,
                     },
                     &attribute.text_style,
                     entity,
@@ -2542,10 +2555,11 @@ impl<'doc> Compiler<'doc> {
         }
         let (layer, row) = self.layer(&viewport.common, frame);
         let border_visible = !viewport.common.invisible && self.layer_omission(layer, row).is_none();
+        let outline = self.viewport_outline(viewport, frame);
         if !super::sheet::viewport_shows_model(viewport) {
             if viewport.id != 1 && border_visible && self.skip_non_plot_layers
                 && viewport.width.abs() > 1e-9 && viewport.height.abs() > 1e-9
-                && self.boundary_polygon(viewport.clip_boundary_handle).is_none()
+                && self.boundary_polygon(outline).is_none()
             {
                 self.emit_viewport_border(
                     super::sheet::viewport_rectangle(viewport), viewport.center.z, entity, frame, transform, source,
@@ -2562,8 +2576,8 @@ impl<'doc> Compiler<'doc> {
         }
         let scale = super::sheet::viewport_scale(viewport);
         let frozen: HashSet<Handle> = viewport.frozen_layers.iter().copied().collect();
-        let custom = self.boundary_polygon(viewport.clip_boundary_handle);
-        if !viewport.clip_boundary_handle.is_null() && custom.is_none() {
+        let custom = self.boundary_polygon(outline);
+        if !outline.is_null() && custom.is_none() {
             self.diagnostic(viewport.common.handle, "Viewport", DiagnosticKind::ClipStandIn);
         }
         let rect = super::sheet::viewport_rectangle(viewport);
@@ -2742,6 +2756,17 @@ impl<'doc> Compiler<'doc> {
             self.order += 1;
             self.stamp_order(self.order, from, entity.common().handle);
         }
+    }
+
+    /// The object that cuts the viewport. One on a frozen layer cuts nothing:
+    /// the viewport shows its whole box.
+    fn viewport_outline(&self, viewport: &crate::entities::Viewport, frame: &Frame) -> Handle {
+        let handle = viewport.clip_boundary_handle;
+        let frozen = self.doc.get_entity(handle).is_some_and(|outline| {
+            let (layer, row) = self.layer(outline.common(), frame);
+            self.layer_omission(layer, row) == Some(LayerOmission::Frozen)
+        });
+        if frozen { Handle::NULL } else { handle }
     }
 
     fn boundary_polygon(&self, handle: Handle) -> Option<Vec<Vector2>> {
@@ -3205,7 +3230,11 @@ impl<'doc> Compiler<'doc> {
         self.block_depth += 1;
         let handles = self.ordered_handles(record);
         let saved_block_scale = self.block_scale;
-        self.block_scale *= insert_block_scale(insert);
+        // A plot keeps the dashes of a scaled block as long as its linetype
+        // says.
+        if !self.skip_non_plot_layers {
+            self.block_scale *= insert_block_scale(insert);
+        }
         let block = binding.unwrap_or_else(|| self.record_id(record.handle));
         let insert_id = RecordId { drawing: block.drawing, handle: insert.common.handle };
         let kind = match (binding, self.doc_id) {
@@ -3334,6 +3363,30 @@ impl<'doc> Compiler<'doc> {
                 self.compact_cut_sources(cut_from);
             }
             self.restore_instances(previous);
+            // `compile` cuts an inverted clip by its stored ring, whose slit
+            // is no outline.
+            let outlined = self.skip_non_plot_layers && self.look().header().xclip_frame == 1
+                && (self.sheet_walk.is_some() || filter.is_some_and(|filter| insert_doc.inverted_clip(filter.handle).is_none()));
+            if let Some((_, ring)) = terms.filter(|_| outlined) {
+                // The outline is on the layer of the insert and has its paint.
+                let common = crate::entities::EntityCommon {
+                    color: crate::types::Color::ByBlock,
+                    line_weight: crate::types::LineWeight::ByBlock,
+                    ..Default::default()
+                };
+                let (layer, row) = self.layer(&common, child);
+                if self.layer_omission(layer, row).is_some() {
+                    continue;
+                }
+                let height = to_world.apply(Vector3::ZERO).z;
+                let outline: Vec<_> = ring.iter().chain(ring.first())
+                    .map(|point| Vector3::new(point.x, point.y, height)).collect();
+                let style = self.styles.share(resolve_style(self.look(), &common, child, &self.visual, self.sheet, self.plot_weight_scale));
+                let source = EntityRef { handle: insert.common.handle, insert_path: path.into() };
+                // It takes the rank of the insert, and so lies under all that
+                // the clip leaves.
+                self.emit_plain(&outline, &[], style, source);
+            }
         }
         self.block_scale = saved_block_scale;
         self.block_depth -= 1;
@@ -3430,7 +3483,7 @@ impl<'doc> Compiler<'doc> {
         }
         self.report_missing_glyphs(entity, &source, missing);
         let mut style = resolve_style(self.look(), entity.common(), frame, &self.visual, self.sheet, self.plot_weight_scale);
-        apply_face_color(&mut style.rgb, self.visual.face_color);
+        apply_face_color(&mut style, self.visual.face_color);
         let style = self.styles.share(style);
         match produced {
             PreparedLabel::Strokes(chains) => {
@@ -3498,14 +3551,11 @@ impl<'doc> Compiler<'doc> {
                 let scale_x = axis_x.length().max(1e-9);
                 let scale_y = axis_y.length().max(1e-9);
                 if let Some(slab) = self.depth_slab {
-                    match slab.text_plane(anchor, axis_x, axis_y) {
+                    let reach = super::sheet_text_ref::line_reach(&painted, label.height, label.width_factor, label.oblique, false);
+                    match slab.text_plane(anchor, [axis_x, axis_y], reach) {
                         Cut::Keep => {}
                         Cut::Drop => return,
-                        Cut::Crosses => {
-                            self.omit(source, kind_of(entity), DiagnosticKind::ClipStandIn,
-                                || "depth clipping requires the outline of a tilted glyph run".into());
-                            return;
-                        }
+                        Cut::Crosses => self.substitution(source.clone(), kind_of(entity), DiagnosticKind::ClipStandIn),
                     }
                 }
                 self.scene.glyphs.push(super::scene::GlyphRun {
@@ -3533,6 +3583,7 @@ impl<'doc> Compiler<'doc> {
                     font_path: font.path.clone(),
                     rgb: style.rgb,
                     aci7: style.aci7,
+                    aci: style.aci,
                     opacity: style.opacity,
                     source,
                     order: 0,
@@ -4013,8 +4064,24 @@ impl<'doc> Compiler<'doc> {
         } else {
             leader
         };
-        let gap = self.skip_non_plot_layers.then(|| (style.dimgap * ex::dimension_scale(style)).abs());
-        let mut parts = ex::explode_leader_for_display(leader, size, block.map(|record| record.name.as_str()), gap);
+        // Beside a text that stands above the line, the line goes on to the
+        // far end of the text; a text centred on it starts after it.
+        let under_text = self.skip_non_plot_layers.then(|| {
+            if style.dimtad == 0 || leader.creation_type != crate::entities::LeaderCreationType::WithText {
+                return 0.0;
+            }
+            let (scale, width) = if self.annotation_resolved && style.dimasz != 0.0 {
+                (leader.arrow_size / style.dimasz, leader.text_width)
+            } else {
+                let width = match self.doc.get_entity(leader.annotation_handle) {
+                    Some(EntityType::MText(text)) => text.extents_width,
+                    _ => leader.text_width,
+                };
+                (ex::dimension_scale(style), width)
+            };
+            (style.dimgap * scale).abs() + width.max(0.0)
+        });
+        let mut parts = ex::explode_leader_for_display(leader, size, block.map(|record| record.name.as_str()), under_text);
         let color = style.dimclrd_true_color
             .or_else(|| (self.skip_non_plot_layers || style.dimclrd != 0).then(|| crate::types::Color::from_index(style.dimclrd)));
         let weight = crate::types::LineWeight::from_value(style.dimlwd);
@@ -4786,7 +4853,7 @@ impl<'doc> Compiler<'doc> {
         frame: &Frame,
         source: EntityRef,
     ) {
-        let WidePolyline { points, widths, breaks, segments, joins, normal, ocs, placement } = band;
+        let WidePolyline { points, widths, breaks, mut segments, joins, ocs, placement } = band;
         let world = |point| placement.apply(ocs * point);
         let points = points.as_slice();
         let steps = breaks.as_slice();
@@ -4811,6 +4878,10 @@ impl<'doc> Compiler<'doc> {
                 &points[first..=index]
             })
         };
+        // A plot lays the pattern of an arc along its outer edge. Measured
+        // only where each segment has a pattern of its own.
+        let outer: Vec<f64> = segments.iter()
+            .map(|segment| if self.skip_non_plot_layers { segment.outer_edge() } else { 1.0 }).collect();
         let mut left = self.remaining_vertices();
         let patterned = lengths.len() >= 2 && has_width;
         let ink_elements = lengths.iter().filter(|&&length| length >= 0.0).count();
@@ -4819,8 +4890,8 @@ impl<'doc> Compiler<'doc> {
         } else if steps.is_empty() {
             fitted_work(total, &lengths, chain_is_closed(points), ink_elements)
         } else {
-            chains().fold((0usize, 0usize), |(repeats, runs), chain| {
-                let (r, n) = fitted_work(polyline_length(chain), &lengths, false, ink_elements);
+            chains().zip(&outer).fold((0usize, 0usize), |(repeats, runs), (chain, outer)| {
+                let (r, n) = fitted_work(polyline_length(chain) * outer, &lengths, false, ink_elements);
                 (repeats.saturating_add(r), runs.saturating_add(n))
             })
         };
@@ -4838,12 +4909,12 @@ impl<'doc> Compiler<'doc> {
         } else {
             let mut offset = 0.0;
             let mut result = Vec::new();
-            for chain in chains() {
+            for (chain, outer) in chains().zip(&outer) {
                 let length = polyline_length(chain);
-                for run in fit_runs(length, &lengths, false) {
+                for run in fit_runs(length * outer, &lengths, false) {
                     match run {
                         Run::Dash { start, end } => {
-                            let (start, end) = (start + offset, end + offset);
+                            let (start, end) = (start / outer + offset, end / outer + offset);
                             if let Some(Run::Dash { end: prior, .. }) = result.last_mut() {
                                 if (*prior - start).abs() <= 1e-9 {
                                     *prior = end;
@@ -4852,7 +4923,7 @@ impl<'doc> Compiler<'doc> {
                             }
                             result.push(Run::Dash { start, end });
                         }
-                        Run::Dot { at } => result.push(Run::Dot { at: at + offset }),
+                        Run::Dot { at } => result.push(Run::Dot { at: at / outer + offset }),
                     }
                 }
                 offset += length;
@@ -4876,23 +4947,34 @@ impl<'doc> Compiler<'doc> {
         };
         let continuous = runs.is_empty()
             || matches!(runs.as_slice(), [Run::Dash { start, end }] if *start <= 1e-9 && (*end - total).abs() <= 1e-9);
+        // On a sheet an arc stays within 0.01 mm of its edge. The size of a
+        // model plot is not known here.
+        let paper = self.scene.sheet_units_per_mm;
+        let size = [Vector3::UNIT_X, Vector3::UNIT_Y].map(|axis| placement.apply_rotation(ocs * axis).length());
+        let tolerance = (paper > 0.0).then(|| 0.01 * paper / size[0].max(size[1]).max(1e-12));
+        // A plot joins the pieces of a wide line at its corners only when its
+        // linetype is continuous. Those of any other end square, also where
+        // the line comes out unbroken.
+        let open = self.skip_non_plot_layers && self.visual.linetypes
+            && super::style::broken_linetype(self.look(), entity.common(), frame).is_some();
+        if open {
+            for segment in &mut segments {
+                segment.end_radius = None;
+            }
+        }
         let triangles = if continuous {
             let mut solid = Vec::new();
-            for segment in segments {
-                let [from, to] = segment.widths;
-                if !append_wide_triangles(&segment.samples, from, to, Vector3::UNIT_Z, |triangles| {
-                    if !charge(triangles.len()) {
-                        return false;
-                    }
-                    solid.extend(triangles.iter().copied().map(world));
-                    true
-                }) {
+            for band in segments.iter().filter(|segment| segment.has_band())
+                .flat_map(|segment| segment.band(0.0, 1.0, tolerance))
+            {
+                if !charge(6) {
                     self.exhaust_vertices(entity, &source);
                     return;
                 }
+                solid.extend(band.map(world));
             }
-            for (_, a, b) in joins {
-                let (corner, len) = wide_corner(a, b, true);
+            for (_, a, b) in joins.into_iter().filter(|_| !open) {
+                let (corner, len) = wide_corner(a, b);
                 if !charge(len) {
                     self.exhaust_vertices(entity, &source);
                     return;
@@ -4913,25 +4995,32 @@ impl<'doc> Compiler<'doc> {
             let corner = |step| joins.binary_search_by_key(&step, |(step, _, _)| *step).ok()
                 .map_or(([Vector3::ZERO; 6], 0), |index| {
                     let (_, a, b) = joins[index];
-                    wide_corner(a, b, true)
+                    wide_corner(a, b)
                 });
+            // The segment each step of the path belongs to, and the fraction
+            // of that segment at a fraction of the step.
+            let owners: Vec<_> = segments.iter()
+                .flat_map(|segment| (1..segment.samples.len()).map(move |step| (segment, step - 1))).collect();
+            let place = |step: usize, along: f64| {
+                let (segment, first): (&WideSegment, usize) = owners[step];
+                (segment, (first as f64 + along) / (segment.samples.len() - 1) as f64)
+            };
             let mut triangles = Vec::new();
             let mut prior_tail = None;
             let mut head = false;
             let mut previous_dot = None;
             let plot = self.skip_non_plot_layers;
             let mut edge_style = None;
-            let mut draw_edge = |compiler: &mut Self, point: Vector3, step: usize, along: f64| {
-                let (from, to) = widths[step];
-                let half = (from + (to - from) * along) * 0.5;
-                let side = normal.cross(&(points[step + 1] - points[step])).normalize() * half;
+            let mut draw_edge = |compiler: &mut Self, step: usize, along: f64| {
+                let (segment, at) = place(step, along);
+                let edge = segment.edge(at).map(world);
                 let style = edge_style.get_or_insert_with(|| {
                     let mut style = resolve_style(compiler.look(), entity.common(), frame, &compiler.visual,
                         compiler.sheet, compiler.plot_weight_scale);
                     style.lineweight_mm = 0.0;
                     compiler.styles.share(style)
                 });
-                compiler.emit_plain(&[point - side, point + side], &[], std::sync::Arc::clone(style), source.clone());
+                compiler.emit_plain(&edge, &[], std::sync::Arc::clone(style), source.clone());
             };
             if !visit_segment_pieces_at(points, &runs, |piece, step, offset| match piece {
                 SegmentPiece::Dot(point) => {
@@ -4945,7 +5034,7 @@ impl<'doc> Compiler<'doc> {
                     }
                     previous_dot = Some(point);
                     if transverse {
-                        draw_edge(self, point, step, offset);
+                        draw_edge(self, step, offset);
                     } else {
                         self.emit_dot(&[point], entity, frame, source.clone());
                     }
@@ -4955,7 +5044,7 @@ impl<'doc> Compiler<'doc> {
                     let (from, to) = widths[step];
                     let width = |t: f64| from + (to - from) * t;
                     let (w0, w1) = (width(along.0), width(along.1));
-                    if !plot && along.0 <= 1e-9 {
+                    if !open && along.0 <= 1e-9 {
                         if step == 0 {
                             head = true;
                         } else if prior_tail == Some(step - 1) {
@@ -4973,13 +5062,13 @@ impl<'doc> Compiler<'doc> {
                         }
                         thin(self, start, end);
                     } else {
-                        if !charge(6) {
-                            return false;
+                        let ((segment, from), (_, to)) = (place(step, along.0), place(step, along.1));
+                        for band in segment.band(from, to, tolerance) {
+                            if !charge(6) {
+                                return false;
+                            }
+                            triangles.extend(band.map(world));
                         }
-                        append_wide_triangles(&[start, end], w0, w1, normal, |band| {
-                            triangles.extend_from_slice(band);
-                            true
-                        });
                     }
                     true
                 }
@@ -4993,7 +5082,7 @@ impl<'doc> Compiler<'doc> {
                         self.exhaust_vertices(entity, &source);
                         return;
                     }
-                    draw_edge(self, points[step + 1], step, 1.0);
+                    draw_edge(self, step, 1.0);
                 }
             }
             if head && prior_tail == widths.len().checked_sub(1) {
@@ -5062,6 +5151,10 @@ impl<'doc> Compiler<'doc> {
         source: EntityRef,
         continuous: bool,
     ) {
+        if is_one_point(points) {
+            self.emit_dot(&points[..1], entity, frame, source);
+            return;
+        }
         if !self.restarts_pattern(entity, frame, continuous) {
             self.emit_dedicated(points, entity, frame, source);
             return;
@@ -5204,11 +5297,7 @@ impl<'doc> Compiler<'doc> {
             match slab.classify(triangles.iter().copied()) {
                 Cut::Keep => {}
                 Cut::Drop => return,
-                Cut::Crosses => {
-                    self.omit(source, kind_of(entity), DiagnosticKind::ClipStandIn,
-                        || "viewport depth crosses a filled surface".into());
-                    return;
-                }
+                Cut::Crosses => self.substitution(source.clone(), kind_of(entity), DiagnosticKind::ClipStandIn),
             }
         }
         let mut style = resolve_style(self.look(), entity.common(), frame, &self.visual, self.sheet, self.plot_weight_scale);
@@ -5217,7 +5306,7 @@ impl<'doc> Compiler<'doc> {
             || (self.visual.faces == visual_style::FaceShading::None
                 && self.visual.hidden_removal);
         if !background {
-            apply_face_color(&mut style.rgb, self.visual.face_color);
+            apply_face_color(&mut style, self.visual.face_color);
         }
         let style = self.styles.share(style);
         if let Some(state) = &mut self.sheet_walk {
@@ -6068,7 +6157,9 @@ impl<'doc> Compiler<'doc> {
         path.push(entity.common().handle);
         let child_frame = Frame::from_insert(self.look(), frame, entity.common());
         let saved_block_scale = self.block_scale;
-        self.block_scale *= plane_block_scale(scale.x, scale.y);
+        if !self.skip_non_plot_layers {
+            self.block_scale *= plane_block_scale(scale.x, scale.y);
+        }
         self.walk_block(name, &child_frame, &final_transform, &path);
         self.block_scale = saved_block_scale;
         true
@@ -6313,17 +6404,25 @@ impl<'doc> Compiler<'doc> {
             return;
         }
         if self.image_frame_shows() {
-            self.draw_image_frame(image.corners(), entity, frame, transform, source.clone());
+            use super::raster_placement::{local_boundary, rasters_clip};
+
+            let kept = (rasters_clip(image) && image.clip_boundary.clip_mode == crate::entities::ClipMode::Outside)
+                .then(|| local_boundary(image)).flatten();
+            match kept {
+                Some(ring) => {
+                    let points = ring.iter().chain(&ring[..1]).map(|point| {
+                        transform.apply(image.insertion_point + image.u_vector * point.x + image.v_vector * point.y)
+                    }).collect::<Vec<_>>();
+                    self.emit_dedicated(&points, entity, frame, source.clone());
+                }
+                None => self.draw_image_frame(image.corners(), entity, frame, transform, source.clone()),
+            }
         }
         if let Some(slab) = self.depth_slab {
-            match slab.classify(image.corners().map(|point| transform.apply(point))) {
+            match slab.classify(super::raster_placement::shown_corners(image).map(|point| transform.apply(point))) {
                 Cut::Keep => {}
                 Cut::Drop => return,
-                Cut::Crosses => {
-                    self.omit(source, "RasterImage", DiagnosticKind::ClipStandIn,
-                        || "viewport depth crosses a raster image".into());
-                    return;
-                }
+                Cut::Crosses => self.substitution(source.clone(), "RasterImage", DiagnosticKind::ClipStandIn),
             }
         }
         if self.sheet_walk.is_some() {
@@ -6887,8 +6986,7 @@ impl<'doc> Compiler<'doc> {
                 Cut::Drop => return,
                 Cut::Crosses => {
                     let kind = self.doc.get_entity(source.handle).map_or("Picture", kind_of);
-                    self.omit(source, kind, DiagnosticKind::ClipStandIn, || "viewport depth crosses a picture".into());
-                    return;
+                    self.substitution(source.clone(), kind, DiagnosticKind::ClipStandIn);
                 }
             }
         }
@@ -7209,12 +7307,14 @@ impl DepthSlab {
             return None;
         }
         let m = &to_paper.matrix.m;
-        let inverse = Matrix3::from_rows(
-            [m[0][0], m[0][1], m[0][2]],
-            [m[1][0], m[1][1], m[1][2]],
-            [m[2][0], m[2][1], m[2][2]],
-        ).inverse()?;
-        let axis = inverse.transpose() * direction;
+        // Invert the directions alone: no scale of a drawing is singular.
+        let size = m[..3].iter().flat_map(|row| &row[..3]).fold(0.0_f64, |size, value| size.max(value.abs()));
+        if !(size > 0.0 && size.is_finite()) {
+            return None;
+        }
+        let row = |i: usize| [m[i][0] / size, m[i][1] / size, m[i][2] / size];
+        let inverse = Matrix3::from_rows(row(0), row(1), row(2)).inverse()?;
+        let axis = inverse.transpose() * direction * (1.0 / size);
         Some(Self {
             origin: to_paper.apply(viewport.view_target),
             axis,
@@ -7234,6 +7334,10 @@ impl DepthSlab {
             (f64::INFINITY, f64::NEG_INFINITY),
             |(min, max), value| (min.min(value), max.max(value)),
         );
+        self.classify_range(min, max)
+    }
+
+    fn classify_range(self, min: f64, max: f64) -> Cut {
         if max < self.bounds[0] || min > self.bounds[1] {
             Cut::Drop
         } else if min < self.bounds[0] || max > self.bounds[1] {
@@ -7243,13 +7347,15 @@ impl DepthSlab {
         }
     }
 
-    fn text_plane(self, origin: Vector3, x: Vector3, y: Vector3) -> Cut {
-        if [x, y].into_iter().any(|axis| self.axis.dot(&axis).abs() > 1e-12 * self.axis.length() * axis.length()) {
-            // An unlaid-out tilted run has no reliable ink bounds.
-            Cut::Crosses
-        } else {
-            self.classify([origin])
-        }
+    /// Where a text stands that reaches at most `reach` along its `axes`,
+    /// either way from `origin`. It is not laid out yet, so the reach is an
+    /// upper bound, and a tilted text near a plane counts as crossing it.
+    fn text_plane(self, origin: Vector3, axes: [Vector3; 2], reach: [f64; 2]) -> Cut {
+        let [x, y] = [0, 1].map(|i| {
+            let tilt = self.axis.dot(&axes[i]).abs();
+            if tilt > 1e-12 * self.axis.length() * axes[i].length() { tilt * reach[i] } else { 0.0 }
+        });
+        self.classify_range(self.depth(origin) - x - y, self.depth(origin) + x + y)
     }
 }
 
@@ -7646,20 +7752,32 @@ fn align_normals_to_triangles(triangles: &[Vector3], mut normals: Vec<Vector3>) 
     normals
 }
 
-fn apply_face_color(rgb: &mut [u8; 3], mode: visual_style::FaceColorMode) {
+/// For a color that is changed to one without a number. 7 stays: it is drawn
+/// in the contrast color whatever `rgb` says.
+fn drop_color_number(style: &mut super::scene::Style) {
+    style.aci = style.aci.filter(|_| style.aci7);
+}
+
+fn apply_face_color(style: &mut super::scene::Style, mode: visual_style::FaceColorMode) {
+    use visual_style::FaceColorMode;
+
+    if matches!(mode, FaceColorMode::Mono | FaceColorMode::Tint | FaceColorMode::Desaturate) {
+        drop_color_number(style);
+    }
+    let rgb = &mut style.rgb;
     match mode {
-        visual_style::FaceColorMode::Object => {}
-        visual_style::FaceColorMode::Mono => {
+        FaceColorMode::Object => {}
+        FaceColorMode::Mono => {
             let gray = (0.299 * rgb[0] as f64 + 0.587 * rgb[1] as f64 + 0.114 * rgb[2] as f64)
                 .round()
                 .clamp(0.0, 255.0) as u8;
             *rgb = [gray, gray, gray];
         }
-        visual_style::FaceColorMode::Tint => {
+        FaceColorMode::Tint => {
             rgb[0] = ((rgb[0] as f64 * 0.7 + 255.0 * 0.3).round()).clamp(0.0, 255.0) as u8;
             rgb[1] = ((rgb[1] as f64 * 0.75 + 180.0 * 0.25).round()).clamp(0.0, 255.0) as u8;
         }
-        visual_style::FaceColorMode::Desaturate => {
+        FaceColorMode::Desaturate => {
             let gray = (rgb[0] as u16 + rgb[1] as u16 + rgb[2] as u16) / 3;
             for channel in rgb.iter_mut() {
                 *channel = ((*channel as u16 + gray) / 2) as u8;
@@ -7667,9 +7785,9 @@ fn apply_face_color(rgb: &mut [u8; 3], mode: visual_style::FaceColorMode) {
         }
         // The actual background is supplied by the GPU at render time; keep
         // the object color here rather than baking an arbitrary background.
-        visual_style::FaceColorMode::Background => {}
+        FaceColorMode::Background => {}
         // Custom mono color is not exposed on the resolved style yet.
-        visual_style::FaceColorMode::Custom => {}
+        FaceColorMode::Custom => {}
     }
 }
 
@@ -7758,18 +7876,7 @@ fn bound_raster_triangles(image: &crate::entities::RasterImage, ring: &[Vector2]
 #[cfg(feature = "render")]
 fn clip_triangles(image: &crate::entities::RasterImage) -> (Vec<Vector3>, Vec<[f32; 2]>) {
     let boundary = &image.clip_boundary;
-    let polygon = if boundary.vertices.len() == 2 {
-        let min = boundary.vertices[0];
-        let max = boundary.vertices[1];
-        vec![
-            Vector2::new(min.x.min(max.x), min.y.min(max.y)),
-            Vector2::new(max.x.max(min.x), min.y.min(max.y)),
-            Vector2::new(max.x.max(min.x), max.y.max(min.y)),
-            Vector2::new(min.x.min(max.x), max.y.max(min.y)),
-        ]
-    } else {
-        boundary.vertices.clone()
-    };
+    let polygon = super::raster_placement::pixel_edges(image);
     let map = |point: Vector2| {
         (
             image.insertion_point + image.u_vector * point.x + image.v_vector * point.y,
@@ -7884,6 +7991,7 @@ fn apply_underlay_appearance(
                                 .round()
                                 .clamp(0.0, 255.0) as u8;
                             style.rgb = [gray, gray, gray];
+                            drop_color_number(style);
                         }
                     });
                     (std::sync::Arc::clone(style), changed)
@@ -9283,6 +9391,12 @@ fn old_polyline_pattern_continues(poly: &crate::entities::Polyline2D, plot: bool
     })
 }
 
+/// Whether a path has ends but no length: AutoCAD sets a dot for it, as for
+/// such a LINE.
+fn is_one_point(points: &[Vector3]) -> bool {
+    points.len() >= 2 && points.iter().all(|point| (*point - points[0]).length_squared() <= 1e-18)
+}
+
 fn has_width(poly: &LwPolyline) -> bool {
     poly.constant_width.abs() > 1e-9
         || poly
@@ -9329,6 +9443,9 @@ struct WideSegment {
     samples: Vec<Vector3>,
     widths: [f64; 2],
     bulge: f64,
+    /// Where an arc follows a straight run, the direction of its radius: the
+    /// run ends along it, not square.
+    end_radius: Option<Vector3>,
 }
 
 impl WideSegment {
@@ -9337,6 +9454,22 @@ impl WideSegment {
             samples: tessellate_bulge(start, end, bulge),
             widths: [start_width.abs(), end_width.abs()],
             bulge,
+            end_radius: None,
+        }
+    }
+
+    /// Ends a straight run along the radius at which the arc `next` starts.
+    fn end_on(&mut self, next: WideEnd) {
+        let Some(last) = self.end(true) else { return; };
+        if last.curved || !next.curved || (last.point - next.point).length_squared() > 1e-18 {
+            return;
+        }
+        // The ends of a run that meets the radius almost lengthwise would
+        // reach far away; where AutoCAD stops is not measured.
+        let reach = last.tangent.dot(&next.tangent).abs();
+        let shift = last.offset.length() * (1.0 - reach * reach).max(0.0).sqrt() / reach.max(1e-12);
+        if reach >= 0.1 && shift < self.chord().length() {
+            self.end_radius = Some(Vector3::UNIT_Z.cross(&next.tangent));
         }
     }
 
@@ -9358,13 +9491,79 @@ impl WideSegment {
         let half_sweep = 2.0 * self.bulge.atan();
         let tangent = Matrix3::rotation_z(if last { half_sweep } else { -half_sweep })
             * chord.normalize();
-        let normal = Vector3::UNIT_Z.cross(&direction);
+        let normal = Vector3::UNIT_Z.cross(&tangent);
         Some(WideEnd {
             point: if last { b } else { a },
             offset: normal * (self.widths[usize::from(last)] * 0.5),
             taper: normal * ((self.widths[1] - self.widths[0]) * 0.5 / chord.length()),
             tangent,
             curved: self.bulge.abs() > 1e-10,
+        })
+    }
+
+    fn chord(&self) -> Vector3 {
+        self.samples[self.samples.len() - 1] - self.samples[0]
+    }
+
+    /// How much longer the outer edge is than the middle line.
+    fn outer_edge(&self) -> f64 {
+        let chord = self.chord().length();
+        if self.bulge.abs() <= 1e-10 || chord <= 1e-9 {
+            return 1.0;
+        }
+        let radius = chord * 0.5 / (2.0 * self.bulge.atan()).sin().abs();
+        1.0 + self.widths[0].max(self.widths[1]) * 0.5 / radius
+    }
+
+    fn has_band(&self) -> bool {
+        self.widths.iter().any(|&width| width > 1e-9) && self.chord().length_squared() > 1e-18
+    }
+
+    /// Left and right edge at a fraction of the segment, square to the run
+    /// or the arc there.
+    fn edge(&self, at: f64) -> [Vector3; 2] {
+        let chord = self.chord();
+        let half_sweep = 2.0 * self.bulge.atan();
+        let (point, tangent) = if self.bulge.abs() > 1e-10 {
+            let turned = Matrix3::rotation_z(half_sweep * (at - 1.0)) * chord;
+            (turned * ((half_sweep * at).sin() / half_sweep.sin()),
+                Matrix3::rotation_z(half_sweep * (2.0 * at - 1.0)) * chord)
+        } else {
+            (chord * at, chord)
+        };
+        let [from, to] = self.widths;
+        let point = self.samples[0] + point;
+        let side = Vector3::UNIT_Z.cross(&tangent.normalize()) * ((from + (to - from) * at) * 0.5);
+        let edge = [point + side, point - side];
+        let Some(radius) = self.end_radius.filter(|_| at >= 1.0 - 1e-12) else { return edge; };
+        let start = self.edge(0.0);
+        [0, 1].map(|i| {
+            let along = edge[i] - start[i];
+            let cross = along.cross(&radius).z;
+            if cross.abs() <= 1e-12 { edge[i] } else { edge[i] + along * ((point - edge[i]).cross(&radius).z / cross) }
+        })
+    }
+
+    /// Triangle pairs between two fractions of the segment. The outer edge
+    /// of an arc stays within `tolerance`, or takes steps of two degrees.
+    fn band(&self, from: f64, to: f64, tolerance: Option<f64>) -> impl Iterator<Item = [Vector3; 6]> + '_ {
+        let sweep = 4.0 * self.bulge.atan().abs();
+        let steps = if sweep > 4e-10 {
+            let radius = self.chord().length() * 0.5 / (sweep * 0.5).sin().abs() + self.widths[0].max(self.widths[1]) * 0.5;
+            let step = tolerance.map_or(2.0_f64.to_radians(), |tolerance| {
+                (2.0 * (1.0 - tolerance / radius).clamp(-1.0, 1.0).acos())
+                    .clamp(0.25_f64.to_radians(), 10.0_f64.to_radians())
+            });
+            (sweep * (to - from) / step).ceil().max(1.0) as usize
+        } else {
+            1
+        };
+        let mut last = self.edge(from);
+        (1..=steps).map(move |step| {
+            let next = self.edge(from + (to - from) * step as f64 / steps as f64);
+            let [a_left, a_right] = std::mem::replace(&mut last, next);
+            let [b_left, b_right] = next;
+            [a_left, b_left, b_right, a_left, b_right, a_right]
         })
     }
 }
@@ -9378,14 +9577,17 @@ struct WideEnd {
     curved: bool,
 }
 
-fn wide_corner(last: WideEnd, next: WideEnd, miter: bool) -> ([Vector3; 6], usize) {
+/// The outer wedge where two straight runs meet: they are mitred. An arc
+/// starts and ends on its radius, and joins nothing (but see
+/// [`WideSegment::end_on`]).
+fn wide_corner(last: WideEnd, next: WideEnd) -> ([Vector3; 6], usize) {
     let mut triangles = [Vector3::ZERO; 6];
     if (last.point - next.point).length_squared() > 1e-18 {
         return (triangles, 0);
     }
-    let dot = last.tangent.dot(&next.tangent);
-    // The ends remain square at non-tangent arcs and tight reversals.
-    if dot < -0.98 || ((last.curved || next.curved) && dot < 1.0 - 1e-9) {
+    // No wedge longer than about ten half widths: where AutoCAD gives up on
+    // a tight turn is not measured.
+    if last.curved || next.curved || last.tangent.dot(&next.tangent) < -0.98 {
         return (triangles, 0);
     }
     let turn = last.offset.cross(&next.offset).z;
@@ -9397,76 +9599,19 @@ fn wide_corner(last: WideEnd, next: WideEnd, miter: bool) -> ([Vector3; 6], usiz
     let b = next.point + next.offset * side;
     let [left, right] = if turn > 0.0 { [a, b] } else { [b, a] };
     triangles[..3].copy_from_slice(&[last.point, left, right]);
-    if miter && !last.curved && !next.curved {
-        // Join the two actual outside edges, not the segment centerlines.
-        let d = last.tangent + last.taper * side;
-        let e = next.tangent + next.taper * side;
-        let cross = d.cross(&e).z;
-        if cross.abs() > 1e-12 {
-            let distance = (b - a).cross(&e).z / cross;
-            let next_distance = (b - a).cross(&d).z / cross;
-            if distance > 0.0 && next_distance < 0.0 {
-                triangles[3..].copy_from_slice(&[left, a + d * distance, right]);
-                return (triangles, 6);
-            }
+    // Join the two actual outside edges, not the segment centerlines.
+    let d = last.tangent + last.taper * side;
+    let e = next.tangent + next.taper * side;
+    let cross = d.cross(&e).z;
+    if cross.abs() > 1e-12 {
+        let distance = (b - a).cross(&e).z / cross;
+        let next_distance = (b - a).cross(&d).z / cross;
+        if distance > 0.0 && next_distance < 0.0 {
+            triangles[3..].copy_from_slice(&[left, a + d * distance, right]);
+            return (triangles, 6);
         }
     }
     (triangles, 3)
-}
-
-fn append_wide_triangles(
-    samples: &[Vector3],
-    start_width: f64,
-    end_width: f64,
-    normal: Vector3,
-    mut append: impl FnMut(&[Vector3]) -> bool,
-) -> bool {
-    if samples.len() < 2 || (start_width <= 1e-9 && end_width <= 1e-9) {
-        return true;
-    }
-    let mut previous = None;
-    let steps = samples.len() - 1;
-    for index in 0..steps {
-        let t0 = index as f64 / steps as f64;
-        let t1 = (index + 1) as f64 / steps as f64;
-        let width0 = start_width + (end_width - start_width) * t0;
-        let width1 = start_width + (end_width - start_width) * t1;
-        let a = samples[index];
-        let b = samples[index + 1];
-        let direction = b - a;
-        let mut side = normal.cross(&direction);
-        if side.length_squared() <= 1e-18 {
-            side = Vector3::new(-direction.y, direction.x, 0.0);
-        }
-        if side.length_squared() <= 1e-18 {
-            continue;
-        }
-        side = side.normalize();
-        if steps > 1 {
-            let current = WideEnd {
-                point: a,
-                offset: side * width0 * 0.5,
-                taper: Vector3::ZERO,
-                tangent: direction.normalize(),
-                curved: false,
-            };
-            if let Some(previous) = previous {
-                let (corner, len) = wide_corner(previous, current, false);
-                if !append(&corner[..len]) {
-                    return false;
-                }
-            }
-            previous = Some(WideEnd { point: b, offset: side * width1 * 0.5, ..current });
-        }
-        let a_left = a + side * (width0 * 0.5);
-        let a_right = a - side * (width0 * 0.5);
-        let b_left = b + side * (width1 * 0.5);
-        let b_right = b - side * (width1 * 0.5);
-        if !append(&[a_left, b_left, b_right, a_left, b_right, a_right]) {
-            return false;
-        }
-    }
-    true
 }
 
 /// The sampled pieces of `poly` in the plane of the polyline.
@@ -9498,7 +9643,6 @@ struct WidePolyline {
     breaks: Vec<usize>,
     segments: Vec<WideSegment>,
     joins: Vec<(usize, WideEnd, WideEnd)>,
-    normal: Vector3,
     ocs: Matrix3,
     placement: Transform,
 }
@@ -9513,12 +9657,9 @@ fn wide_polyline(
 ) -> WidePolyline {
     let ocs = Matrix3::arbitrary_axis(normal);
     let world = |p: Vector3| transform.apply(ocs * p);
-    let x = transform.apply_rotation(ocs * Vector3::UNIT_X);
-    let y = transform.apply_rotation(ocs * Vector3::UNIT_Y);
-    let scale = x.length();
     let mut band = WidePolyline {
         points: Vec::new(), widths: Vec::new(), breaks: Vec::new(), segments: Vec::new(), joins: Vec::new(),
-        normal: x.cross(&y).normalize(), ocs, placement: *transform,
+        ocs, placement: *transform,
     };
     let mut first = None;
     let mut previous = None;
@@ -9530,7 +9671,7 @@ fn wide_polyline(
             band.breaks.push(steps);
         }
         let width = |index| {
-            (start_width + (end_width - start_width) * (index as f64 / steps as f64)) * scale
+            start_width + (end_width - start_width) * (index as f64 / steps as f64)
         };
         band.widths.extend((0..steps).map(|i| (width(i), width(i + 1))));
         let start = segment.end(false);
@@ -9539,6 +9680,9 @@ fn wide_polyline(
         }
         if let (Some(last), Some(next)) = (previous, start) {
             band.joins.push((band.widths.len() - steps, last, next));
+            if let Some(run) = band.segments.last_mut() {
+                run.end_on(next);
+            }
         }
         previous = segment.end(true);
         let skip = usize::from(!band.points.is_empty());
@@ -9548,6 +9692,9 @@ fn wide_polyline(
     if closed {
         if let (Some(last), Some(next)) = (previous, first) {
             band.joins.push((band.widths.len(), last, next));
+            if let Some(run) = band.segments.last_mut() {
+                run.end_on(next);
+            }
         }
     }
     band
@@ -9945,6 +10092,7 @@ pub fn glyph_run_strokes(run: &super::scene::GlyphRun) -> Vec<Stroke> {
     let style = std::sync::Arc::new(super::scene::Style {
         layer: String::new(),
         aci7: run.aci7,
+        aci: run.aci,
         rgb: run.rgb,
         opacity: run.opacity,
         lineweight_mm: 0.0,

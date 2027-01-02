@@ -524,7 +524,10 @@ impl Hatch {
     }
 
     /// The filled area: each boundary loop's exact area, islands taken out
-    /// as the hatch style says. `None` without a closed loop.
+    /// as the hatch style says. With the OUTER style an inner loop counts
+    /// only when it is marked outermost, as in the drawn fill. What loops
+    /// that overlap have in common counts as it is filled: not at all in the
+    /// NORMAL style, once in the others. `None` without a closed loop.
     pub fn area(&self) -> Option<f64> {
         crate::entities::modification::explode::hatch_area(self)
     }

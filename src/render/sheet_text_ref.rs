@@ -21,6 +21,43 @@ pub enum TextContentRef<'a> {
     Paragraph(ParagraphTextRef<'a>),
 }
 
+impl TextContentRef<'_> {
+    /// How far the text can reach along its two axes from its origin, in its
+    /// own units and before any layout: never less than it does.
+    pub(super) fn reach(&self, vertical: bool) -> [f64; 2] {
+        match self {
+            Self::SingleLine(text) => {
+                let [x, y] = line_reach(text.value, text.height, text.width_factor, text.oblique, vertical);
+                // A text with a justification hangs on its second point.
+                let aligned = text.horizontal != TextHorizontalAlignment::Left
+                    || text.vertical != TextVerticalAlignment::Baseline;
+                let hang = if aligned { text.alignment_point } else { Vector3::ZERO };
+                [x + hang.x.abs(), y + hang.y.abs()]
+            }
+            Self::Paragraph(text) => {
+                let measured = [text.measured_width, text.measured_height];
+                if measured.iter().all(|size| *size > 0.0) && text.columns.is_none() {
+                    return [measured[0].max(text.rectangle_width), measured[1]];
+                }
+                // An inline height or width can be anything.
+                if text.columns.is_some() || text.value.contains("\\H") || text.value.contains("\\W") {
+                    return [f64::INFINITY; 2];
+                }
+                let [x, _] = line_reach(text.value, text.height, 1.0, 0.0, false);
+                [x.max(text.rectangle_width), x * text.line_spacing_factor.abs().max(1.0)]
+            }
+        }
+    }
+}
+
+/// No letter is wider than two heights, or hangs deeper than one.
+pub(super) fn line_reach(text: &str, height: f64, width_factor: f64, oblique: f64, vertical: bool) -> [f64; 2] {
+    let height = height.abs();
+    let run = text.chars().count() as f64 * 2.0 * height;
+    let y = if vertical { run.max(2.0 * height) } else { 2.0 * height };
+    [run * width_factor.abs().max(1.0) + y * oblique.tan().abs(), y]
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SingleLineTextRef<'a> {
     pub value: &'a str,

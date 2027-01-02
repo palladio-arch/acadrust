@@ -3,7 +3,7 @@
 #![cfg(feature = "render")]
 
 use acadrust::entities::{
-    AttributeEntity, Circle, Dimension, DimensionAligned, EntityType, Insert, Line, MText,
+    AttributeDefinition, AttributeEntity, Circle, Dimension, DimensionAligned, EntityType, Insert, Line, MText,
     MultiLeader, Solid, Table, Text, TextHorizontalAlignment, Tolerance, Viewport,
 };
 use acadrust::objects::{Dictionary, ObjectType, SpatialFilter};
@@ -121,6 +121,198 @@ fn a_moved_insert_composes_both_stored_clip_transforms() {
     let strokes: Vec<_> = result.scene.strokes.iter().filter(|stroke| stroke.source.handle == line)
         .map(|stroke| (stroke.points.first().unwrap().x, stroke.points.last().unwrap().x)).collect();
     assert_eq!(strokes, [(26.0, 28.0), (30.0, 34.0)]);
+}
+
+#[test]
+fn a_deferred_label_stands_in_its_own_plane_and_a_paragraph_in_the_world() {
+    // Seen from behind, x runs the other way in the plane of the object.
+    let at = Vector3::new(3.0, 4.0, 0.0);
+    let mut text = Text::with_value("text", at);
+    text.normal = -Vector3::UNIT_Z;
+    let mut definition = AttributeDefinition::constant("DEFINITION", "value");
+    definition.insertion_point = at;
+    definition.normal = -Vector3::UNIT_Z;
+    let mut attribute = AttributeEntity::simple("TAG", "attribute");
+    attribute.insertion_point = at;
+    attribute.normal = -Vector3::UNIT_Z;
+    let mut insert = Insert::new("PART", Vector3::ZERO);
+    insert.attributes.push(attribute);
+    let mut paragraph = MText::with_value("paragraph", at);
+    paragraph.normal = -Vector3::UNIT_Z;
+    for (entity, x) in [
+        (EntityType::Text(Box::new(text)), -3.0),
+        (EntityType::AttributeDefinition(Box::new(definition)), -3.0),
+        (EntityType::Insert(Box::new(insert)), -3.0),
+        (EntityType::MText(Box::new(paragraph)), 3.0),
+    ] {
+        let mut doc = CadDocument::new();
+        block(&mut doc, "PART");
+        doc.add_entity(entity).unwrap();
+        let result = compile_with(&doc, &CompileOptions::default(), &SheetOptions {
+            text: TextMode::Defer, ..Default::default()
+        }).unwrap();
+        let [item] = result.text.as_slice() else { panic!("one text"); };
+        assert!((item.transform.origin - Vector3::new(x, 4.0, 0.0)).length() < 1e-9, "{:?}", item.content);
+    }
+}
+
+#[test]
+fn the_background_of_a_deferred_paragraph_keeps_its_colour_number() {
+    for (color, number) in [(Color::Index(9), Some(9)), (Color::Rgb { r: 1, g: 2, b: 3 }, None)] {
+        let mut paragraph = MText::with_value("paragraph", Vector3::ZERO);
+        paragraph.common.color = Color::Index(5);
+        paragraph.background_fill_flags = 1;
+        paragraph.background_color = color;
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::MText(Box::new(paragraph))).unwrap();
+        let result = compile_with(&doc, &CompileOptions::default(), &SheetOptions {
+            text: TextMode::Defer, ..Default::default()
+        }).unwrap();
+        let [item] = result.text.as_slice() else { panic!("one text"); };
+        let TextContent::Paragraph(content) = &item.content else { panic!("a paragraph"); };
+        let background = content.background.unwrap();
+        assert_eq!((background.aci, background.rgb), (number, color.rgb().unwrap().into()));
+    }
+}
+
+#[test]
+fn the_outline_of_a_clip_plots_in_the_paint_of_its_insert_when_the_drawing_says_so() {
+    let mut doc = CadDocument::new();
+    doc.layers.add(Layer::with_color("PARTS", Color::Index(5))).unwrap();
+    block(&mut doc, "PART");
+    let mut insert = Insert::new("PART", Vector3::ZERO);
+    insert.common.layer = "PARTS".into();
+    let insert = doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
+    inverted_clip(&mut doc, insert);
+    for (mode, plot, shown) in [(0, true, false), (1, true, true), (2, true, false), (1, false, false)] {
+        doc.header.xclip_frame = mode;
+        let options = CompileOptions { skip_non_plot_layers: plot, ..Default::default() };
+        let result = compile_with(&doc, &options, &SheetOptions::default()).unwrap();
+        assert_eq!(result.scene.strokes.len(), usize::from(shown), "mode {mode}, plot {plot}");
+        for stroke in &result.scene.strokes {
+            let corners: Vec<_> = stroke.points.iter().map(|p| (p.x, p.y)).collect();
+            assert_eq!(corners, [(-2.0, -3.0), (2.0, -3.0), (2.0, 3.0), (-2.0, 3.0), (-2.0, -3.0)]);
+            assert_eq!(stroke.style.rgb, [0, 0, 255]);
+            let source = result.source(stroke.order).unwrap();
+            assert_eq!(source.record, Some(RecordId { drawing: DrawingId(0), handle: insert }));
+            assert!(source.instances.is_empty());
+        }
+    }
+}
+
+/// An insert on a layer that is off, or on Defpoints, still shows what its
+/// block has on other layers, cut; the outline is on the insert's layer.
+#[test]
+fn a_clip_outline_does_not_plot_on_a_layer_that_hides_its_ink() {
+    struct Part<'a>(&'a CadDocument);
+    impl SheetResources for Part<'_> {
+        fn xref(&self, _: RecordId) -> Option<DrawingId> { Some(DrawingId(1)) }
+        fn drawing(&self, _: DrawingId) -> Option<DrawingInput<'_>> { Some(DrawingInput::Document(self.0)) }
+        fn image(&self, _: RecordId) -> Option<&[u8]> { None }
+    }
+
+    let off = || {
+        let mut layer = Layer::new("PARTS");
+        layer.flags.off = true;
+        layer
+    };
+    // The attached drawing has the layer on; the insert is in the host.
+    let mut part = CadDocument::new();
+    part.layers.add(Layer::new("PARTS")).unwrap();
+    part.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 8.0, 0.0, 0.0))).unwrap();
+    for (name, attached, nested, outlined) in [
+        ("PARTS", false, false, false), ("Defpoints", false, false, false), ("PARTS", true, false, false),
+        ("PARTS", false, true, false), ("SHOWN", false, false, true), ("SHOWN", true, false, true),
+    ] {
+        let mut doc = CadDocument::new();
+        doc.header.xclip_frame = 1;
+        doc.layers.add(off()).unwrap();
+        doc.layers.add(Layer::new("SHOWN")).unwrap();
+        doc.layers.add(Layer::new("Defpoints")).ok();
+        let owner = block(&mut doc, "PART");
+        if attached {
+            doc.block_records.get_mut("PART").unwrap().flags.is_xref = true;
+        } else {
+            let mut line = Line::from_coords(0.0, 0.0, 0.0, 8.0, 0.0, 0.0);
+            line.common.layer = "SHOWN".into();
+            line.common.owner_handle = owner;
+            doc.add_entity(EntityType::Line(line)).unwrap();
+        }
+        let mut insert = Insert::new("PART", Vector3::ZERO);
+        // On layer 0 in a block the insert is on the layer of the one around it.
+        if nested {
+            let group = block(&mut doc, "GROUP");
+            insert.common.owner_handle = group;
+            let mut around = Insert::new("GROUP", Vector3::ZERO);
+            around.common.layer = name.into();
+            doc.add_entity(EntityType::Insert(Box::new(around))).unwrap();
+        } else {
+            insert.common.layer = name.into();
+        }
+        let insert = doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
+        inverted_clip(&mut doc, insert);
+        let options = CompileOptions { skip_non_plot_layers: true, ..Default::default() };
+        let result = compile_with(&doc, &options, &SheetOptions { resources: Some(&Part(&part)), ..Default::default() }).unwrap();
+        let (outline, contents): (Vec<_>, Vec<_>) = result.scene.strokes.iter()
+            .partition(|stroke| stroke.source.handle == insert);
+        let case = format!("{name}, attached {attached}, nested {nested}");
+        assert_eq!(outline.len(), usize::from(outlined), "{case}");
+        // The line on layer 0 of an attached drawing is on the insert's layer.
+        if !attached || outlined {
+            assert!(!contents.is_empty(), "{case}");
+            assert!(contents.iter().flat_map(|stroke| &stroke.points).all(|point| point.x > 2.0 - 1e-9), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_clip_outline_lies_under_what_it_frames_and_inside_the_clip_around_it() {
+    struct Part<'a>(&'a CadDocument);
+    impl SheetResources for Part<'_> {
+        fn xref(&self, _: RecordId) -> Option<DrawingId> { Some(DrawingId(1)) }
+        fn drawing(&self, _: DrawingId) -> Option<DrawingInput<'_>> { Some(DrawingInput::Document(self.0)) }
+        fn image(&self, _: RecordId) -> Option<&[u8]> { None }
+    }
+
+    // Two cells of a clipped array, in a clipped reference whose hole runs
+    // over the left edge of the first outline.
+    let mut part = CadDocument::new();
+    let owner = block(&mut part, "PART");
+    let mut line = Line::from_coords(3.0, 0.0, 0.0, 8.0, 0.0, 0.0);
+    line.common.owner_handle = owner;
+    let line = part.add_entity(EntityType::Line(line)).unwrap();
+    let mut array = Insert::new("PART", Vector3::new(3.0, 0.0, 0.0));
+    array.column_count = 2;
+    array.column_spacing = 17.0;
+    let array = part.add_entity(EntityType::Insert(Box::new(array))).unwrap();
+    inverted_clip(&mut part, array);
+
+    let mut host = CadDocument::new();
+    let mut reference = BlockRecord::new("REFER");
+    reference.handle = host.allocate_handle();
+    reference.flags.is_xref = true;
+    host.block_records.add(reference).unwrap();
+    let outer = host.add_entity(EntityType::Insert(Box::new(Insert::new("REFER", Vector3::ZERO)))).unwrap();
+    inverted_clip(&mut host, outer);
+    host.header.xclip_frame = 1;
+
+    let options = CompileOptions { skip_non_plot_layers: true, ..Default::default() };
+    let result = compile_with(&host, &options, &SheetOptions { resources: Some(&Part(&part)), ..Default::default() }).unwrap();
+    let mut strokes: Vec<_> = result.scene.strokes.iter().collect();
+    strokes.sort_by_key(|stroke| stroke.order);
+    let mut drawn: Vec<_> = strokes.iter().map(|stroke| {
+        let source = result.source(stroke.order).unwrap();
+        assert_eq!(source.record, Some(source.object));
+        (stroke.order, source.object, source.instances.len())
+    }).collect();
+    drawn.dedup();
+    let inner = |handle| RecordId { drawing: DrawingId(1), handle };
+    let drawn: Vec<_> = drawn.into_iter().map(|(_, object, depth)| (object, depth)).collect();
+    assert_eq!(drawn, [(RecordId { drawing: DrawingId(0), handle: outer }, 0), (inner(array), 1),
+        (inner(line), 2), (inner(line), 2)]);
+    let outlines = || strokes.iter().filter(|stroke| stroke.source.handle == array).flat_map(|stroke| &stroke.points);
+    assert!(outlines().all(|point| point.x > 2.0 - 1e-9), "the outline leaves the clip around it");
+    assert!(outlines().any(|point| point.x > 20.0), "the second cell has one too");
 }
 
 #[test]

@@ -87,6 +87,7 @@ fn an_outer_hatch_keeps_the_hole_only_when_it_is_marked_outermost() {
         assert_eq!(mids.iter().any(|&p| inside(p, 4.0, 4.0, 2.0)), hole_flag == 2);
 
         patterned.is_solid = true;
+        let reported = patterned.area();
         let mut doc = CadDocument::new();
         doc.add_entity(EntityType::Hatch(Box::new(patterned))).unwrap();
         let scene = compile(&doc, &CompileOptions::default());
@@ -95,6 +96,7 @@ fn an_outer_hatch_keeps_the_hole_only_when_it_is_marked_outermost() {
             .sum();
         let expected = if hole_flag == 2 { 100.0 } else { 64.0 };
         assert!((area - expected).abs() < 1e-9, "hole mark {hole_flag}: area {area}");
+        assert!((reported.unwrap() - expected).abs() < 1e-9, "hole mark {hole_flag}: reported {reported:?}");
     }
 }
 
@@ -106,6 +108,42 @@ fn normal_style_still_alternates() {
     ));
     assert!(mids.iter().any(|&p| inside(p, 4.0, 4.0, 2.0)), "the island inside the island is filled again");
     assert!(mids.iter().all(|&p| !(inside(p, 2.0, 2.0, 6.0) && !inside(p, 4.0, 4.0, 2.0))));
+}
+
+#[test]
+fn the_area_of_overlapping_loops_is_what_is_filled() {
+    for (second, style, expected) in [
+        (square(6.0, -4.0, 10.0), HatchStyleType::Normal, 152.0),
+        (square(6.0, -4.0, 10.0), HatchStyleType::Outer, 176.0),
+        (square(6.0, -4.0, 10.0), HatchStyleType::Ignore, 176.0),
+        // Crossing at corners alone, beside each other, and nested.
+        (square(5.0, 0.0, 10.0), HatchStyleType::Normal, 100.0),
+        (square(10.0, 0.0, 10.0), HatchStyleType::Normal, 200.0),
+        (square(2.0, 2.0, 6.0), HatchStyleType::Normal, 64.0),
+    ] {
+        let area = hatch(vec![square(0.0, 0.0, 10.0), second], style).area().unwrap();
+        assert!((area - expected).abs() < 1e-9, "{style:?}: {area}, expected {expected}");
+    }
+}
+
+#[test]
+fn the_area_of_curved_loops_is_exact_far_from_the_origin() {
+    use acadrust::entities::CircularArcEdge;
+    use std::f64::consts::PI;
+
+    let circle = |x: f64, y: f64, radius: f64| {
+        let mut path = BoundaryPath::new();
+        path.add_edge(BoundaryEdge::CircularArc(CircularArcEdge {
+            center: Vector2::new(x, y), radius, start_angle: 0.0, end_angle: 2.0 * PI, counter_clockwise: true,
+        }));
+        path
+    };
+    for (x, y) in [(0.0, 0.0), (180_000.0, 660_000.0)] {
+        for (second, expected) in [(circle(x, y, 2.0), 21.0 * PI), (circle(x + 20.0, y, 2.0), 29.0 * PI)] {
+            let area = hatch(vec![circle(x, y, 5.0), second], HatchStyleType::Normal).area().unwrap();
+            assert!((area - expected).abs() < 1e-4, "at {x}, {y}: {area}, expected {expected}");
+        }
+    }
 }
 
 /// Two outer loops that overlap without nesting are both outermost, as the

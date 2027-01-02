@@ -983,6 +983,7 @@ fn tiny_triangles_are_written_without_panicking() {
         style: Style {
             layer: "Tiny".to_string(),
             aci7: false,
+            aci: None,
             rgb: [200, 200, 200],
             opacity: 1.0,
             lineweight_mm: 0.0,
@@ -1043,6 +1044,7 @@ fn solid_fill(triangles: Vec<Vector3>) -> acadrust::render::Fill {
         style: Style {
             layer: "Part".to_string(),
             aci7: false,
+            aci: None,
             rgb: [180, 180, 180],
             opacity: 1.0,
             lineweight_mm: 0.0,

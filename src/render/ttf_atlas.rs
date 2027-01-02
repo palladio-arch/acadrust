@@ -245,6 +245,7 @@ mod tests {
             font_path,
             rgb: [255, 255, 255],
             aci7: false,
+            aci: None,
             opacity: 1.0,
             source: super::super::scene::EntityRef {
                 handle: Handle::new(1),

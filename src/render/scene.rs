@@ -57,6 +57,11 @@ pub struct Style {
     /// `true` when the resolved ACI is 7. The pixel is the contrast color
     /// against the view background. `rgb` is the dark-background value.
     pub aci7: bool,
+    /// The resolved color number, by layer and by block as on the entity
+    /// itself. `None` for a true color, which may look like a number and is
+    /// none, and for a changed one: a plot prints most numbers in another
+    /// color than `rgb`, the one of the screen.
+    pub aci: Option<u8>,
     pub rgb: [u8; 3],
     /// 0 is fully transparent, 1 is opaque.
     pub opacity: f32,
@@ -253,6 +258,8 @@ pub struct GlyphRun {
     pub font_path: std::path::PathBuf,
     pub rgb: [u8; 3],
     pub aci7: bool,
+    /// The color number, as in [`Style::aci`].
+    pub aci: Option<u8>,
     pub opacity: f32,
     pub source: EntityRef,
     /// Emission rank of the entity that produced this primitive: the value of a

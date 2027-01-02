@@ -2,7 +2,7 @@
 
 use acadrust::entities::{AttributeDefinition, AttributeEntity, Dimension, DimensionLinear, EntityType, Insert, Line, Solid, Viewport, Wipeout};
 use acadrust::objects::{Layout, ObjectType, SortEntitiesTable};
-use acadrust::render::{compile, compile_with, CompileOptions, DisplaySpace, Scene, SheetOptions};
+use acadrust::render::{compile, compile_with, CompileOptions, DisplaySpace, LinetypeMode, Scene, SheetOptions};
 use acadrust::tables::{BlockRecord, Layer, LineType, LineTypeElement};
 use acadrust::types::{Color, Handle, LineWeight, Vector3};
 use acadrust::{CadDocument, DwgWriter};
@@ -265,7 +265,7 @@ fn plotted_lineweight_does_not_follow_lwdisplay() {
     for (screen, plotted, plot_styles, scale, expected) in [
         (false, true, false, false, 0.7),
         (true, false, false, false, 0.0),
-        (false, false, true, false, 0.7),
+        (false, false, true, false, 0.0),
         (false, true, false, true, 0.35),
     ] {
         doc.header.lineweight_display = screen;
@@ -361,11 +361,38 @@ fn root_byblock_marks(configure: impl Fn(&mut acadrust::entities::EntityCommon))
 }
 
 #[test]
+fn ink_keeps_the_number_of_its_colour_and_a_true_colour_has_none() {
+    let screen = Color::Index(9).rgb().unwrap();
+    for (color, layer, number) in [
+        (Color::Index(9), Color::RED, Some(9)),
+        (Color::ByLayer, Color::Index(9), Some(9)),
+        (Color::Rgb { r: screen.0, g: screen.1, b: screen.2 }, Color::RED, None),
+    ] {
+        let mut doc = CadDocument::new();
+        doc.layers.add(Layer::with_color("Marks", layer)).unwrap();
+        let owner = block(&mut doc, "MARK");
+        let mut member = Line::from_coords(-8.0, 0.0, 0.0, 8.0, 0.0, 0.0);
+        member.common.owner_handle = owner;
+        member.common.color = Color::ByBlock;
+        doc.add_entity(EntityType::Line(member)).unwrap();
+        let mut insert = Insert::new("MARK", Vector3::ZERO);
+        insert.common.layer = "Marks".into();
+        insert.common.color = color;
+        paper(&mut doc, EntityType::Insert(Box::new(insert)));
+        let scene = plot(&doc);
+        assert!(!scene.strokes.is_empty());
+        for stroke in &scene.strokes {
+            assert_eq!((stroke.style.aci, stroke.style.rgb), (number, screen.into()));
+        }
+    }
+}
+
+#[test]
 fn root_byblock_colour_is_aci_seven_and_is_inherited() {
     let (scene, handles) = root_byblock_marks(|common| common.color = Color::ByBlock);
     for handle in handles {
         let ink = scene.strokes.iter().find(|stroke| stroke.source.handle == handle).unwrap();
-        assert!(ink.style.aci7, "{handle:?} took its layer colour rather than ACI 7");
+        assert_eq!((ink.style.aci7, ink.style.aci), (true, Some(7)), "{handle:?} took its layer colour rather than ACI 7");
     }
 }
 
@@ -386,6 +413,66 @@ fn root_byblock_linetype_is_solid_and_is_inherited() {
         let stroke = ink.next().unwrap();
         assert!(ink.next().is_none() && stroke.pattern.is_none());
         assert!((stroke.points[0].x + 8.0).abs() < 1e-9 && (stroke.points[1].x - 8.0).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn a_block_twice_as_large_plots_longer_lines_and_not_longer_dashes() {
+    let mut doc = CadDocument::new();
+    let mut pattern = LineType::new("Dashed");
+    pattern.elements = vec![LineTypeElement::dash(5.0), LineTypeElement::space(2.0)];
+    pattern.pattern_length = 7.0;
+    doc.line_types.add(pattern).unwrap();
+    let owner = block(&mut doc, "MARK");
+    let mut member = Line::from_coords(0.0, 0.0, 0.0, 15.0, 0.0, 0.0);
+    member.common.linetype = "Dashed".into();
+    member.common.owner_handle = owner;
+    doc.add_entity(EntityType::Line(member)).unwrap();
+    paper(&mut doc, EntityType::Insert(Box::new(Insert::new("MARK", Vector3::ZERO).with_scale(2.0, 2.0, 1.0))));
+    let scene = compile(&doc, &CompileOptions {
+        space: DisplaySpace::Layout("Layout1".into()),
+        skip_non_plot_layers: true,
+        linetype_mode: LinetypeMode::Cut,
+        ..CompileOptions::default()
+    });
+    let mut dashes: Vec<_> = scene.strokes.iter()
+        .map(|stroke| (stroke.points[0].x, stroke.points[stroke.points.len() - 1].x)).collect();
+    dashes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let expected = [(0.0, 3.5), (5.5, 10.5), (12.5, 17.5), (19.5, 24.5), (26.5, 30.0)];
+    assert_eq!(dashes.len(), expected.len(), "{dashes:?}");
+    assert!(dashes.iter().zip(expected).all(|(a, b)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9), "{dashes:?}");
+}
+
+/// The lines of a hatch have the dashes of its pattern and none of a
+/// linetype.
+#[test]
+fn hatch_lines_plot_unbroken_on_a_dashed_layer() {
+    use acadrust::entities::{BoundaryEdge, BoundaryPath, Hatch, HatchPattern, HatchPatternLine, PolylineEdge};
+    use acadrust::types::Vector2;
+
+    let mut doc = CadDocument::new();
+    let mut pattern = LineType::new("Dashed");
+    pattern.elements = vec![LineTypeElement::dash(2.0), LineTypeElement::space(1.0)];
+    pattern.pattern_length = 3.0;
+    doc.line_types.add(pattern).unwrap();
+    let mut layer = Layer::new("Marks");
+    layer.line_type = "Dashed".into();
+    doc.layers.add(layer).unwrap();
+    let mut lines = HatchPattern::new("LINES");
+    lines.add_line(HatchPatternLine {
+        angle: 0.0, base_point: Vector2::new(0.0, 0.5), offset: Vector2::new(0.0, 1.0), dash_lengths: Vec::new(),
+    });
+    let mut hatch = Hatch::with_pattern(lines);
+    let corners = [(0.0, 0.0), (20.0, 0.0), (20.0, 4.0), (0.0, 4.0)];
+    let mut path = BoundaryPath::new();
+    path.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(corners.iter().map(|&(x, y)| Vector2::new(x, y)).collect(), true)));
+    hatch.paths.push(path);
+    hatch.common.layer = "Marks".into();
+    paper(&mut doc, EntityType::Hatch(Box::new(hatch)));
+    let scene = plot(&doc);
+    assert_eq!(scene.strokes.len(), 4);
+    for stroke in &scene.strokes {
+        assert!(stroke.pattern.is_none() && (stroke.points[1].x - stroke.points[0].x).abs() > 19.9);
     }
 }
 

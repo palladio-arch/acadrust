@@ -53,3 +53,19 @@ fn a_neighbour_on_the_left_is_not_a_hole() {
     let area = filled_area(&[WALL, slab]);
     assert!((area - 200.0).abs() < 1e-6, "filled {area}");
 }
+
+/// Where two loops of one fill overlap, neither inside the other, the plot
+/// is empty; what lies inside one of them alternates from there.
+#[test]
+fn overlapping_loops_leave_their_overlap_empty() {
+    let beside: &[(f64, f64)] = &[(6.0, -4.0), (16.0, -4.0), (16.0, 6.0), (6.0, 6.0)];
+    let hole: &[(f64, f64)] = &[(1.0, 1.0), (3.0, 1.0), (3.0, 3.0), (1.0, 3.0)];
+    let area = filled_area(&[WALL, beside]);
+    assert!((area - 152.0).abs() < 1e-6, "filled {area}");
+    let area = filled_area(&[WALL, beside, hole]);
+    assert!((area - 148.0).abs() < 1e-6, "filled {area}");
+    // Crossing at corners alone.
+    let shifted: &[(f64, f64)] = &[(5.0, 0.0), (15.0, 0.0), (15.0, 10.0), (5.0, 10.0)];
+    let area = filled_area(&[WALL, shifted]);
+    assert!((area - 100.0).abs() < 1e-6, "filled {area}");
+}
