@@ -37,7 +37,7 @@ impl DwgObjectWriter<'_> {
         }
         for handle in &value.referenced_objects {
             self.writer
-                .write_handle(DwgReferenceType::HardPointer, handle.value());
+                .write_handle(DwgReferenceType::SoftPointer, handle.value());
         }
         self.register_object(value.handle);
     }
