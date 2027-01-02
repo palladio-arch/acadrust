@@ -3404,6 +3404,8 @@ pub struct CadDocument {
     pub preview: Option<Preview>,
     /// The program that a DWG from AC1018 on names as the one that wrote it. The
     /// file names this library where it is `None`, which it is after every read.
+    /// The first 32 characters of the name and of the version are written, and
+    /// control characters are left out.
     pub written_by: Option<WritingProgram>,
     /// Original DWG preview list, shared across document snapshots.
     #[cfg_attr(feature = "serde", serde(skip))]

@@ -31,6 +31,13 @@ const APP_NAME: &str = "AppInfoDataList";
 const LIB_NAME: &str = "acadrust";
 const LIB_VERSION: &str = "0.1.0";
 
+/// A given name or version as it is written. A control character would end a text
+/// early or is not allowed in the product's XML, and a text counts its letters in
+/// 16 bits.
+fn written(text: &str) -> String {
+    text.chars().filter(|letter| !letter.is_control()).take(32).collect()
+}
+
 /// Write the App Info section.
 ///
 /// This section is only meaningful for R2004+ files but will produce
@@ -40,7 +47,10 @@ const LIB_VERSION: &str = "0.1.0";
 /// # Returns
 /// Raw section bytes ready for `add_section("AcDb:AppInfo", ...)`.
 pub fn write_app_info(version: DxfVersion, program: Option<&WritingProgram>) -> Vec<u8> {
-    let (name, build) = program.map_or((LIB_NAME, LIB_VERSION), |program| (program.name.as_str(), program.version.as_str()));
+    let (name, build) = program.map_or_else(
+        || (LIB_NAME.to_owned(), LIB_VERSION.to_owned()),
+        |program| (written(&program.name), written(&program.version)),
+    );
     let dwg_version = DwgVersion::from_dxf_version(version).unwrap_or(DwgVersion::AC18);
     let mut writer = DwgBitWriter::new(dwg_version, version);
 
@@ -58,7 +68,7 @@ pub fn write_app_info(version: DxfVersion, program: Option<&WritingProgram>) -> 
 
     // Version data checksum (16 zero bytes) + Version string
     writer.write_bytes(&empty_checksum);
-    writer.write_text_unicode(build);
+    writer.write_text_unicode(&build);
 
     // Comment data checksum (16 zero bytes) + Comment string
     writer.write_bytes(&empty_checksum);
@@ -66,7 +76,7 @@ pub fn write_app_info(version: DxfVersion, program: Option<&WritingProgram>) -> 
 
     // Product data checksum (16 zero bytes) + Product XML string
     writer.write_bytes(&empty_checksum);
-    let (name, build) = (xml_escape(name), xml_escape(build));
+    let (name, build) = (xml_escape(&name), xml_escape(&build));
     let product_xml = format!(
         "<ProductInformation name=\"{name}\" build_version=\"{build}\" \
          registry_version=\"{build}\" install_id_string=\"{name}\" \
