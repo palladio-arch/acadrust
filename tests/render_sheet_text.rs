@@ -157,6 +157,25 @@ fn a_deferred_label_stands_in_its_own_plane_and_a_paragraph_in_the_world() {
 }
 
 #[test]
+fn the_background_of_a_deferred_paragraph_keeps_its_colour_number() {
+    for (color, number) in [(Color::Index(9), Some(9)), (Color::Rgb { r: 1, g: 2, b: 3 }, None)] {
+        let mut paragraph = MText::with_value("paragraph", Vector3::ZERO);
+        paragraph.common.color = Color::Index(5);
+        paragraph.background_fill_flags = 1;
+        paragraph.background_color = color;
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::MText(Box::new(paragraph))).unwrap();
+        let result = compile_with(&doc, &CompileOptions::default(), &SheetOptions {
+            text: TextMode::Defer, ..Default::default()
+        }).unwrap();
+        let [item] = result.text.as_slice() else { panic!("one text"); };
+        let TextContent::Paragraph(content) = &item.content else { panic!("a paragraph"); };
+        let background = content.background.unwrap();
+        assert_eq!((background.aci, background.rgb), (number, color.rgb().unwrap().into()));
+    }
+}
+
+#[test]
 fn the_outline_of_a_clip_plots_in_the_paint_of_its_insert_when_the_drawing_says_so() {
     let mut doc = CadDocument::new();
     doc.layers.add(Layer::with_color("PARTS", Color::Index(5))).unwrap();

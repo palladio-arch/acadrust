@@ -1100,13 +1100,14 @@ impl<'doc> Compiler<'doc> {
         let background = if flags & (1 | 16) == 0 {
             None
         } else {
-            style.rgb = match mtext.background_color {
-                crate::types::Color::Rgb { r, g, b } => [r, g, b],
-                crate::types::Color::Index(i) => crate::types::aci_table::aci_to_rgb(i).map_or(style.rgb, Into::into),
-                _ => style.rgb,
+            (style.aci, style.rgb) = match mtext.background_color {
+                crate::types::Color::Rgb { r, g, b } => (None, [r, g, b]),
+                crate::types::Color::Index(i) => (Some(i), crate::types::aci_table::aci_to_rgb(i).map_or(style.rgb, Into::into)),
+                _ => (style.aci, style.rgb),
             };
             Some(TextBackground {
                 use_sheet_background: flags & 2 != 0,
+                aci: style.aci,
                 rgb: style.rgb,
                 opacity: style.opacity,
                 scale: mtext.background_scale,
