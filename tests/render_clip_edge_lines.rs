@@ -5,9 +5,11 @@
 
 use acadrust::entities::{EntityType, Insert, Line, LwPolyline, Viewport};
 use acadrust::objects::{Dictionary, ObjectType, SpatialFilter};
-use acadrust::render::{clip_edge_line, compile, compile_with, CompileOptions, DisplaySpace, Scene, SheetOptions};
+use acadrust::render::{
+    clip_corners, clip_edge_line, compile, compile_with, place_point, place_within, ClipEdgeLine, CompileOptions, DisplaySpace, Scene, SheetOptions,
+};
 use acadrust::tables::BlockRecord;
-use acadrust::types::{Handle, Matrix4, Vector2, Vector3};
+use acadrust::types::{Handle, Matrix4, Transform, Vector2, Vector3};
 use acadrust::CadDocument;
 
 const LOW: (f64, f64) = (3.0, 2.0);
@@ -15,6 +17,11 @@ const HIGH: (f64, f64) = (12.0, 7.5);
 
 fn point((x, y): (f64, f64)) -> Vector2 {
     Vector2::new(x, y)
+}
+
+/// In a drawing that is its own scene.
+fn edge_line(corners: &[Vector2], start: Vector2, end: Vector2) -> ClipEdgeLine {
+    clip_edge_line(corners, start, end, [Vector2::UNIT_X, Vector2::UNIT_Y], 0.0)
 }
 
 fn corners() -> Vec<Vector2> {
@@ -234,9 +241,9 @@ fn a_piece_along_the_edges_of_a_clip_polygon() {
                 if reversed {
                     ring.reverse();
                 }
-                let line = clip_edge_line(&ring, place(from, 5.0), place(to, 5.0));
-                assert_eq!(line.plotted.as_ref(), Some(&expected), "{from} to {to}, upright: {upright}");
-                assert!(!line.ends_at_corner && !line.through_corner);
+                let line = edge_line(&ring, place(from, 5.0), place(to, 5.0));
+                assert_eq!(line.plotted, expected, "{from} to {to}, upright: {upright}");
+                assert!(line.along_edge && !line.uncertain && !line.ends_at_corner && !line.through_corner);
             }
         }
     }
@@ -247,21 +254,99 @@ fn a_piece_along_the_edges_of_a_clip_polygon() {
         (0.0, 8.0, vec![]), (8.0, 0.0, vec![]), (2.0, 8.0, vec![]),
         (8.0, 29.0, all(8.0, 29.0)), (29.0, 8.0, all(29.0, 8.0)),
     ] {
-        let line = clip_edge_line(&bays, point((from, 5.0)), point((to, 5.0)));
+        let line = edge_line(&bays, point((from, 5.0)), point((to, 5.0)));
         assert!(line.ends_at_corner);
-        assert_eq!(line.plotted, Some(expected), "{from} to {to}");
+        assert_eq!(line.plotted, expected, "{from} to {to}");
     }
     // With the outside towards the larger x the edge of the step stays.
     let mirrored: Vec<_> = step.iter().map(|&(x, y)| Vector2::new(-x, y)).collect();
-    let line = clip_edge_line(&mirrored, Vector2::new(4.0, 5.0), Vector2::new(-26.0, 5.0));
-    assert_eq!(line.plotted, Some(vec![[4.0, 30.0]]));
+    let line = edge_line(&mirrored, Vector2::new(4.0, 5.0), Vector2::new(-26.0, 5.0));
+    assert_eq!(line.plotted, [[4.0, 30.0]]);
 
     let ring: Vec<_> = step.iter().copied().map(point).collect();
-    assert!(clip_edge_line(&ring, point((10.0, 5.0)), point((25.0, 5.0))).ends_at_corner);
-    let through = clip_edge_line(&ring, point((8.0, 3.0)), point((13.0, 8.0)));
-    assert!(through.through_corner && through.plotted.is_none());
-    let apart = clip_edge_line(&ring, point((8.0, 3.0)), point((13.0, 3.0)));
-    assert!(!apart.through_corner && !apart.ends_at_corner && apart.plotted.is_none());
+    assert!(edge_line(&ring, point((10.0, 5.0)), point((25.0, 5.0))).ends_at_corner);
+    assert!(edge_line(&ring, point((8.0, 3.0)), point((13.0, 8.0))).through_corner);
+    // On no edge: the part within the clip.
+    let apart = edge_line(&ring, point((-3.0, 3.0)), point((13.0, 3.0)));
+    assert!(!apart.along_edge && !apart.uncertain && !apart.through_corner && !apart.ends_at_corner);
+    assert_eq!(apart.plotted, [[3.0, 16.0]]);
+}
+
+/// Where a line can be taken for one on an edge or not by the last digits, and
+/// where the answer is another then, it is said so.
+#[test]
+fn what_is_left_beside_an_edge_is_certain_but_near_a_limit() {
+    let ring: Vec<_> = [(0.0, 0.0), (30.0, 0.0), (30.0, 9.0), (10.0, 9.0), (10.0, 5.0), (0.0, 5.0)].map(point).to_vec();
+    for (off, left, uncertain) in [
+        (0.0, 0.0, false), (1e-9, 6.0, false), (1e-8, 6.0, false), (1e-6, 0.0, false), (1e-4, 0.0, false),
+        (-1e-9, 6.0, false), (-1e-8, 6.0, false), (-1e-7, 6.0, false), (-1e-6, 6.0, false),
+        (9e-11, 0.0, false), (1e-10, 0.0, true), (3e-10, 6.0, true), (1e-7, 0.0, true),
+    ] {
+        let line = edge_line(&ring, point((2.0, 5.0 + off)), point((8.0, 5.0 + off)));
+        assert_eq!((line.plotted.iter().map(|[from, to]| to - from).sum::<f64>(), line.uncertain), (left, uncertain), "{off:e} off");
+    }
+    // Inside past the corner it is whole on either side of the limit.
+    let over = edge_line(&ring, point((8.0, 5.0 + 1e-10)), point((26.0, 5.0 + 1e-10)));
+    assert!(!over.uncertain && over.plotted == [[0.0, 18.0]]);
+}
+
+/// Half a million units from the origin and shown small, a line a billionth of
+/// a unit beside an edge is not on it, and one on it is.
+#[test]
+fn a_line_beside_an_edge_far_from_the_origin() {
+    let far = (523_417.0, 687_204.0);
+    let at = |(x, y): (f64, f64)| (far.0 + x, far.1 + y);
+    // An upright edge, a level one and one that slants by three to four.
+    let ring = [(0.0, 0.0), (40.0, 0.0), (40.0, 30.0), (24.0, 30.0), (0.0, 12.0)];
+    for (turned, scale) in [(0.0, 1.0), (0.0, 0.02), (0.7, 0.02), (std::f64::consts::FRAC_PI_2, 0.002)] {
+        for off in [0.0, 1e-9, -1e-9] {
+            let mut doc = CadDocument::new();
+            let owner = block(&mut doc, "PART");
+            let pieces = [
+                ((off, 2.0), (off, 9.0)), ((3.0, off), (17.0, off)),
+                ((4.0, 15.0 + off), (16.0, 24.0 + off)), ((6.0, 16.5 + off), (6.5, 16.875 + off)),
+            ];
+            let lines = pieces.map(|(from, to)| line(&mut doc, Some(owner), at(from), at(to)));
+            let (sin, cos) = f64::sin_cos(turned);
+            let mut insert = Insert::new("PART", Vector3::new(
+                150.0 - scale * (far.0 * cos - far.1 * sin), 90.0 - scale * (far.0 * sin + far.1 * cos), 0.0,
+            ));
+            insert.set_scale_unchecked(scale, scale, scale);
+            insert.rotation = turned;
+            let to_scene = insert.get_transform();
+            let insert = doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
+            clip(&mut doc, insert, ring.map(at).map(point).to_vec(), false);
+            let Some(filter) = doc.objects.values().find_map(|object| if let ObjectType::SpatialFilter(filter) = object { Some(filter) } else { None }) else {
+                panic!("the clip")
+            };
+            let clip = clip_corners(filter, &to_scene).unwrap();
+            // What the drawing measures by is as large as the content.
+            let axes = [Vector2::new(scale, 0.0), Vector2::new(0.0, scale)];
+            for (index, (from, to)) in pieces.into_iter().enumerate() {
+                let [start, end] = [from, to].map(at).map(|(x, y)| place_point(&to_scene, Vector3::new(x, y, 0.0))).map(|p| Vector2::new(p.x, p.y));
+                let line = clip_edge_line(&clip.corners, start, end, axes, clip.noise);
+                assert!(line.along_edge);
+                assert_eq!(line.plotted.is_empty(), off == 0.0, "piece {index}, {off:e} off, turned {turned}, scale {scale}");
+            }
+            if scale == 1.0 {
+                for scene in plot(&doc, DisplaySpace::Model) {
+                    assert!(lines.iter().all(|line| (length(&scene, *line) > 0.0) == (off != 0.0)), "{off:e} off");
+                }
+            }
+        }
+    }
+}
+
+/// An insert's transform by that of the block it lies in, rounded once.
+#[test]
+fn transforms_are_joined_without_the_rounding_of_large_numbers() {
+    let inner = Transform::from_translation(Vector3::new(523_417.3, 687_204.9, 0.0));
+    let outer = Transform::from_matrix(Matrix4::translation(-3.0 * 523_417.3, -3.0 * 687_204.9, 0.0) * Matrix4::scaling(3.0, 3.0, 3.0));
+    let joined = place_within(&inner, &outer);
+    let there = place_point(&joined, Vector3::new(7.0, 11.0, 0.0));
+    // What is left is that of three times a number, which the outer one holds rounded.
+    let [x, y] = [523_417.3_f64, 687_204.9].map(|v| 3.0_f64.mul_add(v, -(3.0 * v)));
+    assert_eq!((there.x, there.y), (21.0 + x, 33.0 + y));
 }
 
 /// A line just beside an edge counts as inside the clip up to some hundred

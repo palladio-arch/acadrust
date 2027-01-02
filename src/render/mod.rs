@@ -37,6 +37,7 @@ mod metafile;
 mod multileader;
 mod outline;
 mod pdf_page;
+mod placing;
 mod polygon_cut;
 mod raster_placement;
 mod scene;
@@ -75,6 +76,7 @@ pub use gpu::{
 pub use clip_edge::{clip_edge_line, ClipEdgeLine};
 pub use dash::{pattern_runs, Run};
 pub use multileader::{multileader_parts, TextLineExtent};
+pub use placing::{clip_corners, place_point, place_within, ClipCorners};
 pub use scene::{
     Curve, CurvedSurface, DrawPath, EntityRef, FallbackEntry, Fill, GlyphRun, Picture, Scene, SkippedEntity, Stroke,
     StrokePattern, Style,

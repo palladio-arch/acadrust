@@ -3,33 +3,48 @@
 
 use crate::types::Vector2;
 
-/// Within this many units of the drawing a piece lies on an edge.
+use super::polygon_cut::{runs_along, EdgeLines, PolygonCut};
+use super::ClipSense;
+
+/// Within this many units of the drawing AutoCAD takes a piece for one on an
+/// edge. From `BESIDE_FROM` on it does not.
 const ON_EDGE: f64 = 1e-10;
+const BESIDE_FROM: f64 = 9e-10;
 
 /// Up to this far off an edge AutoCAD takes a piece for one inside, also one
-/// that lies off to the outside.
-pub(super) const BESIDE_EDGE: f64 = 3e-8;
+/// that lies off to the outside. It is so up to `BESIDE_SURE`, and from
+/// `BY_PLACE` on a piece goes by where it lies; in between the shape of the
+/// clip has a say.
+const BESIDE_EDGE: f64 = 3e-8;
+const BESIDE_SURE: f64 = 1e-8;
+const BY_PLACE: f64 = 1e-6;
 
 /// A straight piece against the outline of a clip: see [`clip_edge_line`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ClipEdgeLine {
-    /// What is plotted of a piece that lies along an edge, as distances from
-    /// its start, in order. `None` for a piece that lies on no edge: the part
-    /// of it within the clip is plotted.
-    pub plotted: Option<Vec<[f64; 2]>>,
+    /// What is plotted of the piece, as distances from its start, in order.
+    pub plotted: Vec<[f64; 2]>,
+    /// Some of the piece lies on an edge, or so near to one that AutoCAD may
+    /// take it otherwise than by its place.
+    pub along_edge: bool,
+    /// The piece lies so close to where AutoCAD begins to take it otherwise,
+    /// with its distance from an edge or with an end from a corner, that
+    /// `plotted` can be wrong: on the other side of that limit it would be
+    /// another.
+    pub uncertain: bool,
     /// An end of the piece lies at a corner of the clip. Where the piece lies
     /// along an edge and the clipped reference is turned by a right angle,
     /// the last digits decide in AutoCAD, and `plotted` can be wrong.
     pub ends_at_corner: bool,
-    /// The piece goes through a corner of the clip without lying on an edge
+    /// The piece goes on past a corner of the clip without lying on an edge
     /// there. What AutoCAD plots then is not known.
     pub through_corner: bool,
 }
 
 /// What AutoCAD plots of the straight piece from `start` to `end`, a LINE,
 /// one side of a polyline or one dash, under a block or xref clipped by the
-/// polygon `corners`, where the piece lies along edges of it.
+/// polygon `corners`.
 ///
 /// A piece on one edge alone is left out. One that goes on inside, past a
 /// corner that turns inwards, is plotted with its part on the edge. Of one
@@ -37,27 +52,78 @@ pub struct ClipEdgeLine {
 /// where the outline goes on from the edge: the part inside is left, with or
 /// without that on the edge, or only the part outside.
 ///
-/// All points are in the coordinates of the drawing that holds the reference,
-/// X to the right. A rectangle stored as two corners keeps what lies on its
-/// edges; it is not one of these polygons.
-pub fn clip_edge_line(corners: &[Vector2], start: Vector2, end: Vector2) -> ClipEdgeLine {
-    let size = corners.iter().chain([&start, &end]).fold(0.0, |size: f64, p| size.max(p.x.abs()).max(p.y.abs()));
-    let within = on_edge_within(1.0, size);
-    let corners: Vec<_> = corners.iter().copied().zip(corners.iter().copied().cycle().skip(1))
-        .filter(|(a, b)| a != b).map(|(a, _)| a).collect();
-    let Some(course) = Course::new(&corners, start, end, within) else {
-        return ClipEdgeLine { plotted: None, ends_at_corner: false, through_corner: false };
+/// A rectangle stored as two corners keeps what lies on its edges; it is not
+/// one of these polygons.
+///
+/// The points are in the scene. `axes` are X and Y of the drawing that holds
+/// the reference, there: their direction counts, and their length is the unit
+/// in which AutoCAD measures how near a piece is to an edge. `noise` is that of
+/// [`clip_corners`](super::clip_corners). Ends placed by
+/// [`place_point`](super::place_point) have none of their own.
+pub fn clip_edge_line(corners: &[Vector2], start: Vector2, end: Vector2, axes: [Vector2; 2], noise: f64) -> ClipEdgeLine {
+    let unit = axes[0].length();
+    let cut = PolygonCut::new(corners, ClipSense::KeepInside)
+        .with_edge_lines(Some(EdgeLines::of_polygon(noise, axes, corners)));
+    let length = (end - start).length();
+    let mut stops = Vec::new();
+    let mut plotted = |near: Near| {
+        let mut plotted = Vec::new();
+        cut.parts(start, end, near, &mut stops, |from, to| plotted.push([from * length, to * length]));
+        plotted
     };
-    let ends_at_corner = corners.iter().any(|corner| [start, end].into_iter().any(|p| (p - *corner).length() <= within));
-    let through_corner = course.corner_crossed;
-    let plotted = course.on_edge().then(|| course.plotted(rises(end - start, [Vector2::UNIT_X, Vector2::UNIT_Y])));
-    ClipEdgeLine { plotted, ends_at_corner, through_corner }
+    let near = cut.near(start, end);
+    let noise = noise + rounding(start, end);
+    let widest = near.beside.max(BY_PLACE * unit - noise);
+    let along_edge = [near.on, widest].into_iter().any(|by| {
+        Course::new(&cut.corners, start, end, Near { on: by, along: by, beside: by }).is_some_and(|course| course.on_edge())
+    });
+    let left = plotted(near);
+    let uncertain = along_edge && [
+        Near { on: (ON_EDGE * unit - noise).max(0.0), ..near },
+        Near { on: (BESIDE_FROM * unit).max(ON_EDGE * unit + noise), ..near },
+        Near { along: widest, ..near },
+        Near { beside: near.beside.min(BESIDE_SURE * unit + noise).max(near.on), ..near },
+        Near { beside: widest, ..near },
+    ].into_iter().any(|other| !same(&left, &plotted(other), 10.0 * widest));
+    ClipEdgeLine {
+        plotted: left,
+        along_edge,
+        uncertain,
+        ends_at_corner: cut.corners.iter().any(|corner| [start, end].into_iter().any(|p| (p - *corner).length() <= near.beside)),
+        through_corner: Course::new(&cut.corners, start, end, near).is_some_and(|course| course.corner_crossed),
+    }
 }
 
-/// How near to an edge a piece lies on it, where a unit of the drawing is
-/// `unit` long and `size` is the largest number the places come from.
-pub(super) fn on_edge_within(unit: f64, size: f64) -> f64 {
-    (ON_EDGE * unit).max(size * 64.0 * f64::EPSILON)
+/// Whether two answers are one, but for stretches and shifts up to `by`.
+fn same(a: &[[f64; 2]], b: &[[f64; 2]], by: f64) -> bool {
+    let long = |parts: &[[f64; 2]]| parts.iter().copied().filter(|[low, high]| high - low > by).collect::<Vec<_>>();
+    let (a, b) = (long(a), long(b));
+    a.len() == b.len() && a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() <= by)
+}
+
+/// How far a piece may be off for what.
+#[derive(Clone, Copy)]
+pub(super) struct Near {
+    /// To lie on an edge.
+    pub on: f64,
+    /// To end at a corner, along the edge.
+    pub along: f64,
+    /// To count as inside beside one.
+    pub beside: f64,
+}
+
+impl Near {
+    /// Of a piece in a drawing with this unit, in the scene.
+    pub(super) fn of(start: Vector2, end: Vector2, unit: f64, noise: f64) -> Self {
+        let on = ON_EDGE * unit + noise + rounding(start, end);
+        Self { on, along: on, beside: on.max(BESIDE_EDGE * unit) }
+    }
+}
+
+/// How far a piece and an edge beside it are apart by the last digits of their
+/// places.
+pub(super) fn rounding(a: Vector2, b: Vector2) -> f64 {
+    2.0 * f64::EPSILON * a.x.abs().max(a.y.abs()).max(b.x.abs()).max(b.y.abs())
 }
 
 /// Whether a piece runs towards the larger x of the drawing with these axes,
@@ -81,7 +147,7 @@ pub(super) struct Course<'a> {
     start: Vector2,
     along: Vector2,
     length: f64,
-    within: f64,
+    near: Near,
     /// Edges on the line, where the outline goes on to its other side.
     over: Vec<[f64; 2]>,
     /// Edges on the line, where it comes back to the side it came from.
@@ -94,20 +160,24 @@ pub(super) struct Course<'a> {
 impl<'a> Course<'a> {
     /// `corners` holds no point twice in a row. `None` for a piece without a
     /// length, or an outline without an area beside it.
-    pub(super) fn new(corners: &'a [Vector2], start: Vector2, end: Vector2, within: f64) -> Option<Self> {
+    pub(super) fn new(corners: &'a [Vector2], start: Vector2, end: Vector2, near: Near) -> Option<Self> {
         let length = (end - start).length();
-        if !(length > within && length.is_finite()) || corners.len() < 3 {
+        if !(length > near.along && length.is_finite()) || corners.len() < 3 {
             return None;
         }
         let along = (end - start) / length;
         let count = corners.len();
         let at: Vec<(f64, f64)> = corners.iter().map(|corner| (along.dot(&(*corner - start)), along.cross(&(*corner - start)))).collect();
-        let side = |index: usize| {
-            let off = at[index % count].1;
-            if off.abs() <= within { 0 } else if off > 0.0 { 1 } else { -1 }
-        };
+        // A short piece has few digits of its direction: whether it is on the
+        // line of a long edge shows at its own ends, not at far corners.
+        let runs: Vec<bool> = (0..count).map(|index| runs_along(start, end, corners[index], corners[(index + 1) % count], near.on)).collect();
+        let sides: Vec<i8> = (0..count).map(|index| {
+            let off = at[index].1;
+            if off.abs() <= near.on || runs[index] || runs[(index + count - 1) % count] { 0 } else if off > 0.0 { 1 } else { -1 }
+        }).collect();
+        let side = |index: usize| sides[index % count];
         let first = (0..count).find(|index| side(*index) != 0)?;
-        let mut course = Self { corners, start, along, length, within, over: Vec::new(), back: Vec::new(), crossed: Vec::new(), corner_crossed: false };
+        let mut course = Self { corners, start, along, length, near, over: Vec::new(), back: Vec::new(), crossed: Vec::new(), corner_crossed: false };
         let mut index = first;
         while index < first + count {
             // From a corner beside the line over those on it to the next beside it.
@@ -123,7 +193,7 @@ impl<'a> Course<'a> {
             } else {
                 let crossing = if on.len() == 1 {
                     let s = at[(index + 1) % count].0;
-                    course.corner_crossed |= s > -within && s < length + within;
+                    course.corner_crossed |= s > near.along && s < length - near.along;
                     s
                 } else {
                     let (a, b) = (at[index % count], at[next % count]);
@@ -140,7 +210,7 @@ impl<'a> Course<'a> {
 
     /// Whether some of the piece lies along an edge.
     pub(super) fn on_edge(&self) -> bool {
-        self.over.iter().chain(&self.back).any(|[low, high]| high.min(self.length) - low.max(0.0) > self.within)
+        self.over.iter().chain(&self.back).any(|[low, high]| high.min(self.length) - low.max(0.0) > self.near.along)
     }
 
     fn place(&self, distance: f64) -> Place {
@@ -150,7 +220,7 @@ impl<'a> Course<'a> {
             let edge = *b - *a;
             let length = edge.length();
             let (s, off) = (edge.dot(&(point - *a)) / length, edge.cross(&(point - *a)) / length);
-            if off.abs() <= self.within && s >= -self.within && s <= length + self.within {
+            if off.abs() <= self.near.on && s >= -self.near.along && s <= length + self.near.along {
                 return Place::On;
             }
             if (a.y > point.y) != (b.y > point.y) && point.x < edge.x * (point.y - a.y) / edge.y + a.x {
@@ -165,7 +235,7 @@ impl<'a> Course<'a> {
     /// the outline it counts from one end whether it is inside, half a step
     /// at each end of an edge the outline goes over, a whole one at a crossing.
     pub(super) fn plotted(&self, rises: bool) -> Vec<[f64; 2]> {
-        let (near, length) = (self.within, self.length);
+        let (near, length) = (self.near.along, self.length);
         let (first, last) = (self.place(0.0), self.place(length));
         let within = |s: f64| s > near && s < length - near;
         let mut passes: Vec<(f64, u32)> = self.over.iter().flatten().filter(|s| within(**s)).map(|s| (*s, 1)).collect();

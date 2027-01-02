@@ -14,6 +14,7 @@ use super::curves::{
 };
 use super::dash::{fit_periodic, fit_runs, fitted_elements, fitted_work, polyline_length, runs_on_segments,
     visit_segment_pieces_at, Run, SegmentPiece, MAX_PATTERN_REPEATS};
+use super::placing::{place_point, place_within, ClipPlane};
 use super::polygon_cut::{xy, Bounds, Cut, EdgeLines, PolygonCut};
 use super::scene::{
     Curve, DrawPath, EntityRef, FallbackEntry, Scene, SkippedEntity, Stroke, StrokePattern,
@@ -1835,7 +1836,7 @@ impl<'doc> Compiler<'doc> {
                     self.emit_dedicated(&edge, entity, frame, source);
                     return;
                 }
-                let points = [line.start, line.end].map(|point| transform.apply(point));
+                let points = [line.start, line.end].map(|point| place_point(transform, point));
                 if (points[1] - points[0]).length_squared() <= 1e-18 {
                     // Both ends coincide: AutoCAD shows a dot, like a POINT.
                     self.emit_dot(&points[..1], entity, frame, source);
@@ -2008,7 +2009,7 @@ impl<'doc> Compiler<'doc> {
                     points.push(points[0]);
                 }
                 let continuous = poly.flags.bits() & crate::entities::PolylineFlags::LINETYPE_CONTINUOUS.bits() != 0;
-                self.emit_polyline_chain(&world(transform, points), entity, frame, source, continuous);
+                self.emit_polyline_chain(&placed(transform, points), entity, frame, source, continuous);
             }
             EntityType::Polyline3D(poly) => {
                 let fitted = poly.flags.spline_fit;
@@ -2025,7 +2026,7 @@ impl<'doc> Compiler<'doc> {
                 if poly.flags.closed && points.len() >= 2 {
                     points.push(points[0]);
                 }
-                self.emit_polyline_chain(&world(transform, points), entity, frame, source, poly.flags.linetype_continuous);
+                self.emit_polyline_chain(&placed(transform, points), entity, frame, source, poly.flags.linetype_continuous);
             }
             EntityType::Solid(solid) => {
                 let basis = Matrix3::arbitrary_axis(solid.normal);
@@ -3294,7 +3295,7 @@ impl<'doc> Compiler<'doc> {
                     cell: ArrayCell { row: index / columns, column: index % columns },
                 })
             };
-            let to_world = base.then(&cell).then(transform);
+            let to_world = place_within(&place_within(base, &cell), transform);
             let filter = if generated_insert {
                 None
             } else {
@@ -3305,17 +3306,19 @@ impl<'doc> Compiler<'doc> {
             let at = insert.insert_point;
             self.number_size = saved_size.max(transform_size(&to_world).1).max(offset)
                 .max(scale * at.x.abs().max(at.y.abs()));
+            let mut noise = 0.0;
             let boundary = filter.and_then(|filter| {
-                let (mapping, size) = clip_to_world(filter, &to_world)?;
-                self.number_size = self.number_size.max(size);
+                let plane = ClipPlane::new(filter, &to_world)?;
+                noise = plane.noise;
+                self.number_size = self.number_size.max(plane.size);
                 if self.sheet_walk.is_some() && !self.measuring {
                     if let Some(inverted) = insert_doc.inverted_clip(filter.handle) {
-                        if let Some(hole) = clip_polygon_world(&inverted.boundary, &mapping) {
+                        if let Some(hole) = plane.outline(&inverted.boundary) {
                             return Some((ClipSense::KeepOutside, hole));
                         }
                     }
                 }
-                clip_polygon_world(&filter.boundary_points, &mapping).map(|ring| (ClipSense::KeepInside, ring))
+                plane.outline(&filter.boundary_points).map(|ring| (ClipSense::KeepInside, ring))
             });
             let terms = boundary.as_ref().map(|(sense, ring)| (*sense, ring.as_slice()));
             // In a plot a line along the edge of a clip stays where the clip
@@ -3326,7 +3329,8 @@ impl<'doc> Compiler<'doc> {
             self.number_size = ring_bounds.map_or(self.number_size, |bounds| bounds.size().max(self.number_size));
             let edge_lines = self.skip_non_plot_layers.then(|| match filter.filter(|_| matches!(terms, Some((ClipSense::KeepInside, _)))) {
                 Some(filter) if filter.boundary_points.len() == 2 => EdgeLines::new(true, self.number_size),
-                Some(filter) if insert_doc.inverted_clip(filter.handle).is_none() => EdgeLines::of_polygon(self.number_size, self.space_axes),
+                Some(filter) if insert_doc.inverted_clip(filter.handle).is_none() =>
+                    EdgeLines::of_polygon(noise, self.space_axes, terms.map_or(&[], |(_, ring)| ring)),
                 _ => EdgeLines::new(false, self.number_size),
             });
             if filter.is_some() && terms.is_none() && !self.measuring {
@@ -5159,7 +5163,7 @@ impl<'doc> Compiler<'doc> {
         let marks = self.resolve_stroke_marks(entity, frame);
         let paint = self.stroke_paint(entity, frame, marks);
         let ocs = Matrix3::arbitrary_axis(normal);
-        let to_world = |p| transform.apply(ocs * p);
+        let to_world = |p| place_point(transform, ocs * p);
         let mut joined_curves = Vec::new();
         let mut joined_samples = Vec::new();
         for segment in segments {
@@ -5200,12 +5204,12 @@ impl<'doc> Compiler<'doc> {
                     curves.rotate_left(1);
                     Vec::new()
                 } else {
-                    world(transform, lwpolyline_points(poly))
+                    placed(transform, lwpolyline_points(poly))
                 };
                 self.emit_analytic(&curves, &points, entity, frame, source);
             }
         } else {
-            let mut points = world(transform, lwpolyline_points(poly));
+            let mut points = placed(transform, lwpolyline_points(poly));
             if next {
                 shift_closed_start(&mut points);
             }
@@ -5233,12 +5237,12 @@ impl<'doc> Compiler<'doc> {
                     curves.rotate_left(1);
                     Vec::new()
                 } else {
-                    world(transform, polyline2d_points(poly))
+                    placed(transform, polyline2d_points(poly))
                 };
                 self.emit_analytic(&curves, &points, entity, frame, source);
             }
         } else {
-            let mut points = world(transform, polyline2d_points(poly));
+            let mut points = placed(transform, polyline2d_points(poly));
             if next {
                 shift_closed_start(&mut points);
             }
@@ -8667,6 +8671,11 @@ fn underlay_point(
             )
 }
 
+/// [`world`] for the corners of straight sides: see [`place_point`].
+fn placed(transform: &Transform, points: Vec<Vector3>) -> Vec<Vector3> {
+    points.into_iter().map(|point| place_point(transform, point)).collect()
+}
+
 fn world(transform: &Transform, points: Vec<Vector3>) -> Vec<Vector3> {
     points
         .into_iter()
@@ -8751,63 +8760,6 @@ fn transform_size(transform: &Transform) -> (f64, f64) {
     let [x, y] = [transform.matrix.m[0], transform.matrix.m[1]];
     let length = |row: [f64; 4]| row[0].hypot(row[1]).hypot(row[2]);
     (length(x).max(length(y)), x[3].abs().max(y[3].abs()))
-}
-
-/// From the plane of the clip to the scene, and the size there of the largest
-/// number on the way.
-fn clip_to_world(filter: &crate::objects::SpatialFilter, block_to_world: &Transform) -> Option<(Transform, f64)> {
-    // The stored matrices both start in the parent space at clip creation.
-    // Undo the world-to-clip map, then apply the original inverse INSERT
-    // before placing the boundary in the current block instance.
-    let m = &filter.clip_bound_transform.m;
-    let linear = Matrix3::from_rows(
-        [m[0][0], m[0][1], m[0][2]],
-        [m[1][0], m[1][1], m[1][2]],
-        [m[2][0], m[2][1], m[2][2]],
-    ).inverse()?;
-    let translation = linear * -Vector3::new(m[0][3], m[1][3], m[2][3]);
-    let clip_to_original = Matrix4::translation(translation.x, translation.y, translation.z)
-        * Matrix4::from_matrix3(linear);
-    let to_block = Transform::from_matrix(filter.inverse_block_transform);
-    let (shrink, offset) = transform_size(&to_block);
-    let size = transform_size(block_to_world).0 * offset.max(shrink * translation.x.abs().max(translation.y.abs()));
-    Some((Transform::from_matrix(to_block.matrix * clip_to_original).then(block_to_world), size))
-}
-
-fn clip_polygon_world(points: &[Vector2], clip_to_world: &Transform) -> Option<Vec<Vector2>> {
-    let local = match points {
-        [] | [_] => return None,
-        [low, high] => super::clip::rectangle(*low, *high),
-        polygon => polygon.to_vec(),
-    };
-    let mut polygon: Vec<Vector2> = local
-        .into_iter()
-        .map(|point| {
-            let world = clip_to_world.apply(Vector3::new(point.x, point.y, 0.0));
-            Vector2::new(world.x, world.y)
-        })
-        .collect();
-    polygon.dedup();
-    if polygon.last() == polygon.first() {
-        polygon.pop();
-    }
-    if polygon.len() >= 3 && polygon.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
-        let area: f64 = polygon
-            .iter()
-            .enumerate()
-            .map(|(index, point)| {
-                let next = polygon[(index + 1) % polygon.len()];
-                point.x * next.y - next.x * point.y
-            })
-            .sum();
-        if area < 0.0 {
-            polygon.reverse();
-        }
-        if area != 0.0 {
-            return Some(polygon);
-        }
-    }
-    None
 }
 
 fn spatial_filter<'a>(

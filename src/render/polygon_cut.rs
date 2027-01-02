@@ -2,7 +2,7 @@
 
 use crate::types::{Vector2, Vector3};
 
-use super::clip_edge::{on_edge_within, rises, Course, BESIDE_EDGE};
+use super::clip_edge::{rises, Course, Near};
 use super::ClipSense;
 
 #[derive(Clone, Copy)]
@@ -26,10 +26,10 @@ pub(super) struct EdgeLines {
 enum EdgeRule {
     Stay,
     Go,
-    /// As at a clip stored as a polygon: see [`Course::plotted`]. `on` is how
-    /// near a line is on the edge; one beside it counts as inside. `axes` are
-    /// those of the drawing, in the scene.
-    Course { on: f64, axes: [Vector2; 2] },
+    /// As at a clip stored as a polygon: see [`Course::plotted`]. A line just
+    /// beside the edge counts as inside. `noise` is how far rounding may have
+    /// moved the edges, `axes` are those of the drawing, in the scene.
+    Course { noise: f64, axes: [Vector2; 2] },
 }
 
 impl EdgeLines {
@@ -39,11 +39,12 @@ impl EdgeLines {
         Self { rule: if stay { EdgeRule::Stay } else { EdgeRule::Go }, within: (size * 64.0 * f64::EPSILON).max(EPS) }
     }
 
-    /// Those of a clip stored as a polygon, in a drawing with these axes.
-    pub(super) fn of_polygon(size: f64, axes: [Vector2; 2]) -> Self {
-        let unit = axes[0].length();
-        let on = on_edge_within(unit, size);
-        Self { rule: EdgeRule::Course { on, axes }, within: on.max(BESIDE_EDGE * unit) }
+    /// Those of a clip stored as the polygon `ring`, in a drawing with these
+    /// axes: see [`clip_edge_line`](super::clip_edge_line).
+    pub(super) fn of_polygon(noise: f64, axes: [Vector2; 2], ring: &[Vector2]) -> Self {
+        let bounds = Bounds::from_points(ring.iter().copied());
+        let within = Near::of(bounds.low, bounds.high, axes[0].length(), noise).beside;
+        Self { rule: EdgeRule::Course { noise, axes }, within }
     }
 }
 
@@ -101,7 +102,7 @@ pub(super) struct PolygonCut {
     /// `None` counts an edge as part of the polygon.
     edge_lines: Option<EdgeLines>,
     /// The corners, none twice in a row, where lines go by [`EdgeRule::Course`].
-    corners: Vec<Vector2>,
+    pub corners: Vec<Vector2>,
     bounds: Bounds,
     edges: Vec<(Vector2, Vector2, Bounds)>,
 }
@@ -133,6 +134,14 @@ impl PolygonCut {
         self.edge_lines.map_or(EPS, |lines| lines.within)
     }
 
+    /// How near a piece must be to an edge, and for what.
+    pub(super) fn near(&self, a: Vector2, b: Vector2) -> Near {
+        match self.edge_lines.map(|lines| lines.rule) {
+            Some(EdgeRule::Course { noise, axes }) => Near::of(a, b, axes[0].length(), noise),
+            _ => Near { on: self.within(), along: self.within(), beside: self.within() },
+        }
+    }
+
     /// Whether the dot of a line at `point` stays.
     pub(super) fn keeps_dot(&self, point: Vector2) -> bool {
         let on_edge = |within: f64| self.edges.iter().any(|edge| lies_on(point, edge, within));
@@ -140,7 +149,7 @@ impl PolygonCut {
             Some(lines) if on_edge(lines.within) => match lines.rule {
                 EdgeRule::Stay => true,
                 EdgeRule::Go => false,
-                EdgeRule::Course { on, .. } => !on_edge(on),
+                EdgeRule::Course { .. } => !on_edge(self.near(point, point).on),
             },
             _ => self.keeps(point),
         }
@@ -187,21 +196,26 @@ impl PolygonCut {
         stops: &mut Vec<f64>,
         mut keep: impl FnMut(Vector3, Vector3),
     ) {
-        let a = xy(start);
-        let b = xy(end);
-        let bounds = Bounds::from_points([a, b]);
-        match self.classify(bounds) {
+        let (a, b) = (xy(start), xy(end));
+        match self.classify(Bounds::from_points([a, b])) {
             Cut::Keep => { keep(start, end); return; }
             Cut::Drop => return,
             Cut::Crosses => {}
         }
+        let point = |t| if t == 0.0 { start } else if t == 1.0 { end } else { start + (end - start) * t };
+        self.parts(a, b, self.near(a, b), stops, |from, to| keep(point(from), point(to)));
+    }
+
+    /// The kept intervals of a piece, in shares of it.
+    pub(super) fn parts(&self, a: Vector2, b: Vector2, near: Near, stops: &mut Vec<f64>, mut keep: impl FnMut(f64, f64)) {
+        let bounds = Bounds::from_points([a, b]);
         stops.clear();
         stops.push(0.0);
         stops.push(1.0);
         // Along an edge the crossing of the two is rounding; the ends of the
         // edge are where the line comes to it and leaves it.
-        let within = self.within();
-        let along = |edge: &(Vector2, Vector2, Bounds)| self.edge_lines.is_some() && a != b && runs_along(a, b, edge, within);
+        let within = near.beside;
+        let along = |edge: &(Vector2, Vector2, Bounds)| self.edge_lines.is_some() && a != b && runs_along(a, b, edge.0, edge.1, within);
         let mut meets_edge = false;
         for edge in self.edges.iter().filter(|edge| edge.2.overlaps_within(bounds, within)) {
             if along(edge) {
@@ -214,13 +228,12 @@ impl PolygonCut {
                 add_intersections(a, b, edge.0, edge.1, stops);
             }
         }
-        let point = |t| if t == 0.0 { start } else if t == 1.0 { end } else { start + (end - start) * t };
         let stay = meets_edge && match self.edge_lines.map(|lines| lines.rule) {
-            Some(EdgeRule::Course { on, axes }) => {
-                if let Some(course) = Course::new(&self.corners, a, b, on).filter(Course::on_edge) {
+            Some(EdgeRule::Course { axes, .. }) => {
+                if let Some(course) = Course::new(&self.corners, a, b, near).filter(Course::on_edge) {
                     let length = (b - a).length();
                     for [from, to] in course.plotted(rises(b - a, axes)) {
-                        keep(point(from / length), point(to / length));
+                        keep(from / length, to / length);
                     }
                     return;
                 }
@@ -238,11 +251,11 @@ impl PolygonCut {
             if kept {
                 open.get_or_insert(interval[0]);
             } else if let Some(from) = open.take() {
-                keep(point(from), point(interval[0]));
+                keep(from, interval[0]);
             }
         }
         if let Some(from) = open {
-            keep(point(from), end);
+            keep(from, 1.0);
         }
     }
 }
@@ -253,7 +266,7 @@ fn lies_on(point: Vector2, &(a, b, bounds): &(Vector2, Vector2, Bounds), within:
 
 /// Whether the line `ab` and an edge are on one line, as seen from the longer
 /// of the two.
-fn runs_along(a: Vector2, b: Vector2, &(p, q, _): &(Vector2, Vector2, Bounds), within: f64) -> bool {
+pub(super) fn runs_along(a: Vector2, b: Vector2, p: Vector2, q: Vector2, within: f64) -> bool {
     (distance_to_line(a, p, q) <= within && distance_to_line(b, p, q) <= within)
         || (distance_to_line(p, a, b) <= within && distance_to_line(q, a, b) <= within)
 }
