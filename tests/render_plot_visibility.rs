@@ -265,7 +265,7 @@ fn plotted_lineweight_does_not_follow_lwdisplay() {
     for (screen, plotted, plot_styles, scale, expected) in [
         (false, true, false, false, 0.7),
         (true, false, false, false, 0.0),
-        (false, false, true, false, 0.7),
+        (false, false, true, false, 0.0),
         (false, true, false, true, 0.35),
     ] {
         doc.header.lineweight_display = screen;

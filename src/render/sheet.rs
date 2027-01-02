@@ -72,7 +72,7 @@ pub(crate) fn plot_lineweight_scale(doc: &CadDocument, space: &super::DisplaySpa
         return 1.0;
     };
     let flags = layout.plot_flags;
-    if !(flags.print_lineweights || flags.plot_plot_styles) {
+    if !flags.print_lineweights {
         return 0.0;
     }
     // A plotted width is physical; a local Fit or pixel plot cannot use
