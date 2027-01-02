@@ -175,3 +175,32 @@ fn a_clipped_solid_hatch_has_one_outline_with_a_hole_and_no_triangle_seams() {
     assert!(!covers(0.0, 0.0));
     assert!(!covers(7.0, 0.0));
 }
+
+#[test]
+fn a_stroke_whose_width_reaches_over_a_window_outline_is_left_to_the_caller_on_request() {
+    use acadrust::types::LineWeight;
+    let mut doc = CadDocument::new();
+    doc.header.measurement = 1;
+    for object in doc.objects.values_mut() {
+        if let acadrust::objects::ObjectType::Layout(layout) = object { layout.plot_flags.print_lineweights = true; }
+    }
+    // The window is a circle of 4. Each line stands at x, 2.0 mm or a hairline wide.
+    let mut line = |x: f64, weight| {
+        let mut line = Line::from_coords(x, -9.0, 0.0, x, 9.0, 0.0);
+        line.common.line_weight = weight;
+        doc.add_entity(EntityType::Line(line)).unwrap()
+    };
+    let [within, over, near, far, thin] = [(0.0, 200), (3.5, 200), (4.5, 200), (5.5, 200), (4.5, 0)]
+        .map(|(x, weight)| line(x, LineWeight::Value(weight)));
+    let outline = doc.add_entity_to_layout(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 4.0)), "Layout1").unwrap();
+    window(&mut doc, outline);
+    let options = CompileOptions { skip_non_plot_layers: true, ..sheet() };
+    for keep_overhang in [false, true] {
+        let result = compile_with(&doc, &options, &SheetOptions { keep_overhang, ..SheetOptions::default() }).unwrap();
+        let reach = |handle| result.scene.strokes.iter().filter(|stroke| stroke.source.handle == handle)
+            .flat_map(|stroke| &stroke.points).map(|p| p.y).reduce(f64::max);
+        let whole = |handle| reach(handle).is_some_and(|y| (y - 9.0).abs() < 1e-9);
+        assert_eq!([within, over, near].map(whole), [keep_overhang; 3]);
+        assert_eq!([near, far, thin].map(|handle| reach(handle).is_some()), [keep_overhang, false, false]);
+    }
+}

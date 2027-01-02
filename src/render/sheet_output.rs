@@ -64,6 +64,11 @@ pub struct SheetOptions<'a> {
     pub xref_limits: XrefLimits,
     /// Include omissions caused by layer visibility or plot settings.
     pub list_hidden: bool,
+    /// At a viewport with a boundary of its own, leave a stroke uncut where its
+    /// plotted width reaches the boundary, also one whose middle lies outside: a
+    /// plot cuts such ink along the boundary and keeps the part within. The
+    /// caller then cuts it with [`ViewportShowing::boundary`].
+    pub keep_overhang: bool,
     pub text: TextMode,
     pub fills: FillMode,
     pub pictures: PictureMode,
@@ -76,6 +81,7 @@ impl Default for SheetOptions<'_> {
             resources: None,
             xref_limits: XrefLimits::default(),
             list_hidden: false,
+            keep_overhang: false,
             text: TextMode::Draw,
             fills: FillMode::Triangles,
             pictures: PictureMode::Triangles,

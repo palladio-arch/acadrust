@@ -2662,6 +2662,14 @@ impl<'doc> Compiler<'doc> {
             low = Vector2::new(low.x.min(point.x), low.y.min(point.y));
             high = Vector2::new(high.x.max(point.x), high.y.max(point.y));
         }
+        // Ink a plot keeps may belong to a stroke whose middle lies outside.
+        let overhang = self.sheet_walk.as_ref().filter(|state| state.options.keep_overhang && custom.is_some())
+            .map(|_| self.scene.sheet_units_per_mm);
+        if let Some(unit) = overhang {
+            let reach = MAX_LINEWEIGHT_MM * 0.5 * unit;
+            low = Vector2::new(low.x - reach, low.y - reach);
+            high = Vector2::new(high.x + reach, high.y + reach);
+        }
         let saved_cull = self.viewport_cull.take();
         let saved_window = self.active_window.take();
         if self.sheet_walk.is_none() && self.model_viewports > 0 && low.x <= high.x && low.y <= high.y {
@@ -2694,7 +2702,7 @@ impl<'doc> Compiler<'doc> {
         let clips = sheet_boundary.and_then(|boundary| self.push_clip(boundary));
         let streamed_strokes = self.sheet_walk.is_some() && clip.len() >= 3;
         if streamed_strokes {
-            self.stroke_cuts.push(StrokeCut::new(&clip, ClipSense::KeepInside, edge_lines, true));
+            self.stroke_cuts.push(StrokeCut { overhang, ..StrokeCut::new(&clip, ClipSense::KeepInside, edge_lines, true) });
         }
         let slab = DepthSlab::new(viewport, &to_paper, direction);
         if slab.is_none() && (viewport.status.front_clipping || viewport.status.back_clipping) {
@@ -8883,9 +8891,15 @@ fn clip_recent_geometry(
     });
 }
 
+/// The widest lineweight AutoCAD has.
+const MAX_LINEWEIGHT_MM: f64 = 2.11;
+
 struct StrokeCut {
     polygon: PolygonCut,
     logical: bool,
+    /// Sheet units to the millimetre where strokes whose width reaches the
+    /// boundary are left to the caller.
+    overhang: Option<f64>,
     pieces: std::cell::OnceCell<Vec<Vec<Vector2>>>,
 }
 
@@ -8894,6 +8908,7 @@ impl StrokeCut {
         Self {
             polygon: PolygonCut::new(ring, sense).with_edge_lines(edge_lines),
             logical,
+            overhang: None,
             pieces: std::cell::OnceCell::new(),
         }
     }
@@ -8910,6 +8925,14 @@ impl StrokeCut {
         curve_samples: bool,
         stops: &mut Vec<f64>,
     ) {
+        if let Some(half) = self.overhang.map(|unit| stroke.style.lineweight_mm * 0.5 * unit).filter(|half| *half > 0.0) {
+            let Bounds { low, high } = stroke_bounds(&stroke);
+            let reach = Vector2::new(half, half);
+            if self.polygon.classify(Bounds { low: low - reach, high: high + reach }) != Cut::Drop {
+                strokes.push(stroke);
+            }
+            return;
+        }
         match self.polygon.classify(stroke_bounds(&stroke)) {
             Cut::Keep => strokes.push(stroke),
             Cut::Drop => {}
