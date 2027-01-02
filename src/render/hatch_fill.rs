@@ -89,7 +89,10 @@ fn odd_triangles(rings: &[Vec<V>], text_boxes: &[bool]) -> Option<Vec<V>> {
     let side = |text: bool| rings.iter().zip(text_boxes).filter(|(_, text_box)| **text_box == text)
         .map(|(ring, _)| corners(ring)).collect::<Vec<_>>();
     let shapes = super::outline::odd_areas(&side(false), &side(true)).ok()?;
-    let z = rings[0][0].z;
+    Some(shape_triangles(shapes, rings[0][0].z))
+}
+
+fn shape_triangles(shapes: Vec<Vec<Vec<[f64; 2]>>>, z: f64) -> Vec<V> {
     let mut triangles = Vec::new();
     for shape in shapes {
         let shape: Vec<Vec<V>> = shape.into_iter()
@@ -98,7 +101,24 @@ fn odd_triangles(rings: &[Vec<V>], text_boxes: &[bool]) -> Option<Vec<V>> {
             triangles.extend(triangulate(outer, &holes.iter().map(Vec::as_slice).collect::<Vec<_>>()));
         }
     }
-    Some(triangles)
+    triangles
+}
+
+/// The triangles of `outer` without its `holes` and without those of the
+/// `loose` text boxes that reach it, and the area they should have.
+fn cut_triangles(outer: &[V], holes: &[&[V]], loose: &[&[V]]) -> (Vec<V>, f64) {
+    let around = bounds(outer);
+    let mut clear: Vec<_> = loose.iter().filter(|ring| reaches(&bounds(ring), &around)).map(|ring| corners(ring)).collect();
+    if !clear.is_empty() {
+        clear.extend(holes.iter().map(|hole| corners(hole)));
+        if let Ok(shapes) = super::outline::odd_areas(&[corners(outer)], &clear) {
+            let triangles = shape_triangles(shapes, outer[0].z);
+            let area = triangles.as_chunks::<3>().0.iter().map(|triangle| signed_area(triangle).abs()).sum();
+            return (triangles, area);
+        }
+    }
+    let area = signed_area(outer).abs() - holes.iter().map(|hole| signed_area(hole).abs()).sum::<f64>();
+    (triangulate(outer, holes), area)
 }
 
 /// Left, bottom, right and top of a ring.
@@ -108,10 +128,14 @@ fn bounds(ring: &[V]) -> [f64; 4] {
     })
 }
 
+/// Whether two such boxes share a place.
+fn reaches(x: &[f64; 4], y: &[f64; 4]) -> bool {
+    x[0] <= y[2] && y[0] <= x[2] && x[1] <= y[3] && y[1] <= x[3]
+}
+
 /// Whether an edge of `a` crosses or touches one of `b`. Only edges that
 /// reach into the other ring's bounds are compared.
 fn rings_meet(a: &[V], a_bounds: &[f64; 4], b: &[V], b_bounds: &[f64; 4]) -> bool {
-    let reaches = |x: &[f64; 4], y: &[f64; 4]| x[0] <= y[2] && y[0] <= x[2] && x[1] <= y[3] && y[1] <= x[3];
     if !reaches(a_bounds, b_bounds) {
         return false;
     }
@@ -150,9 +174,10 @@ fn corners(ring: &[V]) -> Vec<[f64; 2]> {
 fn nested_triangles(style: HatchStyleType, rings: &[Vec<V>], text_boxes: &[bool]) -> (Vec<V>, f64) {
     let mut parents = parents_of(rings, text_boxes);
     // A text box that crosses the ring it lies in, or overlaps another hole
-    // (an island or a text box kept before it), would hand the triangulator
-    // a hole outside its outer ring or overlapping holes, and the fill would
-    // leak past the boundary. Such a box keeps no label clear: it is dropped.
+    // (an island or a text box before it), is no hole the triangulator can
+    // take: the fill would leak past the boundary. Such a box is loose, and
+    // is cut out of the areas it reaches.
+    let mut loose = Vec::new();
     for index in 0..rings.len() {
         if !text_boxes[index] {
             continue;
@@ -169,6 +194,7 @@ fn nested_triangles(style: HatchStyleType, rings: &[Vec<V>], text_boxes: &[bool]
         });
         if !keep {
             parents[index] = None;
+            loose.push(rings[index].as_slice());
         }
     }
     let mut triangles = Vec::new();
@@ -183,10 +209,10 @@ fn nested_triangles(style: HatchStyleType, rings: &[Vec<V>], text_boxes: &[bool]
             }
             HatchStyleType::Outer => {
                 let holes = child_rings(rings, &parents, index);
-                triangles.extend(triangulate(&rings[index], &holes));
+                triangles.extend(cut_triangles(&rings[index], &holes, &loose).0);
             }
             HatchStyleType::Normal => {
-                append_parity(rings, &parents, text_boxes, index, &mut triangles, &mut area);
+                append_parity(rings, &parents, text_boxes, &loose, index, &mut triangles, &mut area);
             }
         }
     }
@@ -197,18 +223,19 @@ fn append_parity(
     rings: &[Vec<V>],
     parents: &[Option<usize>],
     text_boxes: &[bool],
+    loose: &[&[V]],
     index: usize,
     out: &mut Vec<V>,
     area: &mut f64,
 ) {
-    let holes = child_rings(rings, parents, index);
-    *area += signed_area(&rings[index]).abs() - holes.iter().map(|hole| signed_area(hole).abs()).sum::<f64>();
-    out.extend(triangulate(&rings[index], &holes));
+    let (triangles, filled) = cut_triangles(&rings[index], &child_rings(rings, parents, index), loose);
+    *area += filled;
+    out.extend(triangles);
     for (child, parent) in parents.iter().enumerate() {
         if *parent == Some(index) {
             for (island, island_parent) in parents.iter().enumerate() {
                 if *island_parent == Some(child) && !text_boxes[island] {
-                    append_parity(rings, parents, text_boxes, island, out, area);
+                    append_parity(rings, parents, text_boxes, loose, island, out, area);
                 }
             }
         }

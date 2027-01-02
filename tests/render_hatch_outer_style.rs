@@ -145,27 +145,17 @@ fn a_text_box_only_keeps_clear() {
         // the hole. The neighbour shares a side with the room, or is away.
         for neighbour in [20.0, 30.0] {
             let mut paths = vec![square(0.0, 0.0, 20.0), square(11.0, 11.0, 7.0), square(neighbour, 0.0, 5.0), square(13.0, 13.0, 3.0)];
-            let mut inside_out = vec![square(2.0, 2.0, 4.0)];
-            if neighbour == 20.0 {
-                inside_out.push(square(4.0, 4.0, 4.0));
-            }
-            for (path, flags) in paths.iter_mut().zip([1, 16, 1, 8]) {
+            paths.extend([square(2.0, 2.0, 4.0), square(4.0, 4.0, 4.0)]);
+            for (path, flags) in paths.iter_mut().zip([1, 16, 1, 8, 8, 8]) {
                 path.flags = BoundaryPathFlags::from_bits(flags);
             }
-            for path in &mut inside_out {
-                path.flags = BoundaryPathFlags::from_bits(8);
-            }
-            let overlap = inside_out.len() == 2;
-            paths.extend(inside_out);
             let hatch = hatch(paths, style);
             let fills = |at| painted(hatch.clone(), at);
             assert!(fills((9.1, 2.7)) && fills((neighbour + 2.1, 2.3)));
             assert!(!fills((12.1, 11.9)), "the hole");
             assert!(!fills((14.1, 14.6)), "the label in the hole, {style:?}, neighbour at {neighbour}");
             assert!(!fills((3.1, 2.7)), "a label");
-            if overlap {
-                assert!(!fills((5.1, 4.7)) && !fills((7.1, 7.3)), "where two labels overlap, {style:?}");
-            }
+            assert!(!fills((5.1, 4.7)) && !fills((7.1, 7.3)), "where two labels overlap, {style:?}");
         }
     }
 }

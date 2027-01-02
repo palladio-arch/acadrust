@@ -6298,9 +6298,10 @@ fn over_dense_outer_hatch_fill_keeps_to_its_contours() {
 }
 
 /// #1087: a text box that starts inside a concave ring and crosses into its
-/// concavity cuts no hole that leaks: the fill keeps out of the concavity.
+/// concavity is kept clear as far as the ring goes, and the fill keeps out of
+/// the concavity.
 #[test]
-fn over_dense_hatch_fill_ignores_a_text_box_crossing_its_ring() {
+fn over_dense_hatch_fill_keeps_a_text_box_crossing_its_ring_clear() {
     use crate::entities::BoundaryPathFlags;
     let mut doc = doc();
     let mut pattern = crate::entities::HatchPattern::new("ANSI31");
@@ -6343,14 +6344,15 @@ fn over_dense_hatch_fill_ignores_a_text_box_crossing_its_ring() {
         .as_chunks::<3>().0.iter()
         .map(|t| ((t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y)).abs() / 2.0)
         .sum();
-    assert!((area - 1200.0).abs() < 1e-6, "the fill covers {area}, the L 1200");
+    // The L (1200) less what the box takes of it (56 and 40).
+    assert!((area - 1104.0).abs() < 1e-6, "the fill covers {area}");
 }
 
-/// #1087: a text box that lies inside its ring but overlaps another hole of
-/// that ring (an island or another text box) cuts no hole: overlapping holes
-/// make the triangulation spill past the boundary.
+/// #1087: a text box that overlaps another hole of its ring (an island or
+/// another text box) is kept clear as the pattern keeps it, and the fill
+/// keeps to the boundary.
 #[test]
-fn over_dense_hatch_fill_ignores_a_text_box_overlapping_another_hole() {
+fn over_dense_hatch_fill_keeps_text_boxes_overlapping_another_hole_clear() {
     use crate::entities::BoundaryPathFlags;
     let ring = |points: &[(f64, f64)], flags: u32| {
         let mut path = BoundaryPath::new();
@@ -6364,13 +6366,15 @@ fn over_dense_hatch_fill_ignores_a_text_box_overlapping_another_hole() {
     let l = [(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (20.0, 20.0), (20.0, 40.0), (0.0, 40.0)];
     let island = [(2.0, 12.0), (18.0, 12.0), (18.0, 18.0), (2.0, 18.0)];
     // Each box lies wholly inside the L; the first overlaps the island, the
-    // third the second (kept, being listed first).
+    // third the second.
     let boxes = [
         [(4.0, 15.0), (16.0, 15.0), (16.0, 26.0), (4.0, 26.0)],
         [(30.0, 2.0), (38.0, 2.0), (38.0, 10.0), (30.0, 10.0)],
         [(24.0, 4.0), (34.0, 4.0), (34.0, 8.0), (24.0, 8.0)],
     ];
-    for style in [crate::entities::HatchStyleType::Outer, crate::entities::HatchStyleType::Normal] {
+    use crate::entities::HatchStyleType::{Normal, Outer};
+    // With the loops marked outer and outermost, and without marks.
+    for (style, marks) in [(Outer, [1, 16]), (Outer, [0, 0]), (Normal, [1, 16])] {
         let mut doc = doc();
         let mut pattern = crate::entities::HatchPattern::new("ANSI31");
         pattern.lines.push(crate::entities::HatchPatternLine {
@@ -6381,8 +6385,8 @@ fn over_dense_hatch_fill_ignores_a_text_box_overlapping_another_hole() {
         });
         let mut hatch = Hatch::with_pattern(pattern);
         hatch.style = style;
-        hatch.paths.push(ring(&l, 1));
-        hatch.paths.push(ring(&island, 16));
+        hatch.paths.push(ring(&l, marks[0]));
+        hatch.paths.push(ring(&island, marks[1]));
         for b in &boxes {
             hatch.paths.push(ring(b, 8));
         }
@@ -6403,17 +6407,16 @@ fn over_dense_hatch_fill_ignores_a_text_box_overlapping_another_hole() {
         }
         assert!(painted(2.0, 30.0), "{style:?}: the L's band is painted");
         assert!(!painted(10.0, 13.0), "{style:?}: the island is painted");
-        // The box listed first keeps its label clear; the ones that overlap
-        // a hole do not.
-        assert!(!painted(34.0, 9.0), "{style:?}: the kept text box is painted");
-        assert!(painted(26.0, 6.0), "{style:?}: the dropped text box is not painted");
-        assert!(painted(10.0, 22.0), "{style:?}: the box over the island is not painted");
+        for (x, y) in [(34.0, 9.0), (26.0, 6.0), (32.0, 6.0), (10.0, 22.0)] {
+            assert!(!painted(x, y), "{style:?}: the text box at ({x}, {y}) is painted");
+        }
         let area: f64 = triangles
             .as_chunks::<3>().0.iter()
             .map(|t| ((t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y)).abs() / 2.0)
             .sum();
-        // The L (1200) less the island (96) and the kept box (64).
-        assert!((area - 1040.0).abs() < 1e-6, "{style:?}: the fill covers {area}");
+        // The L (1200) less the island (96), and less what each box adds to
+        // it: 96, 64 and 24.
+        assert!((area - 920.0).abs() < 1e-6, "{style:?}: the fill covers {area}");
     }
 }
 
