@@ -526,12 +526,6 @@ impl Hatch {
         self.paths.iter().filter(move |path| !use_marks || path.is_marked())
     }
 
-    /// Whether the box of a text is kept clear of the fill. Where the marks
-    /// of an OUTER hatch count, one is a loop like any other.
-    pub(crate) fn keeps_texts_clear(&self) -> bool {
-        !self.goes_by_marks()
-    }
-
     /// Whether AutoCAD plots nothing of this hatch: an OUTER one without a
     /// loop marked outer or outermost.
     pub(crate) fn plots_empty(&self) -> bool {

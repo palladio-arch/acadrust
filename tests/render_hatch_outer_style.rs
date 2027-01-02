@@ -158,6 +158,34 @@ fn a_text_box_only_keeps_clear() {
     }
 }
 
+/// AutoCAD gives each text in a hatched room a box of its own, marked 24, an
+/// outermost loop and a text box. It is left empty, also where the boxes of
+/// two lines lie over each other, in the styles NORMAL and OUTER alike.
+#[test]
+fn the_boxes_of_two_lines_of_text_in_a_room_stay_empty() {
+    let corners = |x0: f64, y0: f64, x1: f64, y1: f64, flags: u32| {
+        let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| Vector2::new(x, y));
+        let mut path = BoundaryPath::with_flags(BoundaryPathFlags::from_bits(flags));
+        path.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(corners.to_vec(), true)));
+        path
+    };
+    for style in [HatchStyleType::Normal, HatchStyleType::Outer] {
+        let room = hatch(vec![
+            corners(30.0, 170.0, 140.0, 237.0, 7),
+            corners(89.436, 201.185, 115.609, 211.488, 24),
+            corners(40.749, 205.746, 70.822, 213.251, 24),
+            corners(40.707, 200.621, 74.733, 208.382, 24),
+        ], style);
+        for (at, expected) in [
+            ((100.1, 206.3), false), ((55.2, 211.1), false), ((55.2, 203.4), false),
+            // In both lines, in the lower alone beside the end of the upper, between the texts, and in the open room.
+            ((55.2, 207.1), false), ((72.3, 207.1), false), ((82.1, 206.4), true), ((60.3, 185.2), true),
+        ] {
+            assert_eq!(painted(room.clone(), at), expected, "{style:?} at {at:?}");
+        }
+    }
+}
+
 /// An OUTER hatch without a loop marked outer or outermost is not plotted.
 #[test]
 fn an_outer_hatch_without_a_marked_loop_plots_nothing() {
@@ -178,7 +206,8 @@ fn an_outer_hatch_without_a_marked_loop_plots_nothing() {
 }
 
 /// Of the marked loops of an OUTER hatch what lies in an odd number is
-/// filled; a loop without a mark cuts nothing, the box of a text neither.
+/// filled; a loop without a mark cuts nothing, also the box of a text. One
+/// that is marked as well is kept clear.
 /// The pattern and the solid fill agree.
 #[test]
 fn an_outer_hatch_counts_its_marked_loops() {
