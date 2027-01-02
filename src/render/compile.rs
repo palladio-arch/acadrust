@@ -2173,6 +2173,8 @@ impl<'doc> Compiler<'doc> {
                     // nothing there either.
                     return;
                 }
+                // In a plot the lines have no dashes but those of the hatch.
+                let unbroken = self.skip_non_plot_layers.then(|| self.stroke_paint(entity, frame, Vec::new()));
                 for (index, line) in lines.into_iter().enumerate() {
                     // A hatch can hold up to a million lines: keep the budget
                     // checked while they are emitted, not only before.
@@ -2181,8 +2183,11 @@ impl<'doc> Compiler<'doc> {
                     }
                     match line {
                         EntityType::Line(segment) => {
-                            let points = world(transform, vec![segment.start, segment.end]);
-                            self.emit_dedicated(&points, entity, frame, source.clone());
+                            let points = [segment.start, segment.end].map(|point| transform.apply(point));
+                            match &unbroken {
+                                Some(paint) => self.emit_path_painted(&points, entity, frame, source.clone(), DrawPath::Dedicated, paint),
+                                None => self.emit_dedicated(&points, entity, frame, source.clone()),
+                            }
                         }
                         // The zero-length dashes of a dotted pattern.
                         EntityType::Point(dot) => {
