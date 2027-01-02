@@ -48,15 +48,6 @@ pub(super) fn odd_areas(rings: &[Vec<Point>], kept_clear: &[Vec<Point>]) -> Resu
         .overlay(OverlayRule::Difference, FillRule::EvenOdd))
 }
 
-/// The area two rings have in common.
-pub(super) fn shared_area(a: &[Point], b: &[Point]) -> Result<f64, CutFailure> {
-    check(a.iter().chain(b).copied())?;
-    let shared = FloatOverlay::<Point, i64>::from_subj_and_clip(a, b).overlay(OverlayRule::Intersect, FillRule::EvenOdd);
-    Ok(shared.iter().flatten().map(|ring| {
-        ring.iter().zip(ring.iter().cycle().skip(1)).map(|(p, q)| p[0] * q[1] - q[0] * p[1]).sum::<f64>() / 2.0
-    }).sum::<f64>().abs())
-}
-
 pub(super) fn mesh_rings(triangles: &[Vector3], clips: &[ClipBoundary]) -> Result<Vec<Vec<Vector3>>, CutFailure> {
     check(triangles.iter().copied().map(xy).map(point))?;
     if triangles.iter().any(|p| !p.z.is_finite()) {

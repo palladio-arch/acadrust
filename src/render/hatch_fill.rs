@@ -1,7 +1,8 @@
 //! Solid and gradient hatch fills, including holes.
 //!
 //! `Normal` keeps what lies in an odd number of loops, also where loops
-//! overlap. `Outer` fills only the outermost band.
+//! overlap, and so does `Outer` with its marked loops. Without marks `Outer`
+//! fills only the outermost band.
 //! `Ignore` fills the outer ring and drops every island.
 
 use crate::entities::{BoundaryPathFlags, Hatch, HatchStyleType};
@@ -47,9 +48,19 @@ pub(crate) fn solid_hatch(
     if rings.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let triangles = (hatch.style == HatchStyleType::Normal)
-        .then(|| overlapping_parity(&rings, &text_boxes)).flatten()
-        .unwrap_or_else(|| nested_triangles(hatch.style, &rings, &text_boxes));
+    let style = hatch.fill_style();
+    let odd = style == HatchStyleType::Normal;
+    let triangles = (odd && loops_meet(&rings, &text_boxes)).then(|| odd_triangles(&rings, &text_boxes)).flatten()
+        .unwrap_or_else(|| {
+            let (triangles, area) = nested_triangles(style, &rings, &text_boxes);
+            let filled: f64 = triangles.as_chunks::<3>().0.iter().map(|triangle| signed_area(triangle).abs()).sum();
+            // A loop that crosses itself has less area than its triangles.
+            if odd && (filled - area).abs() > filled.max(area) * 1e-6 {
+                odd_triangles(&rings, &text_boxes).unwrap_or(triangles)
+            } else {
+                triangles
+            }
+        });
     let points: Vec<Vector3> = triangles.into_iter().map(V::to_point).collect();
     let colors = if hatch.gradient_color.is_enabled() {
         gradient_colors(hatch, &points, color_of)
@@ -63,17 +74,18 @@ pub(crate) fn solid_hatch(
     (points, colors)
 }
 
-/// The fill of loops of which two overlap without one inside the other,
-/// which no nesting describes. `None` when none do.
-fn overlapping_parity(rings: &[Vec<V>], text_boxes: &[bool]) -> Option<Vec<V>> {
+/// Whether two loops cross or touch, so that their nesting alone does not say
+/// what lies in which.
+fn loops_meet(rings: &[Vec<V>], text_boxes: &[bool]) -> bool {
     let areas: Vec<(&Vec<V>, [f64; 4])> = rings.iter().zip(text_boxes).filter(|(_, text_box)| !**text_box)
         .map(|(ring, _)| (ring, bounds(ring))).collect();
-    let crossed = areas.iter().enumerate().any(|(index, (ring, around))| {
-        areas[index + 1..].iter().any(|(other, beside)| rings_cross(ring, around, other, beside))
-    });
-    if !crossed {
-        return None;
-    }
+    areas.iter().enumerate().any(|(index, (ring, around))| {
+        areas[index + 1..].iter().any(|(other, beside)| rings_meet(ring, around, other, beside))
+    })
+}
+
+/// The fill of what lies in an odd number of loops, however they lie.
+fn odd_triangles(rings: &[Vec<V>], text_boxes: &[bool]) -> Option<Vec<V>> {
     let side = |text: bool| rings.iter().zip(text_boxes).filter(|(_, text_box)| **text_box == text)
         .map(|(ring, _)| corners(ring)).collect::<Vec<_>>();
     let shapes = super::outline::odd_areas(&side(false), &side(true)).ok()?;
@@ -96,9 +108,9 @@ fn bounds(ring: &[V]) -> [f64; 4] {
     })
 }
 
-/// Whether `a` and `b` overlap and neither lies inside the other. Only edges
-/// that reach into the other ring's bounds are compared.
-fn rings_cross(a: &[V], a_bounds: &[f64; 4], b: &[V], b_bounds: &[f64; 4]) -> bool {
+/// Whether an edge of `a` crosses or touches one of `b`. Only edges that
+/// reach into the other ring's bounds are compared.
+fn rings_meet(a: &[V], a_bounds: &[f64; 4], b: &[V], b_bounds: &[f64; 4]) -> bool {
     let reaches = |x: &[f64; 4], y: &[f64; 4]| x[0] <= y[2] && y[0] <= x[2] && x[1] <= y[3] && y[1] <= x[3];
     if !reaches(a_bounds, b_bounds) {
         return false;
@@ -113,7 +125,6 @@ fn rings_cross(a: &[V], a_bounds: &[f64; 4], b: &[V], b_bounds: &[f64; 4]) -> bo
     others.sort_unstable_by(|(p, q), (r, s)| p.x.min(q.x).total_cmp(&r.x.min(s.x)));
     let widest = others.iter().map(|(r, s)| (r.x - s.x).abs()).fold(0.0, f64::max);
     let side = |p: V, q: V, r: V| (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
-    let mut touch = false;
     for (p, q) in edges(a, b_bounds) {
         let reach = bounds(&[p, q]);
         let first = others.partition_point(|(r, s)| r.x.min(s.x) < reach[0] - widest);
@@ -122,25 +133,21 @@ fn rings_cross(a: &[V], a_bounds: &[f64; 4], b: &[V], b_bounds: &[f64; 4]) -> bo
                 continue;
             }
             let (along, across) = (side(p, q, r) * side(p, q, s), side(r, s, p) * side(r, s, q));
-            if along < 0.0 && across < 0.0 {
+            if along <= 0.0 && across <= 0.0 {
                 return true;
             }
-            touch |= along <= 0.0 && across <= 0.0;
         }
     }
-    // Loops that overlap along a common edge cross at corners alone: they
-    // share a part of the smaller one, neither nothing nor all of it.
-    touch && super::outline::shared_area(&corners(a), &corners(b)).is_ok_and(|shared| {
-        let smaller = signed_area(a).abs().min(signed_area(b).abs());
-        shared > smaller * 1e-6 && shared < smaller * (1.0 - 1e-6)
-    })
+    false
 }
 
 fn corners(ring: &[V]) -> Vec<[f64; 2]> {
     ring.iter().map(|point| [point.x, point.y]).collect()
 }
 
-fn nested_triangles(style: HatchStyleType, rings: &[Vec<V>], text_boxes: &[bool]) -> Vec<V> {
+/// The triangles, and the area of the loops less that of the holes in them
+/// (for NORMAL alone).
+fn nested_triangles(style: HatchStyleType, rings: &[Vec<V>], text_boxes: &[bool]) -> (Vec<V>, f64) {
     let mut parents = parents_of(rings, text_boxes);
     // A text box that crosses the ring it lies in, or overlaps another hole
     // (an island or a text box kept before it), would hand the triangulator
@@ -165,6 +172,7 @@ fn nested_triangles(style: HatchStyleType, rings: &[Vec<V>], text_boxes: &[bool]
         }
     }
     let mut triangles = Vec::new();
+    let mut area = 0.0;
     for (index, _) in rings.iter().enumerate() {
         if parents[index].is_some() || text_boxes[index] {
             continue;
@@ -178,21 +186,22 @@ fn nested_triangles(style: HatchStyleType, rings: &[Vec<V>], text_boxes: &[bool]
                 triangles.extend(triangulate(&rings[index], &holes));
             }
             HatchStyleType::Normal => {
-                append_parity(rings, &parents, index, &mut triangles);
+                append_parity(rings, &parents, index, &mut triangles, &mut area);
             }
         }
     }
-    triangles
+    (triangles, area)
 }
 
-fn append_parity(rings: &[Vec<V>], parents: &[Option<usize>], index: usize, out: &mut Vec<V>) {
+fn append_parity(rings: &[Vec<V>], parents: &[Option<usize>], index: usize, out: &mut Vec<V>, area: &mut f64) {
     let holes = child_rings(rings, parents, index);
+    *area += signed_area(&rings[index]).abs() - holes.iter().map(|hole| signed_area(hole).abs()).sum::<f64>();
     out.extend(triangulate(&rings[index], &holes));
     for (child, parent) in parents.iter().enumerate() {
         if *parent == Some(index) {
             for (island, island_parent) in parents.iter().enumerate() {
                 if *island_parent == Some(child) {
-                    append_parity(rings, parents, island, out);
+                    append_parity(rings, parents, island, out, area);
                 }
             }
         }

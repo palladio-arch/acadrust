@@ -110,6 +110,44 @@ fn normal_style_still_alternates() {
     assert!(mids.iter().all(|&p| !(inside(p, 2.0, 2.0, 6.0) && !inside(p, 4.0, 4.0, 2.0))));
 }
 
+/// Of the marked loops of an OUTER hatch what lies in an odd number is
+/// filled; a loop without a mark cuts nothing. The pattern and the solid fill
+/// agree.
+#[test]
+fn an_outer_hatch_counts_its_marked_loops() {
+    let painted = |mut hatch: Hatch, at: (f64, f64)| {
+        let mids = midpoints(hatch.clone()).iter().any(|&p| inside(p, at.0 - 0.5, at.1 - 0.5, 1.0));
+        hatch.is_solid = true;
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+        let solid = compile(&doc, &CompileOptions::default()).fills.iter().flat_map(|fill| fill.triangles.as_chunks::<3>().0).any(|t| {
+            let side = |i: usize| {
+                let (a, b) = (t[i], t[(i + 1) % 3]);
+                (b.x - a.x) * (at.1 - a.y) - (b.y - a.y) * (at.0 - a.x)
+            };
+            let sides = [side(0), side(1), side(2)];
+            sides.iter().all(|s| *s > 0.0) || sides.iter().all(|s| *s < 0.0)
+        });
+        assert_eq!(mids, solid, "pattern and solid fill at {at:?}");
+        solid
+    };
+    // Two that share a side, one over both, and one inside the first.
+    let loops = |last: u32| {
+        let mut paths = vec![square(0.0, 0.0, 10.0), square(10.0, 0.0, 10.0), square(6.0, 6.0, 8.0), square(1.0, 1.0, 4.0)];
+        for path in &mut paths {
+            path.flags = BoundaryPathFlags::from_bits(1);
+        }
+        paths[3].flags = BoundaryPathFlags::from_bits(last);
+        hatch(paths, HatchStyleType::Outer)
+    };
+    for (at, expected) in [((8.0, 3.0), true), ((17.0, 3.0), true), ((8.0, 8.0), false), ((12.0, 8.0), false), ((10.0, 12.0), true)] {
+        assert_eq!(painted(loops(1), at), expected, "{at:?}");
+    }
+    for (mark, expected) in [(1, false), (16, false), (0, true), (2, true)] {
+        assert_eq!(painted(loops(mark), (3.0, 3.0)), expected, "mark {mark} on the inner loop");
+    }
+}
+
 /// Two outer loops that overlap without nesting are both outermost, as the
 /// solid fill nests them: the overlap is hatched, like the solid fill fills
 /// it.

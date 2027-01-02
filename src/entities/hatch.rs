@@ -281,6 +281,10 @@ pub struct BoundaryPath {
 }
 
 impl BoundaryPath {
+    /// Whether an OUTER hatch counts this loop.
+    fn is_marked(&self) -> bool {
+        self.flags.is_external() || self.flags.is_outermost()
+    }
     /// Create a new boundary path
     pub fn new() -> Self {
         Self {
@@ -516,11 +520,21 @@ impl Hatch {
     /// Paths used for the ink of the hatch. OUTER uses the saved exterior and
     /// outermost loops. Without either mark, use geometric nesting.
     pub(crate) fn fill_paths(&self) -> impl Iterator<Item = &BoundaryPath> + Clone {
-        let marked = |path: &BoundaryPath| path.flags.is_external() || path.flags.is_outermost();
-        let use_marks = self.style == HatchStyleType::Outer && self.paths.iter().any(marked);
+        let use_marks = self.goes_by_marks();
         self.paths.iter().filter(move |path| {
-            !use_marks || marked(path) || path.flags.bits() & BoundaryPathFlags::TEXTBOX.bits() != 0
+            !use_marks || path.is_marked() || path.flags.bits() & BoundaryPathFlags::TEXTBOX.bits() != 0
         })
+    }
+
+    /// How the [`fill_paths`](Self::fill_paths) are filled. Of the marked
+    /// loops of an OUTER hatch AutoCAD fills what lies in an odd number, as
+    /// of all the loops of a NORMAL one.
+    pub(crate) fn fill_style(&self) -> HatchStyleType {
+        if self.goes_by_marks() { HatchStyleType::Normal } else { self.style }
+    }
+
+    fn goes_by_marks(&self) -> bool {
+        self.style == HatchStyleType::Outer && self.paths.iter().any(BoundaryPath::is_marked)
     }
 
     /// The filled area: each boundary loop's exact area, islands taken out

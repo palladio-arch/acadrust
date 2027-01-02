@@ -121,6 +121,7 @@ pub(crate) fn explode_hatch_bounded(hatch: &Hatch, max_parts: usize) -> Option<V
         return Some(Vec::new());
     }
     let parents = loop_parents(&loops);
+    let style = hatch.fill_style();
 
     // DWG and DXF store the definition lines already rotated by
     // `pattern_angle`, scaled by `pattern_scale` and, for a double hatch,
@@ -167,7 +168,7 @@ pub(crate) fn explode_hatch_bounded(hatch: &Hatch, max_parts: usize) -> Option<V
                     continue;
                 }
                 let mid = p + dir * ((ta + tb) * 0.5);
-                if !inside_fill(mid, &loops, &parents, hatch.style) {
+                if !inside_fill(mid, &loops, &parents, style) {
                     continue;
                 }
                 if dash_lengths.is_empty() {
@@ -830,9 +831,9 @@ fn inside_fill(point: Vector2, loops: &[LoopGeometry], parents: &[Option<usize>]
         .collect();
     match style {
         HatchStyleType::Ignore => contains.iter().any(|v| *v),
-        // OUTER fills every outermost area and stops at its first island,
-        // with the nesting of the solid fill of the same hatch: inside an
-        // outermost loop and inside none of its islands.
+        // OUTER without marked loops fills every outermost area and stops at
+        // its first island, with the nesting of the solid fill of the same
+        // hatch: inside an outermost loop and inside none of its islands.
         HatchStyleType::Outer => (0..loops.len()).any(|outer| {
             parents[outer].is_none()
                 && contains[outer]

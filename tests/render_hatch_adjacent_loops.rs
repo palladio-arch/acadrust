@@ -54,6 +54,16 @@ fn a_neighbour_on_the_left_is_not_a_hole() {
     assert!((area - 200.0).abs() < 1e-6, "filled {area}");
 }
 
+/// A loop stored twice leaves nothing, and a loop that crosses itself is
+/// filled on both sides of the crossing.
+#[test]
+fn a_loop_stored_twice_is_empty_and_a_crossed_one_is_filled() {
+    assert!(filled_area(&[WALL, WALL]) < 1e-6);
+    let bow: &[(f64, f64)] = &[(0.0, 0.0), (10.0, 10.0), (10.0, 0.0), (0.0, 10.0)];
+    let area = filled_area(&[bow]);
+    assert!((area - 50.0).abs() < 1e-6, "filled {area}");
+}
+
 /// Where two loops of one fill overlap, neither inside the other, the plot
 /// is empty; what lies inside one of them alternates from there.
 #[test]
