@@ -132,6 +132,7 @@ pub(super) fn census(d: &CadDocument) -> Result<u64> {
         source_orphan_xrecords: _,
         folded_records: _,
         preview: _,
+        written_by: _,
         source_preview: _,
         raw_acds_data: _,
         dwg_xref_manifest: _,

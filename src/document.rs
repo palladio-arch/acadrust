@@ -447,7 +447,7 @@ mod dim_header;
 mod dimension_block;
 mod xclip;
 pub use xclip::InvertedClip;
-mod georeference;
+pub(crate) mod georeference;
 pub use georeference::{
     GeoAxis, GeoCoordinateSystem, GeoCoordinateSystemKind, GEODATA_DICTIONARY_KEY,
 };
@@ -1606,6 +1606,15 @@ pub struct Preview {
     pub format: PreviewFormat,
     /// Raw image bytes exactly as stored in the file (a DIB for `Bmp`).
     pub data: Vec<u8>,
+}
+
+/// The program that writes a DWG, as the file names it in its application
+/// information. See [`CadDocument::written_by`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct WritingProgram {
+    pub name: String,
+    pub version: String,
 }
 
 /// A decoded `AcDbField` definition (a dynamic text field).
@@ -3393,6 +3402,9 @@ pub struct CadDocument {
     /// picture replaces the source entries; clearing a picture removes them.
     /// Not part of DXF.
     pub preview: Option<Preview>,
+    /// The program that a DWG from AC1018 on names as the one that wrote it. The
+    /// file names this library where it is `None`, which it is after every read.
+    pub written_by: Option<WritingProgram>,
     /// Original DWG preview list, shared across document snapshots.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) source_preview: Option<Arc<crate::io::dwg::preview::SourcePreview>>,
@@ -3895,6 +3907,7 @@ impl CadDocument {
             source_orphan_xrecords: SeededMap::default(),
             folded_records: SeededMap::default(),
             preview: None,
+            written_by: None,
             source_preview: None,
             raw_acds_data: None,
             dwg_xref_manifest: None,

@@ -211,7 +211,7 @@ impl GeoCoordinateSystem {
 }
 
 /// `&`, `<`, `>` and `"` as XML entities.
-fn xml_escape(text: &str) -> String {
+pub(crate) fn xml_escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
