@@ -73,10 +73,10 @@ pub(crate) use compile::kind_of as entity_kind;
 pub use gpu::{
     render_rgba, render_rgba_with, RenderError, Renderer, RendererConfig, RgbaImage, HIGHLIGHT_RGB,
 };
-pub use clip_edge::{clip_edge_line, ClipEdgeLine};
+pub use clip_edge::{clip_edge_line, ClipCorners, ClipEdgeLine, ClipKind};
 pub use dash::{pattern_runs, Run};
 pub use multileader::{multileader_parts, TextLineExtent};
-pub use placing::{clip_corners, place_point, place_within, ClipCorners};
+pub use placing::{clip_corners, place_point, place_within};
 pub use scene::{
     Curve, CurvedSurface, DrawPath, EntityRef, FallbackEntry, Fill, GlyphRun, Picture, Scene, SkippedEntity, Stroke,
     StrokePattern, Style,

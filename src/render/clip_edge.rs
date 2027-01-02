@@ -1,23 +1,56 @@
-//! What AutoCAD plots of a straight piece that lies along the edges of a
-//! clip stored as a polygon.
+//! What AutoCAD plots of a straight piece that lies along the edges of what
+//! cuts it.
 
 use crate::types::Vector2;
 
-use super::polygon_cut::{runs_along, EdgeLines, PolygonCut};
+use super::polygon_cut::{line_gap, overlap, runs_along, EdgeLines, PolygonCut};
 use super::ClipSense;
 
-/// Within this many units of the drawing AutoCAD takes a piece for one on an
-/// edge. From `BESIDE_FROM` on it does not.
+/// Up to this far off an edge, in units of the plane of the clip, AutoCAD
+/// takes a piece for one on it, to either side.
 const ON_EDGE: f64 = 1e-10;
-const BESIDE_FROM: f64 = 9e-10;
 
-/// Up to this far off an edge AutoCAD takes a piece for one inside, also one
-/// that lies off to the outside. It is so up to `BESIDE_SURE`, and from
-/// `BY_PLACE` on a piece goes by where it lies; in between the shape of the
-/// clip has a say.
+/// From this far off on a piece goes by where it lies.
+const BY_PLACE: f64 = 5e-7;
+
+/// Between the two no rule is known: see [`beside_edge`].
 const BESIDE_EDGE: f64 = 3e-8;
-const BESIDE_SURE: f64 = 1e-8;
-const BY_PLACE: f64 = 1e-6;
+
+/// What cuts a piece, for what becomes of one along its edges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipKind {
+    /// The clip of a block or xref stored as a polygon, also as a rectangle
+    /// with four corners.
+    Polygon,
+    /// One stored as the two corners of a rectangle: what lies along its edges
+    /// is plotted.
+    TwoCorners,
+    /// One turned inside out, whose polygon is the hole. What lies along its
+    /// edges is left out.
+    InsideOut,
+    /// A viewport, or the edge of the paper. What lies along it is left out.
+    Window,
+}
+
+/// Where the edges lie that cut a piece, in the scene.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ClipCorners {
+    pub kind: ClipKind,
+    pub corners: Vec<Vector2>,
+    /// The length of a unit of the plane that holds the corners. In it AutoCAD
+    /// measures how near a piece is to an edge.
+    pub unit: f64,
+    /// How far rounding can have moved the corners against what they cut.
+    pub noise: f64,
+}
+
+impl ClipCorners {
+    /// Corners in a plane that is the scene itself.
+    pub fn new(kind: ClipKind, corners: Vec<Vector2>) -> Self {
+        Self { kind, corners, unit: 1.0, noise: 0.0 }
+    }
+}
 
 /// A straight piece against the outline of a clip: see [`clip_edge_line`].
 #[derive(Debug, Clone, PartialEq)]
@@ -28,10 +61,8 @@ pub struct ClipEdgeLine {
     /// Some of the piece lies on an edge, or so near to one that AutoCAD may
     /// take it otherwise than by its place.
     pub along_edge: bool,
-    /// The piece lies so close to where AutoCAD begins to take it otherwise,
-    /// with its distance from an edge or with an end from a corner, that
-    /// `plotted` can be wrong: on the other side of that limit it would be
-    /// another.
+    /// The piece lies just beside an edge, where no rule is known, or an end of
+    /// one along an edge lies just beside a corner: `plotted` can be wrong.
     pub uncertain: bool,
     /// An end of the piece lies at a corner of the clip. Where the piece lies
     /// along an edge and the clipped reference is turned by a right angle,
@@ -43,27 +74,21 @@ pub struct ClipEdgeLine {
 }
 
 /// What AutoCAD plots of the straight piece from `start` to `end`, a LINE,
-/// one side of a polyline or one dash, under a block or xref clipped by the
-/// polygon `corners`.
+/// one side of a polyline or one dash, that `clip` cuts.
 ///
-/// A piece on one edge alone is left out. One that goes on inside, past a
-/// corner that turns inwards, is plotted with its part on the edge. Of one
-/// that comes from outside or leaves the clip, the direction decides, and
-/// where the outline goes on from the edge: the part inside is left, with or
-/// without that on the edge, or only the part outside.
+/// At a [`ClipKind::Polygon`] a piece on one edge alone is left out. One that
+/// goes on inside, past a corner that turns inwards, is plotted with its part
+/// on the edge. Of one that comes from outside or leaves the clip, the
+/// direction decides, and where the outline goes on from the edge: the part
+/// inside is left, with or without that on the edge, or only the part outside.
 ///
-/// A rectangle stored as two corners keeps what lies on its edges; it is not
-/// one of these polygons.
-///
-/// The points are in the scene. `axes` are X and Y of the drawing that holds
-/// the reference, there: their direction counts, and their length is the unit
-/// in which AutoCAD measures how near a piece is to an edge. `noise` is that of
-/// [`clip_corners`](super::clip_corners). Ends placed by
-/// [`place_point`](super::place_point) have none of their own.
-pub fn clip_edge_line(corners: &[Vector2], start: Vector2, end: Vector2, axes: [Vector2; 2], noise: f64) -> ClipEdgeLine {
-    let unit = axes[0].length();
-    let cut = PolygonCut::new(corners, ClipSense::KeepInside)
-        .with_edge_lines(Some(EdgeLines::of_polygon(noise, axes, corners)));
+/// The ends are in the scene, placed by [`place_point`](super::place_point).
+/// `axes` are the directions of X and Y there of the drawing that holds the
+/// reference.
+pub fn clip_edge_line(clip: &ClipCorners, start: Vector2, end: Vector2, axes: [Vector2; 2]) -> ClipEdgeLine {
+    let sense = if clip.kind == ClipKind::InsideOut { ClipSense::KeepOutside } else { ClipSense::KeepInside };
+    let cut = PolygonCut::new(&clip.corners, sense)
+        .with_edge_lines(Some(EdgeLines::new(clip.kind, clip.unit, clip.noise, axes, &clip.corners)));
     let length = (end - start).length();
     let mut stops = Vec::new();
     let mut plotted = |near: Near| {
@@ -72,22 +97,16 @@ pub fn clip_edge_line(corners: &[Vector2], start: Vector2, end: Vector2, axes: [
         plotted
     };
     let near = cut.near(start, end);
-    let noise = noise + rounding(start, end);
-    let widest = near.beside.max(BY_PLACE * unit - noise);
-    let along_edge = [near.on, widest].into_iter().any(|by| {
-        Course::new(&cut.corners, start, end, Near { on: by, along: by, beside: by }).is_some_and(|course| course.on_edge())
-    });
+    let noise = clip.noise + rounding(start, end);
+    let (sure, widest) = ((ON_EDGE * clip.unit - noise).max(0.0), near.on.max(BY_PLACE * clip.unit - noise));
+    let sides = || cut.corners.iter().copied().zip(cut.corners.iter().copied().cycle().skip(1));
+    let gap = sides().filter(|(a, b)| overlap(start, end, *a, *b) > widest)
+        .map(|(a, b)| line_gap(start, end, a, b)).filter(|gap| *gap <= widest).reduce(f64::max);
     let left = plotted(near);
-    let uncertain = along_edge && [
-        Near { on: (ON_EDGE * unit - noise).max(0.0), ..near },
-        Near { on: (BESIDE_FROM * unit).max(ON_EDGE * unit + noise), ..near },
-        Near { along: widest, ..near },
-        Near { beside: near.beside.min(BESIDE_SURE * unit + noise).max(near.on), ..near },
-        Near { beside: widest, ..near },
-    ].into_iter().any(|other| !same(&left, &plotted(other), 10.0 * widest));
+    let uncertain = gap.is_some_and(|gap| gap > sure || !same(&left, &plotted(Near { along: widest, ..near }), 10.0 * widest));
     ClipEdgeLine {
         plotted: left,
-        along_edge,
+        along_edge: gap.is_some(),
         uncertain,
         ends_at_corner: cut.corners.iter().any(|corner| [start, end].into_iter().any(|p| (p - *corner).length() <= near.beside)),
         through_corner: Course::new(&cut.corners, start, end, near).is_some_and(|course| course.corner_crossed),
@@ -101,6 +120,13 @@ fn same(a: &[[f64; 2]], b: &[[f64; 2]], by: f64) -> bool {
     a.len() == b.len() && a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() <= by)
 }
 
+/// Whether the stretch of a piece beside an edge of a [`ClipKind::Polygon`] is
+/// plotted. Which way the edge looks has a part in it, and how the piece goes
+/// on; the rule is not known, and [`ClipEdgeLine::uncertain`] says so.
+pub(super) fn beside_edge() -> bool {
+    true
+}
+
 /// How far a piece may be off for what.
 #[derive(Clone, Copy)]
 pub(super) struct Near {
@@ -108,12 +134,12 @@ pub(super) struct Near {
     pub on: f64,
     /// To end at a corner, along the edge.
     pub along: f64,
-    /// To count as inside beside one.
+    /// To go by [`beside_edge`], or by the rule of the other kinds.
     pub beside: f64,
 }
 
 impl Near {
-    /// Of a piece in a drawing with this unit, in the scene.
+    /// Of a piece at a polygon with this unit, in the scene.
     pub(super) fn of(start: Vector2, end: Vector2, unit: f64, noise: f64) -> Self {
         let on = ON_EDGE * unit + noise + rounding(start, end);
         Self { on, along: on, beside: on.max(BESIDE_EDGE * unit) }

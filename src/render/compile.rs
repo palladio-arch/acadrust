@@ -23,7 +23,7 @@ use super::style::{pattern_elements, resolve_style, Frame, StyleCache};
 use super::visual_style;
 use super::xref::{BoundDrawings, BoundFailure, XrefLink};
 use super::{
-    ArrayCell, ClipBoundary, ClipSense, ClipSource, CompileLimit, CompileOptions, CompileTextError,
+    ArrayCell, ClipBoundary, ClipKind, ClipSense, ClipSource, CompileLimit, CompileOptions, CompileTextError,
     CompiledSheet,
     Diagnostic, DiagnosticKind, DrawingId, InstanceKind, InstanceStep, Provenance, RecordId,
     OutlineFill, PicturePlacement, ResourceKind, SheetOptions, Showing, TextBackground,
@@ -185,7 +185,6 @@ fn compile_scene<'a>(
         decorated_sources: Vec::new(),
         viewport_cull: None,
         active_window: None,
-        number_size: 0.0,
         space_axes: [Vector2::UNIT_X, Vector2::UNIT_Y],
         seam_ends: false,
         model_viewports: 0,
@@ -548,9 +547,6 @@ struct Compiler<'a> {
     /// clipped.
     viewport_cull: Option<ViewportCull>,
     active_window: Option<Bounds>,
-    /// The largest number that the places being drawn were worked out from
-    /// on the way in through viewports and inserts, in units of the scene.
-    number_size: f64,
     /// X and Y of the space that is drawn, as they run in the scene.
     space_axes: [Vector2; 2],
     /// Whether the path being drawn has two ends where it closes.
@@ -2700,11 +2696,12 @@ impl<'doc> Compiler<'doc> {
         }
         // A plot leaves out a line along the edge of a window.
         let window = Bounds { low, high };
-        let saved_size = self.number_size;
-        self.number_size = saved_size.max(window.size()).max(transform_size(&to_paper).1);
         let space_axes = [Vector3::UNIT_X, Vector3::UNIT_Y].map(|axis| xy(to_paper.apply_rotation(axis)));
         let saved_axes = std::mem::replace(&mut self.space_axes, space_axes);
-        let edge_lines = self.skip_non_plot_layers.then(|| EdgeLines::new(false, self.number_size));
+        let edge_lines = self.skip_non_plot_layers.then(|| {
+            let [x, y] = [0, 1].map(|row| to_paper.matrix.m[row][3].abs());
+            EdgeLines::new(ClipKind::Window, space_axes[0].length(), 2.0 * f64::EPSILON * x.max(y), space_axes, &clip)
+        });
         self.active_window = Some(window.grown(edge_lines.map_or(0.0, |lines| lines.within)));
         let saved_annotation = std::mem::replace(
             &mut self.annotation,
@@ -2740,7 +2737,6 @@ impl<'doc> Compiler<'doc> {
         self.model_viewports += 1;
         self.viewport_cull = saved_cull;
         self.active_window = saved_window;
-        self.number_size = saved_size;
         self.space_axes = saved_axes;
         self.pattern_scale = saved_scale;
         self.viewport_frozen = saved_frozen;
@@ -3301,16 +3297,10 @@ impl<'doc> Compiler<'doc> {
             } else {
                 spatial_filter(insert_doc, insert).filter(|filter| filter.display_enabled)
             };
-            let saved_size = self.number_size;
-            let (scale, offset) = transform_size(transform);
-            let at = insert.insert_point;
-            self.number_size = saved_size.max(transform_size(&to_world).1).max(offset)
-                .max(scale * at.x.abs().max(at.y.abs()));
-            let mut noise = 0.0;
+            let (mut unit, mut noise) = (1.0, 0.0);
             let boundary = filter.and_then(|filter| {
                 let plane = ClipPlane::new(filter, &to_world)?;
-                noise = plane.noise;
-                self.number_size = self.number_size.max(plane.size);
+                (unit, noise) = (plane.unit, plane.noise);
                 if self.sheet_walk.is_some() && !self.measuring {
                     if let Some(inverted) = insert_doc.inverted_clip(filter.handle) {
                         if let Some(hole) = plane.outline(&inverted.boundary) {
@@ -3326,12 +3316,13 @@ impl<'doc> Compiler<'doc> {
             // one stored as a polygon, also a rectangle, it depends on how the
             // line goes on.
             let ring_bounds = terms.map(|(_, ring)| Bounds::from_points(ring.iter().copied()));
-            self.number_size = ring_bounds.map_or(self.number_size, |bounds| bounds.size().max(self.number_size));
-            let edge_lines = self.skip_non_plot_layers.then(|| match filter.filter(|_| matches!(terms, Some((ClipSense::KeepInside, _)))) {
-                Some(filter) if filter.boundary_points.len() == 2 => EdgeLines::new(true, self.number_size),
-                Some(filter) if insert_doc.inverted_clip(filter.handle).is_none() =>
-                    EdgeLines::of_polygon(noise, self.space_axes, terms.map_or(&[], |(_, ring)| ring)),
-                _ => EdgeLines::new(false, self.number_size),
+            let edge_lines = filter.zip(terms).filter(|_| self.skip_non_plot_layers).map(|(filter, (sense, ring))| {
+                let kind = match sense {
+                    ClipSense::KeepInside if filter.boundary_points.len() == 2 => ClipKind::TwoCorners,
+                    ClipSense::KeepInside if insert_doc.inverted_clip(filter.handle).is_none() => ClipKind::Polygon,
+                    _ => ClipKind::InsideOut,
+                };
+                EdgeLines::new(kind, unit, noise, self.space_axes, ring)
             });
             if filter.is_some() && terms.is_none() && !self.measuring {
                 if let Some(mut source) = self.provenance(insert.common.handle) {
@@ -3346,7 +3337,6 @@ impl<'doc> Compiler<'doc> {
                 let bounds = bounds.grown(edge_lines.map_or(0.0, |lines| lines.within));
                 if previous_window.is_some_and(|window| !window.overlaps(bounds)) {
                     self.restore_instances(previous);
-                    self.number_size = saved_size;
                     continue;
                 }
                 self.active_window = Some(previous_window.map_or(bounds, |window| window.intersect(bounds)));
@@ -3404,7 +3394,6 @@ impl<'doc> Compiler<'doc> {
             }
             self.restore_clips(clips);
             self.active_window = previous_window;
-            self.number_size = saved_size;
             if streamed_strokes {
                 self.stroke_cuts.pop();
             }
@@ -8753,13 +8742,6 @@ fn point_along(points: &[Vector3], distance: f64) -> Option<(Vector3, Vector3)> 
         return None;
     }
     Some((*last, delta * (1.0 / length)))
-}
-
-/// The most a transform stretches, and how far it moves, in the plane.
-fn transform_size(transform: &Transform) -> (f64, f64) {
-    let [x, y] = [transform.matrix.m[0], transform.matrix.m[1]];
-    let length = |row: [f64; 4]| row[0].hypot(row[1]).hypot(row[2]);
-    (length(x).max(length(y)), x[3].abs().max(y[3].abs()))
 }
 
 fn spatial_filter<'a>(

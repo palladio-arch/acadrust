@@ -9,6 +9,8 @@
 use crate::objects::SpatialFilter;
 use crate::types::{Matrix3, Matrix4, Transform, Vector2, Vector3};
 
+use super::{ClipCorners, ClipKind};
+
 /// A number, and what its rounding left out.
 #[derive(Clone, Copy)]
 struct Precise {
@@ -99,23 +101,17 @@ pub fn place_within(inner: &Transform, outer: &Transform) -> Transform {
     if placed.matrix.m.iter().flatten().all(|value| value.is_finite()) { placed } else { plain }
 }
 
-/// Where the clip of a block or xref lies in the scene: see [`clip_corners`].
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub struct ClipCorners {
-    /// Counterclockwise; the four corners of a clip stored as two.
-    pub corners: Vec<Vector2>,
-    /// How far rounding can have moved them against the content of the block.
-    /// It is zero where the clip was not turned when it was made.
-    pub noise: f64,
-}
-
-/// The outline of a clip where `to_scene` places the content of the clipped
-/// block. By [`place_point`] and the same `to_scene` the content lies to it as
-/// in the drawing. `None` for an outline without an area.
+/// The outline of the clip of a block or xref where `to_scene` places the
+/// content of the clipped block, counterclockwise. By [`place_point`] and the
+/// same `to_scene` the content lies to it as in the drawing. `None` for an
+/// outline without an area. Whether the clip is turned inside out, `filter`
+/// does not say.
 pub fn clip_corners(filter: &SpatialFilter, to_scene: &Transform) -> Option<ClipCorners> {
     let plane = ClipPlane::new(filter, to_scene)?;
-    Some(ClipCorners { corners: plane.outline(&filter.boundary_points)?, noise: plane.noise })
+    let kind = if filter.boundary_points.len() == 2 { ClipKind::TwoCorners } else { ClipKind::Polygon };
+    let mut clip = ClipCorners::new(kind, plane.outline(&filter.boundary_points)?);
+    (clip.unit, clip.noise) = (plane.unit, plane.noise);
+    Some(clip)
 }
 
 /// The plane in which a clip is stored, and the way from there to the scene.
@@ -124,9 +120,11 @@ pub(super) struct ClipPlane<'a> {
     offset: [f64; 3],
     to_block: Matrix4,
     to_scene: &'a Transform,
+    /// The length of its unit in the scene.
+    pub unit: f64,
+    /// How far rounding can move its corners against the content. Zero where
+    /// the clip was not turned when it was made.
     pub noise: f64,
-    /// The size in the scene of the largest number on the way.
-    pub size: f64,
 }
 
 impl<'a> ClipPlane<'a> {
@@ -150,9 +148,12 @@ impl<'a> ClipPlane<'a> {
         let far = largest(offset) * largest([0, 1, 2].map(|row| size(&to_block.m[row])))
             + largest([0, 1, 2].map(|row| to_block.m[row][3]));
         let scene = &to_scene.matrix.m;
-        let size = size(&scene[0]).max(size(&scene[1])) * far;
-        let noise = if square { 0.0 } else { 2.0 * f64::EPSILON * size };
-        Some(Self { to_original, offset, to_block, to_scene, noise, size })
+        let noise = if square { 0.0 } else { 2.0 * f64::EPSILON * size(&scene[0]).max(size(&scene[1])) * far };
+        let unit = [Vector3::UNIT_X, Vector3::UNIT_Y].map(|axis| {
+            let axis = to_scene.matrix.transform_direction(to_block.transform_direction(to_original * axis));
+            axis.x.hypot(axis.y)
+        });
+        Some(Self { to_original, offset, to_block, to_scene, unit: unit[0].max(unit[1]), noise })
     }
 
     fn corner(&self, corner: Vector2) -> Vector2 {

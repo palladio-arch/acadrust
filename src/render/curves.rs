@@ -2242,6 +2242,7 @@ fn elliptic_edge_hits(
     if radius < 1e-12 || c.abs() > radius + 1e-8 {
         return Vec::new();
     }
+    let slack = super::polygon_cut::edge_slack(start, end);
     let alpha = b.atan2(a);
     let delta = (c / radius).clamp(-1.0, 1.0).acos();
     let mut hits = Vec::new();
@@ -2253,7 +2254,7 @@ fn elliptic_edge_hits(
             continue;
         }
         let s = ((point.x - start.x) * edge.x + (point.y - start.y) * edge.y) / len2;
-        if (0.0..=1.0).contains(&s) {
+        if (-slack..=1.0 + slack).contains(&s) {
             hits.push(t);
         }
     }
