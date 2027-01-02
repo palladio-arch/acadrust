@@ -5,7 +5,7 @@ use super::CadDocument;
 use crate::entities::modification::explode::{
     dimension_block_entities, dimension_scale, DimensionArrow,
 };
-use crate::entities::{Dimension, EntityType, MText};
+use crate::entities::{Dimension, EntityCommon, EntityType, MText};
 use crate::error::Result;
 use crate::objects::{
     AssocDimensionAssociation, AssocDimensionReference, AssociativeData, AssociativeObject,
@@ -45,8 +45,9 @@ impl CadDocument {
     /// Names the linetype of each of `parts` that carries a linetype handle
     /// and no name, as the parts of an exploded dimension do for DIMLTYPE,
     /// DIMLTEX1 and DIMLTEX2. A handle that is not a linetype of the drawing
-    /// leaves the part ByLayer.
-    pub(crate) fn name_linetypes(&self, parts: &mut [EntityType]) {
+    /// leaves the part ByLayer. ByBlock is the linetype of `whole`, what the
+    /// parts are drawn for; parts for a block of their own have none.
+    pub(crate) fn name_linetypes(&self, parts: &mut [EntityType], whole: Option<&EntityCommon>) {
         for part in parts {
             let common = part.common_mut();
             let Some(handle) = common.linetype_handle.filter(|_| common.linetype.is_empty())
@@ -58,7 +59,13 @@ impl CadDocument {
                 .iter()
                 .find(|linetype| linetype.handle == handle)
             {
-                Some(linetype) => common.linetype.clone_from(&linetype.name),
+                Some(linetype) => match whole.filter(|_| linetype.name.eq_ignore_ascii_case("ByBlock")) {
+                    Some(whole) => {
+                        common.linetype.clone_from(&whole.linetype);
+                        common.linetype_handle = whole.linetype_handle;
+                    }
+                    None => common.linetype.clone_from(&linetype.name),
+                },
                 None => common.linetype_handle = None,
             }
         }
@@ -104,7 +111,7 @@ impl CadDocument {
             [arrow.clone(), arrow]
         };
         let mut parts = dimension_block_entities(dim, &style, &arrows, measure)?;
-        self.name_linetypes(&mut parts);
+        self.name_linetypes(&mut parts, None);
         Ok(parts)
     }
 

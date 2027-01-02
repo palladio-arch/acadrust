@@ -81,6 +81,103 @@ fn the_plotted_leader_shaft_and_tip_take_the_style() {
     assert!((extent.1 - extent.0 - 95.0 / 3.0).abs() < 1e-9);
 }
 
+/// Where the style, or what the object overrides of it, says ByBlock, the
+/// lines and arrows of a leader, and of a dimension without a stored picture,
+/// have the colour, weight and linetype of the object itself: its own, its
+/// layer's, or those of the reference that holds it.
+#[test]
+#[expect(clippy::iter_over_hash_type, reason = "independent layout flag changes do not depend on iteration order")]
+fn a_style_by_block_is_the_look_of_the_leader_or_dimension_itself() {
+    use acadrust::entities::EntityCommon;
+    use acadrust::tables::{Layer, LineType, LineTypeElement};
+    use acadrust::types::{Color, LineWeight};
+
+    let look = |common: &mut EntityCommon, from: &str, color: Color| {
+        (common.color, common.line_weight, common.linetype) = match from {
+            "own" => (color, LineWeight::from_value(50), "DASHES".into()),
+            "layer" => (Color::ByLayer, LineWeight::ByLayer, "ByLayer".into()),
+            _ => (Color::ByBlock, LineWeight::ByBlock, "ByBlock".into()),
+        };
+        if from == "layer" {
+            common.layer = "LOOK".into();
+        }
+    };
+    let overrides = || {
+        let mut record = ExtendedDataRecord::new("ACAD");
+        record.values = vec![XDataValue::String("DSTYLE".into()), XDataValue::ControlString("{".into()),
+            XDataValue::Integer16(176), XDataValue::Integer16(0), XDataValue::Integer16(371), XDataValue::Integer16(-2),
+            XDataValue::ControlString("}".into())];
+        record
+    };
+    for (from, overridden, rgb) in [
+        ("own", false, [255, 0, 0]), ("layer", false, [0, 255, 0]), ("block", false, [0, 0, 255]), ("own", true, [255, 0, 0]),
+    ] {
+        for dimension in [false, true] {
+            let mut doc = CadDocument::new();
+            doc.header.lineweight_display = true;
+            for object in doc.objects.values_mut() {
+                if let acadrust::objects::ObjectType::Layout(layout) = object {
+                    layout.plot_flags.print_lineweights = true;
+                }
+            }
+            let mut pattern = LineType::new("DASHES");
+            pattern.elements = vec![LineTypeElement::dash(10.0), LineTypeElement::space(5.0)];
+            pattern.pattern_length = 15.0;
+            doc.line_types.add(pattern).unwrap();
+            let mut layer = Layer::with_color("LOOK", Color::Index(3));
+            (layer.line_weight, layer.line_type) = (LineWeight::from_value(50), "DASHES".into());
+            doc.layers.add(layer).unwrap();
+            let mut style = DimStyle::new("Look");
+            (style.dimasz, style.dimscale) = (10.0, 1.0);
+            (style.dimclrd, style.dimlwd) = if overridden { (6, 35) } else { (0, -2) };
+            style.dimltex_handle = doc.header.byblock_linetype_handle;
+            assert!(!style.dimltex_handle.is_null());
+            (style.dimse1, style.dimse2) = (true, true);
+            doc.dim_styles.add(style).unwrap();
+
+            let mut entity = if dimension {
+                let mut linear = DimensionLinear::new(Vector3::ZERO, Vector3::UNIT_X * 200.0);
+                linear.definition_point = Vector3::new(200.0, 20.0, 0.0);
+                let mut dimension = Dimension::Linear(linear);
+                let base = dimension.base_mut();
+                (base.definition_point, base.style_name, base.user_text) = (Vector3::new(200.0, 20.0, 0.0), "Look".into(), Some(" ".into()));
+                EntityType::Dimension(Box::new(dimension))
+            } else {
+                let mut leader = Leader::two_point(Vector3::ZERO, Vector3::UNIT_X * 200.0);
+                (leader.dimension_style, leader.arrow_enabled) = ("Look".into(), true);
+                EntityType::Leader(Box::new(leader))
+            };
+            look(entity.common_mut(), from, Color::Index(1));
+            if overridden {
+                entity.common_mut().extended_data.add_record(overrides());
+            }
+            if from == "block" {
+                let mut block = BlockRecord::new("HOLDER");
+                block.handle = doc.allocate_handle();
+                entity.common_mut().owner_handle = block.handle;
+                doc.block_records.add(block).unwrap();
+                let mut holder = Insert::new("HOLDER", Vector3::ZERO);
+                look(&mut holder.common, "own", Color::Index(5));
+                doc.add_entity(EntityType::Insert(Box::new(holder))).unwrap();
+            }
+            let handle = doc.add_entity(entity).unwrap();
+            for plot in [true, false] {
+                let scene = compile(&doc, &CompileOptions { skip_non_plot_layers: plot, ..Default::default() });
+                let case = format!("{from}, overridden: {overridden}, dimension: {dimension}, plot: {plot}");
+                let strokes: Vec<_> = scene.strokes.iter().filter(|stroke| stroke.source.handle == handle).collect();
+                assert!(strokes.iter().all(|stroke| stroke.style.rgb == rgb), "{case}: {:?}", strokes[0].style.rgb);
+                assert!(strokes.len() > 5, "{case}: {} dashes", strokes.len());
+                for stroke in strokes {
+                    assert!((stroke.style.lineweight_mm - 0.5).abs() < 1e-9, "{case}: {}", stroke.style.lineweight_mm);
+                }
+                let mut arrows = scene.fills.iter().filter(|fill| fill.source.handle == handle).peekable();
+                assert!(arrows.peek().is_some(), "{case}: no arrow");
+                assert!(arrows.all(|fill| fill.style.rgb == rgb), "{case}: arrow");
+            }
+        }
+    }
+}
+
 /// Beside its text a plotted leader goes on under the text to its far end:
 /// the gap and the saved width of the text, level, to the side it comes in
 /// from. With the text centred on the line (DIMTAD 0) it ends at its last

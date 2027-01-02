@@ -6568,7 +6568,7 @@ impl CadDocument {
                             dimension,
                             style.as_ref(),
                         );
-                    self.name_linetypes(&mut parts);
+                    self.name_linetypes(&mut parts, Some(&base.common));
                     parts
                 }
             },

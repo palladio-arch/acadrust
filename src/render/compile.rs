@@ -4003,7 +4003,7 @@ impl<'doc> Compiler<'doc> {
                         style.as_ref(),
                         &mut |mtext| self.mtext_ink_size(mtext),
                     );
-                doc.name_linetypes(&mut parts);
+                doc.name_linetypes(&mut parts, Some(&base.common));
                 parts
             }
             EntityType::MultiLeader(leader) => self.multileader_parts(leader),
@@ -4127,8 +4127,9 @@ impl<'doc> Compiler<'doc> {
             (style.dimgap * scale).abs() + width.max(0.0)
         });
         let mut parts = ex::explode_leader_for_display(leader, size, block.map(|record| record.name.as_str()), under_text);
-        let color = style.dimclrd_true_color
-            .or_else(|| (self.skip_non_plot_layers || style.dimclrd != 0).then(|| crate::types::Color::from_index(style.dimclrd)));
+        // ByBlock is the leader's own, in colour, weight and linetype.
+        let color = Some(style.dimclrd_true_color.unwrap_or_else(|| crate::types::Color::from_index(style.dimclrd)))
+            .filter(|color| *color != crate::types::Color::ByBlock);
         let weight = crate::types::LineWeight::from_value(style.dimlwd);
         for part in &mut parts {
             let common = part.common_mut();
@@ -4145,7 +4146,7 @@ impl<'doc> Compiler<'doc> {
                 common.linetype_handle = Some(style.dimltex_handle);
             }
         }
-        self.doc.name_linetypes(&mut parts);
+        self.doc.name_linetypes(&mut parts, Some(&leader.common));
         parts
     }
 
