@@ -2682,8 +2682,9 @@ impl DwgDocumentBuilder {
                     style.is_vertical = data.is_vertical;
                     style.flags.backward = (data.generation & 2) != 0;
                     style.flags.upside_down = (data.generation & 4) != 0;
-                    // Only mark xref-dependent if the xref block record handle is valid
-                    style.xref_dependent = data.xref_dependent && data.xref_handle != 0;
+                    // Only mark xref-dependent if the xref block record handle is valid.
+                    // A drawing read as it is stored keeps the mark without one.
+                    style.xref_dependent = data.xref_dependent && (data.xref_handle != 0 || self.stored_form);
                     style.xref_block_record_handle = Handle::from(data.xref_handle);
                     // Shape-file styles may share a name: they are often unnamed,
                     // and a host records each xref's shape fonts as `SHAPE|REF`.
