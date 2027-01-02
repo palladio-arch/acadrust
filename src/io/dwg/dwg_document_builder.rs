@@ -3232,14 +3232,28 @@ impl DwgDocumentBuilder {
                     // models do not cover every bit strict readers expect. So
                     // does what AutoLISP keeps, whose text can have other bytes
                     // than the writer has for it, and before R2004, where it is
-                    // inside its record, the macro project. A class whose
-                    // records are copied also keeps the number of them that the
-                    // file states.
+                    // inside its record, the macro project. Of the steps of a
+                    // solid's history those do that hold whole curves or bodies,
+                    // each with bits behind its last value and its points in
+                    // the drawing's axes: the model has no place for the first
+                    // and turns the second. The other steps are numbers and
+                    // references alone, which come back from their values. A class
+                    // whose records are copied also keeps the number of them that
+                    // the file states.
                     let has_project = raw_type_code == OBJ_VBA_PROJECT && !self.obj_reader.version().r2004_plus();
                     if capture_raw
                         || has_project
                         || class_names.dxf.get(&raw_type_code).is_some_and(|name| {
-                            matches!(name.as_str(), "ACSH_EXTRUSION_CLASS" | "ACSH_SUBENT_MATERIAL_CLASS" | "DIMASSOC" | "VLO-VL")
+                            matches!(
+                                name.as_str(),
+                                "ACSH_EXTRUSION_CLASS"
+                                    | "ACSH_LOFT_CLASS"
+                                    | "ACSH_REVOLVE_CLASS"
+                                    | "ACSH_SWEEP_CLASS"
+                                    | "ACSH_SUBENT_MATERIAL_CLASS"
+                                    | "DIMASSOC"
+                                    | "VLO-VL"
+                            )
                                 || crate::objects::is_associative_object_name(name)
                                 || crate::objects::is_dynamic_block_object_name(name)
                         })
