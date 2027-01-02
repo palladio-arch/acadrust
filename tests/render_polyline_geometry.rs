@@ -358,6 +358,24 @@ fn a_plotted_wide_line_has_closed_corners_only_when_its_linetype_is_continuous()
 }
 
 #[test]
+fn a_plotted_wide_arc_lays_its_dashes_along_its_outer_edge() {
+    // The outer edge is 6 pi = 18.85 long: three patterns of 5, and end
+    // dashes of 3.425. A radius of 5 makes those 2.854, and the gaps 1.667.
+    let mut doc = dashed_drawing();
+    let mut arc = LwPolyline::from_points(vec![point(-5.0, 0.0), point(5.0, 0.0)]);
+    arc.vertices[0].bulge = 1.0;
+    arc.constant_width = 2.0;
+    arc.common.linetype = "Dashes".into();
+    let handle = doc.add_entity(EntityType::LwPolyline(arc)).unwrap();
+    let options = CompileOptions { skip_non_plot_layers: true, ..Default::default() };
+    let scene = compile(&doc, &options);
+    for (along, ink) in [(2.8, true), (2.95, false), (4.4, false), (4.6, true)] {
+        let (sin, cos) = (std::f64::consts::PI + along / 5.0).sin_cos();
+        assert_eq!(paint_covers(&scene, handle, point(5.0 * cos, 5.0 * sin)), ink, "at {along}");
+    }
+}
+
+#[test]
 fn a_plot_restarts_each_tapered_segment_despite_plinegen() {
     let mut doc = dashed_drawing();
     let mut taper = LwPolyline::from_points(vec![point(0.0, 0.0), point(6.0, 0.0), point(6.0, 9.0)]);

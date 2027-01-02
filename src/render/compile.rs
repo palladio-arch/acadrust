@@ -4884,6 +4884,10 @@ impl<'doc> Compiler<'doc> {
                 &points[first..=index]
             })
         };
+        // A plot lays the pattern of an arc along its outer edge. Measured
+        // only where each segment has a pattern of its own.
+        let outer: Vec<f64> = segments.iter()
+            .map(|segment| if self.skip_non_plot_layers { segment.outer_edge() } else { 1.0 }).collect();
         let mut left = self.remaining_vertices();
         let patterned = lengths.len() >= 2 && has_width;
         let ink_elements = lengths.iter().filter(|&&length| length >= 0.0).count();
@@ -4892,8 +4896,8 @@ impl<'doc> Compiler<'doc> {
         } else if steps.is_empty() {
             fitted_work(total, &lengths, chain_is_closed(points), ink_elements)
         } else {
-            chains().fold((0usize, 0usize), |(repeats, runs), chain| {
-                let (r, n) = fitted_work(polyline_length(chain), &lengths, false, ink_elements);
+            chains().zip(&outer).fold((0usize, 0usize), |(repeats, runs), (chain, outer)| {
+                let (r, n) = fitted_work(polyline_length(chain) * outer, &lengths, false, ink_elements);
                 (repeats.saturating_add(r), runs.saturating_add(n))
             })
         };
@@ -4911,12 +4915,12 @@ impl<'doc> Compiler<'doc> {
         } else {
             let mut offset = 0.0;
             let mut result = Vec::new();
-            for chain in chains() {
+            for (chain, outer) in chains().zip(&outer) {
                 let length = polyline_length(chain);
-                for run in fit_runs(length, &lengths, false) {
+                for run in fit_runs(length * outer, &lengths, false) {
                     match run {
                         Run::Dash { start, end } => {
-                            let (start, end) = (start + offset, end + offset);
+                            let (start, end) = (start / outer + offset, end / outer + offset);
                             if let Some(Run::Dash { end: prior, .. }) = result.last_mut() {
                                 if (*prior - start).abs() <= 1e-9 {
                                     *prior = end;
@@ -4925,7 +4929,7 @@ impl<'doc> Compiler<'doc> {
                             }
                             result.push(Run::Dash { start, end });
                         }
-                        Run::Dot { at } => result.push(Run::Dot { at: at + offset }),
+                        Run::Dot { at } => result.push(Run::Dot { at: at / outer + offset }),
                     }
                 }
                 offset += length;
@@ -9505,6 +9509,16 @@ impl WideSegment {
 
     fn chord(&self) -> Vector3 {
         self.samples[self.samples.len() - 1] - self.samples[0]
+    }
+
+    /// How much longer the outer edge is than the middle line.
+    fn outer_edge(&self) -> f64 {
+        let chord = self.chord().length();
+        if self.bulge.abs() <= 1e-10 || chord <= 1e-9 {
+            return 1.0;
+        }
+        let radius = chord * 0.5 / (2.0 * self.bulge.atan()).sin().abs();
+        1.0 + self.widths[0].max(self.widths[1]) * 0.5 / radius
     }
 
     fn has_band(&self) -> bool {
