@@ -22,6 +22,7 @@
 - **DWG: a text style read as stored keeps the mark that it comes from a reference where it names no block for it** - a save cleared it. The ordinary read still does.
 - **DWG: a block with attribute definitions whose record says that it has none keeps saying so** - a save set the mark. It still does once a definition is added or taken out.
 - **DWG from R2004 on: the bit before the first class of the list stays as it is stored** - a save set it.
+- **DWG from R2013 on: the header keeps its pointer behind that to the visual styles** - a save wrote it as null. It still does where the object it names is gone.
 - **DWG/DXF: the `IDBUFFER`s that a `LAYER_INDEX` names go with it** - a save leaves the index out, and they stayed behind with every object of their layer. `CadDocument::layer_index_buffers` gives them.
 - **DWG: the classes of the index caches that a save leaves out are not marked as not loaded** - one that stated no version got that mark with its last record gone.
 - **DWG/DXF: a table's cell keeps the order of its borders, and a merged range of one cell stays** - the borders were written by their sides, with the inner ones last, and such a range was left out. `CellStyle::border_order` holds an order that is not that of the borders' numbers; new borders are listed by these.

@@ -839,7 +839,7 @@ fn read_header_fields(
     if r2007_plus(v) {
         h.acad_visualstyle_dict_handle = Handle::new(r.read_handle());
         if r2013_plus(v) {
-            r.read_handle(); // unknown
+            unnamed.behind_visual_styles = Handle::new(r.read_handle());
         }
     }
 

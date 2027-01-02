@@ -889,7 +889,7 @@ fn write_header_fields(
             h.acad_visualstyle_dict_handle,
         );
         if r2013_plus(v) {
-            w.write_handle_ref(DwgReferenceType::HardPointer, Handle::NULL); // unknown
+            w.write_handle_ref(DwgReferenceType::HardPointer, unnamed.behind_visual_styles);
         }
     }
 

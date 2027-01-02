@@ -1816,6 +1816,9 @@ pub(crate) struct DwgHeaderUnnamed {
     pub flags: i32,
     /// From AC1021 on.
     pub behind_camera_display: ([i32; 2], f64),
+    /// From AC1027 on: a pointer to a dictionary, behind that to the visual
+    /// styles.
+    pub behind_visual_styles: Handle,
     /// Behind the last field: from AC1021 on up to the texts, before that up
     /// to the end of the data, with the bits that fill the last byte.
     pub behind_fields: Option<DwgBitRun>,
@@ -1853,6 +1856,7 @@ impl Default for DwgHeaderUnnamed {
             text_stack: [1, 70],
             flags: 0,
             behind_camera_display: ([0; 2], 0.0),
+            behind_visual_styles: Handle::NULL,
             behind_fields: None,
             behind_handles: None,
             before_classes: true,
@@ -3545,10 +3549,21 @@ impl CadDocument {
     }
 
     /// The unnamed values of the header for a save as `version`, if they were
-    /// read in that format.
-    pub(crate) fn dwg_header_unnamed_for(&self, version: DxfVersion) -> Option<&DwgHeaderUnnamed> {
+    /// read in that format. What their pointer leads to has to be there still.
+    pub(crate) fn dwg_header_unnamed_for(
+        &self,
+        version: DxfVersion,
+    ) -> Option<std::borrow::Cow<'_, DwgHeaderUnnamed>> {
+        use std::borrow::Cow;
         let (source_version, unnamed) = self.dwg_header_unnamed.as_deref()?;
-        (*source_version == version).then_some(unnamed)
+        if *source_version != version {
+            return None;
+        }
+        let pointer = unnamed.behind_visual_styles;
+        if pointer.is_null() || self.objects.contains_key(&pointer) {
+            return Some(Cow::Borrowed(unnamed));
+        }
+        Some(Cow::Owned(DwgHeaderUnnamed { behind_visual_styles: Handle::NULL, ..unnamed.clone() }))
     }
 
     /// The bit before the first class for a save as `version`.

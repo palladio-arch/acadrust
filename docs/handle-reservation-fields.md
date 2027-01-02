@@ -146,8 +146,11 @@ length is kept.
 header variable has a place for, with the bits behind its last field and its
 last handle and the bytes behind its end mark, and does not refuse a document.
 They have no name, and nobody can say which of the bits, if any, would be a
-handle, so they are not searched for one. The handles without a variable that
-the header holds at known places are not kept: they are written null.
+handle, so they are not searched for one. One handle without a variable stands at
+a known place, from AC1027 on behind that of the visual styles. It is kept and
+written while the document has the object it names, which reserves it, and null
+otherwise. The others that the header holds at known places are not kept: they
+are written null.
 
 `CadDocument.dwg_source_parts` keeps four small sections of a DWG file as they
 were read, and does not refuse a document. By their layouts none of the four

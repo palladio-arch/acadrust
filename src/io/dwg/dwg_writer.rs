@@ -2782,7 +2782,7 @@ fn write_ac15<W: Write + Seek>(
     let header_data = header_writer::write_header_with_unnamed(
         version,
         &corrected_header,
-        document.dwg_header_unnamed_for(version),
+        document.dwg_header_unnamed_for(version).as_deref(),
         maint,
         header_encoding,
         document.closes_texts(version),
@@ -2918,7 +2918,7 @@ fn write_ac18<W: Write + Seek>(
     let header_data = header_writer::write_header_with_unnamed(
         version,
         &corrected_header,
-        document.dwg_header_unnamed_for(version),
+        document.dwg_header_unnamed_for(version).as_deref(),
         maint,
         header_encoding,
         document.closes_texts(version),
@@ -3216,7 +3216,7 @@ fn write_ac21_impl<W: Write + Seek>(
     let header_data = header_writer::write_header_with_unnamed(
         version,
         &corrected_header,
-        document.dwg_header_unnamed_for(version),
+        document.dwg_header_unnamed_for(version).as_deref(),
         maint,
         header_encoding,
         document.closes_texts(version),
