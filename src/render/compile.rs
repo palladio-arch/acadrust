@@ -2024,6 +2024,21 @@ impl<'doc> Compiler<'doc> {
                 }
                 self.emit_polyline_chain(&placed(transform, points), entity, frame, source, poly.flags.linetype_continuous);
             }
+            EntityType::Solid(solid) if self.look().header().fill_mode => {
+                let parts = super::solid_parts(solid);
+                if !parts.triangles.is_empty() {
+                    self.emit_fill(&world(transform, parts.triangles.concat()), entity, frame, source.clone(), false);
+                }
+                if !parts.lines.is_empty() {
+                    let mut bare = entity.clone();
+                    let common = bare.common_mut();
+                    common.line_weight = crate::types::LineWeight::Value(0);
+                    common.linetype = "Continuous".into();
+                    for line in parts.lines {
+                        self.emit_dedicated(&placed(transform, line.to_vec()), &bare, frame, source.clone());
+                    }
+                }
+            }
             EntityType::Solid(solid) => {
                 let basis = Matrix3::arbitrary_axis(solid.normal);
                 let corners: Vec<Vector3> = solid
@@ -2031,14 +2046,9 @@ impl<'doc> Compiler<'doc> {
                     .into_iter()
                     .map(|corner| basis * corner)
                     .collect();
-                let corners = world(transform, corners);
-                if self.look().header().fill_mode {
-                    self.emit_fill(&fan_triangles(&corners), entity, frame, source, false);
-                } else if corners.len() >= 2 {
-                    let mut outline = corners;
-                    outline.push(outline[0]);
-                    self.emit_dedicated(&outline, entity, frame, source);
-                }
+                let mut outline = world(transform, corners);
+                outline.push(outline[0]);
+                self.emit_dedicated(&outline, entity, frame, source);
             }
             EntityType::Face3D(face) => {
                 let corners = [
