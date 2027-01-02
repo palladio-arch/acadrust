@@ -442,6 +442,17 @@ pub(super) fn read_named_table_cell_style(reader: &mut DwgMergedReader) -> Named
 /// Read AcDbTableStyle in both the legacy three-row and R2010+ cell-style
 /// layouts.
 pub fn read_table_style(reader: &mut DwgMergedReader, version: DwgVersion) -> TableStyle {
+    read_table_style_and_rows(reader, version).0
+}
+
+/// [`read_table_style`], with what the flags say of the title and of the head
+/// where the record says the opposite of it behind the margins. The style
+/// has such a row as suppressed.
+pub(crate) fn read_table_style_and_rows(
+    reader: &mut DwgMergedReader,
+    version: DwgVersion,
+) -> (TableStyle, [Option<bool>; 2]) {
+    use crate::objects::TableStyleFlags as Flags;
     let mut value = TableStyle::new("");
     if !version.r2010_plus() {
         value.name = reader.read_variable_text();
@@ -455,8 +466,11 @@ pub fn read_table_style(reader: &mut DwgMergedReader, version: DwgVersion) -> Ta
         value.data_row_style = read_legacy_table_row_style(reader, version);
         value.title_row_style = read_legacy_table_row_style(reader, version);
         value.header_row_style = read_legacy_table_row_style(reader, version);
+        let in_flags = [Flags::TITLE_SUPPRESSED, Flags::HEADER_SUPPRESSED].map(|flag| value.flags.contains(flag));
+        let behind = [value.title_suppressed, value.header_suppressed];
+        let rows = std::array::from_fn(|row| (in_flags[row] != behind[row]).then_some(in_flags[row]));
         value.sync_suppression_flags();
-        return value;
+        return (value, rows);
     }
     value.modern_unknown_byte = reader.read_byte();
     value.name = reader.read_variable_text();
@@ -500,7 +514,7 @@ pub fn read_table_style(reader: &mut DwgMergedReader, version: DwgVersion) -> Ta
         };
         crate::objects::apply_cell_style_to_row(row, &style.cell_style);
     }
-    value
+    (value, [None; 2])
 }
 
 // ════════════════════════════════════════════════════════════════════════

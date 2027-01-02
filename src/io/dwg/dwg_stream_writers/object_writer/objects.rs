@@ -1444,11 +1444,25 @@ impl DwgObjectWriter<'_> {
         if !self.version.r2010_plus() {
             self.writer.write_variable_text(&value.description);
             self.writer.write_bit_short(value.flow_direction as i16);
-            self.writer.write_bit_short(value.effective_flags().bits());
+            // A suppressed row that the record states in one of two places
+            // alone goes back so while it is suppressed.
+            let read = self.document.as_read.table_style_rows.get(&value.handle).filter(|_| self.is_format_read());
+            let [title, head] = read.copied().unwrap_or_default();
+            let mut flags = value.effective_flags();
+            let mut behind = [!value.has_title_row(), !value.has_header_row()];
+            let places = [(title, TableStyleFlags::TITLE_SUPPRESSED), (head, TableStyleFlags::HEADER_SUPPRESSED)];
+            for (is_behind, (in_flags, flag)) in behind.iter_mut().zip(places) {
+                if let Some(in_flags) = in_flags.filter(|_| *is_behind) {
+                    flags.set(flag, in_flags);
+                    *is_behind = !in_flags;
+                }
+            }
+            self.writer.write_bit_short(flags.bits());
             self.writer.write_bit_double(value.horizontal_margin);
             self.writer.write_bit_double(value.vertical_margin);
-            self.writer.write_bit(!value.has_title_row());
-            self.writer.write_bit(!value.has_header_row());
+            for suppressed in behind {
+                self.writer.write_bit(suppressed);
+            }
             self.write_legacy_table_row_style(&value.data_row_style);
             self.write_legacy_table_row_style(&value.title_row_style);
             self.write_legacy_table_row_style(&value.header_row_style);

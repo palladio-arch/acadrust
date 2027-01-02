@@ -800,6 +800,8 @@ struct Pass2Output {
     surface_curves: HashMap<Handle, std::sync::Arc<[CurveAsRead]>>,
     /// See `AsRead::given_points`.
     given_points: HashMap<Handle, GivenPoint>,
+    /// See `AsRead::table_style_rows`.
+    table_style_rows: HashMap<Handle, [Option<bool>; 2]>,
     read_notes: DwgReadNotes,
     warnings: Vec<(u64, String)>,
 }
@@ -840,6 +842,7 @@ impl Pass2Output {
             solid_lists: HashMap::new(),
             surface_curves: HashMap::new(),
             given_points: HashMap::new(),
+            table_style_rows: HashMap::new(),
             read_notes: DwgReadNotes::default(),
             warnings: Vec::new(),
         }
@@ -873,6 +876,7 @@ impl Pass2Output {
         self.solid_lists.remove(&handle);
         self.surface_curves.remove(&handle);
         self.given_points.remove(&handle);
+        self.table_style_rows.remove(&handle);
     }
 
     fn note_solid_point(&mut self, handle: Handle, data: &entities::AcisEntityData) {
@@ -3574,6 +3578,10 @@ impl DwgDocumentBuilder {
                 if !chunk.output.given_points.is_empty() {
                     let as_read = std::sync::Arc::make_mut(&mut document.as_read);
                     as_read.given_points.extend(chunk.output.given_points.drain());
+                }
+                if !chunk.output.table_style_rows.is_empty() {
+                    let as_read = std::sync::Arc::make_mut(&mut document.as_read);
+                    as_read.table_style_rows.extend(chunk.output.table_style_rows.drain());
                 }
                 read_notes.doubled_keys.extend(chunk.output.read_notes.doubled_keys.drain());
                 read_notes.missing.extend(chunk.output.read_notes.missing.drain());
@@ -8384,8 +8392,11 @@ impl DwgDocumentBuilder {
                     document.objects.insert(Handle::from(handle), object);
                 }
                 OBJ_TABLESTYLE => {
-                    let mut obj =
-                        objects::read_table_style(reader, self.obj_reader.version());
+                    let (mut obj, rows) =
+                        objects::read_table_style_and_rows(reader, self.obj_reader.version());
+                    if rows != [None; 2] {
+                        document.table_style_rows.insert(Handle::from(handle), rows);
+                    }
                     obj.handle = Handle::from(handle);
                     obj.owner_handle = owner_handle;
                     document.objects.insert(

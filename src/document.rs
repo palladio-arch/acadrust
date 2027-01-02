@@ -2437,6 +2437,11 @@ pub(crate) struct AsRead {
     /// The records before AC1027 that stated the point (0, 0, 0), or none,
     /// where the entity was given one. Of a drawing read as it is stored alone.
     pub(crate) given_points: SeededMap<Handle, GivenPoint>,
+    /// The table styles before AC1024 whose record says in its flags that the
+    /// title or the head is suppressed and behind the margins that it is not, or
+    /// the other way: what the flags say of the title and of the head, where the
+    /// two differ.
+    pub(crate) table_style_rows: SeededMap<Handle, [Option<bool>; 2]>,
     /// The names of the layers by their handles.
     layer_names: SeededMap<Handle, String>,
     /// The records read whose form or extended data depends on the format: a
@@ -8362,6 +8367,7 @@ impl CadDocument {
             solid_lists: _,
             surface_curves: _,
             given_points: _,
+            table_style_rows: _,
             formed: _,
             bodies: _,
             kept_reactors: _,
