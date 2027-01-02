@@ -1926,15 +1926,16 @@ fn de_casteljau(points: &[[f64; 4]], t: f64) -> [f64; 4] {
 /// them with one extra scalar right-hand side. Both memory and time are linear
 /// in the number of fit points.
 fn interpolate_fit_cubics(spline: &Spline) -> Option<Vec<Curve>> {
-    let mut points = spline.fit_points.as_slice();
+    let points = spline.fit_points.as_slice();
     if spline.degree != 3 || points.len() < 2 {
         return None;
     }
+    // Where the last fit point is the first again, AutoCAD holds a curve with
+    // two ends there, and a corner between them, also when it is marked
+    // closed.
     let closed = spline.flags.closed && spline.begin_tangent == Vector3::ZERO
-        && spline.end_tangent == Vector3::ZERO && points.len() >= 3;
-    if closed && (points[0] - points[points.len() - 1]).length_squared() < 1e-24 {
-        points = &points[..points.len() - 1];
-    }
+        && spline.end_tangent == Vector3::ZERO && points.len() >= 3
+        && (points[0] - points[points.len() - 1]).length_squared() >= 1e-24;
     let count = points.len();
     let intervals = if closed { count } else { count - 1 };
     let mut steps = Vec::with_capacity(intervals);

@@ -185,6 +185,7 @@ fn compile_scene<'a>(
         viewport_cull: None,
         active_window: None,
         number_size: 0.0,
+        seam_ends: false,
         model_viewports: 0,
         current_viewport: None,
         template_viewports: if sheet { template_viewports(doc, &block) } else { HashSet::new() },
@@ -548,6 +549,8 @@ struct Compiler<'a> {
     /// The largest number that the places being drawn were worked out from
     /// on the way in through viewports and inserts, in units of the scene.
     number_size: f64,
+    /// Whether the path being drawn has two ends where it closes.
+    seam_ends: bool,
     /// Model viewports drawn so far. The first one walks model space whole:
     /// measuring costs one walk, which only pays off from the second viewport.
     model_viewports: usize,
@@ -1888,11 +1891,15 @@ impl<'doc> Compiler<'doc> {
                     }
                     close_curve_gap(&mut curves);
                 }
+                // A plot runs the pattern of a closed spline from the seam
+                // to the seam, as along a curve with two ends.
+                self.seam_ends = self.skip_non_plot_layers;
                 if curves.is_empty() {
                     self.emit_dedicated(&points, entity, frame, source);
                 } else {
                     self.emit_analytic(&curves, &points, entity, frame, source);
                 }
+                self.seam_ends = false;
             }
             EntityType::Helix(helix) => {
                 let curves: Vec<Curve> = spline_curves(&helix.spline)
@@ -4703,7 +4710,7 @@ impl<'doc> Compiler<'doc> {
             return;
         }
         let length = polyline_length(points);
-        fitted_elements(length, lengths, chain_is_closed(points), |index, start, end| {
+        fitted_elements(length, lengths, !self.seam_ends && chain_is_closed(points), |index, start, end| {
             let mark = &marks[index];
             if is_complex_mark(mark) {
                 if let Some((position, tangent)) = point_along(points, (start + end) * 0.5) {
@@ -4873,7 +4880,7 @@ impl<'doc> Compiler<'doc> {
             std::sync::Arc::clone(&paint.style),
             source.clone(),
             DrawPath::Dedicated,
-            self.curve_samples,
+            (self.curve_samples, self.seam_ends),
             whole.then_some(&mut self.patterns),
         );
         if paint.marks.iter().any(is_complex_mark) {
@@ -7570,7 +7577,7 @@ fn emit_curve_chain(
     style: std::sync::Arc<super::scene::Style>,
     source: EntityRef,
     path: DrawPath,
-    curve_samples: bool,
+    (curve_samples, seam_ends): (bool, bool),
     patterns: Option<&mut PatternTable>,
 ) -> usize {
     if curves.is_empty() {
@@ -7581,7 +7588,7 @@ fn emit_curve_chain(
         return 0;
     }
     let patterned = elements.iter().any(|element| element.abs() > 1e-12);
-    let closed = patterned && super::curves::path_is_closed(curves);
+    let closed = patterned && !seam_ends && super::curves::path_is_closed(curves);
     let pattern = whole_pattern(patterns, length, elements, closed);
     if !patterned || pattern.is_some() {
         let points = if !curve_samples {

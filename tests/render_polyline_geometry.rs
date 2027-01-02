@@ -375,6 +375,41 @@ fn a_plotted_wide_arc_lays_its_dashes_along_its_outer_edge() {
     }
 }
 
+/// A plot runs the dashes of a closed spline from its seam to its seam: a
+/// piece begins there and one ends there, and none is stretched. Through fit
+/// points whose last is the first again the curve has a corner at the seam.
+#[test]
+fn a_closed_spline_has_two_ends_at_its_seam() {
+    let round: Vec<_> = [(0.0, 9.0), (0.0, 13.97), (4.03, 18.0), (9.0, 18.0), (13.97, 18.0), (18.0, 13.97), (18.0, 9.0),
+        (18.0, 4.03), (13.97, 0.0), (9.0, 0.0), (4.03, 0.0), (0.0, 4.03), (0.0, 9.0)]
+        .iter().map(|&(x, y)| Vector3::new(x, y, 0.0)).collect();
+    let mut by_controls = Spline::from_control_points(3, round);
+    by_controls.knots = [0.0; 4].into_iter().chain([1.0; 3]).chain([2.0; 3]).chain([3.0; 3]).chain([4.0; 4]).collect();
+    let diamond = [(0.0, 9.0), (9.0, 18.0), (18.0, 9.0), (9.0, 0.0), (0.0, 9.0)].map(|(x, y)| Vector3::new(x, y, 0.0));
+    let by_points = Spline::from_fit_points(diamond.to_vec());
+    for (mut spline, corner) in [(by_controls, false), (by_points, true)] {
+        spline.flags.closed = true;
+        spline.common.linetype = "Dashes".into();
+        let mut doc = dashed_drawing();
+        doc.add_entity(EntityType::Spline(Box::new(spline))).unwrap();
+        let options = CompileOptions { skip_non_plot_layers: true, linetype_mode: LinetypeMode::Cut, ..Default::default() };
+        let scene = compile(&doc, &options);
+        let length = |stroke: &acadrust::render::Stroke| -> f64 {
+            stroke.points.windows(2).map(|pair| (pair[1] - pair[0]).length()).sum()
+        };
+        let seam = Vector3::new(0.0, 9.0, 0.0);
+        let (first, last) = (&scene.strokes[0], scene.strokes.last().unwrap());
+        assert!((first.points[0] - seam).length() < 1e-6 && (last.points[last.points.len() - 1] - seam).length() < 1e-6);
+        assert!((length(first) - length(last)).abs() < 1e-2, "{} and {}", length(first), length(last));
+        for dash in &scene.strokes[1..scene.strokes.len() - 1] {
+            assert!((length(dash) - 3.0).abs() < 1e-2, "a dash of {}", length(dash));
+        }
+        let out = (first.points[1] - first.points[0]).normalize();
+        let back = (last.points[last.points.len() - 1] - last.points[last.points.len() - 2]).normalize();
+        assert_eq!(out.dot(&back) < 0.7, corner, "directions {out:?} and {back:?}");
+    }
+}
+
 #[test]
 fn a_plot_restarts_each_tapered_segment_despite_plinegen() {
     let mut doc = dashed_drawing();
