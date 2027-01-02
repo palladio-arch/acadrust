@@ -75,7 +75,7 @@ fn overlapping_parity(rings: &[Vec<V>], text_boxes: &[bool]) -> Option<Vec<V>> {
         return None;
     }
     let side = |text: bool| rings.iter().zip(text_boxes).filter(|(_, text_box)| **text_box == text)
-        .map(|(ring, _)| ring.iter().map(|point| [point.x, point.y]).collect::<Vec<_>>()).collect::<Vec<_>>();
+        .map(|(ring, _)| corners(ring)).collect::<Vec<_>>();
     let shapes = super::outline::odd_areas(&side(false), &side(true)).ok()?;
     let z = rings[0][0].z;
     let mut triangles = Vec::new();
@@ -107,11 +107,20 @@ fn rings_cross(a: &[V], a_bounds: &[f64; 4], b: &[V], b_bounds: &[f64; 4]) -> bo
         (0..ring.len()).map(|i| (ring[i], ring[(i + 1) % ring.len()]))
             .filter(|(p, q)| reaches(&bounds(&[*p, *q]), other)).collect()
     };
-    let others = edges(b, a_bounds);
+    // In the order of their left ends, an edge meets only those that start
+    // less than the widest of them before it and not after its right end.
+    let mut others = edges(b, a_bounds);
+    others.sort_unstable_by(|(p, q), (r, s)| p.x.min(q.x).total_cmp(&r.x.min(s.x)));
+    let widest = others.iter().map(|(r, s)| (r.x - s.x).abs()).fold(0.0, f64::max);
     let side = |p: V, q: V, r: V| (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
     let mut touch = false;
     for (p, q) in edges(a, b_bounds) {
-        for &(r, s) in &others {
+        let reach = bounds(&[p, q]);
+        let first = others.partition_point(|(r, s)| r.x.min(s.x) < reach[0] - widest);
+        for &(r, s) in others[first..].iter().take_while(|(r, s)| r.x.min(s.x) <= reach[2]) {
+            if !reaches(&reach, &bounds(&[r, s])) {
+                continue;
+            }
             let (along, across) = (side(p, q, r) * side(p, q, s), side(r, s, p) * side(r, s, q));
             if along < 0.0 && across < 0.0 {
                 return true;
@@ -119,25 +128,16 @@ fn rings_cross(a: &[V], a_bounds: &[f64; 4], b: &[V], b_bounds: &[f64; 4]) -> bo
             touch |= along <= 0.0 && across <= 0.0;
         }
     }
-    touch && (straddles(a, b) || straddles(b, a))
+    // Loops that overlap along a common edge cross at corners alone: they
+    // share a part of the smaller one, neither nothing nor all of it.
+    touch && super::outline::shared_area(&corners(a), &corners(b)).is_ok_and(|shared| {
+        let smaller = signed_area(a).abs().min(signed_area(b).abs());
+        shared > smaller * 1e-6 && shared < smaller * (1.0 - 1e-6)
+    })
 }
 
-/// Whether `ring`, which only touches `other`, runs both inside and outside
-/// it: loops that overlap along a common edge cross at corners alone.
-fn straddles(ring: &[V], other: &[V]) -> bool {
-    let (mut inside, mut outside) = (false, false);
-    for (i, p) in ring.iter().enumerate() {
-        let q = ring[(i + 1) % ring.len()];
-        for point in [Vector2::new(p.x, p.y), Vector2::new((p.x + q.x) / 2.0, (p.y + q.y) / 2.0)] {
-            if !on_boundary(other, point) {
-                if contains(other, point) { inside = true } else { outside = true }
-            }
-        }
-        if inside && outside {
-            return true;
-        }
-    }
-    false
+fn corners(ring: &[V]) -> Vec<[f64; 2]> {
+    ring.iter().map(|point| [point.x, point.y]).collect()
 }
 
 fn nested_triangles(style: HatchStyleType, rings: &[Vec<V>], text_boxes: &[bool]) -> Vec<V> {
