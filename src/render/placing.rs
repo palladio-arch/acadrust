@@ -9,6 +9,7 @@
 use crate::objects::SpatialFilter;
 use crate::types::{Matrix3, Matrix4, Transform, Vector2, Vector3};
 
+use super::clip_edge::ClipAxes;
 use super::{ClipCorners, ClipKind};
 
 /// A number, and what its rounding left out.
@@ -104,14 +105,17 @@ pub fn place_within(inner: &Transform, outer: &Transform) -> Transform {
 /// The outline of the clip of a block or xref where `to_scene` places the
 /// content of the clipped block, counterclockwise. By [`place_point`] and the
 /// same `to_scene` the content lies to it as in the drawing. `None` for an
-/// outline without an area. Whether the clip is turned inside out, `filter`
-/// does not say.
+/// outline without an area. At a clip turned inside out see [`clip_hole`].
 pub fn clip_corners(filter: &SpatialFilter, to_scene: &Transform) -> Option<ClipCorners> {
     let plane = ClipPlane::new(filter, to_scene)?;
     let kind = if filter.boundary_points.len() == 2 { ClipKind::TwoCorners } else { ClipKind::Polygon };
-    let mut clip = ClipCorners::new(kind, plane.outline(&filter.boundary_points)?);
-    (clip.unit, clip.noise) = (plane.unit, plane.noise);
-    Some(clip)
+    plane.clip(kind, &filter.boundary_points)
+}
+
+/// As [`clip_corners`] for a clip turned inside out: `boundary` is that of
+/// [`CadDocument::inverted_clip`](crate::CadDocument::inverted_clip).
+pub fn clip_hole(filter: &SpatialFilter, boundary: &[Vector2], to_scene: &Transform) -> Option<ClipCorners> {
+    ClipPlane::new(filter, to_scene)?.clip(ClipKind::InsideOut, boundary)
 }
 
 /// The plane in which a clip is stored, and the way from there to the scene.
@@ -120,11 +124,11 @@ pub(super) struct ClipPlane<'a> {
     offset: [f64; 3],
     to_block: Matrix4,
     to_scene: &'a Transform,
-    /// The length of its unit in the scene.
-    pub unit: f64,
+    /// X and Y of the plane in the scene.
+    axes: [Vector2; 2],
     /// How far rounding can move its corners against the content. Zero where
     /// the clip was not turned when it was made.
-    pub noise: f64,
+    noise: f64,
 }
 
 impl<'a> ClipPlane<'a> {
@@ -149,14 +153,39 @@ impl<'a> ClipPlane<'a> {
             + largest([0, 1, 2].map(|row| to_block.m[row][3]));
         let scene = &to_scene.matrix.m;
         let noise = if square { 0.0 } else { 2.0 * f64::EPSILON * size(&scene[0]).max(size(&scene[1])) * far };
-        let unit = [Vector3::UNIT_X, Vector3::UNIT_Y].map(|axis| {
+        let axes = [Vector3::UNIT_X, Vector3::UNIT_Y].map(|axis| {
             let axis = to_scene.matrix.transform_direction(to_block.transform_direction(to_original * axis));
-            axis.x.hypot(axis.y)
+            Vector2::new(axis.x, axis.y)
         });
-        Some(Self { to_original, offset, to_block, to_scene, unit: unit[0].max(unit[1]), noise })
+        Some(Self { to_original, offset, to_block, to_scene, axes, noise })
+    }
+
+    /// The cut through `points`, with the plane they are stored in.
+    pub(super) fn clip(&self, kind: ClipKind, points: &[Vector2]) -> Option<ClipCorners> {
+        let mut clip = ClipCorners::new(kind, self.outline(points)?);
+        let [x, y] = self.axes;
+        let area = x.cross(&y);
+        (clip.unit, clip.noise) = (x.length().max(y.length()), self.noise);
+        let mut corners: Vec<Vector2> = points.iter().map(|corner| *corner - points[0]).collect();
+        corners.dedup();
+        if corners.last() == Some(&Vector2::ZERO) {
+            corners.pop();
+        }
+        let first = self.place(points[0]);
+        clip.plane = ClipAxes {
+            corners,
+            first: [Vector2::new(first[0].value, first[1].value), Vector2::new(first[0].rest, first[1].rest)],
+            back: [Vector2::new(y.y, -y.x) / area, Vector2::new(-x.y, x.x) / area],
+        };
+        Some(clip)
     }
 
     fn corner(&self, corner: Vector2) -> Vector2 {
+        let [x, y] = self.place(corner).map(Precise::rounded);
+        Vector2::new(x, y)
+    }
+
+    fn place(&self, corner: Vector2) -> [Precise; 2] {
         let from = [corner.x, corner.y, 0.0];
         let from = [0, 1, 2].map(|index| Precise::sum(from[index], -self.offset[index]));
         let original = [0, 1, 2].map(|row| {
@@ -164,8 +193,7 @@ impl<'a> ClipPlane<'a> {
             across(&[x, y, z, 0.0], from)
         });
         let block = [0, 1, 2].map(|row| across(&self.to_block.m[row], original));
-        let [x, y] = [0, 1].map(|row| across(&self.to_scene.matrix.m[row], block).rounded());
-        Vector2::new(x, y)
+        [0, 1].map(|row| across(&self.to_scene.matrix.m[row], block))
     }
 
     /// The outline through `points`, counterclockwise and no corner twice in a

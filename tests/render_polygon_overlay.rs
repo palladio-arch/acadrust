@@ -94,8 +94,8 @@ fn moving_ink_through_a_straight_or_turning_window_does_not_lose_fragments() {
 fn an_unrepresentable_outline_keeps_the_triangles_and_names_the_solid() {
     let mut doc = CadDocument::new();
     let x = 2.0_f64.powi(501);
-    let solid = Solid::triangle(Vector3::new(x, 0.0, 0.0),
-        Vector3::new(x + 2.0_f64.powi(460), 100.0, 0.0), Vector3::new(x, 100.0, 0.0));
+    let side = 2.0_f64.powi(460);
+    let solid = Solid::triangle(Vector3::new(x, 0.0, 0.0), Vector3::new(x + side, side, 0.0), Vector3::new(x, side, 0.0));
     let handle = doc.add_entity(EntityType::Solid(Box::new(solid))).unwrap();
     let sheet = compile_with(&doc, &CompileOptions::default(), &SheetOptions {
         fills: FillMode::Outlines, ..Default::default()

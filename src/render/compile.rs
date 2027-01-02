@@ -15,7 +15,7 @@ use super::curves::{
 use super::dash::{fit_periodic, fit_runs, fitted_elements, fitted_work, polyline_length, runs_on_segments,
     visit_segment_pieces_at, Run, SegmentPiece, MAX_PATTERN_REPEATS};
 use super::placing::{place_point, place_within, ClipPlane};
-use super::polygon_cut::{xy, Bounds, Cut, EdgeLines, PolygonCut};
+use super::polygon_cut::{xy, Bounds, Cut, PolygonCut};
 use super::scene::{
     Curve, DrawPath, EntityRef, FallbackEntry, Scene, SkippedEntity, Stroke, StrokePattern,
 };
@@ -23,7 +23,7 @@ use super::style::{pattern_elements, resolve_style, Frame, StyleCache};
 use super::visual_style;
 use super::xref::{BoundDrawings, BoundFailure, XrefLink};
 use super::{
-    ArrayCell, ClipBoundary, ClipKind, ClipSense, ClipSource, CompileLimit, CompileOptions, CompileTextError,
+    ArrayCell, ClipBoundary, ClipCorners, ClipKind, ClipSense, ClipSource, CompileLimit, CompileOptions, CompileTextError,
     CompiledSheet,
     Diagnostic, DiagnosticKind, DrawingId, InstanceKind, InstanceStep, Provenance, RecordId,
     OutlineFill, PicturePlacement, ResourceKind, SheetOptions, Showing, TextBackground,
@@ -185,7 +185,6 @@ fn compile_scene<'a>(
         decorated_sources: Vec::new(),
         viewport_cull: None,
         active_window: None,
-        space_axes: [Vector2::UNIT_X, Vector2::UNIT_Y],
         seam_ends: false,
         model_viewports: 0,
         current_viewport: None,
@@ -547,8 +546,6 @@ struct Compiler<'a> {
     /// clipped.
     viewport_cull: Option<ViewportCull>,
     active_window: Option<Bounds>,
-    /// X and Y of the space that is drawn, as they run in the scene.
-    space_axes: [Vector2; 2],
     /// Whether the path being drawn has two ends where it closes.
     seam_ends: bool,
     /// Model viewports drawn so far. The first one walks model space whole:
@@ -2706,13 +2703,14 @@ impl<'doc> Compiler<'doc> {
         }
         // A plot leaves out a line along the edge of a window.
         let window = Bounds { low, high };
-        let space_axes = [Vector3::UNIT_X, Vector3::UNIT_Y].map(|axis| xy(to_paper.apply_rotation(axis)));
-        let saved_axes = std::mem::replace(&mut self.space_axes, space_axes);
         let edge_lines = self.skip_non_plot_layers.then(|| {
             let [x, y] = [0, 1].map(|row| to_paper.matrix.m[row][3].abs());
-            EdgeLines::new(ClipKind::Window, space_axes[0].length(), 2.0 * f64::EPSILON * x.max(y), space_axes, &clip)
+            let mut lines = ClipCorners::new(ClipKind::Window, clip.clone());
+            lines.unit = xy(to_paper.apply_rotation(Vector3::UNIT_X)).length();
+            lines.noise = 2.0 * f64::EPSILON * x.max(y);
+            lines
         });
-        self.active_window = Some(window.grown(edge_lines.map_or(0.0, |lines| lines.within)));
+        self.active_window = Some(window.grown(edge_lines.as_ref().map_or(0.0, |lines| lines.beside(lines.unit))));
         let saved_annotation = std::mem::replace(
             &mut self.annotation,
             super::annotation::AnnotationView::of(self.doc, viewport),
@@ -2725,7 +2723,7 @@ impl<'doc> Compiler<'doc> {
         let clips = sheet_boundary.and_then(|boundary| self.push_clip(boundary));
         let streamed_strokes = self.sheet_walk.is_some() && clip.len() >= 3;
         if streamed_strokes {
-            self.stroke_cuts.push(StrokeCut { overhang, ..StrokeCut::new(&clip, ClipSense::KeepInside, edge_lines, true) });
+            self.stroke_cuts.push(StrokeCut { overhang, ..StrokeCut::new(&clip, ClipSense::KeepInside, edge_lines.clone(), true) });
         }
         let slab = DepthSlab::new(viewport, &to_paper, direction);
         if slab.is_none() && (viewport.status.front_clipping || viewport.status.back_clipping) {
@@ -2747,7 +2745,6 @@ impl<'doc> Compiler<'doc> {
         self.model_viewports += 1;
         self.viewport_cull = saved_cull;
         self.active_window = saved_window;
-        self.space_axes = saved_axes;
         self.pattern_scale = saved_scale;
         self.viewport_frozen = saved_frozen;
         self.visual = saved_visual;
@@ -3307,33 +3304,28 @@ impl<'doc> Compiler<'doc> {
             } else {
                 spatial_filter(insert_doc, insert).filter(|filter| filter.display_enabled)
             };
-            let (mut unit, mut noise) = (1.0, 0.0);
-            let boundary = filter.and_then(|filter| {
-                let plane = ClipPlane::new(filter, &to_world)?;
-                (unit, noise) = (plane.unit, plane.noise);
-                if self.sheet_walk.is_some() && !self.measuring {
-                    if let Some(inverted) = insert_doc.inverted_clip(filter.handle) {
-                        if let Some(hole) = plane.outline(&inverted.boundary) {
-                            return Some((ClipSense::KeepOutside, hole));
-                        }
-                    }
-                }
-                plane.outline(&filter.boundary_points).map(|ring| (ClipSense::KeepInside, ring))
-            });
-            let terms = boundary.as_ref().map(|(sense, ring)| (*sense, ring.as_slice()));
             // In a plot a line along the edge of a clip stays where the clip
             // is stored as two corners, and goes at one turned inside out. At
             // one stored as a polygon, also a rectangle, it depends on how the
             // line goes on.
-            let ring_bounds = terms.map(|(_, ring)| Bounds::from_points(ring.iter().copied()));
-            let edge_lines = filter.zip(terms).filter(|_| self.skip_non_plot_layers).map(|(filter, (sense, ring))| {
-                let kind = match sense {
-                    ClipSense::KeepInside if filter.boundary_points.len() == 2 => ClipKind::TwoCorners,
-                    ClipSense::KeepInside if insert_doc.inverted_clip(filter.handle).is_none() => ClipKind::Polygon,
+            let boundary = filter.and_then(|filter| {
+                let plane = ClipPlane::new(filter, &to_world)?;
+                let inverted = insert_doc.inverted_clip(filter.handle);
+                if self.sheet_walk.is_some() && !self.measuring {
+                    if let Some(hole) = inverted.as_ref().and_then(|inverted| plane.clip(ClipKind::InsideOut, &inverted.boundary)) {
+                        return Some((ClipSense::KeepOutside, hole));
+                    }
+                }
+                let kind = match filter.boundary_points.len() {
+                    2 => ClipKind::TwoCorners,
+                    _ if inverted.is_none() => ClipKind::Polygon,
                     _ => ClipKind::InsideOut,
                 };
-                EdgeLines::new(kind, unit, noise, self.space_axes, ring)
+                plane.clip(kind, &filter.boundary_points).map(|clip| (ClipSense::KeepInside, clip))
             });
+            let terms = boundary.as_ref().map(|(sense, clip)| (*sense, clip.corners.as_slice()));
+            let ring_bounds = terms.map(|(_, ring)| Bounds::from_points(ring.iter().copied()));
+            let edge_lines = boundary.as_ref().map(|(_, clip)| clip).filter(|_| self.skip_non_plot_layers);
             if filter.is_some() && terms.is_none() && !self.measuring {
                 if let Some(mut source) = self.provenance(insert.common.handle) {
                     source.object = insert_id;
@@ -3344,7 +3336,7 @@ impl<'doc> Compiler<'doc> {
             }
             let previous_window = self.active_window;
             if let (Some((ClipSense::KeepInside, _)), Some(bounds)) = (terms, ring_bounds) {
-                let bounds = bounds.grown(edge_lines.map_or(0.0, |lines| lines.within));
+                let bounds = bounds.grown(edge_lines.map_or(0.0, |lines| lines.beside(lines.unit)));
                 if previous_window.is_some_and(|window| !window.overlaps(bounds)) {
                     self.restore_instances(previous);
                     continue;
@@ -3366,7 +3358,7 @@ impl<'doc> Compiler<'doc> {
             let picture_from = self.scene.pictures.len();
             let cut_from = self.cut_mark();
             let streamed_strokes = if let Some((sense, ring)) = terms.filter(|_| self.sheet_walk.is_some() && !self.measuring) {
-                self.stroke_cuts.push(StrokeCut::new(ring, sense, edge_lines, true));
+                self.stroke_cuts.push(StrokeCut::new(ring, sense, edge_lines.cloned(), true));
                 true
             } else {
                 false
@@ -3416,7 +3408,7 @@ impl<'doc> Compiler<'doc> {
                     fill_from,
                     glyph_from,
                     picture_from,
-                    (sense, ring, edge_lines),
+                    (sense, ring, edge_lines.cloned()),
                     self.curve_samples,
                 );
                 self.compact_cut_sources(cut_from);
@@ -8794,7 +8786,7 @@ fn clip_recent_geometry(
     fill_from: usize,
     glyph_from: usize,
     picture_from: usize,
-    (sense, polygon, edge_lines): (ClipSense, &[Vector2], Option<EdgeLines>),
+    (sense, polygon, edge_lines): (ClipSense, &[Vector2], Option<ClipCorners>),
     curve_samples: bool,
 ) {
     if polygon.len() < 3 {
@@ -8858,7 +8850,7 @@ struct StrokeCut {
 }
 
 impl StrokeCut {
-    fn new(ring: &[Vector2], sense: ClipSense, edge_lines: Option<EdgeLines>, logical: bool) -> Self {
+    fn new(ring: &[Vector2], sense: ClipSense, edge_lines: Option<ClipCorners>, logical: bool) -> Self {
         Self {
             polygon: PolygonCut::new(ring, sense).with_edge_lines(edge_lines),
             logical,

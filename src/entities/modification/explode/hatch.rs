@@ -19,6 +19,8 @@ use crate::types::{Matrix3, Vector2, Vector3};
 
 const EPS: f64 = 1.0e-9;
 const INTERSECTION_EPS: f64 = 1.0e-7;
+/// So near to a side of its loop AutoCAD leaves a line of the pattern out.
+const ON_SIDE: f64 = 1.0e-6;
 
 #[derive(Clone, Copy, Debug)]
 struct Bounds {
@@ -177,7 +179,7 @@ pub(crate) fn explode_hatch_bounded(hatch: &Hatch, max_parts: usize, on_sides: b
     let style = hatch.fill_style();
     // A side is one within the rounding of the numbers it is made of.
     let size = [bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y].into_iter().fold(0.0, |size: f64, v| size.max(v.abs()));
-    let on_side = (size * 64.0 * f64::EPSILON).max(INTERSECTION_EPS);
+    let on_side = (size * 64.0 * f64::EPSILON).max(ON_SIDE);
 
     // DWG and DXF store the definition lines already rotated by
     // `pattern_angle`, scaled by `pattern_scale` and, for a double hatch,
@@ -1118,15 +1120,18 @@ mod tests {
             let (x, y) = (f64::from(index % 100) * 10.0, f64::from(index / 100) * 10.0);
             LoopGeometry::new([(x, y), (x + 8.0, y), (x + 8.0, y + 8.0), (x, y + 8.0)].map(|(x, y)| Vector2::new(x, y)).to_vec(), false)
         }).collect();
-        let sides = Sides::new(&rooms, Vector2::UNIT_X, INTERSECTION_EPS);
+        let sides = Sides::new(&rooms, Vector2::UNIT_X, ON_SIDE);
         assert_eq!(sides.sides.len(), 20_000);
         let looks: usize = (0..500).map(|line| sides.beside(Vector2::new(3.0, f64::from(line) * 2.0)).len()).sum();
         assert_eq!(looks, 20_000);
         // Counted from the point the line is given by.
         let covered = sides.covered(Vector2::new(3.0, 18.0));
         assert_eq!(covered.len(), 100);
-        assert!((covered[1].0 - 7.0).abs() < 1e-6 && (covered[1].1 - 15.0).abs() < 1e-6);
+        assert!((covered[1].0 - 7.0).abs() < 2e-6 && (covered[1].1 - 15.0).abs() < 2e-6);
         assert!(sides.covered(Vector2::new(3.0, 17.0)).is_empty());
+        // Nine ten-millionths inside a side is on it, eleven are not.
+        assert_eq!(sides.covered(Vector2::new(3.0, 18.0 - 9e-7)).len(), 100);
+        assert!(sides.covered(Vector2::new(3.0, 18.0 - 11e-7)).is_empty());
     }
 
     fn square_hatch() -> Hatch {

@@ -77,7 +77,7 @@ pub use gpu::{
 pub use clip_edge::{clip_edge_line, ClipCorners, ClipEdgeLine, ClipKind};
 pub use dash::{pattern_runs, Run};
 pub use multileader::{multileader_parts, TextLineExtent};
-pub use placing::{clip_corners, place_point, place_within};
+pub use placing::{clip_corners, clip_hole, place_point, place_within};
 pub use solid::{solid_parts, SolidParts};
 pub use scene::{
     Curve, CurvedSurface, DrawPath, EntityRef, FallbackEntry, Fill, GlyphRun, Picture, Scene, SkippedEntity, Stroke,
