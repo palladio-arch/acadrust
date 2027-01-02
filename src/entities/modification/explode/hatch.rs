@@ -163,9 +163,10 @@ pub(crate) fn explode_hatch_bounded(hatch: &Hatch, max_parts: usize, on_sides: b
 
     let mut bounds = Bounds::empty();
     let paths = hatch.fill_paths();
+    let keeps_texts_clear = hatch.keeps_texts_clear();
     let loops: Vec<LoopGeometry> = paths.clone()
         .map(|path| {
-            let text_box = path.flags.bits() & BoundaryPathFlags::TEXTBOX.bits() != 0;
+            let text_box = keeps_texts_clear && path.flags.bits() & BoundaryPathFlags::TEXTBOX.bits() != 0;
             LoopGeometry::new(path_polygon(path, &mut bounds), text_box)
         })
         .filter(|l| l.polygon.len() >= 3)

@@ -136,33 +136,50 @@ fn painted(mut hatch: Hatch, at: (f64, f64)) -> bool {
     solid
 }
 
-/// The box of a text is kept clear, where two of them overlap and in a hole
-/// as well, and it is never filled.
+/// The box of a text is kept clear in a NORMAL hatch, where two of them
+/// overlap and in a hole as well, and it is never filled.
 #[test]
 fn a_text_box_only_keeps_clear() {
-    for style in [HatchStyleType::Normal, HatchStyleType::Outer] {
-        // A room with a hole, and two labels close to each other; a label in
-        // the hole. The neighbour shares a side with the room, or is away.
-        for neighbour in [20.0, 30.0] {
-            let mut paths = vec![square(0.0, 0.0, 20.0), square(11.0, 11.0, 7.0), square(neighbour, 0.0, 5.0), square(13.0, 13.0, 3.0)];
-            paths.extend([square(2.0, 2.0, 4.0), square(4.0, 4.0, 4.0)]);
-            for (path, flags) in paths.iter_mut().zip([1, 16, 1, 8, 8, 8]) {
+    // A room with a hole, and two labels close to each other; a label in
+    // the hole. The neighbour shares a side with the room, or is away.
+    for neighbour in [20.0, 30.0] {
+        let mut paths = vec![square(0.0, 0.0, 20.0), square(11.0, 11.0, 7.0), square(neighbour, 0.0, 5.0), square(13.0, 13.0, 3.0)];
+        paths.extend([square(2.0, 2.0, 4.0), square(4.0, 4.0, 4.0)]);
+        for (path, flags) in paths.iter_mut().zip([1, 16, 1, 8, 8, 8]) {
+            path.flags = BoundaryPathFlags::from_bits(flags);
+        }
+        let hatch = hatch(paths, HatchStyleType::Normal);
+        let fills = |at| painted(hatch.clone(), at);
+        assert!(fills((9.1, 2.7)) && fills((neighbour + 2.1, 2.3)));
+        assert!(!fills((12.1, 11.9)), "the hole");
+        assert!(!fills((14.1, 14.6)), "the label in the hole, neighbour at {neighbour}");
+        assert!(!fills((3.1, 2.7)), "a label");
+        assert!(!fills((5.1, 4.7)) && !fills((7.1, 7.3)), "where two labels overlap");
+    }
+}
+
+/// An OUTER hatch without a loop marked outer or outermost is not plotted.
+#[test]
+fn an_outer_hatch_without_a_marked_loop_plots_nothing() {
+    for (marks, plots) in [([0, 0], false), ([0, 8], false), ([8, 0], false), ([0, 16], true), ([1, 8], true)] {
+        for solid in [false, true] {
+            let mut paths = vec![square(0.0, 0.0, 10.0), square(3.0, 3.0, 4.0)];
+            for (path, flags) in paths.iter_mut().zip(marks) {
                 path.flags = BoundaryPathFlags::from_bits(flags);
             }
-            let hatch = hatch(paths, style);
-            let fills = |at| painted(hatch.clone(), at);
-            assert!(fills((9.1, 2.7)) && fills((neighbour + 2.1, 2.3)));
-            assert!(!fills((12.1, 11.9)), "the hole");
-            assert!(!fills((14.1, 14.6)), "the label in the hole, {style:?}, neighbour at {neighbour}");
-            assert!(!fills((3.1, 2.7)), "a label");
-            assert!(!fills((5.1, 4.7)) && !fills((7.1, 7.3)), "where two labels overlap, {style:?}");
+            let mut hatch = hatch(paths, HatchStyleType::Outer);
+            hatch.is_solid = solid;
+            let mut doc = CadDocument::new();
+            doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+            let scene = compile(&doc, &CompileOptions { skip_non_plot_layers: true, ..Default::default() });
+            assert_eq!(!scene.strokes.is_empty() || !scene.fills.is_empty(), plots, "marks {marks:?}, solid: {solid}");
         }
     }
 }
 
 /// Of the marked loops of an OUTER hatch what lies in an odd number is
-/// filled; a loop without a mark cuts nothing. The pattern and the solid fill
-/// agree.
+/// filled; a loop without a mark cuts nothing, the box of a text neither.
+/// The pattern and the solid fill agree.
 #[test]
 fn an_outer_hatch_counts_its_marked_loops() {
     // Two that share a side, one over both, and one inside the first.
@@ -177,7 +194,7 @@ fn an_outer_hatch_counts_its_marked_loops() {
     for (at, expected) in [((8.1, 3.3), true), ((17.2, 3.1), true), ((8.1, 8.4), false), ((12.1, 8.4), false), ((10.3, 12.1), true)] {
         assert_eq!(painted(loops(1), at), expected, "{at:?}");
     }
-    for (mark, expected) in [(1, false), (16, false), (0, true), (2, true)] {
+    for (mark, expected) in [(1, false), (16, false), (24, false), (0, true), (2, true), (8, true)] {
         assert_eq!(painted(loops(mark), (3.1, 2.7)), expected, "mark {mark} on the inner loop");
     }
 }

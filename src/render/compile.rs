@@ -2101,6 +2101,9 @@ impl<'doc> Compiler<'doc> {
             EntityType::Hatch(hatch) if hatch.is_mpolygon => {
                 self.draw_mpolygon(hatch, entity, frame, transform, source);
             }
+            EntityType::Hatch(hatch) if self.skip_non_plot_layers && hatch.plots_empty() => {
+                self.omit(source, kind_of(entity), DiagnosticKind::Empty, || "no loop of the OUTER hatch is marked outer or outermost".into());
+            }
             EntityType::Hatch(hatch) => {
                 let hatch = &*close_open_chains(hatch);
                 let hatch = &*chain_edges(hatch);

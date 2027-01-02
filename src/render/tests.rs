@@ -6350,7 +6350,8 @@ fn over_dense_hatch_fill_keeps_a_text_box_crossing_its_ring_clear() {
 
 /// #1087: a text box that overlaps another hole of its ring (an island or
 /// another text box) is kept clear as the pattern keeps it, and the fill
-/// keeps to the boundary.
+/// keeps to the boundary. In an OUTER hatch with marked loops a text box cuts
+/// nothing.
 #[test]
 fn over_dense_hatch_fill_keeps_text_boxes_overlapping_another_hole_clear() {
     use crate::entities::BoundaryPathFlags;
@@ -6373,8 +6374,9 @@ fn over_dense_hatch_fill_keeps_text_boxes_overlapping_another_hole_clear() {
         [(24.0, 4.0), (34.0, 4.0), (34.0, 8.0), (24.0, 8.0)],
     ];
     use crate::entities::HatchStyleType::{Normal, Outer};
-    // With the loops marked outer and outermost, and without marks.
-    for (style, marks) in [(Outer, [1, 16]), (Outer, [0, 0]), (Normal, [1, 16])] {
+    // With the loops marked outer and outermost, and without marks. The L is
+    // 1200 and the island 96; each box takes 96, 64 and 24 more.
+    for (style, marks, boxes_clear, expected) in [(Outer, [1, 16], false, 1104.0), (Outer, [0, 0], true, 920.0), (Normal, [1, 16], true, 920.0)] {
         let mut doc = doc();
         let mut pattern = crate::entities::HatchPattern::new("ANSI31");
         pattern.lines.push(crate::entities::HatchPatternLine {
@@ -6408,15 +6410,13 @@ fn over_dense_hatch_fill_keeps_text_boxes_overlapping_another_hole_clear() {
         assert!(painted(2.0, 30.0), "{style:?}: the L's band is painted");
         assert!(!painted(10.0, 13.0), "{style:?}: the island is painted");
         for (x, y) in [(34.0, 9.0), (26.0, 6.0), (32.0, 6.0), (10.0, 22.0)] {
-            assert!(!painted(x, y), "{style:?}: the text box at ({x}, {y}) is painted");
+            assert_eq!(!painted(x, y), boxes_clear, "{style:?}, {marks:?}: the text box at ({x}, {y})");
         }
         let area: f64 = triangles
             .as_chunks::<3>().0.iter()
             .map(|t| ((t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y)).abs() / 2.0)
             .sum();
-        // The L (1200) less the island (96), and less what each box adds to
-        // it: 96, 64 and 24.
-        assert!((area - 920.0).abs() < 1e-6, "{style:?}: the fill covers {area}");
+        assert!((area - expected).abs() < 1e-6, "{style:?}, {marks:?}: the fill covers {area}");
     }
 }
 
