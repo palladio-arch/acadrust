@@ -555,6 +555,35 @@ impl CadDocument {
         (has_name && block.name.starts_with("*U")).then_some(name)
     }
 
+    /// The attribute definitions in a block, by their handles in rising order.
+    fn definitions_in(&self, block: &BlockRecord) -> Vec<Handle> {
+        let is_definition = |handle: &Handle| matches!(self.get_entity(*handle), Some(EntityType::AttributeDefinition(_)));
+        let mut definitions: Vec<Handle> = block.entity_handles.iter().copied().filter(is_definition).collect();
+        definitions.sort_unstable();
+        definitions
+    }
+
+    /// See [`RecordNotes::unmarked_definitions`].
+    pub(super) fn unmarked_definitions(&self) -> SeededMap<Handle, Vec<Handle>> {
+        let definitions = self.entities.iter().filter(|entity| matches!(***entity, EntityType::AttributeDefinition(_)));
+        let owners: HashSet<Handle> = definitions.map(|entity| entity.common().owner_handle).collect();
+        if owners.is_empty() {
+            return SeededMap::default();
+        }
+        let blocks = self.block_records.iter();
+        blocks
+            .filter(|block| !block.flags.has_attributes && owners.contains(&block.handle))
+            .map(|block| (block.handle, self.definitions_in(block)))
+            .collect()
+    }
+
+    /// Whether a block that was read as one without attribute definitions, but
+    /// with some, still has these and no others.
+    pub(crate) fn has_unmarked_definitions(&self, block: &BlockRecord) -> bool {
+        let read = self.as_read.records.unmarked_definitions.get(&block.handle);
+        read.is_some_and(|read| *read == self.definitions_in(block))
+    }
+
     /// Note of each block what a save writes at its beginning by it now.
     pub(crate) fn note_begins(&mut self) {
         if self.version < DxfVersion::AC1018 {

@@ -2541,6 +2541,9 @@ struct RecordNotes {
     /// read, and the name that a save would have given its beginning, where
     /// that is not the block's own. A block without either is not listed.
     begins: SeededMap<Handle, (bool, Option<String>)>,
+    /// By the block's record, the attribute definitions that a block held at the
+    /// end of the read although it is marked as one without any.
+    unmarked_definitions: SeededMap<Handle, Vec<Handle>>,
     /// The hidden true name of each unnamed block to which the reading would
     /// have given it, had it not kept the name that is stored.
     hidden_block_names: SeededMap<Handle, String>,
@@ -7867,6 +7870,7 @@ impl CadDocument {
         let names = self.names_now();
         let hidden_line_types = self.hidden_line_types();
         let multiline_attributes = self.multiline_attributes();
+        let unmarked_definitions = self.unmarked_definitions();
         let noted_parts = self.noted_parts();
         let shown_sheet = paper_space_block_handle(self);
         let numbers = (!drawn.is_empty()).then(|| Arc::new(gone_names::NumbersRead::of(self)));
@@ -7878,6 +7882,7 @@ impl CadDocument {
         as_read.records.names = names;
         as_read.records.hidden_line_types = hidden_line_types;
         as_read.records.multiline_attributes = multiline_attributes;
+        as_read.records.unmarked_definitions = unmarked_definitions;
         as_read.records.numbers = numbers;
     }
 

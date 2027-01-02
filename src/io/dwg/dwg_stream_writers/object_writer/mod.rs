@@ -3087,6 +3087,7 @@ impl<'a> DwgObjectWriter<'a> {
                         Some(EntityType::AttributeDefinition(_))
                     )
                 })
+                && !(self.is_format_read() && self.document.has_unmarked_definitions(record))
         };
         self.writer.write_bit(has_attributes);
         // Is xref
