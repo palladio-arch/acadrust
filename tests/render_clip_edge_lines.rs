@@ -5,7 +5,7 @@
 
 use acadrust::entities::{EntityType, Insert, Line, LwPolyline, Viewport};
 use acadrust::objects::{Dictionary, ObjectType, SpatialFilter};
-use acadrust::render::{compile, compile_with, CompileOptions, DisplaySpace, Scene, SheetOptions};
+use acadrust::render::{clip_edge_line, compile, compile_with, CompileOptions, DisplaySpace, Scene, SheetOptions};
 use acadrust::tables::BlockRecord;
 use acadrust::types::{Handle, Matrix4, Vector2, Vector3};
 use acadrust::CadDocument;
@@ -194,6 +194,144 @@ fn a_line_along_a_slanted_edge_goes() {
     clip(&mut doc, insert, [LOW, (12.0, 2.0), (12.0, 5.0), (9.5, 7.5), (3.0, 7.5)].map(point).to_vec(), false);
     for scene in plot(&doc, DisplaySpace::Model) {
         assert_eq!(shown(&scene, &lines, &drawn), [false, false, true]);
+    }
+}
+
+/// What is plotted of a piece that lies along edges of a clip polygon, by
+/// where it begins, its middle lies and it ends, and by its direction.
+#[test]
+fn a_piece_along_the_edges_of_a_clip_polygon() {
+    // A step in the outline at (10, 5), and a slot with its floor from 13 to
+    // 24. All pieces run at y = 5.
+    let step: &[(f64, f64)] = &[(0.0, 0.0), (30.0, 0.0), (30.0, 9.0), (10.0, 9.0), (10.0, 5.0), (0.0, 5.0)];
+    let slot: &[(f64, f64)] = &[(0.0, 0.0), (33.0, 0.0), (33.0, 12.0), (24.0, 12.0), (24.0, 5.0), (13.0, 5.0), (13.0, 12.0), (0.0, 12.0)];
+    let all = |from: f64, to: f64| vec![[0.0, (to - from).abs()]];
+    let cases = [
+        // On one edge.
+        (step, 1.0, 9.0, vec![]),
+        (slot, 15.0, 20.0, vec![]),
+        // From inside to inside, or onto an edge.
+        (slot, 10.0, 25.0, all(10.0, 25.0)),
+        (slot, 29.0, 15.0, all(29.0, 15.0)),
+        // From an edge to inside, the middle inside.
+        (step, 3.0, 28.0, all(3.0, 28.0)),
+        (slot, 18.0, 32.0, all(18.0, 32.0)),
+        // The middle on the edge: the outline goes on to the other side, or comes back.
+        (step, 3.0, 15.0, all(3.0, 15.0)),
+        (slot, 15.0, 29.0, vec![]),
+        // From outside over the edge of the step, and out over it.
+        (step, -4.0, 26.0, vec![[14.0, 30.0]]),
+        (step, 26.0, -4.0, vec![[0.0, 16.0]]),
+        // Off the floor of the slot and out towards the smaller x: the outside alone.
+        (slot, 20.0, -5.0, vec![[20.0, 25.0]]),
+        (slot, 15.0, 40.0, vec![[0.0, 18.0]]),
+    ];
+    for (corners, from, to, expected) in cases {
+        for upright in [false, true] {
+            for reversed in [false, true] {
+                let place = |x: f64, y: f64| if upright { Vector2::new(700.0 + y, 300.0 + x) } else { Vector2::new(700.0 + x, 300.0 + y) };
+                let mut ring: Vec<_> = corners.iter().map(|&(x, y)| place(x, y)).collect();
+                if reversed {
+                    ring.reverse();
+                }
+                let line = clip_edge_line(&ring, place(from, 5.0), place(to, 5.0));
+                assert_eq!(line.plotted.as_ref(), Some(&expected), "{from} to {to}, upright: {upright}");
+                assert!(!line.ends_at_corner && !line.through_corner);
+            }
+        }
+    }
+    // With an end at a corner: along the whole edge nothing; on from the edge
+    // all, over the floor that its middle lies on.
+    let bays = [(0.0, 0.0), (30.0, 0.0), (30.0, 9.0), (21.0, 9.0), (21.0, 5.0), (17.0, 5.0), (17.0, 9.0), (8.0, 9.0), (8.0, 5.0), (0.0, 5.0)].map(point);
+    for (from, to, expected) in [
+        (0.0, 8.0, vec![]), (8.0, 0.0, vec![]), (2.0, 8.0, vec![]),
+        (8.0, 29.0, all(8.0, 29.0)), (29.0, 8.0, all(29.0, 8.0)),
+    ] {
+        let line = clip_edge_line(&bays, point((from, 5.0)), point((to, 5.0)));
+        assert!(line.ends_at_corner);
+        assert_eq!(line.plotted, Some(expected), "{from} to {to}");
+    }
+    // With the outside towards the larger x the edge of the step stays.
+    let mirrored: Vec<_> = step.iter().map(|&(x, y)| Vector2::new(-x, y)).collect();
+    let line = clip_edge_line(&mirrored, Vector2::new(4.0, 5.0), Vector2::new(-26.0, 5.0));
+    assert_eq!(line.plotted, Some(vec![[4.0, 30.0]]));
+
+    let ring: Vec<_> = step.iter().copied().map(point).collect();
+    assert!(clip_edge_line(&ring, point((10.0, 5.0)), point((25.0, 5.0))).ends_at_corner);
+    let through = clip_edge_line(&ring, point((8.0, 3.0)), point((13.0, 8.0)));
+    assert!(through.through_corner && through.plotted.is_none());
+    let apart = clip_edge_line(&ring, point((8.0, 3.0)), point((13.0, 3.0)));
+    assert!(!apart.through_corner && !apart.ends_at_corner && apart.plotted.is_none());
+}
+
+/// A line just beside an edge counts as inside the clip up to some hundred
+/// millionths of a unit, and beyond goes by where it lies.
+#[test]
+fn a_line_just_beside_an_edge_of_a_clip_polygon() {
+    for (off, shown) in [(0.0, false), (2e-9, true), (1e-4, false), (-2e-9, true), (-1e-4, true)] {
+        let mut doc = CadDocument::new();
+        let owner = block(&mut doc, "PART");
+        let line = line(&mut doc, Some(owner), (5.0, 7.5 + off), (9.0, 7.5 + off));
+        let insert = doc.add_entity(EntityType::Insert(Box::new(Insert::new("PART", Vector3::ZERO)))).unwrap();
+        clip(&mut doc, insert, corners(), false);
+        for scene in plot(&doc, DisplaySpace::Model) {
+            assert!((length(&scene, line) - if shown { 4.0 } else { 0.0 }).abs() < 1e-6, "{off:e} off: {}", length(&scene, line));
+        }
+    }
+}
+
+/// A line with one part on an edge that goes on inside, past a corner that
+/// turns inwards, is plotted with that part. On the edge alone it goes.
+#[test]
+fn a_line_that_goes_on_inside_past_an_inward_corner_stays_whole() {
+    // A room with two bays above its lower part; the floors of the bays and
+    // the sill between them lie on one line.
+    let notched = [(0.0, 0.0), (30.0, 0.0), (30.0, 9.0), (21.0, 9.0), (21.0, 5.0), (17.0, 5.0), (17.0, 9.0), (8.0, 9.0), (8.0, 5.0), (0.0, 5.0)];
+    // From, to, and where what is plotted of it begins and ends.
+    let cases = [
+        ((1.0, 5.0), (7.0, 5.0), None),
+        ((18.0, 5.0), (20.0, 5.0), None),
+        ((3.0, 5.0), (14.0, 5.0), Some((3.0, 14.0))),
+        ((14.0, 5.0), (3.0, 5.0), Some((3.0, 14.0))),
+        ((3.0, 5.0), (28.0, 5.0), Some((3.0, 28.0))),
+        ((10.0, 5.0), (20.0, 5.0), Some((10.0, 20.0))),
+        // From outside over the first floor, and out at the other end.
+        ((-6.0, 5.0), (40.0, 5.0), Some((8.0, 30.0))),
+        ((3.0, 4.95), (14.0, 4.95), Some((3.0, 14.0))),
+        ((1.0, 5.05), (7.0, 5.05), None),
+    ];
+    for (rotation, at) in [(0.0, Vector3::ZERO), (std::f64::consts::FRAC_PI_2, Vector3::new(410.0, -95.0, 0.0)), (0.45, Vector3::new(1830.5, 6612.25, 0.0))] {
+        for reversed in [false, true] {
+            let mut doc = CadDocument::new();
+            let owner = block(&mut doc, "PART");
+            let lines = cases.map(|(from, to, _)| line(&mut doc, Some(owner), from, to));
+            let mut single = LwPolyline::from_points([(3.0, 5.0), (14.0, 5.0)].map(point).to_vec());
+            single.common.owner_handle = owner;
+            let single = doc.add_entity(EntityType::LwPolyline(single)).unwrap();
+            let mut insert = Insert::new("PART", at);
+            insert.rotation = rotation;
+            let insert = doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
+            let mut ring = notched.map(point).to_vec();
+            if reversed {
+                ring.reverse();
+            }
+            clip(&mut doc, insert, ring, false);
+            for scene in plot(&doc, DisplaySpace::Model) {
+                assert!((length(&scene, single) - 11.0).abs() < 1e-6, "a polyline of one side");
+                for (handle, (from, to, expected)) in lines.iter().zip(cases) {
+                    // Back in the coordinates of the block.
+                    let (sin, cos) = rotation.sin_cos();
+                    let ends: Vec<f64> = scene.strokes.iter().filter(|stroke| stroke.source.handle == *handle).flat_map(|stroke| &stroke.points)
+                        .map(|p| (p.x - at.x) * cos + (p.y - at.y) * sin).collect();
+                    let shown = (!ends.is_empty()).then(|| ends.iter().fold((f64::MAX, f64::MIN), |(low, high), x| (low.min(*x), high.max(*x))));
+                    let whole = expected.map_or(0.0, |(low, high)| high - low);
+                    assert!((length(&scene, *handle) - whole).abs() < 1e-6, "{from:?} to {to:?}, turned {rotation}: {shown:?}");
+                    if let (Some(shown), Some(expected)) = (shown, expected) {
+                        assert!((shown.0 - expected.0).abs() < 1e-6 && (shown.1 - expected.1).abs() < 1e-6, "{from:?} to {to:?}: {shown:?}");
+                    }
+                }
+            }
+        }
     }
 }
 

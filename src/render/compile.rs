@@ -185,6 +185,7 @@ fn compile_scene<'a>(
         viewport_cull: None,
         active_window: None,
         number_size: 0.0,
+        space_axes: [Vector2::UNIT_X, Vector2::UNIT_Y],
         seam_ends: false,
         model_viewports: 0,
         current_viewport: None,
@@ -549,6 +550,8 @@ struct Compiler<'a> {
     /// The largest number that the places being drawn were worked out from
     /// on the way in through viewports and inserts, in units of the scene.
     number_size: f64,
+    /// X and Y of the space that is drawn, as they run in the scene.
+    space_axes: [Vector2; 2],
     /// Whether the path being drawn has two ends where it closes.
     seam_ends: bool,
     /// Model viewports drawn so far. The first one walks model space whole:
@@ -2698,6 +2701,8 @@ impl<'doc> Compiler<'doc> {
         let window = Bounds { low, high };
         let saved_size = self.number_size;
         self.number_size = saved_size.max(window.size()).max(transform_size(&to_paper).1);
+        let space_axes = [Vector3::UNIT_X, Vector3::UNIT_Y].map(|axis| xy(to_paper.apply_rotation(axis)));
+        let saved_axes = std::mem::replace(&mut self.space_axes, space_axes);
         let edge_lines = self.skip_non_plot_layers.then(|| EdgeLines::new(false, self.number_size));
         self.active_window = Some(window.grown(edge_lines.map_or(0.0, |lines| lines.within)));
         let saved_annotation = std::mem::replace(
@@ -2735,6 +2740,7 @@ impl<'doc> Compiler<'doc> {
         self.viewport_cull = saved_cull;
         self.active_window = saved_window;
         self.number_size = saved_size;
+        self.space_axes = saved_axes;
         self.pattern_scale = saved_scale;
         self.viewport_frozen = saved_frozen;
         self.visual = saved_visual;
@@ -3313,14 +3319,16 @@ impl<'doc> Compiler<'doc> {
             });
             let terms = boundary.as_ref().map(|(sense, ring)| (*sense, ring.as_slice()));
             // In a plot a line along the edge of a clip stays where the clip
-            // is stored as two corners, and goes at one stored as a polygon,
-            // be it a rectangle, or turned inside out.
+            // is stored as two corners, and goes at one turned inside out. At
+            // one stored as a polygon, also a rectangle, it depends on how the
+            // line goes on.
             let ring_bounds = terms.map(|(_, ring)| Bounds::from_points(ring.iter().copied()));
             self.number_size = ring_bounds.map_or(self.number_size, |bounds| bounds.size().max(self.number_size));
-            let edge_lines = self.skip_non_plot_layers.then(|| EdgeLines::new(
-                matches!(terms, Some((ClipSense::KeepInside, _))) && filter.is_some_and(|filter| filter.boundary_points.len() == 2),
-                self.number_size,
-            ));
+            let edge_lines = self.skip_non_plot_layers.then(|| match filter.filter(|_| matches!(terms, Some((ClipSense::KeepInside, _)))) {
+                Some(filter) if filter.boundary_points.len() == 2 => EdgeLines::new(true, self.number_size),
+                Some(filter) if insert_doc.inverted_clip(filter.handle).is_none() => EdgeLines::of_polygon(self.number_size, self.space_axes),
+                _ => EdgeLines::new(false, self.number_size),
+            });
             if filter.is_some() && terms.is_none() && !self.measuring {
                 if let Some(mut source) = self.provenance(insert.common.handle) {
                     source.object = insert_id;

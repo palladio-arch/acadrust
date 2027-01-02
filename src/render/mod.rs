@@ -23,6 +23,7 @@ mod attachment;
 #[cfg(feature = "render")]
 mod bitmap;
 mod clip;
+mod clip_edge;
 mod compile;
 mod curves;
 mod dash;
@@ -71,6 +72,7 @@ pub(crate) use compile::kind_of as entity_kind;
 pub use gpu::{
     render_rgba, render_rgba_with, RenderError, Renderer, RendererConfig, RgbaImage, HIGHLIGHT_RGB,
 };
+pub use clip_edge::{clip_edge_line, ClipEdgeLine};
 pub use dash::{pattern_runs, Run};
 pub use multileader::{multileader_parts, TextLineExtent};
 pub use scene::{
