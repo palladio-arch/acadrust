@@ -90,9 +90,9 @@ pub(crate) fn explode_leader_for_display(
             let mut spline = if under_text.is_some() {
                 let first = path[1] - path[0];
                 let mut spline = Spline::from_fit_points(path);
-                spline.begin_tangent = first;
+                spline.begin_tangent = first.normalize();
                 // The curve turns into the line under the text.
-                spline.end_tangent = level.unwrap_or(tail);
+                spline.end_tangent = level.unwrap_or(tail).normalize();
                 spline
             } else {
                 Spline::from_control_points((path.len().min(4) - 1) as i32, path)

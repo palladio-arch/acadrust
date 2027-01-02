@@ -410,6 +410,29 @@ fn a_closed_spline_has_two_ends_at_its_seam() {
     }
 }
 
+/// The stored tangent of a spline through fit points is its first derivative
+/// there, the length included: by the chord (here 9), its root (3) or evenly
+/// (1) the control points beside the ends lie a third of it away. Without
+/// tangents two points are joined straight.
+#[test]
+fn a_stored_tangent_counts_with_its_length() {
+    let (start, end) = (Vector3::ZERO, Vector3::UNIT_X * 9.0);
+    let (out, back) = (Vector3::new(1.0, 2.0, 0.0), Vector3::new(2.0, -1.0, 0.0));
+    for (method, step) in [(0, 9.0), (1, 3.0), (2, 1.0)] {
+        for (begin, close) in [(out, back), (Vector3::ZERO, Vector3::ZERO)] {
+            let mut spline = Spline::from_fit_points(vec![start, end]);
+            (spline.knot_parameterization, spline.begin_tangent, spline.end_tangent) = (method, begin, close);
+            let mut doc = CadDocument::new();
+            doc.add_entity(EntityType::Spline(Box::new(spline))).unwrap();
+            let scene = compile(&doc, &CompileOptions::default());
+            let [Curve::Cubic { p0, p1, p2, p3, .. }] = scene.strokes[0].curves[..] else { panic!("{:?}", scene.strokes[0].curves) };
+            let expected = if begin == out { [out * (step / 3.0), end - back * (step / 3.0)] } else { [end / 3.0, end * (2.0 / 3.0)] };
+            assert!(p0 == start && p3 == end);
+            assert!((p1 - expected[0]).length() < 1e-9 && (p2 - expected[1]).length() < 1e-9, "method {method}: {p1:?} and {p2:?}, not {expected:?}");
+        }
+    }
+}
+
 #[test]
 fn a_plot_restarts_each_tapered_segment_despite_plinegen() {
     let mut doc = dashed_drawing();

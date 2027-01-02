@@ -183,35 +183,44 @@ pub(crate) fn boundary_curves(hatch: &Hatch, path: &crate::entities::BoundaryPat
                     ));
                 }
             }
-            crate::entities::BoundaryEdge::Spline(spline) => {
-                let control: Vec<Vector3> = spline
-                    .control_points
-                    .iter()
-                    .map(|point| Vector3::new(point.x, point.y, hatch.elevation))
-                    .collect();
-                let weights: Vec<f64> = if spline.rational {
-                    spline.control_points.iter().map(|point| point.z).collect()
-                } else {
-                    Vec::new()
-                };
-                if control.len() >= 2 {
-                    let degree = usize::try_from(spline.degree).unwrap_or(3).max(1);
-                    curves.extend(nurbs_curves(degree, &control, &weights, &spline.knots));
-                } else if spline.fit_points.len() >= 2 {
-                    let points: Vec<Vector3> = spline
-                        .fit_points
-                        .iter()
-                        .map(|point| Vector3::new(point.x, point.y, hatch.elevation))
-                        .collect();
-                    curves.extend(fit_cubics(&points, spline.periodic));
-                }
-            }
+            crate::entities::BoundaryEdge::Spline(spline) => curves.extend(spline_edge_curves(spline, hatch.elevation)),
         }
     }
     curves
         .into_iter()
         .map(|curve| map_curve(curve, &|point| to_world(hatch, point)))
         .collect()
+}
+
+/// A spline edge of a hatch boundary, in the plane of the hatch: the curve of
+/// its control points, or without them the one through its fit points, as of
+/// a SPLINE.
+fn spline_edge_curves(edge: &crate::entities::SplineEdge, elevation: f64) -> Vec<Curve> {
+    if edge.control_points.len() >= 2 {
+        let control: Vec<Vector3> = edge.control_points.iter().map(|point| Vector3::new(point.x, point.y, elevation)).collect();
+        let weights: Vec<f64> = if edge.rational { edge.control_points.iter().map(|point| point.z).collect() } else { Vec::new() };
+        let degree = usize::try_from(edge.degree).unwrap_or(3).max(1);
+        return nurbs_curves(degree, &control, &weights, &edge.knots);
+    }
+    if edge.fit_points.len() < 2 {
+        return Vec::new();
+    }
+    let mut spline = Spline::from_fit_points(edge.fit_points.iter().map(|point| Vector3::new(point.x, point.y, elevation)).collect());
+    spline.flags.closed = edge.periodic;
+    spline.begin_tangent = Vector3::new(edge.start_tangent.x, edge.start_tangent.y, 0.0);
+    spline.end_tangent = Vector3::new(edge.end_tangent.x, edge.end_tangent.y, 0.0);
+    spline_curves(&spline)
+}
+
+/// Points along a piece of a spline edge, as close to it as those of an arc
+/// edge: one chord for every degree its control points turn.
+fn ring_samples(curve: &Curve) -> Vec<Vector3> {
+    let Curve::Cubic { p0, p1, p2, p3, weights } = curve else { return sample_curve(curve, 1) };
+    let points = [*p0, *p1, *p2, *p3];
+    let legs = points.windows(2).map(|pair| pair[1] - pair[0]).filter(|leg| leg.length_squared() > 0.0).collect::<Vec<_>>();
+    let turn: f64 = legs.windows(2).map(|pair| pair[0].cross(&pair[1]).length().atan2(pair[0].dot(&pair[1]))).sum();
+    let steps = ((turn / HATCH_RING_STEP_DEGREES.to_radians()).ceil() as usize).clamp(4, HATCH_RING_MAX_STEPS);
+    (0..=steps).map(|step| cubic_point(&points, weights, step as f64 / steps as f64)).collect()
 }
 
 pub(crate) fn path_ring(hatch: &Hatch, path: &crate::entities::BoundaryPath) -> Vec<Vector3> {
@@ -293,21 +302,10 @@ pub(crate) fn path_ring(hatch: &Hatch, path: &crate::entities::BoundaryPath) -> 
                 }
             }
             crate::entities::BoundaryEdge::Spline(spline) => {
-                let source: Vec<Vector3> = if spline.fit_points.len() >= 2 {
-                    spline
-                        .fit_points
-                        .iter()
-                        .map(|point| Vector3::new(point.x, point.y, hatch.elevation))
-                        .collect()
-                } else {
-                    spline
-                        .control_points
-                        .iter()
-                        .map(|point| Vector3::new(point.x, point.y, hatch.elevation))
-                        .collect()
-                };
-                for point in source {
-                    push_unique(&mut raw, point);
+                for curve in spline_edge_curves(spline, hatch.elevation) {
+                    for point in ring_samples(&curve) {
+                        push_unique(&mut raw, point);
+                    }
                 }
             }
         }
@@ -1939,25 +1937,24 @@ fn interpolate_fit_cubics(spline: &Spline) -> Option<Vec<Curve>> {
     let count = points.len();
     let intervals = if closed { count } else { count - 1 };
     let mut steps = Vec::with_capacity(intervals);
-    let mut chord = 0.0;
     for i in 0..intervals {
         let distance = (points[(i + 1) % count] - points[i]).length();
         if !distance.is_finite() || distance < 1e-12 {
             return None;
         }
-        chord += distance;
         steps.push(match spline.knot_parameterization {
             1 => distance.sqrt(),
             2 => 1.0,
             _ => distance,
         });
     }
-    let speed = chord / steps.iter().sum::<f64>();
     let slope = |i: usize| (points[(i + 1) % count] - points[i]) / steps[i];
     let corner = if closed { steps[intervals - 1] } else { 0.0 };
     let gamma = -2.0 * (corner + steps[0]);
 
-    // (upper diagonal, vector solution, cyclic correction solution).
+    // (upper diagonal, vector solution, cyclic correction solution). At an
+    // end a stored tangent is the first derivative, its length included;
+    // without one the second derivative is zero.
     let mut rows: Vec<(f64, Vector3, f64)> = Vec::with_capacity(count);
     for i in 0..count {
         let (lower, mut diag, upper, value) = if !closed && i == 0 {
@@ -1965,7 +1962,7 @@ fn interpolate_fit_cubics(spline: &Spline) -> Option<Vec<Curve>> {
                 (0.0, 1.0, 0.0, Vector3::ZERO)
             } else {
                 let h = steps[0];
-                let value = (slope(0) - spline.begin_tangent.normalize() * speed) * 6.0;
+                let value = (slope(0) - spline.begin_tangent) * 6.0;
                 (0.0, 2.0 * h, h, value)
             }
         } else if !closed && i == count - 1 {
@@ -1973,7 +1970,7 @@ fn interpolate_fit_cubics(spline: &Spline) -> Option<Vec<Curve>> {
                 (0.0, 1.0, 0.0, Vector3::ZERO)
             } else {
                 let h = steps[i - 1];
-                let value = (spline.end_tangent.normalize() * speed - slope(i - 1)) * 6.0;
+                let value = (spline.end_tangent - slope(i - 1)) * 6.0;
                 (h, 2.0 * h, 0.0, value)
             }
         } else {

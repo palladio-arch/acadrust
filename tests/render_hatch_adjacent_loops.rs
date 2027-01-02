@@ -2,10 +2,65 @@
 //! lying inside.
 #![cfg(feature = "render")]
 
-use acadrust::entities::{BoundaryEdge, BoundaryPath, EntityType, Hatch, PolylineEdge};
+use acadrust::entities::{BoundaryEdge, BoundaryPath, EntityType, Hatch, Insert, LineEdge, PolylineEdge, SplineEdge};
 use acadrust::render::{compile, CompileOptions};
-use acadrust::types::Vector3;
+use acadrust::tables::BlockRecord;
+use acadrust::types::{Vector2, Vector3};
 use acadrust::CadDocument;
+
+/// A spline edge is filled along its curve, also in a turned, mirrored and
+/// stretched block.
+#[test]
+fn a_spline_edge_is_filled_along_its_curve() {
+    let spline = |degree, weighted, control: &[(f64, f64, f64)], fit: &[(f64, f64)]| BoundaryEdge::Spline(SplineEdge {
+        degree,
+        rational: weighted,
+        periodic: false,
+        knots: if control.is_empty() { Vec::new() } else { [vec![0.0; control.len()], vec![1.0; control.len()]].concat() },
+        control_points: control.iter().map(|&(x, y, w)| Vector3::new(x, y, w)).collect(),
+        fit_points: fit.iter().map(|&(x, y)| Vector2::new(x, y)).collect(),
+        start_tangent: Vector2::ZERO,
+        end_tangent: Vector2::ZERO,
+    });
+    let line = |from: (f64, f64), to: (f64, f64)| BoundaryEdge::Line(LineEdge {
+        start: Vector2::new(from.0, from.1), end: Vector2::new(to.0, to.1),
+    });
+    let arch = [(0.0, 0.0, 1.0), (0.0, 10.0, 1.0), (10.0, 10.0, 1.0), (10.0, 0.0, 1.0)];
+    let quarter = [(10.0, 0.0, 1.0), (10.0, 10.0, 0.5_f64.sqrt()), (0.0, 10.0, 1.0)];
+    let cases = [
+        // y = 30 t (1 - t) over x = 10 (3 t^2 - 2 t^3): 1800 / 30. Its control points enclose 100.
+        ("an arch alone", vec![spline(3, false, &arch, &[])], 60.0),
+        ("an arch and its chord", vec![spline(3, false, &arch, &[]), line((10.0, 0.0), (0.0, 0.0))], 60.0),
+        // The control points say what the curve is; the fit points lie on it.
+        ("an arch with fit points", vec![spline(3, false, &arch, &[(0.0, 0.0), (5.0, 7.5), (10.0, 0.0)])], 60.0),
+        // A quarter of a circle of 10 by its weights.
+        ("a quarter circle", vec![spline(2, true, &quarter, &[]), line((0.0, 10.0), (0.0, 0.0)), line((0.0, 0.0), (10.0, 0.0))],
+            25.0 * std::f64::consts::PI),
+        // The natural cubic through the three: each half has 25 under its chord and 6.25 above it.
+        ("through fit points", vec![spline(3, false, &[], &[(0.0, 0.0), (10.0, 5.0), (20.0, 0.0)])], 62.5),
+    ];
+    for (name, edges, expected) in cases {
+        for (scale, angle) in [((1.0, 1.0), 0.0), ((3.0, -0.5), 0.7)] {
+            let mut doc = CadDocument::new();
+            let mut block = BlockRecord::new("HOLDER");
+            block.handle = doc.allocate_handle();
+            let mut hatch = Hatch::solid();
+            hatch.common.owner_handle = block.handle;
+            let mut path = BoundaryPath::external();
+            path.edges = edges.clone();
+            hatch.paths.push(path);
+            doc.block_records.add(block).unwrap();
+            doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+            let holder = Insert::new("HOLDER", Vector3::new(40.0, 30.0, 0.0)).with_scale(scale.0, scale.1, 1.0).with_rotation(angle);
+            doc.add_entity(EntityType::Insert(Box::new(holder))).unwrap();
+            let area: f64 = compile(&doc, &CompileOptions::default()).fills.iter()
+                .flat_map(|fill| fill.triangles.as_chunks::<3>().0.iter())
+                .map(|t| (t[1] - t[0]).cross(&(t[2] - t[0])).length() / 2.0).sum();
+            let expected = expected * (scale.0 * scale.1).abs();
+            assert!((area - expected).abs() < expected * 2e-4, "{name}, scaled {scale:?}: filled {area}, not {expected}");
+        }
+    }
+}
 
 fn filled_area(loops: &[&[(f64, f64)]]) -> f64 {
     let mut hatch = Hatch::solid();
