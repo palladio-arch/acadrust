@@ -13,6 +13,22 @@ pub(super) struct Bounds {
 /// Within this a line lies on an edge, and bounds touch.
 const EPS: f64 = 1e-8;
 
+/// What a cut does with a straight line along one of its edges.
+#[derive(Clone, Copy)]
+pub(super) struct EdgeLines {
+    pub stay: bool,
+    /// How far from the edge a line still counts as on it.
+    pub within: f64,
+}
+
+impl EdgeLines {
+    /// `size` is that of the largest number the places come from, in units of
+    /// the scene: each step from there rounds by a part of it.
+    pub(super) fn new(stay: bool, size: f64) -> Self {
+        Self { stay, within: (size * 64.0 * f64::EPSILON).max(EPS) }
+    }
+}
+
 impl Bounds {
     pub(super) fn from_points(points: impl IntoIterator<Item = Vector2>) -> Self {
         points.into_iter().fold(
@@ -35,8 +51,22 @@ impl Bounds {
     }
 
     pub(super) fn overlaps(self, other: Self) -> bool {
-        self.low.x <= other.high.x + EPS && self.high.x >= other.low.x - EPS
-            && self.low.y <= other.high.y + EPS && self.high.y >= other.low.y - EPS
+        self.overlaps_within(other, EPS)
+    }
+
+    fn overlaps_within(self, other: Self, eps: f64) -> bool {
+        self.low.x <= other.high.x + eps && self.high.x >= other.low.x - eps
+            && self.low.y <= other.high.y + eps && self.high.y >= other.low.y - eps
+    }
+
+    pub(super) fn grown(self, by: f64) -> Self {
+        let by = Vector2::new(by, by);
+        Self { low: self.low - by, high: self.high + by }
+    }
+
+    /// The size of the largest number in it.
+    pub(super) fn size(self) -> f64 {
+        [self.low.x, self.low.y, self.high.x, self.high.y].into_iter().fold(0.0, |size, v| v.abs().max(size))
     }
 }
 
@@ -50,9 +80,8 @@ pub(super) enum Cut {
 pub(super) struct PolygonCut {
     pub ring: Vec<Vector2>,
     pub sense: ClipSense,
-    /// Whether a straight line stays where it runs along an edge. `None`
-    /// counts the edge as part of the polygon.
-    edge_lines: Option<bool>,
+    /// `None` counts an edge as part of the polygon.
+    edge_lines: Option<EdgeLines>,
     bounds: Bounds,
     edges: Vec<(Vector2, Vector2, Bounds)>,
 }
@@ -71,24 +100,29 @@ impl PolygonCut {
         }
     }
 
-    pub(super) fn with_edge_lines(mut self, edge_lines: Option<bool>) -> Self {
+    pub(super) fn with_edge_lines(mut self, edge_lines: Option<EdgeLines>) -> Self {
         self.edge_lines = edge_lines;
         self
+    }
+
+    fn within(&self) -> f64 {
+        self.edge_lines.map_or(EPS, |lines| lines.within)
     }
 
     /// Whether the dot of a line at `point` stays.
     pub(super) fn keeps_dot(&self, point: Vector2) -> bool {
         match self.edge_lines {
-            Some(stays) if self.edges.iter().any(|edge| lies_on(point, edge)) => stays,
+            Some(lines) if self.edges.iter().any(|edge| lies_on(point, edge, lines.within)) => lines.stay,
             _ => self.keeps(point),
         }
     }
 
     pub(super) fn classify(&self, bounds: Bounds) -> Cut {
-        if !self.bounds.overlaps(bounds) {
+        let within = self.within();
+        if !self.bounds.overlaps_within(bounds, within) {
             return if self.sense == ClipSense::KeepInside { Cut::Drop } else { Cut::Keep };
         }
-        if self.edges.iter().any(|(_, _, edge)| edge.overlaps(bounds)) {
+        if self.edges.iter().any(|(_, _, edge)| edge.overlaps_within(bounds, within)) {
             return Cut::Crosses;
         }
         if self.keeps(bounds.low) { Cut::Keep } else { Cut::Drop }
@@ -137,8 +171,9 @@ impl PolygonCut {
         stops.push(1.0);
         // Along an edge the crossing of the two is rounding; the ends of the
         // edge are where the line comes to it and leaves it.
-        let along = |edge: &(Vector2, Vector2, Bounds)| self.edge_lines.is_some() && a != b && runs_along(a, b, edge);
-        for edge in self.edges.iter().filter(|edge| edge.2.overlaps(bounds)) {
+        let within = self.within();
+        let along = |edge: &(Vector2, Vector2, Bounds)| self.edge_lines.is_some() && a != b && runs_along(a, b, edge, within);
+        for edge in self.edges.iter().filter(|edge| edge.2.overlaps_within(bounds, within)) {
             if along(edge) {
                 let d = b - a;
                 let length = d.x * d.x + d.y * d.y;
@@ -155,7 +190,7 @@ impl PolygonCut {
         for interval in stops.windows(2) {
             let middle = a + (b - a) * (0.5 * (interval[0] + interval[1]));
             let kept = match self.edge_lines {
-                Some(stays) if self.edges.iter().any(|edge| lies_on(middle, edge) && along(edge)) => stays,
+                Some(lines) if self.edges.iter().any(|edge| lies_on(middle, edge, within) && along(edge)) => lines.stay,
                 _ => self.keeps(middle),
             };
             if kept {
@@ -170,15 +205,15 @@ impl PolygonCut {
     }
 }
 
-fn lies_on(point: Vector2, &(a, b, bounds): &(Vector2, Vector2, Bounds)) -> bool {
-    bounds.overlaps(Bounds { low: point, high: point }) && distance_to_line(point, a, b) <= EPS
+fn lies_on(point: Vector2, &(a, b, bounds): &(Vector2, Vector2, Bounds), within: f64) -> bool {
+    bounds.overlaps_within(Bounds { low: point, high: point }, within) && distance_to_line(point, a, b) <= within
 }
 
 /// Whether the line `ab` and an edge are on one line, as seen from the longer
 /// of the two.
-fn runs_along(a: Vector2, b: Vector2, &(p, q, _): &(Vector2, Vector2, Bounds)) -> bool {
-    (distance_to_line(a, p, q) <= EPS && distance_to_line(b, p, q) <= EPS)
-        || (distance_to_line(p, a, b) <= EPS && distance_to_line(q, a, b) <= EPS)
+fn runs_along(a: Vector2, b: Vector2, &(p, q, _): &(Vector2, Vector2, Bounds), within: f64) -> bool {
+    (distance_to_line(a, p, q) <= within && distance_to_line(b, p, q) <= within)
+        || (distance_to_line(p, a, b) <= within && distance_to_line(q, a, b) <= within)
 }
 
 fn distance_to_line(point: Vector2, a: Vector2, b: Vector2) -> f64 {

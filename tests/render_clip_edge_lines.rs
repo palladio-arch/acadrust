@@ -7,7 +7,7 @@ use acadrust::entities::{EntityType, Insert, Line, LwPolyline, Viewport};
 use acadrust::objects::{Dictionary, ObjectType, SpatialFilter};
 use acadrust::render::{compile, compile_with, CompileOptions, DisplaySpace, Scene, SheetOptions};
 use acadrust::tables::BlockRecord;
-use acadrust::types::{Handle, Vector2, Vector3};
+use acadrust::types::{Handle, Matrix4, Vector2, Vector3};
 use acadrust::CadDocument;
 
 const LOW: (f64, f64) = (3.0, 2.0);
@@ -128,6 +128,58 @@ fn a_line_along_the_edge_of_a_block_clip_stays_only_at_two_corners() {
             let [sheet, _] = plot(&doc, DisplaySpace::Model);
             let expected: Vec<_> = [stays; 8].into_iter().chain([!inside_out, inside_out]).collect();
             assert_eq!(shown(&sheet, &lines, &drawn), expected, "{name}, turned {rotation}");
+        }
+    }
+}
+
+/// Far from the origin two numbers that follow one another lie further apart
+/// than any rounding near it.
+#[test]
+fn far_from_the_origin_a_line_along_the_edge_is_still_on_it() {
+    let drawn: Vec<_> = ON_EDGE.into_iter().chain([((5.0, 7.48), (6.0, 7.48)), ((5.0, 7.52), (6.0, 7.52))]).collect();
+    for (place, scale) in [(0.0, None), (1.8e8, None), (1.8e8, Some(1.0)), (1.8e8, Some(0.2)), (6.6e8, Some(0.1))] {
+        for (boundary, stays) in [(vec![point(HIGH), point(LOW)], true), (corners().into_iter().rev().collect(), false)] {
+            for step in 0..20 {
+                let (at, angle) = (Vector3::new(place + 0.37 * f64::from(step), place / 1.7 - 1.13, 0.0), 0.31 * f64::from(step));
+                let mut doc = CadDocument::new();
+                let owner = block(&mut doc, "PART");
+                let lines: Vec<_> = drawn.iter().map(|(from, to)| line(&mut doc, Some(owner), *from, *to)).collect();
+                let mut insert = Insert::new("PART", at).with_scale(-1.0, 1.0, 1.0);
+                insert.rotation = angle;
+                let insert = doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
+                clip(&mut doc, insert, boundary.clone(), false);
+                // As stored by a program: both matrices start in the drawing.
+                let placed = Matrix4::translation(at.x, at.y, 0.0) * Matrix4::rotation_z(angle) * Matrix4::scaling(-1.0, 1.0, 1.0);
+                let back = Matrix4::scaling(-1.0, 1.0, 1.0) * Matrix4::rotation_z(-angle) * Matrix4::translation(-at.x, -at.y, 0.0);
+                for object in doc.objects.values_mut() {
+                    if let ObjectType::SpatialFilter(filter) = object {
+                        (filter.inverse_block_transform, filter.clip_bound_transform) = (back, back);
+                    }
+                }
+                let space = if let Some(scale) = scale {
+                    let middle = placed.transform_point(Vector3::new(7.5, 4.75, 0.0));
+                    let mut view = Viewport::new();
+                    view.id = 2;
+                    (view.width, view.height) = (40.0, 40.0);
+                    view.view_height = 40.0 / scale;
+                    view.view_center = middle;
+                    view.view_direction = Vector3::UNIT_Z;
+                    doc.add_entity_to_layout(EntityType::Viewport(Box::new(view)), "Layout1").unwrap();
+                    DisplaySpace::Layout("Layout1".into())
+                } else {
+                    DisplaySpace::Model
+                };
+                for scene in plot(&doc, space) {
+                    let shown: Vec<_> = lines.iter().map(|handle| length(&scene, *handle) / scale.unwrap_or(1.0)).collect();
+                    let whole = drawn.iter().enumerate().map(|(index, (from, to))| {
+                        let drawn = if index < 8 { stays } else { index == 8 };
+                        if drawn { (point(*to) - point(*from)).length() } else { 0.0 }
+                    });
+                    for (index, (length, whole)) in shown.iter().zip(whole).enumerate() {
+                        assert!((length - whole).abs() < 1e-4, "{place:e}, {scale:?}, two corners {stays}, step {step}, line {index}: {length} of {whole}");
+                    }
+                }
+            }
         }
     }
 }

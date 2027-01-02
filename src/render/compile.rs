@@ -14,7 +14,7 @@ use super::curves::{
 };
 use super::dash::{fit_periodic, fit_runs, fitted_elements, fitted_work, polyline_length, runs_on_segments,
     visit_segment_pieces_at, Run, SegmentPiece, MAX_PATTERN_REPEATS};
-use super::polygon_cut::{xy, Bounds, Cut, PolygonCut};
+use super::polygon_cut::{xy, Bounds, Cut, EdgeLines, PolygonCut};
 use super::scene::{
     Curve, DrawPath, EntityRef, FallbackEntry, Scene, SkippedEntity, Stroke, StrokePattern,
 };
@@ -184,6 +184,7 @@ fn compile_scene<'a>(
         decorated_sources: Vec::new(),
         viewport_cull: None,
         active_window: None,
+        number_size: 0.0,
         model_viewports: 0,
         current_viewport: None,
         template_viewports: if sheet { template_viewports(doc, &block) } else { HashSet::new() },
@@ -544,6 +545,9 @@ struct Compiler<'a> {
     /// clipped.
     viewport_cull: Option<ViewportCull>,
     active_window: Option<Bounds>,
+    /// The largest number that the places being drawn were worked out from
+    /// on the way in through viewports and inserts, in units of the scene.
+    number_size: f64,
     /// Model viewports drawn so far. The first one walks model space whole:
     /// measuring costs one walk, which only pays off from the second viewport.
     model_viewports: usize,
@@ -2669,7 +2673,12 @@ impl<'doc> Compiler<'doc> {
                 });
             }
         }
-        self.active_window = Some(Bounds { low, high });
+        // A plot leaves out a line along the edge of a window.
+        let window = Bounds { low, high };
+        let saved_size = self.number_size;
+        self.number_size = saved_size.max(window.size()).max(transform_size(&to_paper).1);
+        let edge_lines = self.skip_non_plot_layers.then(|| EdgeLines::new(false, self.number_size));
+        self.active_window = Some(window.grown(edge_lines.map_or(0.0, |lines| lines.within)));
         let saved_annotation = std::mem::replace(
             &mut self.annotation,
             super::annotation::AnnotationView::of(self.doc, viewport),
@@ -2681,8 +2690,6 @@ impl<'doc> Compiler<'doc> {
         let instances = self.sheet_walk.as_mut().map(|state| std::mem::take(&mut state.instances));
         let clips = sheet_boundary.and_then(|boundary| self.push_clip(boundary));
         let streamed_strokes = self.sheet_walk.is_some() && clip.len() >= 3;
-        // A plot leaves out a line along the edge of a window.
-        let edge_lines = self.skip_non_plot_layers.then_some(false);
         if streamed_strokes {
             self.stroke_cuts.push(StrokeCut::new(&clip, ClipSense::KeepInside, edge_lines, true));
         }
@@ -2706,6 +2713,7 @@ impl<'doc> Compiler<'doc> {
         self.model_viewports += 1;
         self.viewport_cull = saved_cull;
         self.active_window = saved_window;
+        self.number_size = saved_size;
         self.pattern_scale = saved_scale;
         self.viewport_frozen = saved_frozen;
         self.visual = saved_visual;
@@ -3265,8 +3273,14 @@ impl<'doc> Compiler<'doc> {
             } else {
                 spatial_filter(insert_doc, insert).filter(|filter| filter.display_enabled)
             };
+            let saved_size = self.number_size;
+            let (scale, offset) = transform_size(transform);
+            let at = insert.insert_point;
+            self.number_size = saved_size.max(transform_size(&to_world).1).max(offset)
+                .max(scale * at.x.abs().max(at.y.abs()));
             let boundary = filter.and_then(|filter| {
-                let mapping = clip_to_world(filter, &to_world)?;
+                let (mapping, size) = clip_to_world(filter, &to_world)?;
+                self.number_size = self.number_size.max(size);
                 if self.sheet_walk.is_some() && !self.measuring {
                     if let Some(inverted) = insert_doc.inverted_clip(filter.handle) {
                         if let Some(hole) = clip_polygon_world(&inverted.boundary, &mapping) {
@@ -3280,9 +3294,12 @@ impl<'doc> Compiler<'doc> {
             // In a plot a line along the edge of a clip stays where the clip
             // is stored as two corners, and goes at one stored as a polygon,
             // be it a rectangle, or turned inside out.
-            let edge_lines = self.skip_non_plot_layers.then(|| {
-                matches!(terms, Some((ClipSense::KeepInside, _))) && filter.is_some_and(|filter| filter.boundary_points.len() == 2)
-            });
+            let ring_bounds = terms.map(|(_, ring)| Bounds::from_points(ring.iter().copied()));
+            self.number_size = ring_bounds.map_or(self.number_size, |bounds| bounds.size().max(self.number_size));
+            let edge_lines = self.skip_non_plot_layers.then(|| EdgeLines::new(
+                matches!(terms, Some((ClipSense::KeepInside, _))) && filter.is_some_and(|filter| filter.boundary_points.len() == 2),
+                self.number_size,
+            ));
             if filter.is_some() && terms.is_none() && !self.measuring {
                 if let Some(mut source) = self.provenance(insert.common.handle) {
                     source.object = insert_id;
@@ -3292,10 +3309,11 @@ impl<'doc> Compiler<'doc> {
                 }
             }
             let previous_window = self.active_window;
-            if let Some((ClipSense::KeepInside, ring)) = terms {
-                let bounds = Bounds::from_points(ring.iter().copied());
+            if let (Some((ClipSense::KeepInside, _)), Some(bounds)) = (terms, ring_bounds) {
+                let bounds = bounds.grown(edge_lines.map_or(0.0, |lines| lines.within));
                 if previous_window.is_some_and(|window| !window.overlaps(bounds)) {
                     self.restore_instances(previous);
+                    self.number_size = saved_size;
                     continue;
                 }
                 self.active_window = Some(previous_window.map_or(bounds, |window| window.intersect(bounds)));
@@ -3353,6 +3371,7 @@ impl<'doc> Compiler<'doc> {
             }
             self.restore_clips(clips);
             self.active_window = previous_window;
+            self.number_size = saved_size;
             if streamed_strokes {
                 self.stroke_cuts.pop();
             }
@@ -8656,7 +8675,16 @@ fn point_along(points: &[Vector3], distance: f64) -> Option<(Vector3, Vector3)> 
     Some((*last, delta * (1.0 / length)))
 }
 
-fn clip_to_world(filter: &crate::objects::SpatialFilter, block_to_world: &Transform) -> Option<Transform> {
+/// The most a transform stretches, and how far it moves, in the plane.
+fn transform_size(transform: &Transform) -> (f64, f64) {
+    let [x, y] = [transform.matrix.m[0], transform.matrix.m[1]];
+    let length = |row: [f64; 4]| row[0].hypot(row[1]).hypot(row[2]);
+    (length(x).max(length(y)), x[3].abs().max(y[3].abs()))
+}
+
+/// From the plane of the clip to the scene, and the size there of the largest
+/// number on the way.
+fn clip_to_world(filter: &crate::objects::SpatialFilter, block_to_world: &Transform) -> Option<(Transform, f64)> {
     // The stored matrices both start in the parent space at clip creation.
     // Undo the world-to-clip map, then apply the original inverse INSERT
     // before placing the boundary in the current block instance.
@@ -8669,7 +8697,10 @@ fn clip_to_world(filter: &crate::objects::SpatialFilter, block_to_world: &Transf
     let translation = linear * -Vector3::new(m[0][3], m[1][3], m[2][3]);
     let clip_to_original = Matrix4::translation(translation.x, translation.y, translation.z)
         * Matrix4::from_matrix3(linear);
-    Some(Transform::from_matrix(filter.inverse_block_transform * clip_to_original).then(block_to_world))
+    let to_block = Transform::from_matrix(filter.inverse_block_transform);
+    let (shrink, offset) = transform_size(&to_block);
+    let size = transform_size(block_to_world).0 * offset.max(shrink * translation.x.abs().max(translation.y.abs()));
+    Some((Transform::from_matrix(to_block.matrix * clip_to_original).then(block_to_world), size))
 }
 
 fn clip_polygon_world(points: &[Vector2], clip_to_world: &Transform) -> Option<Vec<Vector2>> {
@@ -8748,7 +8779,7 @@ fn clip_recent_geometry(
     fill_from: usize,
     glyph_from: usize,
     picture_from: usize,
-    (sense, polygon, edge_lines): (ClipSense, &[Vector2], Option<bool>),
+    (sense, polygon, edge_lines): (ClipSense, &[Vector2], Option<EdgeLines>),
     curve_samples: bool,
 ) {
     if polygon.len() < 3 {
@@ -8806,7 +8837,7 @@ struct StrokeCut {
 }
 
 impl StrokeCut {
-    fn new(ring: &[Vector2], sense: ClipSense, edge_lines: Option<bool>, logical: bool) -> Self {
+    fn new(ring: &[Vector2], sense: ClipSense, edge_lines: Option<EdgeLines>, logical: bool) -> Self {
         Self {
             polygon: PolygonCut::new(ring, sense).with_edge_lines(edge_lines),
             logical,
