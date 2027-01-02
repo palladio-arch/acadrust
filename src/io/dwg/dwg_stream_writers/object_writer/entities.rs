@@ -3952,9 +3952,10 @@ impl<'a> DwgObjectWriter<'a> {
             self.writer.write_bit_double(row.height);
         }
         self.writer.write_bit_long(e.field_handles.len() as i32);
+        // The table owns its cells' fields; each cell points at its own.
         for handle in &e.field_handles {
             self.writer
-                .write_handle(DwgReferenceType::HardPointer, handle.value());
+                .write_handle(DwgReferenceType::HardOwnership, handle.value());
         }
         self.write_table_cell_style(e.base_style.as_ref(), e.empty_base_style_type);
         self.writer.write_bit_long(e.merged_ranges.len() as i32);

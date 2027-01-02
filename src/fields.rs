@@ -3238,6 +3238,12 @@ impl CadDocument {
         (texts, lines, fills)
     }
 
+    /// Draws a table's block anew and puts a field into each of the cells given
+    /// by row and column. Returns the field of each, or `None` without a table.
+    ///
+    /// The cell's text in the block owns such a field, and the table lists it
+    /// among its own as well, so a saved file names two owners for it.
+    /// [`Self::set_table_cell_field`] makes one that the table alone owns.
     pub fn build_table_block(
         &mut self,
         table: Handle,
