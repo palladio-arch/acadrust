@@ -2138,7 +2138,9 @@ impl<'doc> Compiler<'doc> {
                     None => None,
                 };
                 let Some(lines) =
-                    crate::entities::modification::explode::explode_hatch_bounded(cropped.as_ref().unwrap_or(hatch), cap)
+                    crate::entities::modification::explode::explode_hatch_bounded(
+                        cropped.as_ref().unwrap_or(hatch), cap, !self.skip_non_plot_layers,
+                    )
                 else {
                     if cap < limit {
                         // Over the caller's density cap (#1081): a light fill

@@ -91,7 +91,7 @@ impl LoopGeometry {
 /// API.  A solid or gradient HATCH returns an empty vector, matching native
 /// ACAD EXPLODE (the source object survives).
 pub(super) fn explode_hatch(hatch: &Hatch) -> Vec<EntityType> {
-    explode_hatch_bounded(hatch, MAX_HATCH_PATTERN_LINES).unwrap_or_default()
+    explode_hatch_bounded(hatch, MAX_HATCH_PATTERN_LINES, true).unwrap_or_default()
 }
 
 /// Most pattern lines (LINE and POINT parts) one patterned hatch explodes
@@ -103,8 +103,9 @@ pub(crate) const MAX_HATCH_PATTERN_LINES: usize = 1_000_000;
 
 /// [`explode_hatch`] with an explicit bound: `None` when the pattern needs
 /// more than `max_parts` parts (checked before the scan lines are listed and
-/// while they are walked, so nothing beyond the bound is built).
-pub(crate) fn explode_hatch_bounded(hatch: &Hatch, max_parts: usize) -> Option<Vec<EntityType>> {
+/// while they are walked, so nothing beyond the bound is built). Without
+/// `on_sides` a line that runs along a side of a loop is left out there.
+pub(crate) fn explode_hatch_bounded(hatch: &Hatch, max_parts: usize, on_sides: bool) -> Option<Vec<EntityType>> {
     if hatch.is_solid || hatch.gradient_color.enabled || hatch.pattern.lines.is_empty() {
         return Some(Vec::new());
     }
@@ -122,6 +123,9 @@ pub(crate) fn explode_hatch_bounded(hatch: &Hatch, max_parts: usize) -> Option<V
     }
     let parents = loop_parents(&loops);
     let style = hatch.fill_style();
+    // A side is one within the rounding of the numbers it is made of.
+    let size = [bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y].into_iter().fold(0.0, |size: f64, v| size.max(v.abs()));
+    let on_side = (size * 64.0 * f64::EPSILON).max(INTERSECTION_EPS);
 
     // DWG and DXF store the definition lines already rotated by
     // `pattern_angle`, scaled by `pattern_scale` and, for a double hatch,
@@ -155,6 +159,12 @@ pub(crate) fn explode_hatch_bounded(hatch: &Hatch, max_parts: usize) -> Option<V
             offset = Vector2::ZERO;
         }
         let origin = line.base_point;
+        let sides: Vec<(Vector2, Vector2)> = if on_sides {
+            Vec::new()
+        } else {
+            loops.iter().flat_map(|l| l.polygon.iter().copied().zip(l.polygon.iter().copied().cycle().skip(1)))
+                .filter(|(a, b)| (*b - *a).cross(&dir).abs() <= on_side).collect()
+        };
         let line_count = line_indices(origin, offset, dir, &bounds, max_parts)?;
         for index in line_count {
             let p = origin + offset * index as f64;
@@ -168,7 +178,9 @@ pub(crate) fn explode_hatch_bounded(hatch: &Hatch, max_parts: usize) -> Option<V
                     continue;
                 }
                 let mid = p + dir * ((ta + tb) * 0.5);
-                if !inside_fill(mid, &loops, &parents, style) {
+                if !inside_fill(mid, &loops, &parents, style)
+                    || sides.iter().any(|(a, b)| point_segment_distance(mid, *a, *b) <= on_side)
+                {
                     continue;
                 }
                 if dash_lengths.is_empty() {

@@ -191,6 +191,33 @@ fn a_loop_with_its_edges_out_of_order_or_a_gap_is_filled() {
     }
 }
 
+/// A line of the pattern that falls on a side of a loop is not plotted, on
+/// any side of any loop; the next ones are.
+#[test]
+fn a_hatch_line_along_a_side_is_not_plotted() {
+    for far in [0.0, 1.8e8] {
+        for (angle, offset) in [(0.0, Vector2::new(0.0, 3.0)), (std::f64::consts::FRAC_PI_2, Vector2::new(3.0, 0.0))] {
+            let mut pattern = HatchPattern::new("SIDES");
+            pattern.add_line(HatchPatternLine { angle, base_point: Vector2::new(far, far), offset, dash_lengths: Vec::new() });
+            // Lines at 0, 3, 6, 9, 12: on the outer sides, and two on those of the hole.
+            let mut hatch = Hatch::with_pattern(pattern);
+            hatch.paths = vec![square(far, far, 12.0), square(far + 3.0, far + 3.0, 6.0)];
+            hatch.paths[0].flags = BoundaryPathFlags::from_bits(1);
+            let mut doc = CadDocument::new();
+            doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+            let scene = compile(&doc, &CompileOptions { skip_non_plot_layers: true, ..Default::default() });
+            let mut drawn: Vec<(f64, f64)> = scene.strokes.iter().map(|stroke| {
+                let (a, b) = (stroke.points[0], stroke.points[1]);
+                let across = if angle == 0.0 { a.y } else { a.x };
+                ((across - far).round(), (b - a).length().round())
+            }).collect();
+            drawn.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            // At 3 and 9 the pieces beside the hole stay, the one along it goes.
+            assert_eq!(drawn, [(3.0, 3.0), (3.0, 3.0), (6.0, 3.0), (6.0, 3.0), (9.0, 3.0), (9.0, 3.0)], "{angle} at {far:e}");
+        }
+    }
+}
+
 /// Two outer loops that overlap without nesting are both outermost, as the
 /// solid fill nests them: the overlap is hatched, like the solid fill fills
 /// it.
