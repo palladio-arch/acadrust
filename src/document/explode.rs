@@ -22,6 +22,7 @@ impl CadDocument {
     /// reference for each arrowhead that is one, and for its block content.
     pub(crate) fn explode_multileader_with_context(&self, leader: &MultiLeader) -> Vec<EntityType> {
         let mut parts = ex::explode_multileader_native(leader, &|block| self.block_name(block));
+        self.name_linetypes(&mut parts, Some(&leader.common));
         parts.extend(self.multileader_block(leader).map(|ins| EntityType::Insert(Box::new(ins))));
         parts
     }
@@ -29,6 +30,7 @@ impl CadDocument {
     /// [`Self::explode_multileader_with_context`] with the pieces of `flatten`.
     pub(crate) fn flatten_multileader_with_context(&self, leader: &MultiLeader) -> Vec<EntityType> {
         let mut parts = ex::explode_multileader(leader, &|block| self.block_name(block));
+        self.name_linetypes(&mut parts, Some(&leader.common));
         parts.extend(self.multileader_block(leader).map(|ins| EntityType::Insert(Box::new(ins))));
         parts
     }

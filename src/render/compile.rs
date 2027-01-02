@@ -3877,12 +3877,14 @@ impl<'doc> Compiler<'doc> {
         }
     }
 
-    /// Where each line of a multileader's text runs, laid out as it is drawn.
+    /// The boxes of the lines of a multileader's text, laid out as it is
+    /// drawn. AutoCAD sets the ink of a line against its left end, not the
+    /// bearing of its first sign.
     fn text_line_extents(&mut self, mtext: &crate::entities::MText) -> Vec<super::multileader::TextLineExtent> {
         let mut laid = crate::entities::modification::explode::explode_mtext_for_display(mtext);
         self.layout_mtext_parts(mtext, &mut laid);
         let (u, v) = mtext_text_axes(mtext);
-        let mut lines = Vec::new();
+        let (mut lines, mut bearings) = (Vec::new(), Vec::new());
         for part in laid {
             let EntityType::Text(mut ink) = part else {
                 continue;
@@ -3891,9 +3893,28 @@ impl<'doc> Compiler<'doc> {
             if ink.value.is_empty() {
                 continue;
             }
-            let start = ink.insertion_point.dot(&u);
-            let end = start + self.text_advance(&ink) / self.cap_ratio(&ink.style);
-            lines.push(super::multileader::TextLineExtent { up: ink.insertion_point.dot(&v), start, end });
+            let advance = self.text_advance(&ink) / self.cap_ratio(&ink.style);
+            let height = ink.height.abs();
+            let [left, bottom, right, top] = self.ink_box(&ink).unwrap_or([0.0, 0.0, advance, height]);
+            let (at, up) = (ink.insertion_point.dot(&u), ink.insertion_point.dot(&v));
+            let (at, bearing) = match ink.horizontal_alignment {
+                crate::entities::TextHorizontalAlignment::Center => (at - advance / 2.0, 0.0),
+                crate::entities::TextHorizontalAlignment::Right => (at - advance, 0.0),
+                _ => (at, left),
+            };
+            bearings.push((at, bearing));
+            lines.push(super::multileader::TextLineExtent {
+                up, start: at + left, end: at + right, bottom: up + bottom, top: up + top.max(height),
+            });
+        }
+        // The first part of each line says how far the whole of it moves.
+        let moves: Vec<f64> = lines.iter().map(|line| {
+            lines.iter().zip(&bearings).filter(|(other, _)| (other.up - line.up).abs() < mtext.height.abs() * 0.5)
+                .map(|(_, bearing)| *bearing).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(0.0, |(_, bearing)| bearing)
+        }).collect();
+        for (line, by) in lines.iter_mut().zip(moves) {
+            line.start -= by;
+            line.end -= by;
         }
         lines
     }

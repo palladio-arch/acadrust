@@ -160,7 +160,7 @@ fn line_arrowhead_size(ml: &MultiLeader, line: &LeaderLine) -> f64 {
 /// Without a landing the line goes on to where that would end, at the content.
 fn leader_line_path(ml: &MultiLeader, root: &LeaderRoot, line: &LeaderLine) -> Vec<Vector3> {
     let mut path = line.points.clone();
-    let end = match ml.enable_dogleg {
+    let end = match has_landing(ml) {
         true => root.connection_point,
         false => landing_end(root).unwrap_or(root.connection_point),
     };
@@ -273,9 +273,15 @@ fn landing_end(root: &LeaderRoot) -> Option<Vector3> {
     Some(root.connection_point + root.direction * (root.landing_distance / direction_length))
 }
 
+/// Whether the leaders end in a landing. A curved one has none, whatever the
+/// dogleg says.
+pub(crate) fn has_landing(ml: &MultiLeader) -> bool {
+    ml.enable_dogleg && ml.path_type != MultiLeaderPathType::Spline
+}
+
 /// The landing. Nothing when the dogleg is disabled.
 pub(super) fn landing_line(ml: &MultiLeader, root: &LeaderRoot) -> Option<EntityType> {
-    let end = landing_end(root).filter(|_| ml.enable_dogleg)?;
+    let end = landing_end(root).filter(|_| has_landing(ml))?;
 
     Some(line_entity(
         root.connection_point,
@@ -351,8 +357,9 @@ pub(super) fn leader_line_breaks(
 }
 
 /// What a leader's lines and arrowheads are drawn with: the leader line
-/// colour and weight (a line's own where it overrides them), not the
-/// entity's. ByBlock leaves the entity's.
+/// colour, weight and linetype (a line's own where it overrides them), not
+/// the entity's. ByBlock leaves the entity's; the linetype is a handle, which
+/// [`CadDocument::name_linetypes`](crate::CadDocument::name_linetypes) names.
 pub(crate) fn leader_common(ml: &MultiLeader, line: Option<&LeaderLine>) -> EntityCommon {
     let mut common = ml.common.clone();
     let color = line
@@ -369,6 +376,12 @@ pub(crate) fn leader_common(ml: &MultiLeader, line: Option<&LeaderLine>) -> Enti
     if weight != LineWeight::ByBlock {
         common.line_weight = weight;
     }
+    let linetype = line
+        .filter(|line| line.override_flags.contains(LeaderLinePropertyOverrideFlags::LINE_TYPE))
+        .map_or(ml.line_type_handle, |line| line.line_type_handle);
+    if let Some(linetype) = linetype.filter(|handle| !handle.is_null()) {
+        in_linetype(&mut common, linetype);
+    }
     common
 }
 
@@ -384,7 +397,11 @@ pub(super) fn explode_leader_line(
     let common = leader_common(ml, Some(line));
     let mut path = leader_line_path(ml, root, line);
     let (size, normal) = (line_arrowhead_size(ml, line), plane_normal(ml));
+    // AutoCAD draws the arrowhead where the first stretch is at least twice
+    // as long; the line runs to the point elsewhere.
+    let room = path.first().zip(path.get(1)).is_some_and(|(tip, next)| tip.distance(next) >= size * 2.0 * (1.0 - 1e-9));
     let arrowhead = match line_arrowhead_handle(ml, line).filter(|handle| !handle.is_null()) {
+        _ if !room => None,
         Some(handle) => block_name(handle)
             .and_then(|name| block_arrowhead(&path, size, &common, normal, name)),
         None => closed_filled_arrowhead(&path, size, &common, normal),
@@ -395,16 +412,30 @@ pub(super) fn explode_leader_line(
         path[0] = start;
     }
 
-    if line.path_type == MultiLeaderPathType::Spline && path.len() >= 3 {
-        let mut spline = Spline::from_control_points((path.len().min(4) - 1) as i32, path);
-        spline.common = inherit_common(&common);
-        result.push(EntityType::Spline(Box::new(spline)));
-    } else {
-        for (segment_index, pair) in path.windows(2).enumerate() {
-            let breaks = leader_line_breaks(line, segment_index);
-            emit_broken_leader_segment(pair[0], pair[1], &breaks, &common, result);
+    let path_type = if line.override_flags.contains(LeaderLinePropertyOverrideFlags::PATH_TYPE) { line.path_type } else { ml.path_type };
+    if path_type == MultiLeaderPathType::Spline && path.len() >= 3 {
+        if let Some(mut spline) = curved_path(&path, root.direction) {
+            spline.common = inherit_common(&common);
+            spline.normal = normal;
+            result.push(EntityType::Spline(Box::new(spline)));
+            return;
         }
     }
+    for (segment_index, pair) in path.windows(2).enumerate() {
+        let breaks = leader_line_breaks(line, segment_index);
+        emit_broken_leader_segment(pair[0], pair[1], &breaks, &common, result);
+    }
+}
+
+/// The curve of a leader: through the corners of its path, setting out along
+/// the first stretch and ending along `end`, the way to the content.
+fn curved_path(path: &[Vector3], end: Vector3) -> Option<Spline> {
+    let mut through = Spline::from_fit_points(path.to_vec());
+    (through.begin_tangent, through.end_tangent) = ((path[1] - path[0]).normalize(), end.normalize());
+    let curve = through.interpolate_fit_cubic()?;
+    let mut spline = Spline::from_control_points(3, curve.points);
+    (spline.knots, spline.weights) = (curve.knots, curve.weights);
+    Some(spline)
 }
 
 pub(crate) fn explode_multileader(ml: &MultiLeader, block_name: BlockName<'_>) -> Vec<EntityType> {
