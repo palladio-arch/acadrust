@@ -148,6 +148,49 @@ fn an_outer_hatch_counts_its_marked_loops() {
     }
 }
 
+/// A loop whose edges are stored out of order is filled as if in order, and
+/// one with a gap is filled too: each line of the pattern runs from crossing
+/// to crossing, and the one through the gap is missing.
+#[test]
+fn a_loop_with_its_edges_out_of_order_or_a_gap_is_filled() {
+    use acadrust::entities::LineEdge;
+
+    let corners = [(0.0, 0.0), (12.0, 0.0), (12.0, 8.0), (0.0, 8.0)];
+    let side = |from: usize, to: (f64, f64)| (corners[from], to);
+    let whole = [side(0, corners[1]), side(1, corners[2]), side(2, corners[3]), side(3, corners[0])];
+    let back = |(a, b)| (b, a);
+    for (name, edges, lines) in [
+        ("in order", whole.to_vec(), 4),
+        ("out of order", vec![whole[0], whole[2], whole[1], whole[3]], 4),
+        ("out of order and one turned round", vec![whole[0], back(whole[2]), whole[1], whole[3]], 4),
+        ("open by a quarter of a side", vec![whole[0], whole[1], whole[2], side(3, (0.0, 2.0))], 3),
+    ] {
+        let mut path = BoundaryPath::new();
+        for ((x0, y0), (x1, y1)) in edges {
+            path.add_edge(BoundaryEdge::Line(LineEdge { start: Vector2::new(x0, y0), end: Vector2::new(x1, y1) }));
+        }
+        let mut level = HatchPattern::new("LEVEL");
+        level.add_line(HatchPatternLine {
+            angle: 0.0, base_point: Vector2::new(0.0, 1.0), offset: Vector2::new(0.0, 2.0), dash_lengths: Vec::new(),
+        });
+        let mut doc = CadDocument::new();
+        let mut patterned = Hatch::with_pattern(level);
+        patterned.paths = vec![path.clone()];
+        let patterned = doc.add_entity(EntityType::Hatch(Box::new(patterned))).unwrap();
+        let mut solid = Hatch::solid();
+        solid.paths = vec![path];
+        doc.add_entity(EntityType::Hatch(Box::new(solid))).unwrap();
+        let scene = compile(&doc, &CompileOptions::default());
+        let drawn: Vec<f64> = scene.strokes.iter().filter(|stroke| stroke.source.handle == patterned)
+            .map(|stroke| (stroke.points[1].x - stroke.points[0].x).abs()).collect();
+        assert_eq!(drawn.len(), lines, "{name}: {drawn:?}");
+        assert!(drawn.iter().all(|length| (length - 12.0).abs() < 1e-9), "{name}: {drawn:?}");
+        let area: f64 = scene.fills.iter().flat_map(|fill| fill.triangles.as_chunks::<3>().0)
+            .map(|&[a, b, c]| (b - a).cross(&(c - a)).length() * 0.5).sum();
+        assert!((area - 96.0).abs() < 1e-9, "{name}: filled {area}");
+    }
+}
+
 /// Two outer loops that overlap without nesting are both outermost, as the
 /// solid fill nests them: the overlap is hatched, like the solid fill fills
 /// it.

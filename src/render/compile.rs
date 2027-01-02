@@ -2096,6 +2096,7 @@ impl<'doc> Compiler<'doc> {
             }
             EntityType::Hatch(hatch) => {
                 let hatch = &*close_open_chains(hatch);
+                let hatch = &*chain_edges(hatch);
                 if hatch.is_solid || hatch.gradient_color.is_enabled() {
                     let style = self.styles.share(resolve_style(
                         self.look(),
@@ -7227,6 +7228,61 @@ impl<'doc> Compiler<'doc> {
     }
 }
 
+/// The start and the end of one edge of a hatch boundary.
+fn edge_ends(hatch: &crate::entities::Hatch, edge: &crate::entities::BoundaryEdge) -> Option<(Vector3, Vector3)> {
+    if let crate::entities::BoundaryEdge::Line(line) = edge {
+        return Some((Vector3::new(line.start.x, line.start.y, 0.0), Vector3::new(line.end.x, line.end.y, 0.0)));
+    }
+    let mut one = crate::entities::BoundaryPath::with_flags(crate::entities::BoundaryPathFlags::DEFAULT);
+    one.edges.push(edge.clone());
+    let ring = super::curves::path_ring(hatch, &one);
+    Some((*ring.first()?, *ring.last()?))
+}
+
+/// AutoCAD fills a loop whose edges are stored out of order as if they were
+/// in order. Such a loop comes back with each edge after the one it goes on
+/// from; where none does, there is a gap, and the next as stored follows.
+fn chain_edges(hatch: &crate::entities::Hatch) -> std::borrow::Cow<'_, crate::entities::Hatch> {
+    use crate::entities::BoundaryEdge;
+
+    let mut ordered = std::borrow::Cow::Borrowed(hatch);
+    for (index, path) in hatch.paths.iter().enumerate() {
+        if path.edges.len() < 2 || path.edges.iter().any(|edge| matches!(edge, BoundaryEdge::Polyline(_))) {
+            continue;
+        }
+        let Some(ends) = path.edges.iter().map(|edge| edge_ends(hatch, edge)).collect::<Option<Vec<_>>>() else {
+            continue;
+        };
+        let extent = Bounds::from_points(ends.iter().flat_map(|(a, b)| [xy(*a), xy(*b)]));
+        // A break is a jump large beside the path, not the rounding between
+        // two edges that meet.
+        let slack = (extent.high - extent.low).length() * 1e-3;
+        let apart = |a: Vector3, b: Vector3| (xy(b) - xy(a)).length();
+        if !ends.windows(2).any(|pair| apart(pair[0].1, pair[1].0) > slack) {
+            continue;
+        }
+        let mut left: Vec<usize> = (1..ends.len()).collect();
+        // Each edge, and whether it is walked from its end. Only a line can be.
+        let mut chain = vec![(0, false)];
+        let mut at = ends[0].1;
+        while !left.is_empty() {
+            let near = left.iter().enumerate().flat_map(|(slot, &edge)| {
+                let back = matches!(path.edges[edge], BoundaryEdge::Line(_)).then(|| (slot, true, apart(at, ends[edge].1)));
+                std::iter::once((slot, false, apart(at, ends[edge].0))).chain(back)
+            }).filter(|(_, _, distance)| *distance <= slack).min_by(|a, b| a.2.total_cmp(&b.2));
+            let (slot, back) = near.map_or((0, false), |(slot, back, _)| (slot, back));
+            let edge = left.remove(slot);
+            at = if back { ends[edge].0 } else { ends[edge].1 };
+            chain.push((edge, back));
+        }
+        ordered.to_mut().paths[index].edges = chain.into_iter().map(|(edge, back)| match &path.edges[edge] {
+            BoundaryEdge::Line(line) if back => BoundaryEdge::Line(crate::entities::LineEdge { start: line.end, end: line.start }),
+            edge => edge.clone(),
+        }).collect();
+    }
+    ordered
+}
+
 /// A path flagged "not closed" can hold several chains of edges, each missing its closing side (a footpath either side
 /// of a road, say). BricsCAD closes each chain on itself; read as one loop they would be joined across the gap. Such a
 /// path comes back as one path per chain.
@@ -7238,12 +7294,7 @@ fn close_open_chains(hatch: &crate::entities::Hatch) -> std::borrow::Cow<'_, cra
     if !hatch.paths.iter().any(open) {
         return std::borrow::Cow::Borrowed(hatch);
     }
-    let ends = |edge: &BoundaryEdge| {
-        let mut one = BoundaryPath::with_flags(crate::entities::BoundaryPathFlags::DEFAULT);
-        one.edges.push(edge.clone());
-        let ring = super::curves::path_ring(hatch, &one);
-        Some((*ring.first()?, *ring.last()?))
-    };
+    let ends = |edge: &BoundaryEdge| edge_ends(hatch, edge);
     let mut paths = Vec::with_capacity(hatch.paths.len());
     for path in &hatch.paths {
         if !open(path) {

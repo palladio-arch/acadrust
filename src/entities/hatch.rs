@@ -285,6 +285,7 @@ impl BoundaryPath {
     fn is_marked(&self) -> bool {
         self.flags.is_external() || self.flags.is_outermost()
     }
+
     /// Create a new boundary path
     pub fn new() -> Self {
         Self {
