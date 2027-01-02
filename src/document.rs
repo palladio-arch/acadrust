@@ -1788,7 +1788,8 @@ pub(crate) struct DwgSourceAuxHeader {
     pub header: DwgAuxHeaderRepeats,
 }
 
-/// What the DWG header holds that is no variable of [`HeaderVariables`]. The
+/// What the DWG header holds that is no variable of [`HeaderVariables`], and a
+/// bit of the list of classes. The
 /// meaning of these values is not known. The default is what the writer puts
 /// there when it has no file's values, with `None` for what it lays itself.
 #[derive(Debug, Clone, PartialEq)]
@@ -1821,6 +1822,8 @@ pub(crate) struct DwgHeaderUnnamed {
     /// From AC1021 on: behind the last handle, with the bits that fill the
     /// last byte.
     pub behind_handles: Option<DwgBitRun>,
+    /// From AC1018 on, of the list of classes: the bit before the first class.
+    pub before_classes: bool,
     /// The bytes behind the end mark.
     pub behind_end_mark: Option<Vec<u8>>,
     /// EXTMIN and EXTMAX of model space as read, which are variables: the bits
@@ -1852,6 +1855,7 @@ impl Default for DwgHeaderUnnamed {
             behind_camera_display: ([0; 2], 0.0),
             behind_fields: None,
             behind_handles: None,
+            before_classes: true,
             behind_end_mark: None,
             model_space_extents: None,
         }
@@ -3545,6 +3549,11 @@ impl CadDocument {
     pub(crate) fn dwg_header_unnamed_for(&self, version: DxfVersion) -> Option<&DwgHeaderUnnamed> {
         let (source_version, unnamed) = self.dwg_header_unnamed.as_deref()?;
         (*source_version == version).then_some(unnamed)
+    }
+
+    /// The bit before the first class for a save as `version`.
+    pub(crate) fn mark_before_classes(&self, version: DxfVersion) -> bool {
+        self.dwg_header_unnamed_for(version).is_none_or(|unnamed| unnamed.before_classes)
     }
 
     pub(crate) fn dwg_xref_manifest_for(&self, version: DxfVersion) -> Option<&[u8]> {

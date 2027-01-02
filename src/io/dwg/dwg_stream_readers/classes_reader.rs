@@ -49,6 +49,17 @@ pub fn read_classes_with_encoding(
     maintenance_version: u8,
     encoding: impl Into<crate::io::dxf::code_page::LegacyEncoding>,
 ) -> Result<DxfClassCollection> {
+    read_classes_and_mark(data, version, maintenance_version, encoding).map(|(classes, _)| classes)
+}
+
+/// [`read_classes_with_encoding`], with the bit before the first class. Before
+/// AC1018 there is none, and it is given as the writer has it.
+pub(crate) fn read_classes_and_mark(
+    data: &[u8],
+    version: DxfVersion,
+    maintenance_version: u8,
+    encoding: impl Into<crate::io::dxf::code_page::LegacyEncoding>,
+) -> Result<(DxfClassCollection, bool)> {
     let dwg = DwgVersion::from_dxf_version(version)?;
 
     // ── Verify start sentinel ──
@@ -99,11 +110,12 @@ pub fn read_classes_with_encoding(
 
     // ── R2004+: section header ──
     let mut max_class_number: i16 = i16::MAX;
+    let mut mark = true;
     if version >= DxfVersion::AC1018 {
         max_class_number = reader.read_bit_short(); // BS: max class number
         let _rc1 = reader.read_byte(); // RC: 0x00
         let _rc2 = reader.read_byte(); // RC: 0x00
-        let _flag = reader.read_bit(); // B: true
+        mark = reader.read_bit(); // B: mostly true
     }
 
     // ── Read class entries until we consume all section data ──
@@ -161,7 +173,7 @@ pub fn read_classes_with_encoding(
             // Some writers produce slightly off sentinels
         }
 
-    Ok(classes)
+    Ok((classes, mark))
 }
 
 // ════════════════════════════════════════════════════════════════════════════

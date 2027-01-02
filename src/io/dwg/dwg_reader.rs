@@ -2797,15 +2797,19 @@ impl<R: Read + Seek> DwgReader<R> {
         document.remove_default_writer_apps();
 
         // 2. Read Classes (AcDb:Classes)
+        let mut mark_before_classes = true;
         match self.get_paged_section_buffer("AcDb:Classes", &info) {
             Ok(classes_buf) => {
-                match crate::io::dwg::dwg_stream_readers::classes_reader::read_classes_with_encoding(
+                match crate::io::dwg::dwg_stream_readers::classes_reader::read_classes_and_mark(
                     &classes_buf,
                     dxf_version,
                     info.acad_maintenance_version,
                     crate::io::dxf::code_page::encoding_from_dwg_code_page(info.code_page),
                 ) {
-                    Ok(classes) => document.classes = classes,
+                    Ok((classes, mark)) => {
+                        document.classes = classes;
+                        mark_before_classes = mark;
+                    }
                     Err(e) if stored => {
                         return Err(stored_form_error(format_args!("AcDb:Classes does not decode: {e}")))
                     }
@@ -2850,7 +2854,8 @@ impl<R: Read + Seek> DwgReader<R> {
                     info.acad_maintenance_version,
                     crate::io::dxf::code_page::encoding_from_dwg_code_page(info.code_page),
                 ) {
-                    Ok((header_vars, stored, unnamed)) => {
+                    Ok((header_vars, stored, mut unnamed)) => {
+                        unnamed.before_classes = mark_before_classes;
                         header_as_read = Some(stored);
                         header_unnamed = Some(unnamed);
                         document.header = header_vars;

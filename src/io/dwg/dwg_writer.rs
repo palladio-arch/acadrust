@@ -2797,6 +2797,7 @@ fn write_ac15<W: Write + Seek>(
         maint,
         header_encoding,
         document.closes_texts(version),
+        document.mark_before_classes(version),
     );
     fhw.add_section(section_names::CLASSES, classes_data);
 
@@ -2932,6 +2933,7 @@ fn write_ac18<W: Write + Seek>(
         maint,
         header_encoding,
         document.closes_texts(version),
+        document.mark_before_classes(version),
     );
     fhw.add_section(
         output,
@@ -3197,6 +3199,7 @@ fn write_ac21_impl<W: Write + Seek>(
         maint,
         header_encoding,
         document.closes_texts(version),
+        document.mark_before_classes(version),
     );
     fhw.add_section(output, section_names::CLASSES, &classes_data)?;
 

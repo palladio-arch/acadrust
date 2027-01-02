@@ -54,17 +54,18 @@ pub fn write_classes_with_encoding(
     maintenance_version: u8,
     encoding: impl Into<crate::io::dxf::code_page::LegacyEncoding>,
 ) -> Vec<u8> {
-    write_classes_closing_texts(version, classes, maintenance_version, encoding, false)
+    write_classes_closing_texts(version, classes, maintenance_version, encoding, false, true)
 }
 
 /// [`write_classes_with_encoding`], with `closes_texts` for
-/// [`DwgMergedWriter::close_texts`].
+/// [`DwgMergedWriter::close_texts`] and `mark` for the bit before the first class.
 pub(crate) fn write_classes_closing_texts(
     version: DxfVersion,
     classes: &[DxfClass],
     maintenance_version: u8,
     encoding: impl Into<crate::io::dxf::code_page::LegacyEncoding>,
     closes_texts: bool,
+    mark: bool,
 ) -> Vec<u8> {
     let encoding = encoding.into();
     let dwg_version = DwgVersion::from_dxf_version(version).unwrap_or(DwgVersion::AC15);
@@ -86,7 +87,7 @@ pub(crate) fn write_classes_closing_texts(
         writer.write_bit_short(max_class_number);
         writer.write_byte(0);
         writer.write_byte(0);
-        writer.write_bit(true);
+        writer.write_bit(mark);
 
         // Write each class definition.
         // write_variable_text routes to the text sub-stream for R2007+.
@@ -119,7 +120,7 @@ pub(crate) fn write_classes_closing_texts(
             writer.write_bit_short(max_class_number);
             writer.write_byte(0);
             writer.write_byte(0);
-            writer.write_bit(true);
+            writer.write_bit(mark);
         }
 
         // Write each class definition
