@@ -250,6 +250,12 @@ impl<T: TableEntry> Table<T> {
         self.forget_for(handle, replaced.map(|entry| entry.handle()));
     }
 
+    /// Take all entries out, in their order.
+    pub(crate) fn take_entries(&mut self) -> Vec<T> {
+        self.notes.0.clear();
+        std::mem::take(&mut self.entries).into_values().collect()
+    }
+
     /// Add an entry the caller knows is absent; an entry of the same name
     /// stays as it is.
     pub(crate) fn add_missing(&mut self, entry: T) {

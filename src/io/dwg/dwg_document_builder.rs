@@ -1706,8 +1706,9 @@ impl DwgDocumentBuilder {
         // cross-references (e.g. layer → linetype name) can be resolved
         // using the fully-populated handle→name maps.
         let mut block_control_entries = Vec::new();
-        let mut layer_order = HashMap::default();
-        let mut appid_order = HashMap::default();
+        // The place of each record in its table's own list, by the kind of the list
+        // and the record's handle.
+        let mut listed: HashMap<(i16, u64), usize> = HashMap::default();
         let mut dimstyle_order = HashMap::default();
         enum ParsedEntry {
             Layer(u64, tables::LayerData),
@@ -1724,8 +1725,7 @@ impl DwgDocumentBuilder {
             /// These are the authoritative active model/paper space designation —
             /// the file header's block handles are unreliable on some versions.
             BlockControl(u64, u64, Vec<u64>),
-            LayerControl(Vec<u64>),
-            AppIdControl(Vec<u64>),
+            TableControl(i16, Vec<u64>),
             DimStyleControl(tables::DimStyleControlData),
             VxControl(Vec<u64>),
         }
@@ -2046,13 +2046,10 @@ impl DwgDocumentBuilder {
                                 tables::read_block_header(&mut reader, self.obj_reader.version());
                             Some(ParsedEntry::Block(obj_handle, data))
                         }
-                        OBJ_LAYER_CONTROL => {
+                        OBJ_LAYER_CONTROL | OBJ_STYLE_CONTROL | OBJ_LTYPE_CONTROL | OBJ_VIEW_CONTROL
+                        | OBJ_UCS_CONTROL | OBJ_VPORT_CONTROL | OBJ_APPID_CONTROL => {
                             let data = tables::read_table_control(&mut reader);
-                            Some(ParsedEntry::LayerControl(data.entry_handles))
-                        }
-                        OBJ_APPID_CONTROL => {
-                            let data = tables::read_table_control(&mut reader);
-                            Some(ParsedEntry::AppIdControl(data.entry_handles))
+                            Some(ParsedEntry::TableControl(type_code, data.entry_handles))
                         }
                         OBJ_DIMSTYLE_CONTROL => Some(ParsedEntry::DimStyleControl(
                             tables::read_dimstyle_control(&mut reader, self.obj_reader.version()),
@@ -2166,17 +2163,10 @@ impl DwgDocumentBuilder {
                                     document.header.paper_space_block_handle = Handle::from(*p);
                                 }
                             }
-                            ParsedEntry::LayerControl(handles) => {
+                            ParsedEntry::TableControl(kind, handles) => {
                                 for (index, &handle) in handles.iter().enumerate() {
                                     if handle != 0 {
-                                        layer_order.entry(handle).or_insert(index);
-                                    }
-                                }
-                            }
-                            ParsedEntry::AppIdControl(handles) => {
-                                for (index, &handle) in handles.iter().enumerate() {
-                                    if handle != 0 {
-                                        appid_order.entry(handle).or_insert(index);
+                                        listed.entry((*kind, handle)).or_insert(index);
                                     }
                                 }
                             }
@@ -2194,8 +2184,7 @@ impl DwgDocumentBuilder {
                         if !matches!(
                             entry,
                             ParsedEntry::BlockControl(..)
-                                | ParsedEntry::LayerControl(..)
-                                | ParsedEntry::AppIdControl(..)
+                                | ParsedEntry::TableControl(..)
                                 | ParsedEntry::DimStyleControl(..)
                                 | ParsedEntry::VxControl(..)
                         ) {
@@ -2514,8 +2503,9 @@ impl DwgDocumentBuilder {
             document.app_ids.clear();
         }
         // Those of the library that the file has not come after the file's own.
-        let default_apps: Vec<_> = document.app_ids.iter().cloned().collect();
-        document.app_ids.clear();
+        let default_apps = document.app_ids.take_entries();
+        let default_styles = document.text_styles.take_entries();
+        let default_line_types = document.line_types.take_entries();
         let read_note = |handle: u64| crate::tables::RecordNote {
             is_used: used_entries.contains(&handle),
             ..Default::default()
@@ -3015,8 +3005,7 @@ impl DwgDocumentBuilder {
                 }
                 // Control records are consumed during Pass 1.
                 ParsedEntry::BlockControl(..)
-                | ParsedEntry::LayerControl(..)
-                | ParsedEntry::AppIdControl(..)
+                | ParsedEntry::TableControl(..)
                 | ParsedEntry::DimStyleControl(..)
                 | ParsedEntry::VxControl(..) => {}
             }
@@ -3024,26 +3013,32 @@ impl DwgDocumentBuilder {
 
         document.line_types.keep_missing_lengths();
 
-        // The handle-sorted decoding pass does not reflect LAYER_CONTROL
-        // order. Keep unlisted layers in decode order after live members.
-        if !layer_order.is_empty() {
-            document.layers.sort_by_key(|layer| {
-                layer_order.get(&layer.handle.value()).copied().unwrap_or(usize::MAX)
-            });
+        // The handle-sorted decoding pass does not reflect a table's own list.
+        // Records that it does not name stay in decode order after the others.
+        let place = |kind: i16, handle: Handle| listed.get(&(kind, handle.value())).copied().unwrap_or(usize::MAX);
+        document.layers.sort_by_key(|layer| place(OBJ_LAYER_CONTROL, layer.handle));
+        document.text_styles.sort_by_key(|style| place(OBJ_STYLE_CONTROL, style.handle));
+        // ByBlock and ByLayer are named apart from the list. They stay among the
+        // others where these are in its order already, and come first else.
+        let line_place = |line: &crate::tables::LineType| {
+            let is_apart = line.name.eq_ignore_ascii_case("ByBlock") || line.name.eq_ignore_ascii_case("ByLayer");
+            (!is_apart).then(|| place(OBJ_LTYPE_CONTROL, line.handle))
+        };
+        if !document.line_types.iter().filter_map(line_place).is_sorted() {
+            document.line_types.sort_by_key(|line| line_place(line).map_or(0, |place| place.saturating_add(1)));
         }
-
-        // So with the applications.
-        document.app_ids.sort_by_key(|app| {
-            appid_order.get(&app.handle.value()).copied().unwrap_or(usize::MAX)
-        });
+        document.views.sort_by_key(|view| place(OBJ_VIEW_CONTROL, view.handle));
+        document.ucss.sort_by_key(|ucs| place(OBJ_UCS_CONTROL, ucs.handle));
+        document.vports.sort_by_key(|view| place(OBJ_VPORT_CONTROL, view.handle));
+        document.app_ids.sort_by_key(|app| place(OBJ_APPID_CONTROL, app.handle));
         let listed_acad = document
             .app_ids
             .get("ACAD")
             .map(|acad| acad.handle)
-            .filter(|acad| appid_order.contains_key(&acad.value()));
-        for app in default_apps {
-            document.app_ids.add_missing(app);
-        }
+            .filter(|acad| listed.contains_key(&(OBJ_APPID_CONTROL, acad.value())));
+        default_apps.into_iter().for_each(|app| document.app_ids.add_missing(app));
+        default_styles.into_iter().for_each(|style| document.text_styles.add_missing(style));
+        default_line_types.into_iter().for_each(|line| document.line_types.add_missing(line));
         if let Some(acad) = listed_acad {
             let note = crate::tables::RecordNote { has_place: true, ..Default::default() };
             document.app_ids.keep_note(acad, note);
