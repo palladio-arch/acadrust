@@ -332,7 +332,7 @@ cargo check --all-targets --all-features
 ```
 
 GitHub Actions runs these checks with stable Rust on Linux, Windows, and macOS
-for pull requests and pushes to `main`. It also checks default and all-feature
+when someone starts them by hand. It also checks default and all-feature
 library builds for `wasm32-unknown-unknown`.
 
 Tests that need drawings which are not in the repository are `#[ignore]`d,
