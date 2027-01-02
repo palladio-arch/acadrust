@@ -266,7 +266,7 @@ fn a_clip_outline_does_not_plot_on_a_layer_that_hides_its_ink() {
 }
 
 #[test]
-fn each_clip_outline_lies_over_its_own_contents_and_inside_the_clip_around_it() {
+fn a_clip_outline_lies_under_what_it_frames_and_inside_the_clip_around_it() {
     struct Part<'a>(&'a CadDocument);
     impl SheetResources for Part<'_> {
         fn xref(&self, _: RecordId) -> Option<DrawingId> { Some(DrawingId(1)) }
@@ -308,11 +308,11 @@ fn each_clip_outline_lies_over_its_own_contents_and_inside_the_clip_around_it() 
     drawn.dedup();
     let inner = |handle| RecordId { drawing: DrawingId(1), handle };
     let drawn: Vec<_> = drawn.into_iter().map(|(_, object, depth)| (object, depth)).collect();
-    assert_eq!(drawn, [(inner(line), 2), (inner(array), 1), (inner(line), 2), (inner(array), 1),
-        (RecordId { drawing: DrawingId(0), handle: outer }, 0)]);
-    for stroke in strokes.iter().filter(|stroke| stroke.source.handle == array) {
-        assert!(stroke.points.iter().all(|point| point.x > 2.0 - 1e-9), "the outline leaves the clip around it");
-    }
+    assert_eq!(drawn, [(RecordId { drawing: DrawingId(0), handle: outer }, 0), (inner(array), 1),
+        (inner(line), 2), (inner(line), 2)]);
+    let outlines = || strokes.iter().filter(|stroke| stroke.source.handle == array).flat_map(|stroke| &stroke.points);
+    assert!(outlines().all(|point| point.x > 2.0 - 1e-9), "the outline leaves the clip around it");
+    assert!(outlines().any(|point| point.x > 20.0), "the second cell has one too");
 }
 
 #[test]

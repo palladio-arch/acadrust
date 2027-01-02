@@ -3383,17 +3383,9 @@ impl<'doc> Compiler<'doc> {
                     .map(|point| Vector3::new(point.x, point.y, height)).collect();
                 let style = self.styles.share(resolve_style(self.look(), &common, child, &self.visual, self.sheet, self.plot_weight_scale));
                 let source = EntityRef { handle: insert.common.handle, insert_path: path.into() };
-                // It lies over what the clip leaves, and the cuts around the
-                // insert cut it too. The insert is a record of its own drawing.
-                let from = self.order_mark();
+                // It takes the rank of the insert, and so lies under all that
+                // the clip leaves.
                 self.emit_plain(&outline, &[], style, source);
-                if !self.measuring {
-                    self.cut_pending_strokes(from[0]);
-                    self.order += 1;
-                    let doc_id = std::mem::replace(&mut self.doc_id, insert_doc_id);
-                    self.stamp_order(self.order, from, insert.common.handle);
-                    self.doc_id = doc_id;
-                }
             }
         }
         self.block_scale = saved_block_scale;
