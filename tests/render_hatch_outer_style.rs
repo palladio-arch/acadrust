@@ -126,6 +126,26 @@ fn the_area_of_overlapping_loops_is_what_is_filled() {
     }
 }
 
+#[test]
+fn the_area_of_curved_loops_is_exact_far_from_the_origin() {
+    use acadrust::entities::CircularArcEdge;
+    use std::f64::consts::PI;
+
+    let circle = |x: f64, y: f64, radius: f64| {
+        let mut path = BoundaryPath::new();
+        path.add_edge(BoundaryEdge::CircularArc(CircularArcEdge {
+            center: Vector2::new(x, y), radius, start_angle: 0.0, end_angle: 2.0 * PI, counter_clockwise: true,
+        }));
+        path
+    };
+    for (x, y) in [(0.0, 0.0), (180_000.0, 660_000.0)] {
+        for (second, expected) in [(circle(x, y, 2.0), 21.0 * PI), (circle(x + 20.0, y, 2.0), 29.0 * PI)] {
+            let area = hatch(vec![circle(x, y, 5.0), second], HatchStyleType::Normal).area().unwrap();
+            assert!((area - expected).abs() < 1e-4, "at {x}, {y}: {area}, expected {expected}");
+        }
+    }
+}
+
 /// Two outer loops that overlap without nesting are both outermost, as the
 /// solid fill nests them: the overlap is hatched, like the solid fill fills
 /// it.

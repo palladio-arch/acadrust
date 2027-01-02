@@ -912,11 +912,15 @@ pub(crate) fn hatch_area(hatch: &Hatch) -> Option<f64> {
         return None;
     }
     if loops.len() > 1 {
-        let nested: f64 = signs.iter().zip(&loops).map(|(sign, (_, polygon))| sign * polygon_area(polygon)).sum();
+        // Near the origin, where areas of sampled loops compare exactly.
+        let origin = loops[0].1[0];
         let largest = loops.iter().map(|(area, _)| *area).fold(0.0, f64::max);
-        let loops: Vec<LoopGeometry> = loops.into_iter().map(|(_, polygon)| LoopGeometry::new(polygon)).collect();
-        let filled = swept_area(&loops, hatch.style);
-        if (filled - nested).abs() > largest * 1e-9 {
+        let near: Vec<LoopGeometry> = loops.into_iter()
+            .map(|(_, polygon)| LoopGeometry::new(polygon.into_iter().map(|point| point - origin).collect())).collect();
+        let nested: f64 = signs.iter().zip(&near).map(|(sign, one)| sign * polygon_area(&one.polygon)).sum();
+        let filled = swept_area(&near, hatch.style);
+        // Less than this is rounding: loops that only share an edge.
+        if (filled - nested).abs() > largest * 1e-7 {
             return Some(filled);
         }
     }
