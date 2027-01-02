@@ -2253,6 +2253,7 @@ impl DwgDocumentBuilder {
         // the "active" model/paper space blocks, which keep their
         // canonical names.
         let mut renamed_blocks: HashSet<Handle> = HashSet::new();
+        let mut letters_of_sheets: HashMap<u64, ([u8; 12], [u8; 12])> = HashMap::new();
         {
             let active_model = document.header.model_space_block_handle;
             let active_paper = document.header.paper_space_block_handle;
@@ -2369,6 +2370,11 @@ impl DwgDocumentBuilder {
                 })
                 .collect();
 
+            // A sheet's record and its begin can have other letters.
+            let sheet_letters = |name: &str| -> Option<[u8; 12]> {
+                crate::tables::block_record::bare_sheet_name(name)?.as_bytes().try_into().ok()
+            };
+
             // Recover paper-space suffixes from the BLOCK begin marker;
             // control order can drift past null or erased slots (#55, #66).
             // Bare anonymous records instead take ACAD's reopen numbering
@@ -2391,6 +2397,11 @@ impl DwgDocumentBuilder {
                 let Some(marker) = self.block_marker_name(data.block_entity_handle) else {
                     continue;
                 };
+                if let (Some(record), Some(begin)) = (sheet_letters(name), sheet_letters(&marker)) {
+                    if record != begin {
+                        letters_of_sheets.insert(*h, (record, begin));
+                    }
+                }
                 let extends = marker.len() > name.len()
                     && marker.split_at_checked(name.len()).is_some_and(|(head, tail)| {
                         head.eq_ignore_ascii_case(name) && tail.bytes().all(|b| b.is_ascii_digit())
@@ -2641,7 +2652,13 @@ impl DwgDocumentBuilder {
                         document.header.paper_space_block_handle = br.handle;
                     }
                     document.block_records.add_last(br);
-                    document.block_records.keep_note(Handle::from(*h), read_note(*h));
+                    let sheet_letters = letters_of_sheets.get(h).and_then(|&(record, begin)| {
+                        let named = crate::tables::block_record::bare_sheet_name(&data.name)?;
+                        let named = named.as_bytes().try_into().ok()?;
+                        Some(crate::tables::SheetLetters { named, record, begin })
+                    });
+                    let note = crate::tables::RecordNote { sheet_letters, ..read_note(*h) };
+                    document.block_records.keep_note(Handle::from(*h), note);
                 }
                 ParsedEntry::Style(h, data) => {
                     let mut style = crate::tables::TextStyle::new(&data.name);

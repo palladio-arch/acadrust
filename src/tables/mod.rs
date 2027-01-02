@@ -130,6 +130,18 @@ pub(crate) struct RecordNote {
     pub(crate) has_no_length: bool,
     /// Of the application ACAD, that the DWG's own list gave it its place.
     pub(crate) has_place: bool,
+    /// Of a sheet's block whose record and begin name it in other letters.
+    pub(crate) sheet_letters: Option<SheetLetters>,
+}
+
+/// The letters of `*Paper_Space` that a file has for one block: in the name that
+/// the block was given when it was read, in its record, and at its begin. The two
+/// of the file stand for as long as the name still has the first.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SheetLetters {
+    pub(crate) named: [u8; 12],
+    pub(crate) record: [u8; 12],
+    pub(crate) begin: [u8; 12],
 }
 
 /// The notes of a table's entries, by their handles. A note stays with an entry
@@ -177,6 +189,11 @@ impl<T: TableEntry> Table<T> {
     /// What the record read for the entry with this handle stated beside it.
     pub(crate) fn note(&self, handle: Handle) -> RecordNote {
         self.notes.0.get(&handle).copied().unwrap_or_default()
+    }
+
+    /// See [`RecordNote::sheet_letters`].
+    pub(crate) fn sheet_letters(&self, handle: Handle) -> Option<&SheetLetters> {
+        self.notes.0.get(&handle)?.sheet_letters.as_ref()
     }
 
     /// Keep what the record of an entry that was just added stated beside it.

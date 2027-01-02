@@ -162,9 +162,13 @@ impl BlockRecord {
 
     /// Check if this is a paper space block
     pub fn is_paper_space(&self) -> bool {
-        self.name
-            .get(.."*Paper_Space".len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("*Paper_Space"))
+        self.paper_space_name().is_some()
+    }
+
+    /// The name of a sheet's block without the number behind it, in the letters
+    /// that this one has.
+    pub(crate) fn paper_space_name(&self) -> Option<&str> {
+        bare_sheet_name(&self.name)
     }
 
     /// Check if this is a layout block
@@ -176,6 +180,11 @@ impl BlockRecord {
     pub fn is_anonymous(&self) -> bool {
         self.flags.anonymous || self.name.starts_with('*')
     }
+}
+
+/// The name of a sheet's block without what stands behind it.
+pub(crate) fn bare_sheet_name(name: &str) -> Option<&str> {
+    name.get(.."*Paper_Space".len()).filter(|name| name.eq_ignore_ascii_case("*Paper_Space"))
 }
 
 const DESIGN_CENTER_DATA: &str = "DesignCenter Data";

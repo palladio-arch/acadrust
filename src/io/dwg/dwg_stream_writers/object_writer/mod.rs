@@ -75,9 +75,9 @@ fn dwg_block_name<'a>(
     record: &'a BlockRecord,
     active: Handle,
 ) -> &'a str {
-    if record.is_paper_space() {
+    if let Some(bare) = record.paper_space_name() {
         if record.handle == active {
-            return "*Paper_Space";
+            return bare;
         }
         if record.name.eq_ignore_ascii_case("*Paper_Space") {
             if let Some(active_record) = document.block_records.iter().find(|r| r.handle == active)
@@ -98,6 +98,13 @@ fn dwg_block_name<'a>(
         }
     }
     &record.name
+}
+
+/// The letters that the file had for a sheet's block in its record and at its
+/// begin, while the block is still named as it was read.
+fn sheet_letters<'a>(document: &'a CadDocument, record: &BlockRecord) -> Option<&'a crate::tables::SheetLetters> {
+    let letters = document.block_records.sheet_letters(record.handle)?;
+    (record.paper_space_name()?.as_bytes() == letters.named).then_some(letters)
 }
 
 /// The block records BLOCK_CONTROL lists, in its order: all but the model
@@ -131,6 +138,10 @@ fn begin_name<'a>(
     ordinals: &HashMap<Handle, usize>,
 ) -> std::borrow::Cow<'a, str> {
     let stored = dwg_block_name(document, record, active);
+    if let Some(letters) = sheet_letters(document, record) {
+        let number = stored.get(letters.begin.len()..).unwrap_or_default();
+        return std::borrow::Cow::Owned(format!("{}{number}", String::from_utf8_lossy(&letters.begin)));
+    }
     match ordinals.get(&record.handle) {
         Some(ordinal) if stored != record.name && stored.len() == 2 => {
             std::borrow::Cow::Owned(format!("{stored}{ordinal}"))
@@ -3049,11 +3060,10 @@ impl<'a> DwgObjectWriter<'a> {
 
         // Paper-space headers store the bare name; BLOCK markers keep the
         // layout suffix so readers can recover distinct block-record names.
-        let dwg_name = if record.is_paper_space() {
-            "*Paper_Space"
-        } else {
-            dwg_block_name(self.document, record, self.paper_space_block_handle)
-        };
+        let dwg_name = sheet_letters(self.document, record)
+            .and_then(|letters| std::str::from_utf8(&letters.record).ok())
+            .or_else(|| record.paper_space_name())
+            .unwrap_or_else(|| dwg_block_name(self.document, record, self.paper_space_block_handle));
         self.writer.write_variable_text(dwg_name);
         let is_used = self.was_used(&self.document.block_records, record.handle);
         self.write_xref_table_flags(is_used, false, false);
