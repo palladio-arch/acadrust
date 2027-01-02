@@ -7258,7 +7258,7 @@ fn edge_ends(hatch: &crate::entities::Hatch, edge: &crate::entities::BoundaryEdg
 
 /// AutoCAD fills a loop whose edges are stored out of order as if they were
 /// in order. Such a loop comes back with each edge after the one it goes on
-/// from; where none does, there is a gap, and the next as stored follows.
+/// from; over a gap the nearest edge follows.
 fn chain_edges(hatch: &crate::entities::Hatch) -> std::borrow::Cow<'_, crate::entities::Hatch> {
     use crate::entities::BoundaryEdge;
 
@@ -7286,8 +7286,8 @@ fn chain_edges(hatch: &crate::entities::Hatch) -> std::borrow::Cow<'_, crate::en
             let near = left.iter().enumerate().flat_map(|(slot, &edge)| {
                 let back = matches!(path.edges[edge], BoundaryEdge::Line(_)).then(|| (slot, true, apart(at, ends[edge].1)));
                 std::iter::once((slot, false, apart(at, ends[edge].0))).chain(back)
-            }).filter(|(_, _, distance)| *distance <= slack).min_by(|a, b| a.2.total_cmp(&b.2));
-            let (slot, back) = near.map_or((0, false), |(slot, back, _)| (slot, back));
+            }).min_by(|a, b| a.2.total_cmp(&b.2));
+            let Some((slot, back, _)) = near else { break; };
             let edge = left.remove(slot);
             at = if back { ends[edge].0 } else { ends[edge].1 };
             chain.push((edge, back));

@@ -27,7 +27,9 @@
 - **Render: a plotted wide polyline is joined at its corners only when its linetype is continuous** - with dashes its pieces end square. A straight piece ends on the radius of an arc after it, drawn out on one side and cut back on the other; after an arc it starts square.
 - **Render: a plot keeps the dashes of a scaled block as long as its linetype says** - they were scaled with the block. The lines of a hatch plot without the dashes of its layer. On a wide arc the dashes are laid along the outer edge.
 - **Render: a plotted leader runs on under its text** - to the far end of it, by the gap and the saved width of the text, where the text stands above the line; centred on the line (`DIMTAD` 0) it ends at its last vertex. It has no arrow where its first stretch is shorter than one.
-- **Render: the overlap of two loops of a solid NORMAL hatch is empty** - as for a pattern; it was filled.
+- **Render: a hatch fills what lies in an odd number of its loops** - also where loops overlap, touch, cross themselves or are stored twice, in a solid fill as in a pattern. With the style OUTER the loops marked outer or outermost count so, and a loop without a mark cuts nothing. A loop whose edges are stored out of order is filled as if in order.
+- **Render: a hatch line that runs along a side of a loop does not plot** - the next ones do.
+- **Render: a plot runs the dashes of a closed spline from seam to seam** - they were stretched to fit as on a circle. Through fit points whose last is the first again the curve has a corner at the seam, on screen too; it was rounded off.
 - **Render: a polyline whose vertices are all one point is a dot** - as such a LINE; it was not drawn.
 - **Render: the frame of a cropped raster image goes around the part that is left** - it went around the whole image.
 - **Render: the boundary of a raster image is read from its top left pixel** - as in a wipeout. It was read upwards and from the pixel's corner, so a whole image lost half a pixel on two sides and a part of it came from the other end.

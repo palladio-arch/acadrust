@@ -116,7 +116,15 @@ fn normal_style_still_alternates() {
 #[test]
 fn an_outer_hatch_counts_its_marked_loops() {
     let painted = |mut hatch: Hatch, at: (f64, f64)| {
-        let mids = midpoints(hatch.clone()).iter().any(|&p| inside(p, at.0 - 0.5, at.1 - 0.5, 1.0));
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Hatch(Box::new(hatch.clone()))).unwrap();
+        // The lines are 0.35 apart: one passes each place that is filled.
+        let lines = compile(&doc, &CompileOptions::default()).strokes.iter().any(|stroke| {
+            let (a, b) = (stroke.points[0], stroke.points[1]);
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let along = ((at.0 - a.x) * dx + (at.1 - a.y) * dy) / (dx * dx + dy * dy);
+            (0.0..=1.0).contains(&along) && (a.x + dx * along - at.0).hypot(a.y + dy * along - at.1) < 0.2
+        });
         hatch.is_solid = true;
         let mut doc = CadDocument::new();
         doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
@@ -128,7 +136,7 @@ fn an_outer_hatch_counts_its_marked_loops() {
             let sides = [side(0), side(1), side(2)];
             sides.iter().all(|s| *s > 0.0) || sides.iter().all(|s| *s < 0.0)
         });
-        assert_eq!(mids, solid, "pattern and solid fill at {at:?}");
+        assert_eq!(lines, solid, "pattern and solid fill at {at:?}");
         solid
     };
     // Two that share a side, one over both, and one inside the first.
@@ -140,11 +148,11 @@ fn an_outer_hatch_counts_its_marked_loops() {
         paths[3].flags = BoundaryPathFlags::from_bits(last);
         hatch(paths, HatchStyleType::Outer)
     };
-    for (at, expected) in [((8.0, 3.0), true), ((17.0, 3.0), true), ((8.0, 8.0), false), ((12.0, 8.0), false), ((10.0, 12.0), true)] {
+    for (at, expected) in [((8.1, 3.3), true), ((17.2, 3.1), true), ((8.1, 8.4), false), ((12.1, 8.4), false), ((10.3, 12.1), true)] {
         assert_eq!(painted(loops(1), at), expected, "{at:?}");
     }
     for (mark, expected) in [(1, false), (16, false), (0, true), (2, true)] {
-        assert_eq!(painted(loops(mark), (3.0, 3.0)), expected, "mark {mark} on the inner loop");
+        assert_eq!(painted(loops(mark), (3.1, 2.7)), expected, "mark {mark} on the inner loop");
     }
 }
 
