@@ -6184,7 +6184,7 @@ fn read_surface_embedded_entity(
         } else {
             read_extra_acis_data(reader, None).unwrap_or_default()
         };
-        reader.curve_ends.push((0, 0));
+        reader.surface_curves.push(None);
         return Some(crate::entities::EmbeddedEntity::Body {
             type_code,
             acis_data,
@@ -6198,9 +6198,12 @@ fn read_surface_embedded_entity(
         version,
         dxf_version,
     )?;
-    reader.set_position_in_bits(reader.position_in_bits() - 8);
-    let last = reader.read_byte();
-    reader.curve_ends.push((bit_length, last));
+    let end = reader.position_in_bits();
+    reader.set_position_in_bits(end - 8);
+    // A save fills the last byte up with zeros, and turns no point in the XY plane.
+    let may_differ = reader.read_byte() != 0 || crate::io::dwg::embedded_entity::is_turned(&entity);
+    let stored = may_differ.then(|| reader.bits_between(end - bit_length as i64, end));
+    reader.surface_curves.push(stored);
     Some(entity)
 }
 

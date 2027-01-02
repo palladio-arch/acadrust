@@ -25,7 +25,7 @@ use crate::io::dwg::dwg_stream_readers::object_reader::common::*;
 use crate::io::dwg::dwg_stream_readers::object_reader::entities;
 use crate::io::dwg::dwg_stream_readers::object_reader::objects;
 use crate::io::dwg::dwg_stream_readers::object_reader::tables;
-use crate::io::dwg::embedded_entity::{filled_curves, FilledCurve};
+use crate::io::dwg::embedded_entity::{curves_made_otherwise, CurveAsRead};
 
 /// Recognize ACAD's hidden per-viewport layer-override records.
 ///
@@ -797,7 +797,7 @@ struct Pass2Output {
     /// See `AsRead::solid_points`.
     solid_points: HashMap<Handle, crate::types::Vector3>,
     solid_lists: HashMap<Handle, std::sync::Arc<SolidLists>>,
-    surface_curves: HashMap<Handle, std::sync::Arc<[FilledCurve]>>,
+    surface_curves: HashMap<Handle, std::sync::Arc<[CurveAsRead]>>,
     /// See `AsRead::given_points`.
     given_points: HashMap<Handle, GivenPoint>,
     read_notes: DwgReadNotes,
@@ -7168,9 +7168,9 @@ impl DwgDocumentBuilder {
                         kind,
                     );
                     document.note_solid_lists(is_stored, (entity_common.handle, kind.dxf_name()), &data.acis, reader);
-                    let curves = filled_curves(
+                    let curves = curves_made_otherwise(
                         &data.surface_data,
-                        &reader.curve_ends,
+                        &reader.surface_curves,
                         self.obj_reader.version(),
                         self.obj_reader.dxf_version(),
                     );

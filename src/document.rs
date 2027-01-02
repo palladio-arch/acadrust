@@ -30,7 +30,7 @@ use crate::io::dwg::dwg_stream_readers::object_reader::OwnData;
 use crate::io::dwg::dwg_stream_writers::object_writer::{are_same_items, paper_space_block_handle};
 use crate::io::dwg::dwg_stream_writers::object_writer::common::is_of_class;
 use crate::io::dwg::dwg_stream_writers::DwgObjectWriter;
-use crate::io::dwg::embedded_entity::{CurveList, CurveSlot, FilledCurve};
+use crate::io::dwg::embedded_entity::{CurveAsRead, CurveList, CurveSlot};
 use crate::objects::{
     AssociativeData, BlockEvaluationEdge, BlockEvaluationGraph, BlockEvaluationNode,
     DataObjectData, DynamicBlockData, DynamicBlockObject, MaterialColor, MaterialTexture,
@@ -2427,9 +2427,9 @@ pub(crate) struct AsRead {
     /// The same of a record that held a wire or a silhouette, and of a surface
     /// that held a point as well.
     pub(crate) solid_lists: SeededMap<Handle, Arc<SolidLists>>,
-    /// The curves in a surface's record whose last byte a save would fill up
-    /// otherwise. A surface without one is not listed.
-    pub(crate) surface_curves: SeededMap<Handle, Arc<[FilledCurve]>>,
+    /// The curves in a surface's record of which a save would make other bytes. A
+    /// surface without one is not listed.
+    pub(crate) surface_curves: SeededMap<Handle, Arc<[CurveAsRead]>>,
     /// The records before AC1027 that stated the point (0, 0, 0), or none,
     /// where the entity was given one. Of a drawing read as it is stored alone.
     pub(crate) given_points: SeededMap<Handle, GivenPoint>,

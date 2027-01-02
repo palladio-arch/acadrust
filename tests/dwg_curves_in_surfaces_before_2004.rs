@@ -13,6 +13,7 @@ mod own_bits;
 use acadrust::entities::acis::primitives::build_sphere;
 use acadrust::entities::acis::{SatHeader, SatVersion};
 use acadrust::entities::{AcisData, Arc, Circle, EmbeddedEntity, Line, Surface, SurfaceData, SurfaceKind};
+use acadrust::types::Matrix3;
 use acadrust::{CadDocument, DxfVersion, EntityType, Handle, Vector3};
 use dwg_records::{assert_none, bits, read, read_without_bytes, write, Records, READINGS};
 use own_bits::{sealed, with_changed};
@@ -519,6 +520,36 @@ fn a_curve_of_a_newer_format_goes_back_with_these_bits() {
                 let written = fillings(&write(&read_without_bytes(&file, reading)), handle, &curves);
                 if written != source {
                     wrong.push(format!("{}, {reading:?}: {written:?} and not {source:?}", name(version, kind, &curves)));
+                }
+            }
+        }
+    }
+    assert_none(&wrong);
+}
+
+/// The record has the centre in the drawing's axes and the library in those of the
+/// curve, and a number that is turned there and back can have other last digits.
+#[test]
+fn a_centre_that_is_turned_goes_back_to_the_last_digit() {
+    let centers: Vec<_> = (0..8).map(|n| Vector3::new(1234.567 + f64::from(n), -89.013, 2.345)).collect();
+    let slanted = Vector3::new(0.3, -0.7, 0.9).normalize();
+    let axes = Matrix3::arbitrary_axis(slanted);
+    let is_lost = |center: &Vector3| {
+        let stored = axes * *center;
+        axes * (axes.transpose() * stored) != stored
+    };
+    assert!(centers.iter().any(is_lost), "a centre that is another once it is turned back");
+    // The numbers of a circle are 7 and those of an arc 9, of 66 bits each.
+    let curves = centers.iter().flat_map(|center| [(circle(*center, slanted), 464), (arc(*center, slanted), 600)]);
+    let mut wrong = Vec::new();
+    for (curve, size) in curves {
+        for version in [AC1014, AC1015, AC1018, AC1021, AC1024, AC1027, AC1032] {
+            let (file, handle) = file_of(version, SurfaceKind::Revolved, std::slice::from_ref(&curve));
+            // The curve ends the own data.
+            let end = |file: &[u8]| own(file, handle).into_iter().rev().take(size).collect::<Vec<_>>();
+            for reading in READINGS {
+                if end(&write(&read_without_bytes(&file, reading))) != end(&file) {
+                    wrong.push(format!("{version:?}, {reading:?}: {curve:?}"));
                 }
             }
         }

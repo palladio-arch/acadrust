@@ -31,29 +31,31 @@ pub(crate) struct EncodedEmbeddedEntity {
 }
 
 impl EncodedEmbeddedEntity {
-    /// Take the last byte of a stored body where it is other in the bits behind
-    /// the last value alone, and say whether it was.
-    fn fill_as(&mut self, stored: u8) -> bool {
+    /// Whether the bytes of a stored body are these, but for the bits behind the
+    /// last value.
+    fn is_but_for_filling(&self, stored: &[u8]) -> bool {
         let unused = (self.bytes.len() * 8).checked_sub(self.bit_length);
-        let (Some(unused @ 0..=7), Some(last)) = (unused, self.bytes.last_mut()) else {
+        let (Some(unused @ 0..=7), Some((last, others))) = (unused, self.bytes.split_last()) else {
             return false;
         };
-        let other = *last ^ stored;
-        let is_filling = other != 0 && other >> unused == 0;
-        if is_filling {
-            *last = stored;
-        }
-        is_filling
+        stored.split_last().is_some_and(|(stored, before)| before == others && (last ^ stored) >> unused == 0)
     }
 
-    /// The same for the curve read in this place, where this is still that one.
-    pub(crate) fn fill_as_read(&mut self, read: &FilledCurve) {
-        if let Some((last, others)) = read.body.split_last() {
-            let is_same_size = self.bit_length == read.bit_length && self.bytes.len() == read.body.len();
-            if self.type_code == read.type_code && is_same_size && self.bytes.starts_with(others) {
-                self.fill_as(*last);
-            }
+    /// Take the bytes of the curve read in this place, where this is still that one.
+    pub(crate) fn take_as_read(&mut self, read: &CurveAsRead) {
+        if self.type_code == read.type_code && self.bit_length == read.bit_length && *self.bytes == *read.made {
+            self.bytes = read.stored.to_vec();
         }
+    }
+}
+
+/// Whether a curve's centre is given in the axes of its own plane and these are
+/// not the drawing's. Turned there and back it can differ in its last digits.
+pub(crate) fn is_turned(entity: &EmbeddedEntity) -> bool {
+    match entity {
+        EmbeddedEntity::Circle(circle) => circle.normal != Vector3::UNIT_Z,
+        EmbeddedEntity::Arc(arc) => arc.normal != Vector3::UNIT_Z,
+        _ => false,
     }
 }
 
@@ -88,15 +90,16 @@ impl CurvePlace {
     }
 }
 
-/// A curve that the record of a surface kept, with other bits behind its last
-/// value than a save fills the last byte with.
+/// A curve in the record of a surface of which a save makes other bytes, though
+/// nobody changed it.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct FilledCurve {
+pub(crate) struct CurveAsRead {
     place: CurvePlace,
     type_code: i32,
+    /// What a save makes of it, and how many of these bits are values.
+    made: Box<[u8]>,
     bit_length: usize,
-    /// As a save makes it, but for these bits.
-    body: Box<[u8]>,
+    stored: Box<[u8]>,
 }
 
 /// The curves that a surface keeps, in the order of its record.
@@ -124,26 +127,27 @@ fn curves_of(data: &SurfaceData) -> impl Iterator<Item = (CurvePlace, &EmbeddedE
         })
 }
 
-/// The curves of a surface that was read whose last byte a save would fill up
-/// otherwise. `ends` has the count of the bits and the last byte of each curve,
-/// as they are stored.
-pub(crate) fn filled_curves(
+/// The curves of a surface that was read of which a save makes other bytes: the
+/// bits that fill the last one, and the last digits of a centre that is turned.
+/// `stored` has the bytes of each curve and the count of their bits.
+pub(crate) fn curves_made_otherwise(
     data: &SurfaceData,
-    ends: &[(usize, u8)],
+    stored: &[Option<(Vec<u8>, usize)>],
     version: DwgVersion,
     dxf_version: DxfVersion,
-) -> Vec<FilledCurve> {
+) -> Vec<CurveAsRead> {
     curves_of(data)
-        .zip(ends)
-        // A save fills up with zeros.
-        .filter(|(_, (_, last))| *last != 0)
-        .filter_map(|((place, curve), (bit_length, last))| {
-            let mut encoded = encode_embedded_entity(curve, version, dxf_version);
-            (encoded.bytes.len() * 8 == *bit_length && encoded.fill_as(*last)).then(|| FilledCurve {
+        .zip(stored)
+        .filter_map(|((place, curve), stored)| {
+            let (stored, bit_length) = stored.as_ref().filter(|(_, count)| count.is_multiple_of(8))?;
+            debug_assert_eq!(stored.len() * 8, *bit_length);
+            let encoded = encode_embedded_entity(curve, version, dxf_version);
+            (encoded.bytes != *stored && (is_turned(curve) || encoded.is_but_for_filling(stored))).then(|| CurveAsRead {
                 place,
                 type_code: encoded.type_code,
+                made: encoded.bytes.into(),
                 bit_length: encoded.bit_length,
-                body: encoded.bytes.into(),
+                stored: stored.as_slice().into(),
             })
         })
         .collect()
@@ -154,8 +158,8 @@ pub(crate) fn filled_curves(
 /// gone through once. One that is kept as bytes goes out as it is.
 pub(crate) fn curves_as_read<'a>(
     data: &'a SurfaceData,
-    read: &'a [FilledCurve],
-) -> impl Iterator<Item = Option<&'a FilledCurve>> {
+    read: &'a [CurveAsRead],
+) -> impl Iterator<Item = Option<&'a CurveAsRead>> {
     let mut read = read.iter().peekable();
     curves_of(data).map(move |(place, curve)| {
         while read.next_if(|read| read.place.order() < place.order()).is_some() {}

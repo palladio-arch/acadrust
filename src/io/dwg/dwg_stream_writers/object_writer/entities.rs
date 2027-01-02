@@ -5614,7 +5614,7 @@ impl<'a> DwgObjectWriter<'a> {
         entity: &EmbeddedEntity,
         byte_aligned: bool,
         slot: CurveSlot,
-        read: Option<&crate::io::dwg::embedded_entity::FilledCurve>,
+        read: Option<&crate::io::dwg::embedded_entity::CurveAsRead>,
     ) {
         if let EmbeddedEntity::Body {
             type_code,
@@ -5640,7 +5640,7 @@ impl<'a> DwgObjectWriter<'a> {
             self.dxf_version,
         );
         if let Some(read) = read {
-            encoded.fill_as_read(read);
+            encoded.take_as_read(read);
         }
         let bit_length = if byte_aligned {
             encoded.bytes.len() * 8

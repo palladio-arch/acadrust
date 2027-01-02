@@ -87,9 +87,9 @@ pub struct DwgMergedReader {
     pub(crate) is_used_entry: bool,
     /// Before AC1018: the text of the record's first modeler body as stored.
     pub(crate) body_text: Option<Vec<u8>>,
-    /// For each curve that a surface's record keeps, the count of its bits and its
-    /// last byte.
-    pub(crate) curve_ends: Vec<(usize, u8)>,
+    /// For each curve that a surface's record keeps, its bytes and the count of its
+    /// bits, where a save may make others of it.
+    pub(crate) surface_curves: Vec<Option<(Vec<u8>, usize)>>,
     /// Bit position where the handle stream starts.
     /// For R2007: equals the RL field (total_size_bits).
     /// For R2010+: equals total_data_bits - handle_bits.
@@ -167,7 +167,7 @@ impl DwgMergedReader {
                     face_material: None,
                     is_used_entry: false,
                     body_text: None,
-                    curve_ends: Vec::new(),
+                    surface_curves: Vec::new(),
                     handle_start_bit: handle_start_bits,
                     text_start_bit: handle_start_bits,
                 }
@@ -197,7 +197,7 @@ impl DwgMergedReader {
                     face_material: None,
                     is_used_entry: false,
                     body_text: None,
-                    curve_ends: Vec::new(),
+                    surface_curves: Vec::new(),
                     handle_start_bit: 0, // set later when RL is known
                     text_start_bit: 0,
                 }
@@ -236,7 +236,7 @@ impl DwgMergedReader {
             face_material: None,
             is_used_entry: false,
             body_text: None,
-            curve_ends: Vec::new(),
+            surface_curves: Vec::new(),
             handle_start_bit: 0,
             text_start_bit: 0,
         }
@@ -356,6 +356,12 @@ impl DwgMergedReader {
     /// The bits of `solid_lists` and their count. The reader stays where it is.
     pub(crate) fn solid_list_bits(&mut self) -> Option<(Vec<u8>, usize)> {
         let (from, to) = self.solid_lists.filter(|_| !self.has_error())?;
+        Some(self.bits_between(from, to))
+    }
+
+    /// The bits of the main stream between two places, and their count. The
+    /// reader stays where it is.
+    pub(crate) fn bits_between(&mut self, from: i64, to: i64) -> (Vec<u8>, usize) {
         let (position, count) = (self.position_in_bits(), (to - from) as usize);
         self.set_position_in_bits(from);
         let mut bits = vec![0; count.div_ceil(8)];
@@ -366,7 +372,7 @@ impl DwgMergedReader {
             bits[bit / 8] |= u8::from(self.read_bit()) << (7 - bit % 8);
         }
         self.set_position_in_bits(position);
-        Some((bits, count))
+        (bits, count)
     }
 
     pub(crate) fn invalidate(&self, message: impl Into<String>) {
