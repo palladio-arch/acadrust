@@ -55,7 +55,7 @@ fn day_ms_to_julian(day: i32, ms: i32) -> f64 {
     day as f64 + (ms as f64 / 86_400_000.0)
 }
 
-fn day_ms_to_timespan(days: i32, ms: i32) -> f64 {
+pub(crate) fn day_ms_to_timespan(days: i32, ms: i32) -> f64 {
     days as f64 + (ms as f64 / 86_400_000.0)
 }
 
@@ -544,6 +544,7 @@ fn read_header_fields(
     h.total_editing_time = day_ms_to_timespan(ted, tems);
     let (ued, uems) = r.read_timespan();
     h.user_elapsed_time = day_ms_to_timespan(ued, uems);
+    unnamed.spans = [(ted, tems), (ued, uems)];
 
     // ── Current entity color ──
     h.current_entity_color = r.read_cm_color();

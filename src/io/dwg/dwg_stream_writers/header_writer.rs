@@ -21,6 +21,7 @@
 //! Based on the reference `DwgHeaderWriter`.
 
 use crate::document::{DwgBitRun, DwgHeaderUnnamed, HeaderVariables};
+use crate::io::dwg::dwg_stream_readers::header_reader::day_ms_to_timespan;
 use crate::io::dwg::crc::{crc16, CRC16_SEED};
 use crate::io::dwg::dwg_reference_type::DwgReferenceType;
 use crate::io::dwg::dwg_stream_writers::DwgBitWriter;
@@ -375,12 +376,13 @@ fn r2013_plus(v: DxfVersion) -> bool {
 // ════════════════════════════════════════════════════════════════════════════
 
 /// Split days into the DWG pair, rounding the fractional day to milliseconds.
+/// These are never below 0: a span of less than nothing has days below 0.
 pub(super) fn split_days(days: f64) -> (i32, i32) {
     const MS_PER_DAY: i32 = 86_400_000;
-    let whole = days.trunc();
+    let whole = days.floor();
     let ms = ((days - whole) * f64::from(MS_PER_DAY)).round() as i32;
-    if ms.abs() == MS_PER_DAY {
-        ((whole + f64::from(ms.signum())) as i32, 0)
+    if ms == MS_PER_DAY {
+        ((whole + 1.0) as i32, 0)
     } else {
         (whole as i32, ms)
     }
@@ -569,10 +571,12 @@ fn write_header_fields(
         }
     }
 
-    let (ted, tems) = split_days(h.total_editing_time);
-    w.write_timespan(ted, tems);
-    let (ued, uems) = split_days(h.user_elapsed_time);
-    w.write_timespan(ued, uems);
+    for (span, (days, ms)) in [h.total_editing_time, h.user_elapsed_time].into_iter().zip(unnamed.spans) {
+        // The pair that was read, while it still says this span.
+        let is_as_read = day_ms_to_timespan(days, ms).to_bits() == span.to_bits();
+        let (days, ms) = if is_as_read { (days, ms) } else { split_days(span) };
+        w.write_timespan(days, ms);
+    }
 
     // ── Current entity color ──
     w.write_cm_color(&h.current_entity_color);

@@ -18,6 +18,7 @@
 - **DWG: the content of a table owns the fields it lists** - the references were written as pointers.
 - **DWG: the bits behind the last value of a curve in a surface stay in every format** - from R2004 on a save wrote zeros there when it encoded the surface anew.
 - **DWG: the program that writes a file can be named** - `CadDocument::written_by` takes a `WritingProgram` with a name and a version, which the application information of a file from R2004 on then states. The first 32 characters of each are written. Without it the file names this library, as before.
+- **DWG: TDINDWG and TDUSRTIMER keep their numbers** - a span of less than nothing has days below 0 and milliseconds above, and was written with 0 days and milliseconds below 0.
 - **DWG: a sheet's block keeps the letters of its name** - a save wrote `*PAPER_SPACE` as `*Paper_Space`. The block's record and its beginning can have other letters, and each keeps its own.
 - **DWG: the lists of text styles, line types, views, coordinate systems and viewports keep their order** - a save put them in the order of their handles. New ones come last.
 - **DWG: a circle or an arc that a surface keeps outside the XY plane keeps its centre to the last digit** - the centre was turned into the axes of its own plane and back.

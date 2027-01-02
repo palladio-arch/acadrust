@@ -1806,6 +1806,9 @@ pub(crate) struct DwgHeaderUnnamed {
     pub behind_limcheck: bool,
     pub before_useri1: [i32; 3],
     pub behind_tdupdate: [i32; 3],
+    /// The days and the milliseconds of TDINDWG and of TDUSRTIMER, which are
+    /// variables: one span has several such pairs.
+    pub spans: [(i32, i32); 2],
     /// From AC1015 on: TSTACKALIGN and TSTACKSIZE.
     pub text_stack: [i16; 2],
     /// From AC1015 on: the flags without [`Self::NAMED_FLAGS`].
@@ -1843,6 +1846,7 @@ impl Default for DwgHeaderUnnamed {
             behind_limcheck: false,
             before_useri1: [0; 3],
             behind_tdupdate: [0; 3],
+            spans: [(0, 0); 2],
             text_stack: [1, 70],
             flags: 0,
             behind_camera_display: ([0; 2], 0.0),
