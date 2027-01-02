@@ -7256,6 +7256,96 @@ fn edge_ends(hatch: &crate::entities::Hatch, edge: &crate::entities::BoundaryEdg
     Some((*ring.first()?, *ring.last()?))
 }
 
+/// The order in which edges with these ends go on from each other, and which
+/// are walked from their end, as only those marked in `turns` can be. `None`
+/// where they are stored that way, chain after chain.
+pub(super) fn edge_order(ends: &[(Vector2, Vector2)], turns: &[bool]) -> Option<Vec<(usize, bool)>> {
+    let extent = Bounds::from_points(ends.iter().flat_map(|(a, b)| [*a, *b]));
+    // A break is a jump large beside the path, not the rounding between two
+    // edges that meet.
+    let slack = (extent.high - extent.low).length() * 1e-3;
+    if !(slack > 0.0 && slack.is_finite()) {
+        return None;
+    }
+    let apart = |a: Vector2, b: Vector2| (b - a).length();
+    // A chain that has come back to where it began is whole, and the next
+    // edge begins another wherever it lies.
+    let (mut start, mut away, mut jumps) = (ends[0].0, 0.0_f64, false);
+    for pair in ends.windows(2) {
+        let (at, next) = (pair[0].1, pair[1].0);
+        away = away.max(apart(start, at));
+        if apart(at, next) > slack {
+            let closed = at == start || (away > slack && apart(at, start) <= slack);
+            if !closed {
+                jumps = true;
+                break;
+            }
+            (start, away) = (next, 0.0);
+        }
+    }
+    if !jumps {
+        return None;
+    }
+
+    // Ends by cells as wide as the slack: what meets is in one or beside it.
+    let cell = |p: Vector2| (((p.x - extent.low.x) / slack).floor() as i64, ((p.y - extent.low.y) / slack).floor() as i64);
+    let mut cells: HashMap<(i64, i64), Vec<(usize, bool)>> = HashMap::new();
+    for (edge, (from, to)) in ends.iter().enumerate().skip(1) {
+        cells.entry(cell(*from)).or_default().push((edge, false));
+        if turns[edge] {
+            cells.entry(cell(*to)).or_default().push((edge, true));
+        }
+    }
+    let end_of = |(edge, back): (usize, bool)| if back { ends[edge].1 } else { ends[edge].0 };
+    let mut used = vec![false; ends.len()];
+    used[0] = true;
+    let mut order = vec![(0, false)];
+    let (mut start, mut at, mut stored) = (ends[0].0, ends[0].1, 1);
+    // Over a gap every edge is looked at, as long as that is not too many.
+    let mut looks = ends.len().saturating_mul(64);
+    while order.len() < ends.len() {
+        let nearest = |found: Option<(f64, usize, bool)>, one: (usize, bool)| {
+            let distance = apart(at, end_of(one));
+            match found {
+                Some(best) if (best.0, best.1) <= (distance, one.0) => Some(best),
+                _ => Some((distance, one.0, one.1)),
+            }
+        };
+        let (x, y) = cell(at);
+        let mut near = None;
+        for key in (-1..=1).flat_map(|i| (-1..=1).map(move |j| (x + i, y + j))) {
+            if let Some(there) = cells.get_mut(&key) {
+                there.retain(|(edge, _)| !used[*edge]);
+                near = there.iter().copied().fold(near, nearest);
+            }
+        }
+        let near = near.filter(|(distance, ..)| *distance <= slack);
+        while used[stored] {
+            stored += 1;
+        }
+        let home = apart(at, start);
+        let (edge, back, fresh) = if home <= slack && near.is_none_or(|(distance, ..)| home <= distance) {
+            (stored, false, true)
+        } else if let Some((_, edge, back)) = near {
+            (edge, back, false)
+        } else if let Some(rest) = looks.checked_sub(ends.len()) {
+            looks = rest;
+            (stored..ends.len()).filter(|edge| !used[*edge])
+                .flat_map(|edge| std::iter::once((edge, false)).chain(turns[edge].then_some((edge, true))))
+                .fold(None, nearest).map_or((stored, false, false), |(_, edge, back)| (edge, back, false))
+        } else {
+            (stored, false, false)
+        };
+        used[edge] = true;
+        order.push((edge, back));
+        at = if back { ends[edge].0 } else { ends[edge].1 };
+        if fresh {
+            start = ends[edge].0;
+        }
+    }
+    order.iter().enumerate().any(|(index, one)| *one != (index, false)).then_some(order)
+}
+
 /// AutoCAD fills a loop whose edges are stored out of order as if they were
 /// in order. Such a loop comes back with each edge after the one it goes on
 /// from; over a gap the nearest edge follows.
@@ -7270,28 +7360,9 @@ fn chain_edges(hatch: &crate::entities::Hatch) -> std::borrow::Cow<'_, crate::en
         let Some(ends) = path.edges.iter().map(|edge| edge_ends(hatch, edge)).collect::<Option<Vec<_>>>() else {
             continue;
         };
-        let extent = Bounds::from_points(ends.iter().flat_map(|(a, b)| [xy(*a), xy(*b)]));
-        // A break is a jump large beside the path, not the rounding between
-        // two edges that meet.
-        let slack = (extent.high - extent.low).length() * 1e-3;
-        let apart = |a: Vector3, b: Vector3| (xy(b) - xy(a)).length();
-        if !ends.windows(2).any(|pair| apart(pair[0].1, pair[1].0) > slack) {
-            continue;
-        }
-        let mut left: Vec<usize> = (1..ends.len()).collect();
-        // Each edge, and whether it is walked from its end. Only a line can be.
-        let mut chain = vec![(0, false)];
-        let mut at = ends[0].1;
-        while !left.is_empty() {
-            let near = left.iter().enumerate().flat_map(|(slot, &edge)| {
-                let back = matches!(path.edges[edge], BoundaryEdge::Line(_)).then(|| (slot, true, apart(at, ends[edge].1)));
-                std::iter::once((slot, false, apart(at, ends[edge].0))).chain(back)
-            }).min_by(|a, b| a.2.total_cmp(&b.2));
-            let Some((slot, back, _)) = near else { break; };
-            let edge = left.remove(slot);
-            at = if back { ends[edge].0 } else { ends[edge].1 };
-            chain.push((edge, back));
-        }
+        let ends: Vec<_> = ends.into_iter().map(|(a, b)| (xy(a), xy(b))).collect();
+        let turns: Vec<_> = path.edges.iter().map(|edge| matches!(edge, BoundaryEdge::Line(_))).collect();
+        let Some(chain) = edge_order(&ends, &turns) else { continue; };
         ordered.to_mut().paths[index].edges = chain.into_iter().map(|(edge, back)| match &path.edges[edge] {
             BoundaryEdge::Line(line) if back => BoundaryEdge::Line(crate::entities::LineEdge { start: line.end, end: line.start }),
             edge => edge.clone(),

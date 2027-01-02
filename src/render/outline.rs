@@ -44,8 +44,18 @@ pub(super) fn cut_rings(
 /// each as its outer ring and the holes in it.
 pub(super) fn odd_areas(rings: &[Vec<Point>], kept_clear: &[Vec<Point>]) -> Result<Vec<Vec<Vec<Point>>>, CutFailure> {
     check(rings.iter().chain(kept_clear).flatten().copied())?;
-    Ok(FloatOverlay::<Point, i64>::from_subj_and_clip(rings, kept_clear)
-        .overlay(OverlayRule::Difference, FillRule::EvenOdd))
+    let odd = FloatOverlay::<Point, i64>::from_subj(rings).overlay(OverlayRule::Subject, FillRule::EvenOdd);
+    if kept_clear.is_empty() {
+        return Ok(odd);
+    }
+    // Boxes that overlap keep clear together, whichever way each runs.
+    let boxes: Vec<Vec<Point>> = kept_clear.iter().map(|ring| {
+        let twice: f64 = ring.iter().zip(ring.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum();
+        if twice < 0.0 { ring.iter().rev().copied().collect() } else { ring.clone() }
+    }).collect();
+    let odd: Vec<Vec<Point>> = odd.into_iter().flatten().collect();
+    Ok(FloatOverlay::<Point, i64>::from_subj_and_clip(&odd, &boxes)
+        .overlay(OverlayRule::Difference, FillRule::NonZero))
 }
 
 pub(super) fn mesh_rings(triangles: &[Vector3], clips: &[ClipBoundary]) -> Result<Vec<Vec<Vector3>>, CutFailure> {

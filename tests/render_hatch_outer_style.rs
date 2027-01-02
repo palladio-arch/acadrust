@@ -110,35 +110,71 @@ fn normal_style_still_alternates() {
     assert!(mids.iter().all(|&p| !(inside(p, 2.0, 2.0, 6.0) && !inside(p, 4.0, 4.0, 2.0))));
 }
 
+/// Whether the hatch fills `at`, as a pattern and, the same, as a solid fill.
+fn painted(mut hatch: Hatch, at: (f64, f64)) -> bool {
+    let mut doc = CadDocument::new();
+    doc.add_entity(EntityType::Hatch(Box::new(hatch.clone()))).unwrap();
+    // The lines are 0.35 apart: one passes each place that is filled.
+    let lines = compile(&doc, &CompileOptions::default()).strokes.iter().any(|stroke| {
+        let (a, b) = (stroke.points[0], stroke.points[1]);
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let along = ((at.0 - a.x) * dx + (at.1 - a.y) * dy) / (dx * dx + dy * dy);
+        (0.0..=1.0).contains(&along) && (a.x + dx * along - at.0).hypot(a.y + dy * along - at.1) < 0.2
+    });
+    hatch.is_solid = true;
+    let mut doc = CadDocument::new();
+    doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+    let solid = compile(&doc, &CompileOptions::default()).fills.iter().flat_map(|fill| fill.triangles.as_chunks::<3>().0).any(|t| {
+        let side = |i: usize| {
+            let (a, b) = (t[i], t[(i + 1) % 3]);
+            (b.x - a.x) * (at.1 - a.y) - (b.y - a.y) * (at.0 - a.x)
+        };
+        let sides = [side(0), side(1), side(2)];
+        sides.iter().all(|s| *s > 0.0) || sides.iter().all(|s| *s < 0.0)
+    });
+    assert_eq!(lines, solid, "pattern and solid fill at {at:?}");
+    solid
+}
+
+/// The box of a text is kept clear, where two of them overlap and in a hole
+/// as well, and it is never filled.
+#[test]
+fn a_text_box_only_keeps_clear() {
+    for style in [HatchStyleType::Normal, HatchStyleType::Outer] {
+        // A room with a hole, and two labels close to each other; a label in
+        // the hole. The neighbour shares a side with the room, or is away.
+        for neighbour in [20.0, 30.0] {
+            let mut paths = vec![square(0.0, 0.0, 20.0), square(11.0, 11.0, 7.0), square(neighbour, 0.0, 5.0), square(13.0, 13.0, 3.0)];
+            let mut inside_out = vec![square(2.0, 2.0, 4.0)];
+            if neighbour == 20.0 {
+                inside_out.push(square(4.0, 4.0, 4.0));
+            }
+            for (path, flags) in paths.iter_mut().zip([1, 16, 1, 8]) {
+                path.flags = BoundaryPathFlags::from_bits(flags);
+            }
+            for path in &mut inside_out {
+                path.flags = BoundaryPathFlags::from_bits(8);
+            }
+            let overlap = inside_out.len() == 2;
+            paths.extend(inside_out);
+            let hatch = hatch(paths, style);
+            let fills = |at| painted(hatch.clone(), at);
+            assert!(fills((9.1, 2.7)) && fills((neighbour + 2.1, 2.3)));
+            assert!(!fills((12.1, 11.9)), "the hole");
+            assert!(!fills((14.1, 14.6)), "the label in the hole, {style:?}, neighbour at {neighbour}");
+            assert!(!fills((3.1, 2.7)), "a label");
+            if overlap {
+                assert!(!fills((5.1, 4.7)) && !fills((7.1, 7.3)), "where two labels overlap, {style:?}");
+            }
+        }
+    }
+}
+
 /// Of the marked loops of an OUTER hatch what lies in an odd number is
 /// filled; a loop without a mark cuts nothing. The pattern and the solid fill
 /// agree.
 #[test]
 fn an_outer_hatch_counts_its_marked_loops() {
-    let painted = |mut hatch: Hatch, at: (f64, f64)| {
-        let mut doc = CadDocument::new();
-        doc.add_entity(EntityType::Hatch(Box::new(hatch.clone()))).unwrap();
-        // The lines are 0.35 apart: one passes each place that is filled.
-        let lines = compile(&doc, &CompileOptions::default()).strokes.iter().any(|stroke| {
-            let (a, b) = (stroke.points[0], stroke.points[1]);
-            let (dx, dy) = (b.x - a.x, b.y - a.y);
-            let along = ((at.0 - a.x) * dx + (at.1 - a.y) * dy) / (dx * dx + dy * dy);
-            (0.0..=1.0).contains(&along) && (a.x + dx * along - at.0).hypot(a.y + dy * along - at.1) < 0.2
-        });
-        hatch.is_solid = true;
-        let mut doc = CadDocument::new();
-        doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
-        let solid = compile(&doc, &CompileOptions::default()).fills.iter().flat_map(|fill| fill.triangles.as_chunks::<3>().0).any(|t| {
-            let side = |i: usize| {
-                let (a, b) = (t[i], t[(i + 1) % 3]);
-                (b.x - a.x) * (at.1 - a.y) - (b.y - a.y) * (at.0 - a.x)
-            };
-            let sides = [side(0), side(1), side(2)];
-            sides.iter().all(|s| *s > 0.0) || sides.iter().all(|s| *s < 0.0)
-        });
-        assert_eq!(lines, solid, "pattern and solid fill at {at:?}");
-        solid
-    };
     // Two that share a side, one over both, and one inside the first.
     let loops = |last: u32| {
         let mut paths = vec![square(0.0, 0.0, 10.0), square(10.0, 0.0, 10.0), square(6.0, 6.0, 8.0), square(1.0, 1.0, 4.0)];
@@ -196,6 +232,36 @@ fn a_loop_with_its_edges_out_of_order_or_a_gap_is_filled() {
         let area: f64 = scene.fills.iter().flat_map(|fill| fill.triangles.as_chunks::<3>().0)
             .map(|&[a, b, c]| (b - a).cross(&(c - a)).length() * 0.5).sum();
         assert!((area - 96.0).abs() < 1e-9, "{name}: filled {area}");
+    }
+}
+
+/// A chain of edges that has closed on itself is not out of order, wherever
+/// the next one begins: here a slot with round ends, stored from its far
+/// corner.
+#[test]
+fn two_closed_chains_in_one_loop_are_each_filled() {
+    use acadrust::entities::{CircularArcEdge, LineEdge};
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    let line = |x0: f64, y0: f64, x1: f64, y1: f64| BoundaryEdge::Line(LineEdge { start: Vector2::new(x0, y0), end: Vector2::new(x1, y1) });
+    let end = |x: f64, from: f64| BoundaryEdge::CircularArc(CircularArcEdge {
+        center: Vector2::new(x, 2.0), radius: 2.0, start_angle: from, end_angle: from + PI, counter_clockwise: true,
+    });
+    let room = [line(0.0, 0.0, 10.0, 0.0), line(10.0, 0.0, 10.0, 8.0), line(10.0, 8.0, 0.0, 8.0), line(0.0, 8.0, 0.0, 0.0)];
+    let slot = [line(-6.0, 4.0, -16.0, 4.0), end(-16.0, FRAC_PI_2), line(-16.0, 0.0, -6.0, 0.0), end(-6.0, -FRAC_PI_2)];
+    let mixed = [room[0].clone(), room[2].clone(), room[1].clone(), room[3].clone()];
+    for (name, first) in [("in order", room), ("the first out of order", mixed)] {
+        let mut path = BoundaryPath::new();
+        for edge in first.into_iter().chain(slot.clone()) {
+            path.add_edge(edge);
+        }
+        let mut solid = Hatch::solid();
+        solid.paths.push(path);
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Hatch(Box::new(solid))).unwrap();
+        let area: f64 = compile(&doc, &CompileOptions::default()).fills.iter().flat_map(|fill| fill.triangles.as_chunks::<3>().0)
+            .map(|&[a, b, c]| (b - a).cross(&(c - a)).length() * 0.5).sum();
+        assert!((area - (80.0 + 40.0 + 4.0 * PI)).abs() < 0.1, "{name}: filled {area}");
     }
 }
 

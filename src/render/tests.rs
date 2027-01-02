@@ -1267,6 +1267,26 @@ fn open_chains_in_one_hatch_path_are_closed_each_on_itself() {
 }
 
 #[test]
+fn a_long_loop_with_two_edges_exchanged_and_one_turned_is_put_in_order() {
+    let count = 50_000;
+    let corner = |index: usize| {
+        let (sin, cos) = (index as f64 / f64::from(count) * std::f64::consts::TAU).sin_cos();
+        Vector2::new(40.0 * cos, 40.0 * sin)
+    };
+    let mut ends: Vec<_> = (0..count as usize).map(|index| (corner(index), corner(index + 1))).collect();
+    let turns = vec![true; ends.len()];
+    assert!(compile::edge_order(&ends, &turns).is_none(), "stored in order");
+    ends.swap(100, 30_000);
+    ends[100] = (ends[100].1, ends[100].0);
+    let order = compile::edge_order(&ends, &turns).unwrap();
+    assert_eq!(order.len(), ends.len());
+    for (place, (edge, back)) in order.into_iter().enumerate() {
+        let expected = match place { 100 => (30_000, false), 30_000 => (100, true), other => (other, false) };
+        assert_eq!((edge, back), expected, "at {place}");
+    }
+}
+
+#[test]
 fn a_hatch_loop_flagged_not_closed_with_unordered_edges_is_one_loop() {
     // Closed, then missing its last bit at one corner.
     for corner in [10.0, 9.9] {

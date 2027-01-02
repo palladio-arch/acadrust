@@ -186,22 +186,29 @@ fn nested_triangles(style: HatchStyleType, rings: &[Vec<V>], text_boxes: &[bool]
                 triangles.extend(triangulate(&rings[index], &holes));
             }
             HatchStyleType::Normal => {
-                append_parity(rings, &parents, index, &mut triangles, &mut area);
+                append_parity(rings, &parents, text_boxes, index, &mut triangles, &mut area);
             }
         }
     }
     (triangles, area)
 }
 
-fn append_parity(rings: &[Vec<V>], parents: &[Option<usize>], index: usize, out: &mut Vec<V>, area: &mut f64) {
+fn append_parity(
+    rings: &[Vec<V>],
+    parents: &[Option<usize>],
+    text_boxes: &[bool],
+    index: usize,
+    out: &mut Vec<V>,
+    area: &mut f64,
+) {
     let holes = child_rings(rings, parents, index);
     *area += signed_area(&rings[index]).abs() - holes.iter().map(|hole| signed_area(hole).abs()).sum::<f64>();
     out.extend(triangulate(&rings[index], &holes));
     for (child, parent) in parents.iter().enumerate() {
         if *parent == Some(index) {
             for (island, island_parent) in parents.iter().enumerate() {
-                if *island_parent == Some(child) {
-                    append_parity(rings, parents, island, out, area);
+                if *island_parent == Some(child) && !text_boxes[island] {
+                    append_parity(rings, parents, text_boxes, island, out, area);
                 }
             }
         }

@@ -10,7 +10,7 @@
 use std::f64::consts::TAU;
 
 use crate::entities::hatch::{
-    BoundaryEdge, BoundaryPath, EllipticArcEdge, Hatch, HatchStyleType, LineEdge,
+    BoundaryEdge, BoundaryPath, BoundaryPathFlags, EllipticArcEdge, Hatch, HatchStyleType, LineEdge,
     PolylineEdge, SplineEdge,
 };
 use super::inherit_common;
@@ -62,10 +62,61 @@ struct LoopGeometry {
     /// The polygon's box, grown by the on-edge tolerance: a point outside it is outside the
     /// loop, so the test skips walking its edges (#1075).
     reach: [f64; 4],
+    /// The box of a text, which is kept clear and never filled.
+    text_box: bool,
+}
+
+/// The straight sides of the loops that run the way of a pattern line, in the
+/// order of their height across it.
+struct Sides {
+    dir: Vector2,
+    within: f64,
+    /// Height, and start and end along the line.
+    sides: Vec<(f64, f64, f64)>,
+}
+
+impl Sides {
+    fn new(loops: &[LoopGeometry], dir: Vector2, within: f64) -> Self {
+        let mut sides: Vec<_> = loops.iter()
+            .flat_map(|l| l.polygon.iter().zip(l.polygon.iter().cycle().skip(1)))
+            .filter(|(a, b)| (**b - **a).cross(&dir).abs() <= within)
+            .map(|(a, b)| {
+                let (from, to) = (a.dot(&dir), b.dot(&dir));
+                ((dir.cross(a) + dir.cross(b)) * 0.5, from.min(to), from.max(to))
+            })
+            .collect();
+        sides.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        Self { dir, within, sides }
+    }
+
+    /// The sides at the height of the line through `p`.
+    fn beside(&self, p: Vector2) -> &[(f64, f64, f64)] {
+        let height = self.dir.cross(&p);
+        let first = self.sides.partition_point(|side| side.0 < height - self.within);
+        let count = self.sides[first..].partition_point(|side| side.0 <= height + self.within);
+        &self.sides[first..first + count]
+    }
+
+    /// What the sides cover of the line through `p`, as stretches apart from
+    /// each other in the order along it, counted from `p`.
+    fn covered(&self, p: Vector2) -> Vec<(f64, f64)> {
+        let start = p.dot(&self.dir);
+        let mut stretches: Vec<_> = self.beside(p).iter()
+            .map(|(_, from, to)| (from - start - self.within, to - start + self.within)).collect();
+        stretches.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        stretches.dedup_by(|next, last| {
+            let joined = next.0 <= last.1;
+            if joined {
+                last.1 = last.1.max(next.1);
+            }
+            joined
+        });
+        stretches
+    }
 }
 
 impl LoopGeometry {
-    fn new(polygon: Vec<Vector2>) -> Self {
+    fn new(polygon: Vec<Vector2>, text_box: bool) -> Self {
         let reach = polygon.iter().fold(
             [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
             |[x0, y0, x1, y1], p| [x0.min(p.x), y0.min(p.y), x1.max(p.x), y1.max(p.y)],
@@ -76,7 +127,7 @@ impl LoopGeometry {
             reach[2] + INTERSECTION_EPS,
             reach[3] + INTERSECTION_EPS,
         ];
-        Self { polygon, reach }
+        Self { polygon, reach, text_box }
     }
 
     fn contains(&self, point: Vector2) -> bool {
@@ -114,7 +165,8 @@ pub(crate) fn explode_hatch_bounded(hatch: &Hatch, max_parts: usize, on_sides: b
     let paths = hatch.fill_paths();
     let loops: Vec<LoopGeometry> = paths.clone()
         .map(|path| {
-            LoopGeometry::new(path_polygon(path, &mut bounds))
+            let text_box = path.flags.bits() & BoundaryPathFlags::TEXTBOX.bits() != 0;
+            LoopGeometry::new(path_polygon(path, &mut bounds), text_box)
         })
         .filter(|l| l.polygon.len() >= 3)
         .collect();
@@ -159,12 +211,7 @@ pub(crate) fn explode_hatch_bounded(hatch: &Hatch, max_parts: usize, on_sides: b
             offset = Vector2::ZERO;
         }
         let origin = line.base_point;
-        let sides: Vec<(Vector2, Vector2)> = if on_sides {
-            Vec::new()
-        } else {
-            loops.iter().flat_map(|l| l.polygon.iter().copied().zip(l.polygon.iter().copied().cycle().skip(1)))
-                .filter(|(a, b)| (*b - *a).cross(&dir).abs() <= on_side).collect()
-        };
+        let sides = (!on_sides).then(|| Sides::new(&loops, dir, on_side));
         let line_count = line_indices(origin, offset, dir, &bounds, max_parts)?;
         for index in line_count {
             let p = origin + offset * index as f64;
@@ -172,14 +219,16 @@ pub(crate) fn explode_hatch_bounded(hatch: &Hatch, max_parts: usize, on_sides: b
             if intersections.len() < 2 {
                 continue;
             }
+            let covered = sides.as_ref().map(|sides| sides.covered(p)).unwrap_or_default();
             for pair in intersections.windows(2) {
                 let (ta, tb) = (pair[0], pair[1]);
                 if tb - ta <= INTERSECTION_EPS {
                     continue;
                 }
-                let mid = p + dir * ((ta + tb) * 0.5);
-                if !inside_fill(mid, &loops, &parents, style)
-                    || sides.iter().any(|(a, b)| point_segment_distance(mid, *a, *b) <= on_side)
+                let middle = (ta + tb) * 0.5;
+                let next = covered.partition_point(|stretch| stretch.1 < middle);
+                if covered.get(next).is_some_and(|stretch| stretch.0 <= middle)
+                    || !inside_fill(p + dir * middle, &loops, &parents, style)
                 {
                     continue;
                 }
@@ -839,8 +888,12 @@ fn loop_parents(loops: &[LoopGeometry]) -> Vec<Option<usize>> {
 fn inside_fill(point: Vector2, loops: &[LoopGeometry], parents: &[Option<usize>], style: HatchStyleType) -> bool {
     let contains: Vec<bool> = loops
         .iter()
-        .map(|l| l.contains(point))
+        .map(|l| !l.text_box && l.contains(point))
         .collect();
+    // The box of a text only keeps clear. IGNORE knows no islands.
+    if style != HatchStyleType::Ignore && loops.iter().any(|l| l.text_box && l.contains(point)) {
+        return false;
+    }
     match style {
         HatchStyleType::Ignore => contains.iter().any(|v| *v),
         // OUTER without marked loops fills every outermost area and stops at
@@ -1055,7 +1108,26 @@ fn interior_point(poly: &[Vector2]) -> Vector2 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entities::hatch::{BoundaryPathFlags, HatchPattern, HatchPatternLine};
+    use crate::entities::hatch::{HatchPattern, HatchPatternLine};
+
+    /// Of 10,000 rooms with 20,000 sides along the pattern a line looks at
+    /// those of its own height alone: all lines together at each side once.
+    #[test]
+    fn a_pattern_line_looks_at_the_sides_of_its_own_height() {
+        let rooms: Vec<_> = (0..10_000).map(|index| {
+            let (x, y) = (f64::from(index % 100) * 10.0, f64::from(index / 100) * 10.0);
+            LoopGeometry::new([(x, y), (x + 8.0, y), (x + 8.0, y + 8.0), (x, y + 8.0)].map(|(x, y)| Vector2::new(x, y)).to_vec(), false)
+        }).collect();
+        let sides = Sides::new(&rooms, Vector2::UNIT_X, INTERSECTION_EPS);
+        assert_eq!(sides.sides.len(), 20_000);
+        let looks: usize = (0..500).map(|line| sides.beside(Vector2::new(3.0, f64::from(line) * 2.0)).len()).sum();
+        assert_eq!(looks, 20_000);
+        // Counted from the point the line is given by.
+        let covered = sides.covered(Vector2::new(3.0, 18.0));
+        assert_eq!(covered.len(), 100);
+        assert!((covered[1].0 - 7.0).abs() < 1e-6 && (covered[1].1 - 15.0).abs() < 1e-6);
+        assert!(sides.covered(Vector2::new(3.0, 17.0)).is_empty());
+    }
 
     fn square_hatch() -> Hatch {
         square_hatch_at(0.0)
