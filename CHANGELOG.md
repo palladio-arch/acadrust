@@ -16,6 +16,7 @@
 - **DWG: a model layout read as stored that does not say so stays so** - a save set the model type in its plot flags. The ordinary read and the DXF writer still set it.
 - **DWG: a field points softly to the objects it measures** - the references were written as hard ones.
 - **DWG: the content of a table owns the fields it lists** - the references were written as pointers.
+- **DWG: the bits behind the last value of a curve in a surface stay in every format** - from R2004 on a save wrote zeros there when it encoded the surface anew.
 - **Render: layout plots follow the drawing's plot settings** - non-plotting layers hide their ink without hiding the view through a viewport on that layer; page ordering, frames, attribute visibility and plotted widths follow the plot rather than the display. Fitted text follows its baseline, and fitted linetypes put ink at both ends of open dash-first paths.
 - **Render: BYBLOCK outside an insert takes the default paint** - both screen and plot use ACI 7, the default lineweight and a continuous line, including when the object hands its paint down to block members.
 - **`build_dimension_block`: the arc point of an angular dimension stands where ACAD puts it** - a third of the arc from its start, or two thirds when the text was moved to the first half; it was the middle (#1496).

@@ -5722,8 +5722,7 @@ impl<'a> DwgObjectWriter<'a> {
         self.writer.write_bit_short(e.v_isolines);
 
         let document = self.document;
-        let is_kept = self.version.r13_15_only() && self.is_format_read();
-        let read = document.as_read.surface_curves.get(&e.common.handle).filter(|_| is_kept);
+        let read = document.as_read.surface_curves.get(&e.common.handle).filter(|_| self.is_format_read());
         let read = read.map_or(&[][..], |curves| &**curves);
         let mut curves = crate::io::dwg::embedded_entity::curves_as_read(&e.surface_data, read);
         let slot = |list, index| CurveSlot { surface: e.kind, list, index };

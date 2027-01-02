@@ -6184,9 +6184,7 @@ fn read_surface_embedded_entity(
         } else {
             read_extra_acis_data(reader, None).unwrap_or_default()
         };
-        if version.r13_15_only() {
-            reader.curve_ends.push((0, 0));
-        }
+        reader.curve_ends.push((0, 0));
         return Some(crate::entities::EmbeddedEntity::Body {
             type_code,
             acis_data,
@@ -6200,11 +6198,9 @@ fn read_surface_embedded_entity(
         version,
         dxf_version,
     )?;
-    if version.r13_15_only() {
-        reader.set_position_in_bits(reader.position_in_bits() - 8);
-        let last = reader.read_byte();
-        reader.curve_ends.push((bit_length, last));
-    }
+    reader.set_position_in_bits(reader.position_in_bits() - 8);
+    let last = reader.read_byte();
+    reader.curve_ends.push((bit_length, last));
     Some(entity)
 }
 

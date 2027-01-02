@@ -87,8 +87,8 @@ pub struct DwgMergedReader {
     pub(crate) is_used_entry: bool,
     /// Before AC1018: the text of the record's first modeler body as stored.
     pub(crate) body_text: Option<Vec<u8>>,
-    /// Before AC1018: for each curve that a surface's record keeps, the count of
-    /// its bits and its last byte.
+    /// For each curve that a surface's record keeps, the count of its bits and its
+    /// last byte.
     pub(crate) curve_ends: Vec<(usize, u8)>,
     /// Bit position where the handle stream starts.
     /// For R2007: equals the RL field (total_size_bits).

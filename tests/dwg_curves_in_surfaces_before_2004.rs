@@ -1,4 +1,4 @@
-//! Curves that a surface's record keeps, in drawings of the formats before
+//! Curves that a surface's record keeps, mostly in drawings of the formats before
 //! AC1018.
 //!
 //! A surface keeps the curves it was made from inside its own record, each as
@@ -17,7 +17,7 @@ use acadrust::{CadDocument, DxfVersion, EntityType, Handle, Vector3};
 use dwg_records::{assert_none, bits, read, read_without_bytes, write, Records, READINGS};
 use own_bits::{sealed, with_changed};
 use std::ops::Range;
-use DxfVersion::{AC1014, AC1015, AC1018, AC1032};
+use DxfVersion::{AC1014, AC1015, AC1018, AC1021, AC1024, AC1027, AC1032};
 
 const OLDER: [DxfVersion; 2] = [AC1014, AC1015];
 /// What stands in the bits behind a curve's last value, as many as there are.
@@ -505,18 +505,20 @@ fn control_a_new_curve_and_another_format_get_zeros_there() {
     assert_none(&wrong);
 }
 
-/// From AC1018 on a record that is made anew has zeros there as before.
+/// From AC1018 on a surface can go back by its record's bytes. One that is made
+/// anew has these bits too.
 #[test]
-fn control_a_newer_format_gets_zeros_there() {
+fn a_curve_of_a_newer_format_goes_back_with_these_bits() {
     let mut wrong = Vec::new();
-    for version in [AC1018, AC1032] {
+    for version in [AC1018, AC1021, AC1024, AC1027, AC1032] {
         for (kind, curves) in kinds() {
             let (file, handle) = file_of(version, kind, &curves);
             let file = filled(&file, handle, &curves, FILLINGS[0]);
+            let source = fillings(&file, handle, &curves);
             for reading in READINGS {
                 let written = fillings(&write(&read_without_bytes(&file, reading)), handle, &curves);
-                if !are_zeros(&written) {
-                    wrong.push(format!("{}, {reading:?}: {written:?}", name(version, kind, &curves)));
+                if written != source {
+                    wrong.push(format!("{}, {reading:?}: {written:?} and not {source:?}", name(version, kind, &curves)));
                 }
             }
         }

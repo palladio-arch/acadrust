@@ -88,8 +88,8 @@ impl CurvePlace {
     }
 }
 
-/// A curve that the record of a surface before AC1018 kept, with other bits
-/// behind its last value than a save fills the last byte with.
+/// A curve that the record of a surface kept, with other bits behind its last
+/// value than a save fills the last byte with.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct FilledCurve {
     place: CurvePlace,
