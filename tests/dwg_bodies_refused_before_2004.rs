@@ -2,8 +2,12 @@
 //! gives every record that can hold a body back with the data it has in the
 //! file: a solid, a region, a body, a surface, a step of a solid's history.
 //!
-//! There a save makes such a record anew. Where the new one says something in
-//! other bits, up to its references, the read is refused and names the record.
+//! There a save makes such a record anew, but for the steps of a history that
+//! hold whole curves: these go back by their bytes while nobody changes them. Of
+//! these a loft is made anew where the reading puts a path in the place of its
+//! own, that of the record which the library keeps beside it. Where a new record
+//! says something in other bits, up to its references, the read is refused and
+//! names the record.
 
 #![allow(clippy::string_slice, reason = "the texts that are cut are made of zeros and ones")]
 
@@ -25,7 +29,7 @@ use acadrust::{CadDocument, DwgReadOptions, DwgReader, DxfVersion, EntityType, H
 use dwg_records::{assert_none, read, read_visiting, section, try_read, write, Reading, Records};
 use own_bits::{as_bits, sealed, with_bits, with_changed, written_with_own_bits};
 use std::io::Cursor;
-use DxfVersion::{AC1012, AC1014, AC1015, AC1018, AC1021, AC1024};
+use DxfVersion::{AC1012, AC1014, AC1015, AC1018, AC1021, AC1024, AC1027, AC1032};
 
 const OLDER: [DxfVersion; 3] = [AC1012, AC1014, AC1015];
 const BLOCK: usize = 4096;
@@ -390,55 +394,64 @@ fn a_drawing_is_refused_where_a_save_cuts_the_text_of_a_body_otherwise() {
 }
 
 #[test]
-fn a_drawing_is_refused_over_a_step_of_a_history_that_holds_a_body() {
+fn a_drawing_is_refused_over_a_step_of_a_history_that_is_a_body() {
     let mut wrong = Vec::new();
     for version in OLDER {
         let (file, handle) = file_with(&shape(SatVersion::V7_0, "\r\n"), BLOCK, |text| brep(version, text));
         let what = format!("{version:?}, a body");
         wrong.extend(not_refused(&what, &file, try_read(&file, Reading::Stored), BREP, handle));
-        for profile in [region_profile(), body_profile()] {
-            let made = sweep(version, profile.clone());
+    }
+    assert_none(&wrong);
+}
+
+/// What is wrong where a step does not go back as the file has it.
+fn not_as_it_was(what: &str, file: &[u8], kind: &str, handle: Handle) -> Vec<String> {
+    let readings = [Reading::Ordinary, Reading::Stored].into_iter();
+    readings
+        .filter_map(|reading| match try_read(file, reading) {
+            Ok(document) if own(&write(&document), kind, handle) == own(file, kind, handle) => None,
+            Ok(_) => Some(format!("{what}, {reading:?}: a save writes other own data")),
+            Err(error) => Some(format!("{what}, {reading:?}: {error}")),
+        })
+        .collect()
+}
+
+/// A sweep holds its profile as the library reads it or as bytes, and a number
+/// that the library has no place for. A save copies the record.
+#[test]
+fn a_sweep_goes_back_as_it_was_whatever_it_holds() {
+    let mut wrong = Vec::new();
+    for version in OLDER {
+        let mut steps = vec![
+            ("a region", sweep(version, region_profile())),
+            ("a profile", sweep(version, body_profile())),
+            ("a line", sweep(version, line(1.0))),
+            ("a text", sweep(version, text_as_bytes(version))),
+        ];
+        steps.extend(steps_with_bytes(version));
+        for (profile, made) in steps {
             let file = aligned_by_256(&made);
-            let read_as = profile_of(&file, made.1);
-            assert_eq!(std::mem::discriminant(&read_as), std::mem::discriminant(&profile), "{version:?}: {read_as:?}");
-            let what = format!("{version:?}, {}", if matches!(profile, EmbeddedEntity::Region(_)) { "a region" } else { "a profile" });
-            wrong.extend(not_refused(&what, &file, try_read(&file, Reading::Stored), SWEEP, made.1));
+            wrong.extend(not_as_it_was(&format!("{version:?}, {profile}"), &file, SWEEP, made.1));
         }
     }
     assert_none(&wrong);
 }
 
-#[test]
-fn a_drawing_is_refused_over_a_step_whose_body_is_kept_as_bytes() {
-    let mut wrong = Vec::new();
-    for version in OLDER {
-        for (body, made) in steps_with_bytes(version) {
-            let file = aligned_by_256(&made);
-            let read_as = profile_of(&file, made.1);
-            assert!(matches!(read_as, EmbeddedEntity::Unknown { .. }), "{version:?}, {body}: {read_as:?}");
-            let what = format!("{version:?}, {body}");
-            wrong.extend(not_refused(&what, &file, try_read(&file, Reading::Stored), SWEEP, made.1));
-        }
-    }
-    assert_none(&wrong);
+/// A loft whose record has another line for its path than the library's own record
+/// beside it. The reading puts the line of that one in its place.
+fn along_another_line(version: DxfVersion) -> (Vec<u8>, Handle) {
+    let (document, handle) = loft(version);
+    let file = write(&document);
+    let [old, new] = [MARK, 0.223_456_789].map(|number: f64| as_bits(&number.to_le_bytes()));
+    let record = with_bits(Records::of(&file).bytes(handle.value()), &old, &new);
+    (with_changed(&file, &[(handle.value(), record)]), handle)
 }
 
-/// A step is asked whatever it holds: a line, a text kept as bytes, or a path
-/// in whose place the reading puts that of another record.
 #[test]
-fn a_drawing_is_refused_over_a_step_that_holds_no_body() {
+fn a_drawing_is_refused_over_a_loft_along_another_line() {
     let mut wrong = Vec::new();
     for version in OLDER {
-        for (profile, made) in [("a line", sweep(version, line(1.0))), ("a text", sweep(version, text_as_bytes(version)))] {
-            let file = aligned_by_256(&made);
-            let what = format!("{version:?}, {profile}");
-            wrong.extend(not_refused(&what, &file, try_read(&file, Reading::Stored), SWEEP, made.1));
-        }
-        let (document, handle) = loft(version);
-        let file = write(&document);
-        let [old, new] = [MARK, 0.223_456_789].map(|number: f64| as_bits(&number.to_le_bytes()));
-        let record = with_bits(Records::of(&file).bytes(handle.value()), &old, &new);
-        let file = with_changed(&file, &[(handle.value(), record)]);
+        let (file, handle) = along_another_line(version);
         let what = format!("{version:?}, a loft along another line");
         wrong.extend(not_refused(&what, &file, try_read(&file, Reading::Stored), LOFT, handle));
     }
@@ -559,17 +572,17 @@ fn control_a_reference_in_another_form_is_not_refused() {
     assert_none(&wrong);
 }
 
-/// A save writes this step otherwise in the newer formats as well.
+/// A save writes this loft otherwise in the newer formats as well, and the drawing
+/// is read all the same.
 #[test]
 fn control_a_newer_format_is_not_asked() {
     let mut wrong = Vec::new();
-    for version in [AC1018, AC1021, AC1024] {
-        let made = sweep(version, body_profile());
-        let file = aligned_by_256(&made);
+    for version in [AC1018, AC1021, AC1024, AC1027, AC1032] {
+        let (file, handle) = along_another_line(version);
         match try_read(&file, Reading::Stored) {
             Ok(document) => {
-                let written = own(&write(&document), SWEEP, made.1);
-                assert!(own(&file, SWEEP, made.1) != written, "{version:?}: a save writes the step otherwise");
+                let written = own(&write(&document), LOFT, handle);
+                assert!(own(&file, LOFT, handle) != written, "{version:?}: a save writes the step otherwise");
             }
             Err(error) => wrong.push(format!("{version:?}: {error}")),
         }
