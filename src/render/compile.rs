@@ -2681,8 +2681,10 @@ impl<'doc> Compiler<'doc> {
         let instances = self.sheet_walk.as_mut().map(|state| std::mem::take(&mut state.instances));
         let clips = sheet_boundary.and_then(|boundary| self.push_clip(boundary));
         let streamed_strokes = self.sheet_walk.is_some() && clip.len() >= 3;
+        // A plot leaves out a line along the edge of a window.
+        let edge_lines = self.skip_non_plot_layers.then_some(false);
         if streamed_strokes {
-            self.stroke_cuts.push(StrokeCut::new(&clip, ClipSense::KeepInside, true));
+            self.stroke_cuts.push(StrokeCut::new(&clip, ClipSense::KeepInside, edge_lines, true));
         }
         let slab = DepthSlab::new(viewport, &to_paper, direction);
         if slab.is_none() && (viewport.status.front_clipping || viewport.status.back_clipping) {
@@ -2719,7 +2721,7 @@ impl<'doc> Compiler<'doc> {
             fill_from,
             glyph_from,
             picture_from,
-            (ClipSense::KeepInside, &clip),
+            (ClipSense::KeepInside, &clip, edge_lines),
             self.curve_samples,
         );
         self.compact_cut_sources(cut_from);
@@ -3275,6 +3277,12 @@ impl<'doc> Compiler<'doc> {
                 clip_polygon_world(&filter.boundary_points, &mapping).map(|ring| (ClipSense::KeepInside, ring))
             });
             let terms = boundary.as_ref().map(|(sense, ring)| (*sense, ring.as_slice()));
+            // In a plot a line along the edge of a clip stays where the clip
+            // is stored as two corners, and goes at one stored as a polygon,
+            // be it a rectangle, or turned inside out.
+            let edge_lines = self.skip_non_plot_layers.then(|| {
+                matches!(terms, Some((ClipSense::KeepInside, _))) && filter.is_some_and(|filter| filter.boundary_points.len() == 2)
+            });
             if filter.is_some() && terms.is_none() && !self.measuring {
                 if let Some(mut source) = self.provenance(insert.common.handle) {
                     source.object = insert_id;
@@ -3307,7 +3315,7 @@ impl<'doc> Compiler<'doc> {
             let picture_from = self.scene.pictures.len();
             let cut_from = self.cut_mark();
             let streamed_strokes = if let Some((sense, ring)) = terms.filter(|_| self.sheet_walk.is_some() && !self.measuring) {
-                self.stroke_cuts.push(StrokeCut::new(ring, sense, true));
+                self.stroke_cuts.push(StrokeCut::new(ring, sense, edge_lines, true));
                 true
             } else {
                 false
@@ -3348,7 +3356,7 @@ impl<'doc> Compiler<'doc> {
             if streamed_strokes {
                 self.stroke_cuts.pop();
             }
-            if let Some(boundary) = terms {
+            if let Some((sense, ring)) = terms {
                 let planar_stroke_from = if streamed_strokes { self.scene.strokes.len() } else { stroke_from };
                 clip_recent_geometry(
                     &mut self.scene,
@@ -3357,7 +3365,7 @@ impl<'doc> Compiler<'doc> {
                     fill_from,
                     glyph_from,
                     picture_from,
-                    boundary,
+                    (sense, ring, edge_lines),
                     self.curve_samples,
                 );
                 self.compact_cut_sources(cut_from);
@@ -6346,7 +6354,7 @@ impl<'doc> Compiler<'doc> {
                         fill_from,
                         glyph_from,
                         picture_from,
-                        (ClipSense::KeepInside, &boundary),
+                        (ClipSense::KeepInside, &boundary, None),
                         self.curve_samples,
                     );
                 }
@@ -6654,7 +6662,7 @@ impl<'doc> Compiler<'doc> {
                         fill_from,
                         glyph_from,
                         picture_from,
-                        (ClipSense::KeepInside, &boundary),
+                        (ClipSense::KeepInside, &boundary, None),
                         self.curve_samples,
                     );
                 }
@@ -8740,13 +8748,13 @@ fn clip_recent_geometry(
     fill_from: usize,
     glyph_from: usize,
     picture_from: usize,
-    (sense, polygon): (ClipSense, &[Vector2]),
+    (sense, polygon, edge_lines): (ClipSense, &[Vector2], Option<bool>),
     curve_samples: bool,
 ) {
     if polygon.len() < 3 {
         return;
     }
-    let cut = StrokeCut::new(polygon, sense, sense == ClipSense::KeepOutside);
+    let cut = StrokeCut::new(polygon, sense, edge_lines, sense == ClipSense::KeepOutside);
     let clip = &cut.polygon;
     let convex = || cut.convex();
     let mut stops = Vec::new();
@@ -8798,9 +8806,9 @@ struct StrokeCut {
 }
 
 impl StrokeCut {
-    fn new(ring: &[Vector2], sense: ClipSense, logical: bool) -> Self {
+    fn new(ring: &[Vector2], sense: ClipSense, edge_lines: Option<bool>, logical: bool) -> Self {
         Self {
-            polygon: PolygonCut::new(ring, sense),
+            polygon: PolygonCut::new(ring, sense).with_edge_lines(edge_lines),
             logical,
             pieces: std::cell::OnceCell::new(),
         }
@@ -8822,7 +8830,7 @@ impl StrokeCut {
             Cut::Keep => strokes.push(stroke),
             Cut::Drop => {}
             Cut::Crosses if stroke.dot => {
-                if stroke.points.first().is_some_and(|p| self.polygon.keeps(xy(*p))) {
+                if stroke.points.first().is_some_and(|p| self.polygon.keeps_dot(xy(*p))) {
                     strokes.push(stroke);
                 }
             }
