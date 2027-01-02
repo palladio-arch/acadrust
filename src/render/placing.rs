@@ -118,10 +118,32 @@ pub fn clip_hole(filter: &SpatialFilter, boundary: &[Vector2], to_scene: &Transf
     ClipPlane::new(filter, to_scene)?.clip(ClipKind::InsideOut, boundary)
 }
 
+fn linear(matrix: &Matrix4) -> Matrix3 {
+    let m = &matrix.m;
+    Matrix3::from_rows([m[0][0], m[0][1], m[0][2]], [m[1][0], m[1][1], m[1][2]], [m[2][0], m[2][1], m[2][2]])
+}
+
+impl ClipAxes {
+    /// A point in the plane, where `to_block` leads from it to the content of
+    /// the clipped block.
+    pub(super) fn from_block(&self, to_block: &Transform, point: Vector3) -> Vector2 {
+        let point = [point.x, point.y, point.z].map(Precise::from);
+        let moved = [self.moved.x, self.moved.y, self.moved.z];
+        let block = [0, 1, 2].map(|row| across(&to_block.matrix.m[row], point).plus((-moved[row]).into()));
+        let original = [0, 1, 2].map(|row| {
+            let [x, y, z] = self.to_original.m[row];
+            across(&[x, y, z, 0.0], block)
+        });
+        let at = |row: usize, stored: f64| across(&self.to_clip[row], original).plus((-stored).into()).rounded();
+        Vector2::new(at(0, self.stored.x), at(1, self.stored.y))
+    }
+}
+
 /// The plane in which a clip is stored, and the way from there to the scene.
 pub(super) struct ClipPlane<'a> {
     to_original: Matrix3,
     offset: [f64; 3],
+    to_clip: [[f64; 4]; 2],
     to_block: Matrix4,
     to_scene: &'a Transform,
     /// X and Y of the plane in the scene.
@@ -137,11 +159,7 @@ impl<'a> ClipPlane<'a> {
         // Undo the world-to-clip map, then apply the original inverse INSERT
         // before placing the boundary in the current block instance.
         let m = &filter.clip_bound_transform.m;
-        let to_clip = Matrix3::from_rows(
-            [m[0][0], m[0][1], m[0][2]],
-            [m[1][0], m[1][1], m[1][2]],
-            [m[2][0], m[2][1], m[2][2]],
-        );
+        let to_clip = linear(&filter.clip_bound_transform);
         let to_original = to_clip.inverse()?;
         let offset = [m[0][3], m[1][3], m[2][3]];
         let to_block = filter.inverse_block_transform;
@@ -152,12 +170,12 @@ impl<'a> ClipPlane<'a> {
         let far = largest(offset) * largest([0, 1, 2].map(|row| size(&to_block.m[row])))
             + largest([0, 1, 2].map(|row| to_block.m[row][3]));
         let scene = &to_scene.matrix.m;
-        let noise = if square { 0.0 } else { 2.0 * f64::EPSILON * size(&scene[0]).max(size(&scene[1])) * far };
+        let noise = if square { 0.0 } else { f64::EPSILON * size(&scene[0]).max(size(&scene[1])) * far };
         let axes = [Vector3::UNIT_X, Vector3::UNIT_Y].map(|axis| {
             let axis = to_scene.matrix.transform_direction(to_block.transform_direction(to_original * axis));
             Vector2::new(axis.x, axis.y)
         });
-        Some(Self { to_original, offset, to_block, to_scene, axes, noise })
+        Some(Self { to_original, offset, to_clip: [m[0], m[1]], to_block, to_scene, axes, noise })
     }
 
     /// The cut through `points`, with the plane they are stored in.
@@ -176,6 +194,11 @@ impl<'a> ClipPlane<'a> {
             corners,
             first: [Vector2::new(first[0].value, first[1].value), Vector2::new(first[0].rest, first[1].rest)],
             back: [Vector2::new(y.y, -y.x) / area, Vector2::new(-x.y, x.x) / area],
+            axes: self.axes,
+            moved: Vector3::new(self.to_block.m[0][3], self.to_block.m[1][3], self.to_block.m[2][3]),
+            to_original: linear(&self.to_block).inverse()?,
+            to_clip: self.to_clip,
+            stored: points[0],
         };
         Some(clip)
     }

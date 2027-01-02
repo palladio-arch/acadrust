@@ -1,7 +1,7 @@
 //! What AutoCAD plots of a straight piece that lies along the edges of what
 //! cuts it.
 
-use crate::types::Vector2;
+use crate::types::{Matrix3, Transform, Vector2, Vector3};
 
 use super::polygon_cut::PolygonCut;
 use super::ClipSense;
@@ -16,8 +16,9 @@ const ON_EDGE: f64 = 1.0005e-10;
 const ON_LINE: f64 = 1e-6;
 
 /// A clip stored as two corners has no such width: what is off its edge to the
-/// outside is outside. This is the rounding of AutoCAD itself.
-const ON_RECTANGLE: f64 = 1e-12;
+/// outside is outside. All there is is AutoCAD's own rounding: up to the first
+/// a piece is still on the edge, from the last on it is not.
+const ON_RECTANGLE: [f64; 3] = [3e-12, 5e-12, 9e-12];
 
 /// How far off the side of a window a line lies on it, in units of the scene.
 const AT_WINDOW: f64 = 1e-8;
@@ -65,6 +66,35 @@ pub(super) struct ClipAxes {
     pub first: [Vector2; 2],
     /// From the scene to the plane, by rows.
     pub back: [Vector2; 2],
+    /// X and Y of the plane in the scene.
+    pub axes: [Vector2; 2],
+    /// From the content of the clipped block to the plane, with no way through
+    /// the scene: less `moved`, by `to_original`, then by the rows of `to_clip`
+    /// and less the first corner as it is stored.
+    pub moved: Vector3,
+    pub to_original: Matrix3,
+    pub to_clip: [[f64; 4]; 2],
+    pub stored: Vector2,
+}
+
+/// A straight piece in the plane of a clip, from the first corner.
+#[derive(Clone, Copy)]
+pub(super) struct Piece {
+    from: Vector2,
+    to: Vector2,
+    /// How far rounding can have moved it.
+    noise: f64,
+    /// The same for one that runs along an axis of the plane.
+    level_noise: f64,
+}
+
+/// How near is on what: see [`Outline`].
+#[derive(Clone, Copy)]
+struct Widths {
+    on: f64,
+    slack: f64,
+    /// On the edge of a clip of two corners.
+    two: f64,
 }
 
 impl ClipCorners {
@@ -75,6 +105,11 @@ impl ClipCorners {
             corners: corners.iter().map(|corner| *corner - first).collect(),
             first: [first, Vector2::ZERO],
             back: [Vector2::UNIT_X, Vector2::UNIT_Y],
+            axes: [Vector2::UNIT_X, Vector2::UNIT_Y],
+            moved: Vector3::ZERO,
+            to_original: Matrix3::identity(),
+            to_clip: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
+            stored: first,
         };
         Self { kind, corners, unit: 1.0, noise: 0.0, plane }
     }
@@ -84,7 +119,7 @@ impl ClipCorners {
         let least = match self.kind {
             // Here it is the plotter's dots that count, not the drawing.
             ClipKind::Window => AT_WINDOW,
-            _ if self.plane.corners.len() == 2 => ON_RECTANGLE * self.unit,
+            _ if self.plane.corners.len() == 2 => ON_RECTANGLE[1] * self.unit,
             _ => ON_EDGE * self.unit,
         };
         least + self.noise + rounding(a, b)
@@ -97,15 +132,40 @@ impl ClipCorners {
         least + ON_LINE * self.unit / (length / self.unit).min(1.0) + 2.0 * self.noise
     }
 
-    /// What the clip of a block or xref leaves of a piece beside one of its
-    /// edges, as distances from its start.
-    pub(super) fn left(&self, a: Vector2, b: Vector2) -> Vec<[f64; 2]> {
-        let (from, to) = (self.in_plane(a), self.in_plane(b));
-        let scale = (b - a).length() / (to - from).length();
-        let noise = self.plane_noise(a, b);
-        let mut left = self.left_in_plane(from, to, noise, 0.0, noise);
+    /// The piece between two points of the scene.
+    pub(super) fn scene_piece(&self, a: Vector2, b: Vector2) -> Piece {
+        let noise = (self.noise + rounding(a, b)) / self.unit;
+        Piece { from: self.in_plane(a), to: self.in_plane(b), noise, level_noise: noise }
+    }
+
+    /// The piece between two points of a drawing, as it holds them. `to_block`
+    /// leads from where they stand to the content of the clipped block.
+    pub(super) fn piece(&self, to_block: &Transform, start: Vector3, end: Vector3) -> Piece {
+        let (from, to) = (self.plane.from_block(to_block, start), self.plane.from_block(to_block, end));
+        let m = &to_block.matrix.m;
+        let nested = if *to_block == Transform::identity() { 0.0 } else { m[0][3].abs().max(m[1][3].abs()) };
+        let mut level_noise = self.noise / self.unit + 2.0 * f64::EPSILON * nested;
+        if self.kind == ClipKind::Window {
+            level_noise += rounding(Vector2::new(start.x, start.y), Vector2::new(end.x, end.y));
+        }
+        // A limit beside a large number goes by the steps of that number.
+        let steps = 0.25 * rounding(self.plane.stored + from, self.plane.stored + to);
+        Piece { from, to, noise: level_noise + steps + rounding(from, to), level_noise }
+    }
+
+    /// Where the piece lies in the scene.
+    fn in_scene(&self, piece: &Piece) -> [Vector2; 2] {
+        let [x, y] = self.plane.axes;
+        [piece.from, piece.to].map(|point| self.plane.first[0] + x * point.x + y * point.y)
+    }
+
+    /// Of a piece beside an edge of the clip of a block or xref what is left, in
+    /// shares of it.
+    pub(super) fn left(&self, piece: &Piece) -> Vec<[f64; 2]> {
+        let length = (piece.to - piece.from).length();
+        let mut left = self.left_by(piece, piece.widths());
         for end in left.iter_mut().flatten() {
-            *end *= scale;
+            *end = if (*end - length).abs() <= 1e-12 * length { 1.0 } else { *end / length };
         }
         left
     }
@@ -113,30 +173,29 @@ impl ClipCorners {
     /// Whether what [`Self::left`] gives can be wrong: another answer a little
     /// to either side of where the piece lies, or a corner in the middle of the
     /// side it lies along.
-    fn is_uncertain(&self, a: Vector2, b: Vector2) -> bool {
-        let (from, to) = (self.in_plane(a), self.in_plane(b));
-        let noise = self.plane_noise(a, b);
-        let left = self.left_in_plane(from, to, noise, 0.0, noise);
-        if self.meets_straight_corner(from, to) {
+    fn is_uncertain(&self, piece: &Piece) -> bool {
+        let left = self.left_by(piece, piece.widths());
+        if self.meets_straight_corner(piece.from, piece.to) {
             return true;
         }
-        let (about, two) = (0.02 * ON_EDGE + 2.0 * noise, ON_RECTANGLE + 2.0 * noise);
-        [(-about, -two), (about, two)].into_iter().any(|(wider, two)| {
-            [-noise, noise].into_iter().any(|slack| {
-                let other = self.left_in_plane(from, to, wider, slack, two);
+        let about = 0.02 * ON_EDGE + 2.0 * piece.noise;
+        let [sure, _, off] = ON_RECTANGLE;
+        [((ON_EDGE - about).max(0.0), (sure - piece.level_noise).max(0.0)), (ON_EDGE + about, off + piece.level_noise)].into_iter().any(|(on, two)| {
+            [-piece.noise, piece.noise].into_iter().any(|slack| {
+                let other = self.left_by(piece, Widths { on, slack, two });
                 other.len() != left.len() || other.iter().flatten().zip(left.iter().flatten()).any(|(a, b)| (a - b).abs() > 10.0 * SHORT)
             })
         })
     }
 
-    /// As [`Self::left`], where edges count as `wider` than [`ON_EDGE`], those of
-    /// two corners as wider by `two`, and lines by `slack`: see [`Outline`].
-    fn left_in_plane(&self, from: Vector2, to: Vector2, wider: f64, slack: f64, two: f64) -> Vec<[f64; 2]> {
+    /// As [`Self::left`], as distances in the plane.
+    fn left_by(&self, piece: &Piece, widths: Widths) -> Vec<[f64; 2]> {
+        let (from, to) = (piece.from, piece.to);
         let length = (to - from).length();
         let (left, neither) = if let [a, b] = self.plane.corners[..] {
-            (inside_rectangle(a, b, from, to, (ON_RECTANGLE + two).max(0.0)), false)
+            (inside_rectangle(a, b, from, to, widths.two), false)
         } else {
-            let mut outline = self.outline((ON_EDGE + wider).max(0.0), slack);
+            let mut outline = self.outline(widths.on, widths.slack);
             outline.inside_out = self.kind == ClipKind::InsideOut;
             (outline.left(from, to), outline.inside_out && outline.drops_both_ways(from, to))
         };
@@ -179,9 +238,17 @@ impl ClipCorners {
         let from = (point - first) - rest;
         Vector2::new(self.plane.back[0].dot(&from), self.plane.back[1].dot(&from))
     }
+}
 
-    fn plane_noise(&self, a: Vector2, b: Vector2) -> f64 {
-        (self.noise + rounding(a, b)) / self.unit
+impl Piece {
+    /// Whether it is the same one, but for rounding.
+    pub(super) fn is_near(&self, other: &Self) -> bool {
+        let near = 1e-7 + 4.0 * (self.noise + other.noise);
+        (self.from - other.from).length() <= near && (self.to - other.to).length() <= near
+    }
+
+    fn widths(&self) -> Widths {
+        Widths { on: ON_EDGE + self.noise, slack: 0.0, two: ON_RECTANGLE[1] + self.level_noise }
     }
 }
 
@@ -205,8 +272,14 @@ pub struct ClipEdgeLine {
 }
 
 /// What AutoCAD plots of the straight piece from `start` to `end`, a LINE,
-/// one side of a polyline or one dash, that `clip` cuts. Both are in the
-/// scene, placed by [`place_point`](super::place_point).
+/// one side of a polyline or one dash, that `clip` cuts.
+///
+/// Both are points of the drawing as it holds them, for an entity with a plane
+/// of its own in the world. `to_block` leads from the block they stand in to
+/// the content of the clipped one: the identity for what lies in that itself,
+/// and for blocks further in their inserts, each by
+/// [`place_within`](super::place_within). So how far a piece is off an edge is
+/// not lost in the rounding of the scene.
 ///
 /// At a [`ClipKind::Polygon`] a piece on one edge alone is left out. One that
 /// goes on inside, past a corner that turns inwards, is plotted with its part
@@ -215,12 +288,14 @@ pub struct ClipEdgeLine {
 /// inside is left, with or without that on the edge, or only the part outside.
 /// Just beside an edge it also matters which way the edge looks, and a piece
 /// can be left out, whole or cut, on either side.
-pub fn clip_edge_line(clip: &ClipCorners, start: Vector2, end: Vector2) -> ClipEdgeLine {
+pub fn clip_edge_line(clip: &ClipCorners, to_block: &Transform, start: Vector3, end: Vector3) -> ClipEdgeLine {
+    let piece = clip.piece(to_block, start, end);
+    let [start, end] = clip.in_scene(&piece);
     let sense = if clip.kind == ClipKind::InsideOut { ClipSense::KeepOutside } else { ClipSense::KeepInside };
     let cut = PolygonCut::new(&clip.corners, sense).with_edge_lines(Some(clip.clone()));
     let length = (end - start).length();
     let mut plotted = Vec::new();
-    cut.parts(start, end, &mut Vec::new(), |from, to| plotted.push([from * length, to * length]));
+    cut.parts(start, end, || piece, &mut Vec::new(), |from, to| plotted.push([from * length, to * length]));
     let gap = cut.gap_beside(start, end);
     let near = clip.on_edge(start, end).max(SHORT * clip.unit);
     let at_corner = |point: Vector2| clip.corners.iter().any(|corner| (point - *corner).length() <= near);
@@ -232,7 +307,7 @@ pub fn clip_edge_line(clip: &ClipCorners, start: Vector2, end: Vector2) -> ClipE
         plotted,
         along_edge: gap.is_some(),
         uncertain: gap.is_some_and(|gap| match clip.kind {
-            ClipKind::Polygon | ClipKind::TwoCorners | ClipKind::InsideOut => clip.is_uncertain(start, end),
+            ClipKind::Polygon | ClipKind::TwoCorners | ClipKind::InsideOut => clip.is_uncertain(&piece),
             // A line within a dot of the plotter of the side can go either way.
             ClipKind::Window => gap > (ON_EDGE * clip.unit - clip.noise - rounding(start, end)).max(0.0),
         }),

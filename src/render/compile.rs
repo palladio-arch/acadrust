@@ -15,7 +15,7 @@ use super::curves::{
 use super::dash::{fit_periodic, fit_runs, fitted_elements, fitted_work, polyline_length, runs_on_segments,
     visit_segment_pieces_at, Run, SegmentPiece, MAX_PATTERN_REPEATS};
 use super::placing::{place_point, place_within, ClipPlane};
-use super::polygon_cut::{xy, Bounds, Cut, PolygonCut};
+use super::polygon_cut::{xy, Bounds, Cut, PolygonCut, SourceLine};
 use super::scene::{
     Curve, DrawPath, EntityRef, FallbackEntry, Scene, SkippedEntity, Stroke, StrokePattern,
 };
@@ -195,6 +195,7 @@ fn compile_scene<'a>(
         order: 0,
         cached_path: std::sync::Arc::from([]),
         stroke_cuts: Vec::new(),
+        source_lines: Vec::new(),
         pending_strokes: Vec::new(),
         segment_stops: Vec::new(),
         block_depth: 0,
@@ -577,6 +578,8 @@ struct Compiler<'a> {
     cached_path: std::sync::Arc<[Handle]>,
     /// Record-bound strokes are cut before they enter the retained picture.
     stroke_cuts: Vec<StrokeCut>,
+    /// The straight sides of the entity that is drawn, for the clips.
+    source_lines: Vec<SourceLine>,
     pending_strokes: Vec<Stroke>,
     segment_stops: Vec<f64>,
     block_depth: usize,
@@ -1655,10 +1658,28 @@ impl<'doc> Compiler<'doc> {
         if let Some(rank) = rank {
             if !self.text_halted {
                 self.cut_pending_strokes(from[0]);
+                self.source_lines.clear();
                 self.stamp_order(rank, from, entity.common().handle);
             }
         }
         self.active_transform = saved;
+    }
+
+    /// [`world`] for the corners of straight sides: see [`place_point`].
+    fn placed(&mut self, transform: &Transform, points: Vec<Vector3>) -> Vec<Vector3> {
+        let scene: Vec<Vector3> = points.iter().map(|point| place_point(transform, *point)).collect();
+        self.know_sides(&scene, &points);
+        scene
+    }
+
+    /// Keeps for the clips how the drawing holds the straight sides of an entity.
+    fn know_sides(&mut self, scene: &[Vector3], stored: &[Vector3]) {
+        if !self.stroke_cuts.is_empty() {
+            self.source_lines.extend(scene.windows(2).zip(stored.windows(2)).map(|(scene, stored)| SourceLine {
+                scene: [xy(scene[0]), xy(scene[1])],
+                stored: [stored[0], stored[1]],
+            }));
+        }
     }
 
     fn cut_pending_strokes(&mut self, from: usize) {
@@ -1674,7 +1695,7 @@ impl<'doc> Compiler<'doc> {
             self.pending_strokes.extend(strokes.drain(from..));
             for stroke in self.pending_strokes.drain(..) {
                 if stroke.order == 0 {
-                    cut.emit(strokes, stroke, &self.patterns.elements, self.curve_samples, &mut self.segment_stops);
+                    cut.emit(strokes, stroke, &self.patterns.elements, self.curve_samples, &self.source_lines, &mut self.segment_stops);
                 } else {
                     strokes.push(stroke);
                 }
@@ -1830,6 +1851,7 @@ impl<'doc> Compiler<'doc> {
                     return;
                 }
                 let points = [line.start, line.end].map(|point| place_point(transform, point));
+                self.know_sides(&points, &[line.start, line.end]);
                 if (points[1] - points[0]).length_squared() <= 1e-18 {
                     // Both ends coincide: AutoCAD shows a dot, like a POINT.
                     self.emit_dot(&points[..1], entity, frame, source);
@@ -2002,7 +2024,8 @@ impl<'doc> Compiler<'doc> {
                     points.push(points[0]);
                 }
                 let continuous = poly.flags.bits() & crate::entities::PolylineFlags::LINETYPE_CONTINUOUS.bits() != 0;
-                self.emit_polyline_chain(&placed(transform, points), entity, frame, source, continuous);
+                let placed = self.placed(transform, points);
+                self.emit_polyline_chain(&placed, entity, frame, source, continuous);
             }
             EntityType::Polyline3D(poly) => {
                 let fitted = poly.flags.spline_fit;
@@ -2019,7 +2042,8 @@ impl<'doc> Compiler<'doc> {
                 if poly.flags.closed && points.len() >= 2 {
                     points.push(points[0]);
                 }
-                self.emit_polyline_chain(&placed(transform, points), entity, frame, source, poly.flags.linetype_continuous);
+                let placed = self.placed(transform, points);
+                self.emit_polyline_chain(&placed, entity, frame, source, poly.flags.linetype_continuous);
             }
             EntityType::Solid(solid) if self.look().header().fill_mode => {
                 let parts = super::solid_parts(solid);
@@ -2032,7 +2056,8 @@ impl<'doc> Compiler<'doc> {
                     common.line_weight = crate::types::LineWeight::Value(0);
                     common.linetype = "Continuous".into();
                     for line in parts.lines {
-                        self.emit_dedicated(&placed(transform, line.to_vec()), &bare, frame, source.clone());
+                        let placed = self.placed(transform, line.to_vec());
+                        self.emit_dedicated(&placed, &bare, frame, source.clone());
                     }
                 }
             }
@@ -2721,6 +2746,7 @@ impl<'doc> Compiler<'doc> {
         let owner = self.replace_owner(None);
         let instances = self.sheet_walk.as_mut().map(|state| std::mem::take(&mut state.instances));
         let clips = sheet_boundary.and_then(|boundary| self.push_clip(boundary));
+        let contents: Vec<_> = self.stroke_cuts.iter_mut().map(|cut| cut.polygon.content.take()).collect();
         let streamed_strokes = self.sheet_walk.is_some() && clip.len() >= 3;
         if streamed_strokes {
             self.stroke_cuts.push(StrokeCut { overhang, ..StrokeCut::new(&clip, ClipSense::KeepInside, edge_lines.clone(), true) });
@@ -2735,6 +2761,9 @@ impl<'doc> Compiler<'doc> {
         self.depth_slab = saved_depth;
         if streamed_strokes {
             self.stroke_cuts.pop();
+        }
+        for (cut, content) in self.stroke_cuts.iter_mut().zip(contents) {
+            cut.polygon.content = content;
         }
         self.restore_clips(clips);
         self.restore_instances(instances);
@@ -3298,7 +3327,8 @@ impl<'doc> Compiler<'doc> {
                     cell: ArrayCell { row: index / columns, column: index % columns },
                 })
             };
-            let to_world = place_within(&place_within(base, &cell), transform);
+            let to_block = place_within(base, &cell);
+            let to_world = place_within(&to_block, transform);
             let filter = if generated_insert {
                 None
             } else {
@@ -3319,7 +3349,8 @@ impl<'doc> Compiler<'doc> {
                 let kind = match filter.boundary_points.len() {
                     2 => ClipKind::TwoCorners,
                     _ if inverted.is_none() => ClipKind::Polygon,
-                    _ => ClipKind::InsideOut,
+                    // The frame that stays, joined to the hole by a slit.
+                    _ => ClipKind::Window,
                 };
                 plane.clip(kind, &filter.boundary_points).map(|clip| (ClipSense::KeepInside, clip))
             });
@@ -3357,6 +3388,10 @@ impl<'doc> Compiler<'doc> {
             let glyph_from = self.scene.glyphs.len();
             let picture_from = self.scene.pictures.len();
             let cut_from = self.cut_mark();
+            let contents: Vec<_> = self.stroke_cuts.iter_mut().map(|cut| {
+                let further = cut.polygon.content.as_ref().map(|content| place_within(&to_block, content));
+                std::mem::replace(&mut cut.polygon.content, further)
+            }).collect();
             let streamed_strokes = if let Some((sense, ring)) = terms.filter(|_| self.sheet_walk.is_some() && !self.measuring) {
                 self.stroke_cuts.push(StrokeCut::new(ring, sense, edge_lines.cloned(), true));
                 true
@@ -3398,6 +3433,9 @@ impl<'doc> Compiler<'doc> {
             self.active_window = previous_window;
             if streamed_strokes {
                 self.stroke_cuts.pop();
+            }
+            for (cut, content) in self.stroke_cuts.iter_mut().zip(contents) {
+                cut.polygon.content = content;
             }
             if let Some((sense, ring)) = terms {
                 let planar_stroke_from = if streamed_strokes { self.scene.strokes.len() } else { stroke_from };
@@ -5195,12 +5233,12 @@ impl<'doc> Compiler<'doc> {
                     curves.rotate_left(1);
                     Vec::new()
                 } else {
-                    placed(transform, lwpolyline_points(poly))
+                    self.placed(transform, lwpolyline_points(poly))
                 };
                 self.emit_analytic(&curves, &points, entity, frame, source);
             }
         } else {
-            let mut points = placed(transform, lwpolyline_points(poly));
+            let mut points = self.placed(transform, lwpolyline_points(poly));
             if next {
                 shift_closed_start(&mut points);
             }
@@ -5228,12 +5266,12 @@ impl<'doc> Compiler<'doc> {
                     curves.rotate_left(1);
                     Vec::new()
                 } else {
-                    placed(transform, polyline2d_points(poly))
+                    self.placed(transform, polyline2d_points(poly))
                 };
                 self.emit_analytic(&curves, &points, entity, frame, source);
             }
         } else {
-            let mut points = placed(transform, polyline2d_points(poly));
+            let mut points = self.placed(transform, polyline2d_points(poly));
             if next {
                 shift_closed_start(&mut points);
             }
@@ -8662,11 +8700,6 @@ fn underlay_point(
             )
 }
 
-/// [`world`] for the corners of straight sides: see [`place_point`].
-fn placed(transform: &Transform, points: Vec<Vector3>) -> Vec<Vector3> {
-    points.into_iter().map(|point| place_point(transform, point)).collect()
-}
-
 fn world(transform: &Transform, points: Vec<Vector3>) -> Vec<Vector3> {
     points
         .into_iter()
@@ -8797,7 +8830,7 @@ fn clip_recent_geometry(
     let convex = || cut.convex();
     let mut stops = Vec::new();
     for stroke in scene.strokes.split_off(stroke_from) {
-        cut.emit(&mut scene.strokes, stroke, patterns, curve_samples, &mut stops);
+        cut.emit(&mut scene.strokes, stroke, patterns, curve_samples, &[], &mut stops);
     }
     for fill in scene.fills.split_off(fill_from) {
         match clip.classify(Bounds::from_points(fill.triangles.iter().copied().map(xy))) {
@@ -8869,6 +8902,7 @@ impl StrokeCut {
         stroke: Stroke,
         patterns: &[Vec<f64>],
         curve_samples: bool,
+        sources: &[SourceLine],
         stops: &mut Vec<f64>,
     ) {
         if let Some(half) = self.overhang.map(|unit| stroke.style.lineweight_mm * 0.5 * unit).filter(|half| *half > 0.0) {
@@ -8889,11 +8923,11 @@ impl StrokeCut {
             }
             Cut::Crosses if stroke.curves.iter().all(|curve| matches!(curve, Curve::Line { .. })) => {
                 clip_linear_stroke(strokes, &stroke, patterns, |a, b, keep| {
-                    self.polygon.segments(a, b, stops, keep);
+                    self.polygon.segments(a, b, sources, stops, keep);
                 });
             }
             Cut::Crosses if self.logical => {
-                let pieces = super::curves::clip_curves_to_boundary(&stroke.curves, &self.polygon, stroke.pattern.is_some(), stops);
+                let pieces = super::curves::clip_curves_to_boundary(&stroke.curves, &self.polygon, stroke.pattern.is_some(), sources, stops);
                 emit_clipped_curves(strokes, &stroke, patterns, pieces, curve_samples);
             }
             Cut::Crosses => {

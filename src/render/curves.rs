@@ -1031,6 +1031,7 @@ pub(super) fn clip_curves_to_boundary(
     curves: &[Curve],
     clip: &super::polygon_cut::PolygonCut,
     patterned: bool,
+    sources: &[super::polygon_cut::SourceLine],
     stops: &mut Vec<f64>,
 ) -> Vec<(Curve, f64)> {
     use super::polygon_cut::xy;
@@ -1041,7 +1042,7 @@ pub(super) fn clip_curves_to_boundary(
     for curve in curves {
         match curve {
             Curve::Line { start, end } => {
-                clip.segments(*start, *end, stops, |from, to| {
+                clip.segments(*start, *end, sources, stops, |from, to| {
                     out.push((Curve::Line { start: from, end: to }, if patterned {
                         origin + (from - *start).length()
                     } else {

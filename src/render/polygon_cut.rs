@@ -1,14 +1,45 @@
 //! Classification and segment intersection against a logical clip boundary.
 
-use crate::types::{Vector2, Vector3};
+use crate::types::{Transform, Vector2, Vector3};
 
-use super::clip_edge::rounding;
+use super::clip_edge::{rounding, Piece};
 use super::{ClipCorners, ClipKind, ClipSense};
 
 #[derive(Clone, Copy)]
 pub(super) struct Bounds {
     pub low: Vector2,
     pub high: Vector2,
+}
+
+/// Shorter than any plotter shows, in units of the scene.
+const SPECK: f64 = 1e-7;
+
+/// A straight side of an entity, in the scene and as its drawing holds it.
+pub(super) struct SourceLine {
+    pub scene: [Vector2; 2],
+    pub stored: [Vector3; 2],
+}
+
+impl SourceLine {
+    /// The part from `a` to `b` as the drawing holds it, where it is one.
+    fn part(&self, a: Vector2, b: Vector2) -> Option<[Vector3; 2]> {
+        let [start, end] = self.scene;
+        let along = end - start;
+        let length = along.length();
+        let near = 1e-10 * length + 4.0 * rounding(start, end);
+        let at = |point: Vector2| {
+            if point == start {
+                return Some(self.stored[0]);
+            }
+            if point == end {
+                return Some(self.stored[1]);
+            }
+            let (s, off) = (along.dot(&(point - start)) / length, along.cross(&(point - start)) / length);
+            (off.abs() <= near && s >= -near && s <= length + near)
+                .then(|| self.stored[0] + (self.stored[1] - self.stored[0]) * (s / length))
+        };
+        Some([at(a)?, at(b)?])
+    }
 }
 
 /// Within this a line lies on an edge, and bounds touch.
@@ -63,6 +94,9 @@ pub(super) struct PolygonCut {
     /// What becomes of a straight line along an edge. `None` counts an edge as
     /// part of the polygon.
     edge_lines: Option<ClipCorners>,
+    /// From the block that is drawn to the content of the one this clips, where
+    /// it is known.
+    pub content: Option<Transform>,
     bounds: Bounds,
     edges: Vec<(Vector2, Vector2, Bounds)>,
 }
@@ -73,6 +107,7 @@ impl PolygonCut {
             ring: ring.to_vec(),
             sense,
             edge_lines: None,
+            content: Some(Transform::identity()),
             bounds: Bounds::from_points(ring.iter().copied()),
             edges: ring.iter().copied().zip(ring.iter().copied().cycle().skip(1))
                 .filter(|(a, b)| a != b)
@@ -144,12 +179,22 @@ impl PolygonCut {
         inside
     }
 
+    /// The piece from `a` to `b` by the numbers of the drawing, where it is part
+    /// of one of `sources`, and else by those of the scene.
+    fn piece(&self, lines: &ClipCorners, a: Vector2, b: Vector2, sources: &[SourceLine]) -> Piece {
+        let of_scene = lines.scene_piece(a, b);
+        let source = |content: &Transform| sources.iter().find_map(|source| source.part(a, b))
+            .map(|[start, end]| lines.piece(content, start, end)).filter(|piece| piece.is_near(&of_scene));
+        self.content.as_ref().and_then(source).unwrap_or(of_scene)
+    }
+
     /// Visits maximal kept intervals of a segment in traversal order.
     /// `stops` is scratch space reused between successive segments.
     pub(super) fn segments(
         &self,
         start: Vector3,
         end: Vector3,
+        sources: &[SourceLine],
         stops: &mut Vec<f64>,
         mut keep: impl FnMut(Vector3, Vector3),
     ) {
@@ -160,16 +205,21 @@ impl PolygonCut {
             Cut::Crosses => {}
         }
         let point = |t| if t == 0.0 { start } else if t == 1.0 { end } else { start + (end - start) * t };
-        self.parts(a, b, stops, |from, to| keep(point(from), point(to)));
+        let piece = || self.piece(self.edge_lines.as_ref().expect("a piece goes along the edge of a clip"), a, b, sources);
+        self.parts(a, b, piece, stops, |from, to| keep(point(from), point(to)));
     }
 
-    /// The kept intervals of a piece, in shares of it.
-    pub(super) fn parts(&self, a: Vector2, b: Vector2, stops: &mut Vec<f64>, mut keep: impl FnMut(f64, f64)) {
+    /// The kept intervals of a piece, in shares of it. `piece` is the same one
+    /// in the plane of the clip.
+    pub(super) fn parts(&self, a: Vector2, b: Vector2, piece: impl FnOnce() -> Piece, stops: &mut Vec<f64>, mut keep: impl FnMut(f64, f64)) {
+        let length = (b - a).length();
+        // What rounding leaves of a line that only meets an edge.
+        let speck = if self.edge_lines.is_some() && length > SPECK { SPECK / length } else { 0.0 };
+        let mut keep = |from: f64, to: f64| if to - from >= speck { keep(from, to) };
         let of_block = self.edge_lines.as_ref().filter(|lines| lines.kind != ClipKind::Window);
         if let Some(lines) = of_block.filter(|_| self.gap_beside(a, b).is_some()) {
-            let length = (b - a).length();
-            for [from, to] in lines.left(a, b) {
-                keep(from / length, if (to - length).abs() <= 1e-12 * length { 1.0 } else { to / length });
+            for [from, to] in lines.left(&piece()) {
+                keep(from, to);
             }
             return;
         }

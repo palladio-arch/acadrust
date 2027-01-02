@@ -20,9 +20,15 @@ fn point((x, y): (f64, f64)) -> Vector2 {
     Vector2::new(x, y)
 }
 
+/// Of a line in the clipped block itself.
+fn cut_line(clip: &ClipCorners, start: Vector2, end: Vector2) -> ClipEdgeLine {
+    let [start, end] = [start, end].map(|p| Vector3::new(p.x, p.y, 0.0));
+    clip_edge_line(clip, &Transform::identity(), start, end)
+}
+
 /// In a drawing that is its own scene.
 fn edge_line(corners: &[Vector2], start: Vector2, end: Vector2) -> ClipEdgeLine {
-    clip_edge_line(&ClipCorners::new(ClipKind::Polygon, corners.to_vec()), start, end)
+    cut_line(&ClipCorners::new(ClipKind::Polygon, corners.to_vec()), start, end)
 }
 
 fn corners() -> Vec<Vector2> {
@@ -280,12 +286,12 @@ fn what_is_left_just_beside_an_edge_of_a_clip_polygon() {
     let ring = [(0.0, 0.0), (30.0, 0.0), (30.0, 9.0), (10.0, 9.0), (10.0, 5.0), (0.0, 5.0)];
     for unit in [1.0, 0.02] {
         for (turn, looks_up) in [(1.0, true), (-1.0, false)] {
-            let place = |x: f64, y: f64| Vector2::new(turn * x * unit, turn * y * unit);
+            let place = |x: f64, y: f64| Vector2::new(turn * x, turn * y);
             let mut filter = SpatialFilter::new();
             filter.boundary_points = ring.map(|(x, y)| Vector2::new(turn * x, turn * y)).to_vec();
             let clip = clip_corners(&filter, &Transform::from_scaling(Vector3::new(unit, unit, unit))).unwrap();
             let left = |from: f64, to: f64, off: f64| {
-                let line = clip_edge_line(&clip, place(from, 5.0 + off), place(to, 5.0 + off));
+                let line = cut_line(&clip, place(from, 5.0 + off), place(to, 5.0 + off));
                 assert!(line.along_edge && !line.uncertain, "{from} to {to}, {off:e} off, unit {unit}");
                 (line.plotted.iter().map(|[low, high]| high - low).sum::<f64>() / unit).round()
             };
@@ -296,7 +302,7 @@ fn what_is_left_just_beside_an_edge_of_a_clip_polygon() {
                 let whole = |length: f64| if looks_up { length } else { 0.0 };
                 assert_eq!([left(2.0, 8.0, off), left(2.0, 26.0, off), left(26.0, 2.0, off)], [whole(6.0), whole(24.0), 24.0], "{off:e} off");
             }
-            let limit = clip_edge_line(&clip, place(2.0, 5.0 + 1.001e-10), place(8.0, 5.0 + 1.001e-10));
+            let limit = cut_line(&clip, place(2.0, 5.0 + 1.001e-10), place(8.0, 5.0 + 1.001e-10));
             assert!(limit.uncertain || !looks_up);
         }
     }
@@ -333,6 +339,92 @@ fn what_is_left_just_beside_the_outer_sides_of_a_clip_polygon() {
     assert!(!edge_line(&straight, point((4.0, 2.0)), point((7.0, 2.0))).uncertain);
 }
 
+/// At places that do not round well, shown small, a line exactly on an edge is
+/// on it: at two corners it stays, at a polygon it goes, and it is certain.
+#[test]
+fn a_line_exactly_on_an_edge_is_certain_at_any_scale() {
+    let mut seed = 20_481_u64;
+    let mut next = |least: f64, most: f64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        least + (most - least) * ((seed >> 20) as f64 / (1_u64 << 44) as f64)
+    };
+    for scale in [0.02, 0.002] {
+        for _ in 0..1250 {
+            let (x, y) = (next(-9e4, 9e4), next(-9e4, 9e4));
+            let (right, top) = (x + next(500.0, 9000.0), y + next(500.0, 9000.0));
+            let to_scene = Transform::from_matrix(
+                Matrix4::translation(next(0.0, 900.0) - scale * x, next(0.0, 600.0) - scale * y, 0.0) * Matrix4::scaling(scale, scale, scale),
+            );
+            let mut filter = SpatialFilter::new();
+            for two in [true, false] {
+                filter.boundary_points = if two { vec![Vector2::new(x, y), Vector2::new(right, top)] } else {
+                    vec![Vector2::new(x, y), Vector2::new(right, y), Vector2::new(right, top), Vector2::new(x, top)]
+                };
+                let clip = clip_corners(&filter, &to_scene).unwrap();
+                let (along, up) = (next(0.1, 0.4), next(0.6, 0.9));
+                let [from, to] = [along, up].map(|at| Vector2::new(x + at * (right - x), y + at * (top - y)));
+                for (start, end, out) in [
+                    (Vector2::new(from.x, top), Vector2::new(to.x, top), Vector2::new(0.0, 1.0)),
+                    (Vector2::new(to.x, y), Vector2::new(from.x, y), Vector2::new(0.0, -1.0)),
+                    (Vector2::new(x, from.y), Vector2::new(x, to.y), Vector2::new(-1.0, 0.0)),
+                    (Vector2::new(right, to.y), Vector2::new(right, from.y), Vector2::new(1.0, 0.0)),
+                ] {
+                    let line = cut_line(&clip, start, end);
+                    assert!(line.along_edge && !line.uncertain, "{start:?} to {end:?}, scale {scale}");
+                    assert_eq!(line.plotted.len(), usize::from(two), "{start:?} to {end:?}, scale {scale}");
+                    if two {
+                        assert!(cut_line(&clip, start + out * 6e-11, end + out * 6e-11).plotted.is_empty());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The renderer goes by the numbers of the drawing too, also for a line in a
+/// block inside the clipped one, and for a dash.
+#[test]
+fn a_line_on_an_edge_of_two_corners_stays_in_a_small_drawing() {
+    for step in 0..40 {
+        let (x, y) = (12_345.1 + 17.37 * f64::from(step), 6_789.3 - 3.91 * f64::from(step));
+        let (wide, high) = (420.7, 233.9);
+        let mut doc = CadDocument::new();
+        let owner = block(&mut doc, "PART");
+        let inner = block(&mut doc, "INNER");
+        let (right, top) = (x + wide, y + high);
+        let lines = [((x + 20.3, top), (x + 90.9, top)), ((x + 20.3, y), (x + 90.9, y)), ((right, y + 7.7), (right, y + 88.1)), ((x, y + 7.7), (x, y + 88.1))]
+            .map(|(from, to)| line(&mut doc, Some(owner), from, to));
+        let outside = line(&mut doc, Some(owner), (x + 20.3, top + 2e-11), (x + 90.9, top + 2e-11));
+        let crossing = line(&mut doc, Some(owner), (x + 30.3, top + 50.0), (x + 30.3, top));
+        let deep = line(&mut doc, Some(inner), (0.0, 0.0), (50.0, 0.0));
+        let mut nested = Insert::new("INNER", Vector3::new(x + 100.0, top, 0.0));
+        nested.common.owner_handle = owner;
+        doc.add_entity(EntityType::Insert(Box::new(nested))).unwrap();
+        let mut insert = Insert::new("PART", Vector3::new(77.3 - 0.02 * x, 41.9 - 0.02 * y, 0.0));
+        insert.set_scale_unchecked(0.02, 0.02, 0.02);
+        let insert = doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
+        clip(&mut doc, insert, vec![Vector2::new(x, y), Vector2::new(right, top)], false);
+        let scene = &plot(&doc, DisplaySpace::Model)[0];
+        assert!(lines.iter().chain([&deep]).all(|line| length(scene, *line) > 0.9), "step {step}");
+        assert!([outside, crossing].iter().all(|line| !scene.strokes.iter().any(|stroke| stroke.source.handle == *line)), "step {step}");
+    }
+}
+
+/// Where a program asks for the scene alone, a clip turned inside out cuts by
+/// the frame as it is stored, and a wall along the hole loses its part there.
+/// By the hole itself the wall stays whole, as its one end lies apart.
+#[test]
+fn a_wall_past_an_inverted_clip_keeps_its_part_outside() {
+    let mut doc = CadDocument::new();
+    let owner = block(&mut doc, "PART");
+    let over = line(&mut doc, Some(owner), (5.0, 7.5), (20.0, 7.5));
+    let insert = doc.add_entity(EntityType::Insert(Box::new(Insert::new("PART", Vector3::ZERO)))).unwrap();
+    clip(&mut doc, insert, corners(), true);
+    for (scene, left) in plot(&doc, DisplaySpace::Model).iter().zip([15.0, 8.0]) {
+        assert!((length(scene, over) - left).abs() < 1e-4, "{}", length(scene, over));
+    }
+}
+
 /// A clip of two corners is exact: on its edge and inside all stays, outside
 /// nothing. Turned inside out it is the rest, without what lies on the edge.
 #[test]
@@ -343,12 +435,12 @@ fn a_clip_of_two_corners_is_exact() {
     let clip = clip_corners(&filter, &to_scene).unwrap();
     let hole = clip_hole(&filter, &filter.boundary_points, &to_scene).unwrap();
     for (from, to, off, left) in [
-        (5.0, 9.0, 0.0, 4.0), (5.0, 9.0, -1e-11, 4.0), (5.0, 9.0, 1e-11, 0.0), (5.0, 9.0, 1e-9, 0.0),
+        (5.0, 9.0, 0.0, 4.0), (5.0, 9.0, -1e-11, 4.0), (5.0, 9.0, 1e-11, 0.0), (5.0, 9.0, 2e-12, 4.0), (5.0, 9.0, 1e-9, 0.0),
         (-1.0, 20.0, 0.0, 9.0), (20.0, -1.0, -1e-9, 9.0), (-1.0, 20.0, 1e-9, 0.0),
     ] {
-        let [start, end] = [from, to].map(|x| Vector2::new(0.02 * x, 0.02 * (HIGH.1 + off)));
-        for (clip, left) in [(&clip, left), (&hole, if to - from == 4.0 && off == 0.0 { 0.0 } else { f64::abs(to - from) - left })] {
-            let line = clip_edge_line(clip, start, end);
+        let [start, end] = [from, to].map(|x| Vector2::new(x, HIGH.1 + off));
+        for (clip, left) in [(&clip, left), (&hole, if to - from == 4.0 && (0.0..5e-12).contains(&off) { 0.0 } else { f64::abs(to - from) - left })] {
+            let line = cut_line(clip, start, end);
             let plotted: f64 = line.plotted.iter().map(|[low, high]| (high - low) / 0.02).sum();
             assert!(!line.uncertain && (plotted - left).abs() < 1e-6, "{:?}, {from} to {to}, {off:e} off: {plotted}", clip.kind);
         }
@@ -365,13 +457,13 @@ fn a_clip_polygon_turned_inside_out_leaves_the_rest() {
         (-2.0, -8.0, 0.0, 0.0), (-2.0, -26.0, 0.0, 0.0), (-2.0, -8.0, 1e-9, 6.0), (-26.0, -2.0, 1e-9, 0.0),
         (-2.0, -26.0, 1e-9, 24.0), (-2.0, -8.0, 1e-3, 0.0), (-2.0, -8.0, -1e-3, 6.0),
     ] {
-        let line = clip_edge_line(&hole, Vector2::new(from, -5.0 + off), Vector2::new(to, -5.0 + off));
+        let line = cut_line(&hole, Vector2::new(from, -5.0 + off), Vector2::new(to, -5.0 + off));
         let plotted: f64 = line.plotted.iter().map(|[low, high]| high - low).sum();
         assert!(!line.uncertain && (plotted - left).abs() < 1e-6, "{from} to {to}, {off:e} off: {plotted}");
     }
     let hole = ClipCorners::new(ClipKind::InsideOut, corners());
     let beside = HIGH.1 - 1e-9;
-    assert!(clip_edge_line(&hole, point((LOW.0, beside)), point((HIGH.0, beside))).plotted.is_empty());
+    assert!(cut_line(&hole, point((LOW.0, beside)), point((HIGH.0, beside))).plotted.is_empty());
 }
 
 /// An arc and a slanted line that leave a clip exactly through a corner of it.
@@ -437,8 +529,7 @@ fn a_line_beside_an_edge_far_from_the_origin() {
             assert!((clip.unit - scale).abs() < 1e-12);
             let mut shown = [false; 4];
             for (index, (from, to)) in pieces.into_iter().enumerate() {
-                let [start, end] = [from, to].map(at).map(|(x, y)| place_point(&to_scene, Vector3::new(x, y, 0.0))).map(|p| Vector2::new(p.x, p.y));
-                let line = clip_edge_line(&clip, start, end);
+                let line = cut_line(&clip, point(at(from)), point(at(to)));
                 let near = edge_line(&ring.map(point), point(from), point(to));
                 assert!(line.along_edge && near.along_edge);
                 assert_eq!(line.plotted.is_empty(), near.plotted.is_empty(), "piece {index}, {off:e} off, turned {turned}, scale {scale}");
