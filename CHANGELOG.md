@@ -24,7 +24,6 @@
 - **Render: `Style::aci`, `GlyphRun::aci` and `TextBackground::aci` hold the resolved color number** - none for a true color. A plot prints most numbers in another color than the screen's `rgb`.
 - **Render: a plotted wide polyline is joined at its corners only when its linetype is continuous** - with dashes its pieces end square. A straight piece ends on the radius of an arc after it, drawn out on one side and cut back on the other; after an arc it starts square.
 - **Render: a plot keeps the dashes of a scaled block as long as its linetype says** - they were scaled with the block. The lines of a hatch plot without the dashes of its layer. On a wide arc the dashes are laid along the outer edge.
-- **`Hatch::area`: loops that overlap count as they are filled** - their common part was counted twice.
 - **Render: a plotted leader runs on under its text** - to the far end of it, by the gap and the saved width of the text, where the text stands above the line; centred on the line (`DIMTAD` 0) it ends at its last vertex. It has no arrow where its first stretch is shorter than one.
 - **Render: the overlap of two loops of a solid NORMAL hatch is empty** - as for a pattern; it was filled.
 - **Render: a polyline whose vertices are all one point is a dot** - as such a LINE; it was not drawn.
