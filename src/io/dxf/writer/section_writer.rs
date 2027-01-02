@@ -12299,23 +12299,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             self.writer.write_string(309, "CELLMARGIN_END")?;
         }
 
-        let mut borders: Vec<(u32, &CellBorder)> = Vec::new();
-        for (edge, border) in [
-            (CellEdgeFlags::TOP, &style.top_border),
-            (CellEdgeFlags::RIGHT, &style.right_border),
-            (CellEdgeFlags::BOTTOM, &style.bottom_border),
-            (CellEdgeFlags::LEFT, &style.left_border),
-        ] {
-            if style.applied_border_edges.contains(edge) {
-                borders.push((edge.grid_line_type(), border));
-            }
-        }
-        borders.extend(
-            style
-                .additional_borders
-                .iter()
-                .map(|(edge, border)| (*edge, border)),
-        );
+        let borders = style.listed_borders();
         self.writer.write_i32(94, borders.len() as i32)?;
         for (edge, border) in borders {
             self.write_table_grid_format_dxf(edge, border)?;

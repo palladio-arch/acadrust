@@ -3755,23 +3755,7 @@ impl<'a> DwgObjectWriter<'a> {
             self.writer.write_bit_double(style.horizontal_spacing);
             self.writer.write_bit_double(style.vertical_spacing);
         }
-        let mut borders: Vec<(u32, &CellBorder)> = Vec::new();
-        for (edge, border) in [
-            (CellEdgeFlags::TOP, &style.top_border),
-            (CellEdgeFlags::RIGHT, &style.right_border),
-            (CellEdgeFlags::BOTTOM, &style.bottom_border),
-            (CellEdgeFlags::LEFT, &style.left_border),
-        ] {
-            if style.applied_border_edges.contains(edge) {
-                borders.push((edge.grid_line_type(), border));
-            }
-        }
-        borders.extend(
-            style
-                .additional_borders
-                .iter()
-                .map(|(edge, border)| (*edge, border)),
-        );
+        let borders = style.listed_borders();
         self.writer.write_bit_long(borders.len() as i32);
         for (edge, border) in borders {
             self.writer.write_bit_long(edge as i32);

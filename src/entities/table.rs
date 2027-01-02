@@ -849,6 +849,11 @@ pub struct CellStyle {
     /// Borders not covered by the four outer edges (inside horizontal/vertical
     /// and vendor-defined edge masks).
     pub additional_borders: Vec<(u32, CellBorder)>,
+    /// The numbers of the borders in the order in which the file lists them, if
+    /// that is not the order of the numbers. It counts while the style still has
+    /// these borders and no others.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub border_order: Vec<u32>,
 }
 
 impl CellStyle {
@@ -964,7 +969,64 @@ impl CellStyle {
             left_border: CellBorder::new(),
             applied_border_edges: CellEdgeFlags::NONE,
             additional_borders: Vec::new(),
+            border_order: Vec::new(),
         }
+    }
+
+    /// Take the next border that a file lists, with the number of its edge.
+    pub(crate) fn take_border(&mut self, number: u32, border: CellBorder) {
+        if self.border_order.is_empty() {
+            if self.borders().any(|(listed, _)| listed > number) {
+                self.border_order = self.borders_by_number().into_iter().map(|(number, _)| number).collect();
+                self.border_order.push(number);
+            }
+        } else {
+            self.border_order.push(number);
+        }
+        self.applied_border_edges |= CellEdgeFlags::from_grid_line_type(number);
+        match number {
+            1 => self.top_border = border,
+            0x20 => self.right_border = border,
+            4 => self.bottom_border = border,
+            8 => self.left_border = border,
+            _ => self.additional_borders.push((number, border)),
+        }
+    }
+
+    /// The borders that this style overrides, each with the number of its edge, in
+    /// the order of [`Self::border_order`] or else in that of the numbers, as
+    /// AutoCAD lists them.
+    pub(crate) fn listed_borders(&self) -> Vec<(u32, &CellBorder)> {
+        let borders = self.borders_by_number();
+        if self.border_order.len() != borders.len() {
+            return borders;
+        }
+        let mut left = borders.clone();
+        let take = |number: &u32| {
+            let place = left.iter().position(|(other, _)| other == number)?;
+            Some(left.remove(place))
+        };
+        self.border_order.iter().map(take).collect::<Option<_>>().unwrap_or(borders)
+    }
+
+    fn borders_by_number(&self) -> Vec<(u32, &CellBorder)> {
+        let mut borders: Vec<_> = self.borders().collect();
+        borders.sort_by_key(|(number, _)| *number);
+        borders
+    }
+
+    /// The borders that this style overrides, each with the number of its edge: see
+    /// [`CellEdgeFlags::grid_line_type`].
+    fn borders(&self) -> impl Iterator<Item = (u32, &CellBorder)> {
+        let outer = [
+            (CellEdgeFlags::TOP, &self.top_border),
+            (CellEdgeFlags::RIGHT, &self.right_border),
+            (CellEdgeFlags::BOTTOM, &self.bottom_border),
+            (CellEdgeFlags::LEFT, &self.left_border),
+        ];
+        let outer = outer.into_iter().filter(|(edge, _)| self.applied_border_edges.contains(*edge));
+        let inner = self.additional_borders.iter().map(|(number, border)| (*number, border));
+        outer.map(|(edge, border)| (edge.grid_line_type(), border)).chain(inner)
     }
 
     /// The border this style overrides on `edge`: an outer edge set in
@@ -2030,17 +2092,25 @@ fn visit_table_cell_handles(value: &mut TableCell, visit: &mut impl FnMut(&mut H
 
 impl Table {
     pub fn sync_merged_ranges_from_cells(&mut self) {
-        let ranges = self.canonical_merged_ranges();
+        let ranges = self.stated_merged_ranges();
         self.merged_ranges = ranges;
     }
 
     pub(crate) fn sync_cells_from_merged_ranges(&mut self) {
-        let ranges = self.canonical_merged_ranges();
+        let ranges = self.stated_merged_ranges();
         self.set_merged_ranges(ranges);
     }
 
-    /// Read the explicit ranges and legacy merge anchors as one ordered list.
+    /// Read the explicit ranges and legacy merge anchors as one ordered list. A
+    /// range of one cell, which a file can list, merges nothing and is not in it.
     pub fn canonical_merged_ranges(&self) -> Vec<CellRange> {
+        let mut ranges = self.stated_merged_ranges();
+        ranges.retain(|range| range.cell_count() > 1);
+        ranges
+    }
+
+    /// [`Self::canonical_merged_ranges`] with the explicit ranges of one cell.
+    fn stated_merged_ranges(&self) -> Vec<CellRange> {
         let row_count = self.rows.len();
         let column_count = self.columns.len();
         if row_count == 0 || column_count == 0 {
@@ -2068,13 +2138,14 @@ impl Table {
             {
                 continue;
             }
+            let is_one_cell = range.cell_count() == 1;
             let range = CellRange {
                 top_row: range.top_row,
                 left_col: range.left_col,
                 bottom_row: range.bottom_row.min(row_count - 1),
                 right_col: range.right_col.min(column_count - 1),
             };
-            if range.cell_count() > 1 && seen.insert(key(&range)) {
+            if (is_one_cell || range.cell_count() > 1) && seen.insert(key(&range)) {
                 ranges.push(range);
             }
         }
@@ -2116,7 +2187,7 @@ impl Table {
         // are marked while they fit.
         let row_starts = row_starts(&self.rows);
         let mut budget = merge_visit_budget(row_starts.last().copied().unwrap_or(0));
-        for range in &self.merged_ranges {
+        for range in self.merged_ranges.iter().filter(|range| range.cell_count() > 1) {
             let visits = merge_visits(range, &row_starts);
             if visits <= budget {
                 budget -= visits;
@@ -2473,7 +2544,7 @@ impl Table {
         let num_cols = self.columns.len();
         if index <= self.rows.len() {
             let ranges = self
-                .canonical_merged_ranges()
+                .stated_merged_ranges()
                 .into_iter()
                 .map(|mut range| {
                     if index <= range.top_row {
@@ -2502,7 +2573,7 @@ impl Table {
     pub fn insert_column(&mut self, index: usize, width: f64) {
         if index <= self.columns.len() {
             let ranges = self
-                .canonical_merged_ranges()
+                .stated_merged_ranges()
                 .into_iter()
                 .map(|mut range| {
                     if index <= range.left_col {
@@ -2526,9 +2597,10 @@ impl Table {
     pub fn remove_row(&mut self, index: usize) -> Option<TableRow> {
         (index < self.rows.len()).then(|| {
             let ranges = self
-                .canonical_merged_ranges()
+                .stated_merged_ranges()
                 .into_iter()
                 .filter_map(|mut range| {
+                    let was_one_cell = range.cell_count() == 1;
                     if index < range.top_row {
                         range.top_row -= 1;
                         range.bottom_row -= 1;
@@ -2538,7 +2610,7 @@ impl Table {
                         }
                         range.bottom_row -= 1;
                     }
-                    (range.cell_count() > 1).then_some(range)
+                    (was_one_cell || range.cell_count() > 1).then_some(range)
                 })
                 .collect();
             let removed = self.rows.remove(index);
@@ -2563,9 +2635,10 @@ impl Table {
     pub fn remove_column(&mut self, index: usize) -> Option<TableColumn> {
         (index < self.columns.len()).then(|| {
             let ranges = self
-                .canonical_merged_ranges()
+                .stated_merged_ranges()
                 .into_iter()
                 .filter_map(|mut range| {
+                    let was_one_cell = range.cell_count() == 1;
                     if index < range.left_col {
                         range.left_col -= 1;
                         range.right_col -= 1;
@@ -2575,7 +2648,7 @@ impl Table {
                         }
                         range.right_col -= 1;
                     }
-                    (range.cell_count() > 1).then_some(range)
+                    (was_one_cell || range.cell_count() > 1).then_some(range)
                 })
                 .collect();
             let col = self.columns.remove(index);
@@ -2599,7 +2672,7 @@ impl Table {
         {
             return;
         }
-        let mut ranges = self.canonical_merged_ranges();
+        let mut ranges = self.stated_merged_ranges();
         ranges.retain(|current| {
             current.bottom_row < range.top_row
                 || current.top_row > range.bottom_row
@@ -2613,7 +2686,7 @@ impl Table {
     /// Unmerges a cell.
     pub fn unmerge_cell(&mut self, row: usize, col: usize) {
         let ranges = self
-            .canonical_merged_ranges()
+            .stated_merged_ranges()
             .into_iter()
             .filter(|range| !range.contains(row, col))
             .collect();
