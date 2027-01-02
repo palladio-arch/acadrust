@@ -3225,7 +3225,11 @@ impl<'doc> Compiler<'doc> {
         self.block_depth += 1;
         let handles = self.ordered_handles(record);
         let saved_block_scale = self.block_scale;
-        self.block_scale *= insert_block_scale(insert);
+        // A plot keeps the dashes of a scaled block as long as its linetype
+        // says.
+        if !self.skip_non_plot_layers {
+            self.block_scale *= insert_block_scale(insert);
+        }
         let block = binding.unwrap_or_else(|| self.record_id(record.handle));
         let insert_id = RecordId { drawing: block.drawing, handle: insert.common.handle };
         let kind = match (binding, self.doc_id) {
@@ -6150,7 +6154,9 @@ impl<'doc> Compiler<'doc> {
         path.push(entity.common().handle);
         let child_frame = Frame::from_insert(self.look(), frame, entity.common());
         let saved_block_scale = self.block_scale;
-        self.block_scale *= plane_block_scale(scale.x, scale.y);
+        if !self.skip_non_plot_layers {
+            self.block_scale *= plane_block_scale(scale.x, scale.y);
+        }
         self.walk_block(name, &child_frame, &final_transform, &path);
         self.block_scale = saved_block_scale;
         true
