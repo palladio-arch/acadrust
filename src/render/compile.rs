@@ -7742,25 +7742,25 @@ fn drop_color_number(style: &mut super::scene::Style) {
 }
 
 fn apply_face_color(style: &mut super::scene::Style, mode: visual_style::FaceColorMode) {
-    use visual_style::FaceColorMode::{Desaturate, Mono, Tint};
+    use visual_style::FaceColorMode;
 
-    if matches!(mode, Mono | Tint | Desaturate) {
+    if matches!(mode, FaceColorMode::Mono | FaceColorMode::Tint | FaceColorMode::Desaturate) {
         drop_color_number(style);
     }
     let rgb = &mut style.rgb;
     match mode {
-        visual_style::FaceColorMode::Object => {}
-        visual_style::FaceColorMode::Mono => {
+        FaceColorMode::Object => {}
+        FaceColorMode::Mono => {
             let gray = (0.299 * rgb[0] as f64 + 0.587 * rgb[1] as f64 + 0.114 * rgb[2] as f64)
                 .round()
                 .clamp(0.0, 255.0) as u8;
             *rgb = [gray, gray, gray];
         }
-        visual_style::FaceColorMode::Tint => {
+        FaceColorMode::Tint => {
             rgb[0] = ((rgb[0] as f64 * 0.7 + 255.0 * 0.3).round()).clamp(0.0, 255.0) as u8;
             rgb[1] = ((rgb[1] as f64 * 0.75 + 180.0 * 0.25).round()).clamp(0.0, 255.0) as u8;
         }
-        visual_style::FaceColorMode::Desaturate => {
+        FaceColorMode::Desaturate => {
             let gray = (rgb[0] as u16 + rgb[1] as u16 + rgb[2] as u16) / 3;
             for channel in rgb.iter_mut() {
                 *channel = ((*channel as u16 + gray) / 2) as u8;
@@ -7768,9 +7768,9 @@ fn apply_face_color(style: &mut super::scene::Style, mode: visual_style::FaceCol
         }
         // The actual background is supplied by the GPU at render time; keep
         // the object color here rather than baking an arbitrary background.
-        visual_style::FaceColorMode::Background => {}
+        FaceColorMode::Background => {}
         // Custom mono color is not exposed on the resolved style yet.
-        visual_style::FaceColorMode::Custom => {}
+        FaceColorMode::Custom => {}
     }
 }
 
