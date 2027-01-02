@@ -108,15 +108,15 @@ pub(crate) fn resolve_style(
     } else {
         color
     };
-    let (aci7, rgb) = match color {
-        Color::Index(7) => (true, [255, 255, 255]),
-        Color::Rgb { r, g, b } => (false, [r, g, b]),
+    let (aci, rgb) = match color {
+        Color::Index(7) => (Some(7), [255, 255, 255]),
+        Color::Rgb { r, g, b } => (None, [r, g, b]),
         Color::Index(index) => {
             let (r, g, b) = crate::types::aci_table::aci_to_rgb(index).unwrap_or((255, 255, 255));
-            (false, [r, g, b])
+            (Some(index), [r, g, b])
         }
-        Color::None => (false, [0, 0, 0]),
-        Color::ByBlock | Color::ByLayer => (true, [255, 255, 255]),
+        Color::None => (None, [0, 0, 0]),
+        Color::ByBlock | Color::ByLayer => (Some(7), [255, 255, 255]),
     };
     let transparency = inherit_transparency(common.transparency, frame);
     let transparency = if transparency.is_by_layer() {
@@ -151,7 +151,8 @@ pub(crate) fn resolve_style(
 
     Style {
         layer: layer.map_or(layer_name, |row| row.name.as_str()).to_owned(),
-        aci7,
+        aci7: aci == Some(7),
+        aci,
         rgb,
         opacity,
         lineweight_mm,
@@ -170,6 +171,7 @@ pub(crate) struct StyleCache(HashMap<StyleKey, Arc<Style>>);
 struct StyleKey {
     layer: String,
     aci7: bool,
+    aci: Option<u8>,
     rgb: [u8; 3],
     opacity: u32,
     lineweight_mm: u64,
@@ -183,6 +185,7 @@ impl StyleCache {
         let key = StyleKey {
             layer: style.layer,
             aci7: style.aci7,
+            aci: style.aci,
             rgb: style.rgb,
             opacity: style.opacity.to_bits(),
             lineweight_mm: style.lineweight_mm.to_bits(),
@@ -195,6 +198,7 @@ impl StyleCache {
         let shared = Arc::new(Style {
             layer: key.layer.clone(),
             aci7: key.aci7,
+            aci: key.aci,
             rgb: key.rgb,
             opacity: f32::from_bits(key.opacity),
             lineweight_mm: f64::from_bits(key.lineweight_mm),

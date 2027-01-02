@@ -3481,7 +3481,7 @@ impl<'doc> Compiler<'doc> {
         }
         self.report_missing_glyphs(entity, &source, missing);
         let mut style = resolve_style(self.look(), entity.common(), frame, &self.visual, self.sheet, self.plot_weight_scale);
-        apply_face_color(&mut style.rgb, self.visual.face_color);
+        apply_face_color(&mut style, self.visual.face_color);
         let style = self.styles.share(style);
         match produced {
             PreparedLabel::Strokes(chains) => {
@@ -3581,6 +3581,7 @@ impl<'doc> Compiler<'doc> {
                     font_path: font.path.clone(),
                     rgb: style.rgb,
                     aci7: style.aci7,
+                    aci: style.aci,
                     opacity: style.opacity,
                     source,
                     order: 0,
@@ -5290,7 +5291,7 @@ impl<'doc> Compiler<'doc> {
             || (self.visual.faces == visual_style::FaceShading::None
                 && self.visual.hidden_removal);
         if !background {
-            apply_face_color(&mut style.rgb, self.visual.face_color);
+            apply_face_color(&mut style, self.visual.face_color);
         }
         let style = self.styles.share(style);
         if let Some(state) = &mut self.sheet_walk {
@@ -7734,7 +7735,19 @@ fn align_normals_to_triangles(triangles: &[Vector3], mut normals: Vec<Vector3>) 
     normals
 }
 
-fn apply_face_color(rgb: &mut [u8; 3], mode: visual_style::FaceColorMode) {
+/// For a color that is changed to one without a number. 7 stays: it is drawn
+/// in the contrast color whatever `rgb` says.
+fn drop_color_number(style: &mut super::scene::Style) {
+    style.aci = style.aci.filter(|_| style.aci7);
+}
+
+fn apply_face_color(style: &mut super::scene::Style, mode: visual_style::FaceColorMode) {
+    use visual_style::FaceColorMode::{Desaturate, Mono, Tint};
+
+    if matches!(mode, Mono | Tint | Desaturate) {
+        drop_color_number(style);
+    }
+    let rgb = &mut style.rgb;
     match mode {
         visual_style::FaceColorMode::Object => {}
         visual_style::FaceColorMode::Mono => {
@@ -7961,6 +7974,7 @@ fn apply_underlay_appearance(
                                 .round()
                                 .clamp(0.0, 255.0) as u8;
                             style.rgb = [gray, gray, gray];
+                            drop_color_number(style);
                         }
                     });
                     (std::sync::Arc::clone(style), changed)
@@ -10036,6 +10050,7 @@ pub fn glyph_run_strokes(run: &super::scene::GlyphRun) -> Vec<Stroke> {
     let style = std::sync::Arc::new(super::scene::Style {
         layer: String::new(),
         aci7: run.aci7,
+        aci: run.aci,
         rgb: run.rgb,
         opacity: run.opacity,
         lineweight_mm: 0.0,

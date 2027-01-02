@@ -361,11 +361,38 @@ fn root_byblock_marks(configure: impl Fn(&mut acadrust::entities::EntityCommon))
 }
 
 #[test]
+fn ink_keeps_the_number_of_its_colour_and_a_true_colour_has_none() {
+    let screen = Color::Index(9).rgb().unwrap();
+    for (color, layer, number) in [
+        (Color::Index(9), Color::RED, Some(9)),
+        (Color::ByLayer, Color::Index(9), Some(9)),
+        (Color::Rgb { r: screen.0, g: screen.1, b: screen.2 }, Color::RED, None),
+    ] {
+        let mut doc = CadDocument::new();
+        doc.layers.add(Layer::with_color("Marks", layer)).unwrap();
+        let owner = block(&mut doc, "MARK");
+        let mut member = Line::from_coords(-8.0, 0.0, 0.0, 8.0, 0.0, 0.0);
+        member.common.owner_handle = owner;
+        member.common.color = Color::ByBlock;
+        doc.add_entity(EntityType::Line(member)).unwrap();
+        let mut insert = Insert::new("MARK", Vector3::ZERO);
+        insert.common.layer = "Marks".into();
+        insert.common.color = color;
+        paper(&mut doc, EntityType::Insert(Box::new(insert)));
+        let scene = plot(&doc);
+        assert!(!scene.strokes.is_empty());
+        for stroke in &scene.strokes {
+            assert_eq!((stroke.style.aci, stroke.style.rgb), (number, screen.into()));
+        }
+    }
+}
+
+#[test]
 fn root_byblock_colour_is_aci_seven_and_is_inherited() {
     let (scene, handles) = root_byblock_marks(|common| common.color = Color::ByBlock);
     for handle in handles {
         let ink = scene.strokes.iter().find(|stroke| stroke.source.handle == handle).unwrap();
-        assert!(ink.style.aci7, "{handle:?} took its layer colour rather than ACI 7");
+        assert_eq!((ink.style.aci7, ink.style.aci), (true, Some(7)), "{handle:?} took its layer colour rather than ACI 7");
     }
 }
 

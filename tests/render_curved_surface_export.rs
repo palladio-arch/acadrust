@@ -13,6 +13,7 @@ fn fill_with(surface: CurvedSurface) -> Fill {
         style: Style {
             layer: "0".into(),
             aci7: false,
+            aci: None,
             rgb: [0, 0, 0],
             opacity: 1.0,
             lineweight_mm: 0.0,
