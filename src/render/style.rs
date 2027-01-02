@@ -243,6 +243,16 @@ pub(super) fn patterned_linetype<'a>(
     common: &EntityCommon,
     frame: &Frame,
 ) -> Option<(LinetypeScope, &'a LineType)> {
+    broken_linetype(look, common, frame).filter(|(_, lt)| lt.pattern_length != 0.0)
+}
+
+/// As [`patterned_linetype`], with a linetype that lists dashes but has no
+/// length, which is drawn unbroken.
+pub(super) fn broken_linetype<'a>(
+    look: Look<'a>,
+    common: &EntityCommon,
+    frame: &Frame,
+) -> Option<(LinetypeScope, &'a LineType)> {
     let (scope, name) = inherit_linetype(&common.linetype, look.linetype_scope(look.scope()), frame);
     let (scope, name) = if name.eq_ignore_ascii_case("bylayer") {
         let (layer_scope, layer_name) = frame.layer_of(look.scope(), &common.layer);
@@ -251,7 +261,7 @@ pub(super) fn patterned_linetype<'a>(
         (scope, name)
     };
     look.line_type(scope, name).filter(|(_, lt)| {
-        lt.pattern_length != 0.0 && !lt.is_continuous() && !is_inherited_name(&lt.name)
+        !lt.is_continuous() && !is_inherited_name(&lt.name)
     })
 }
 

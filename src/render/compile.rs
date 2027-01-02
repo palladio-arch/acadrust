@@ -4945,6 +4945,11 @@ impl<'doc> Compiler<'doc> {
         let paper = self.scene.sheet_units_per_mm;
         let size = [Vector3::UNIT_X, Vector3::UNIT_Y].map(|axis| placement.apply_rotation(ocs * axis).length());
         let tolerance = (paper > 0.0).then(|| 0.01 * paper / size[0].max(size[1]).max(1e-12));
+        // A plot joins the pieces of a wide line at its corners only when its
+        // linetype is continuous. Those of any other end square, also where
+        // the line comes out unbroken.
+        let open = self.skip_non_plot_layers && self.visual.linetypes
+            && super::style::broken_linetype(self.look(), entity.common(), frame).is_some();
         let triangles = if continuous {
             let mut solid = Vec::new();
             for band in segments.iter().filter(|segment| segment.has_band())
@@ -4956,7 +4961,7 @@ impl<'doc> Compiler<'doc> {
                 }
                 solid.extend(band.map(world));
             }
-            for (_, a, b) in joins {
+            for (_, a, b) in joins.into_iter().filter(|_| !open) {
                 let (corner, len) = wide_corner(a, b);
                 if !charge(len) {
                     self.exhaust_vertices(entity, &source);
@@ -4993,9 +4998,6 @@ impl<'doc> Compiler<'doc> {
             let mut head = false;
             let mut previous_dot = None;
             let plot = self.skip_non_plot_layers;
-            // A plotted dash that runs over a corner is joined there; two
-            // dashes that meet at one are not, nor is a pattern with dots.
-            let joined = !plot || (steps.is_empty() && !lengths.contains(&0.0));
             let mut edge_style = None;
             let mut draw_edge = |compiler: &mut Self, step: usize, along: f64| {
                 let (segment, at) = place(step, along);
@@ -5030,7 +5032,7 @@ impl<'doc> Compiler<'doc> {
                     let (from, to) = widths[step];
                     let width = |t: f64| from + (to - from) * t;
                     let (w0, w1) = (width(along.0), width(along.1));
-                    if joined && along.0 <= 1e-9 {
+                    if !open && along.0 <= 1e-9 {
                         if step == 0 {
                             head = true;
                         } else if prior_tail == Some(step - 1) {

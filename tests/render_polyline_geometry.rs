@@ -305,27 +305,36 @@ fn a_dashed_band_in_an_uneven_insert_is_as_wide_as_the_solid_one() {
 }
 
 #[test]
-fn a_plotted_dash_through_a_corner_keeps_its_join_unless_the_pattern_has_dots() {
-    // Two periods of 5 on a path of 10: the middle dash runs over the corner.
-    for (elements, joined) in [
-        (vec![LineTypeElement::dash(3.0), LineTypeElement::space(2.0)], true),
-        (vec![LineTypeElement::dash(3.0), LineTypeElement::space(1.0), LineTypeElement::dot(),
-            LineTypeElement::space(1.0)], false),
+fn a_plotted_wide_line_has_closed_corners_only_when_its_linetype_is_continuous() {
+    let dashes = || vec![LineTypeElement::dash(3.0), LineTypeElement::space(2.0)];
+    let dots = vec![LineTypeElement::dash(3.0), LineTypeElement::space(1.0), LineTypeElement::dot(),
+        LineTypeElement::space(1.0)];
+    // Two periods of 5 on a path of 10: along the whole path the middle dash
+    // runs over the corner, and from corner to corner two dashes meet there.
+    for (elements, length, plinegen, closed) in [
+        (Vec::new(), 0.0, true, true),
+        (dashes(), 5.0, true, false),
+        (dashes(), 5.0, false, false),
+        (dots, 5.0, true, false),
+        // Without a length of its own the pattern is drawn unbroken.
+        (dashes(), 0.0, true, false),
+        // Each leg is shorter than the pattern and unbroken.
+        (vec![LineTypeElement::dash(30.0), LineTypeElement::space(20.0)], 50.0, false, false),
     ] {
         let mut doc = CadDocument::new();
         let mut pattern = LineType::new("CORNER");
         pattern.elements = elements;
-        pattern.pattern_length = 5.0;
+        pattern.pattern_length = length;
         doc.line_types.add(pattern).unwrap();
         let mut polyline = LwPolyline::from_points(vec![point(0.0, 0.0), point(5.0, 0.0), point(5.0, 5.0)]);
         polyline.constant_width = 2.0;
-        polyline.plinegen = true;
+        polyline.plinegen = plinegen;
         polyline.common.linetype = "CORNER".into();
         let handle = doc.add_entity(EntityType::LwPolyline(polyline)).unwrap();
         let options = CompileOptions { skip_non_plot_layers: true, ..Default::default() };
         let scene = compile(&doc, &options);
         assert!(paint_covers(&scene, handle, point(4.5, -0.5)) && paint_covers(&scene, handle, point(5.5, 0.5)));
-        assert_eq!(paint_covers(&scene, handle, point(5.5, -0.5)), joined);
+        assert_eq!(paint_covers(&scene, handle, point(5.5, -0.5)), closed, "length {length}, plinegen {plinegen}");
     }
 }
 
